@@ -93,6 +93,13 @@ def test_orchestrator_operations_are_not_segments(tmp_path):
     the stage, so it must not become a column."""
     lines = [
         _span(11, 1, "host_orch", 1_000, 1_000_000),
+        _span(11, 1, "orch", 900, 2_000_000),
+        _span(11, 1, "calendar", 1_000, 10_000),
+        _span(11, 1, "overlap", 1_000, 0),
+        _span(11, 1, "compatibility", 1_000, 10_000),
+        _span(11, 1, "prebuilt", 1_000, 10_000),
+        _span(11, 1, "device_only", 1_000, 10_000) + " clk=dev",
+        _span(11, 1, "orch.heap_plan", 1_100, 100_000),
         _span(11, 1, "host_orch.graph_submit", 1_100, 50_000),
         _span(11, 1, "host_orch.build_graph_image", 1_200, 60_000),
     ]
@@ -101,6 +108,14 @@ def test_orchestrator_operations_are_not_segments(tmp_path):
 
     assert len(binds) == 1
     assert sorted(k for k in binds[0] if k not in ("pid", "inv", "ts")) == ["host_orch"]
+
+
+def test_report_warns_about_unknown_direct_segments(tmp_path, monkeypatch, capsys):
+    log = tmp_path / "run.log"
+    _write(log, [_span(11, 1, phase, 1_000, 1_000_000) for phase in ("host_orch", "graph_upload")])
+    monkeypatch.setattr(sys, "argv", ["hbg_bind_phases", str(log), "--keep-first"])
+    assert bind_phases.main() == 0
+    assert "segments this tool does not know about: graph_upload" in capsys.readouterr().out
 
 
 def test_report_counts_image_staging_without_claiming_a_device_upload(tmp_path, monkeypatch, capsys):

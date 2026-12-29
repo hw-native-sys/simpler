@@ -30,6 +30,70 @@ def _helpers():
     return load("native_submit_helpers", Path(__file__).with_name("main.py"))
 
 
+def run_kernel(runtime, device, bridge_path, calls=3, *, platform="a2a3"):
+    """Run dependent eager operators with a single PyTorch completion boundary."""
+    import torch  # noqa: PLC0415
+    import torch_npu  # noqa: PLC0415, F401
+    from simpler import WorkerSpec  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    helpers = _helpers()
+    bridge = helpers._load_bridge(bridge_path)
+    torch.npu.set_device(device)
+    stream = torch.npu.Stream(device=device)
+    worker = Worker(WorkerSpec(2, device_id=device), platform=platform, runtime=runtime)
+    handle = worker.register(helpers._compile(runtime, platform))
+    worker.init(borrowed_context_generation=1)
+    try:
+        with torch.npu.stream(stream):
+            # Resolve the eager STOP_ON_FAILURE stream once before queueing work.
+            raw_stream = stream.npu_stream
+            frames, _ = helpers._prepare_frames(torch, worker, handle, stream, raw_stream, calls)
+            results = [torch.empty(helpers.SHAPE, dtype=torch.float32, pin_memory=True) for _ in frames]
+            for index, frame in enumerate(frames):
+                a, b, output = tensors = frame["tensors"]
+                if index:
+                    a.copy_(frames[index - 1]["result"], non_blocking=True)
+                else:
+                    a.fill_(1)
+                b.fill_(3)
+                output.fill_(-999)
+                worker.enqueue_kernel(
+                    handle,
+                    frame["args"],
+                    caller_stream=raw_stream,
+                    enqueue=lambda capsule, tensors=tensors: bridge.enqueue_native(capsule, tensors),
+                    keepalive=(stream, *tensors, *frame["buffers"]),
+                )
+                torch.add(output, b, out=frame["result"])
+            for host, frame in zip(results, frames):
+                host.copy_(frame["result"], non_blocking=True)
+            torch.npu.synchronize(device)
+
+        # Each step adds three in the Kernel and another three in PyTorch.
+        expected = [1 + 6 * (index + 1) for index in range(calls)]
+        for result, value in zip(results, expected):
+            torch.testing.assert_close(result, torch.full_like(result, value), rtol=0, atol=0)
+    except BaseException as primary:
+        try:
+            worker.close()
+        except BaseException as cleanup:
+            if cleanup is not primary:
+                raise primary from cleanup
+        raise
+    else:
+        worker.close()
+    report = {
+        "platform": platform,
+        "runtime": runtime,
+        "task_queue": os.environ.get("TASK_QUEUE_ENABLE", "1"),
+        "calls": calls,
+        "expected": expected,
+    }
+    print("KERNEL_OPERATOR_PASS " + json.dumps(report), flush=True)
+    return report
+
+
 def _check_refusals(worker, bridge, callable, stream, args, tensors, tickets, queue):
     """Check duplicate refusal, then that a failed native submission fails its framework operator."""
     try:

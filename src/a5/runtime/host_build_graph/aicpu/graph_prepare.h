@@ -348,6 +348,7 @@ inline bool validate_calendar_graph_header(const Runtime *runtime, PercounterCon
         header.worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || header.worker_count > PLATFORM_MAX_CORES ||
         header.worker_count > SCHEDULER_WORKER_CAPACITY || header.source_bytes < sizeof(header) ||
         header.execution_bytes < header.source_bytes ||
+        !calendar_sample_region(control->calendar_sample_base, header.sample_bytes) ||
         (control->packet_calendar && header.source_bytes > control->packet_calendar_bytes) ||
         !calendar_span<uint8_t>(offset, header.execution_bytes, control->image_bytes) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes) ||
@@ -442,10 +443,11 @@ inline bool validate_calendar_assembly(
     if (header.worker_count > PLATFORM_MAX_CORES || header.worker_count > SCHEDULER_WORKER_CAPACITY ||
         header.source_bytes < sizeof(header) || header.execution_bytes < header.source_bytes ||
         header.execution_bytes > calendar_capacity(control) ||
+        !calendar_sample_region(control->calendar_sample_base, header.sample_bytes) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
     if (control->graph_invocation_count == 0) {
-        if (control->packet_calendar && (header.has_deferred_tasks || header.has_samples)) return false;
+        if (control->packet_calendar && (header.has_deferred_tasks || header.sample_bytes)) return false;
         return header.boundary_count == 0 && header.boundary_graphs_offset == 0 && header.graph_order_offset == 0 &&
                header.initial_graph_invocation == 0 && header.bootstrap_lane_cut == 0 && header.progress_notify == 0 &&
                header.source_bytes == header.execution_bytes;
@@ -471,7 +473,7 @@ inline bool validate_calendar_assembly(
 }
 
 // Graph source rows live in the launch packet. Only waits patched during assembly
-// and the optional diagnostic outputs occupy writable regions of the source layout.
+// and the optional PMU outputs occupy writable regions of the source layout.
 inline bool initialize_graph_outputs(const CalendarLaunch &launch, const CalendarHeader &header, uint8_t *execution) {
     const auto *source = reinterpret_cast<const uint8_t *>(&header);
     const uint64_t bytes = header.source_bytes;
@@ -490,16 +492,12 @@ inline bool initialize_graph_outputs(const CalendarLaunch &launch, const Calenda
         initialize(header.boundary_arrivals_offset, header.boundary_count * sizeof(uint64_t));
     }
 #endif
-    if (!header.has_samples && !launch.has_pmu) return true;
+    if (!launch.has_pmu) return true;
     if (!calendar_span<CalendarSpanRecord>(header.span_offset, header.span_count, bytes)) return false;
     const auto *spans = reinterpret_cast<const CalendarSpanRecord *>(source + header.span_offset);
     cache_invalidate_range(spans, header.span_count * sizeof(*spans));
     for (uint32_t i = 0; i < header.span_count; ++i) {
         const auto &span = spans[i];
-        if (span.sample_offset) {
-            if (!calendar_span<CalendarTiming>(span.sample_offset, span.row_count, bytes)) return false;
-            initialize(span.sample_offset, span.row_count * sizeof(CalendarTiming));
-        }
         if (span.pmu_offset) {
             if (!calendar_span<CalendarPmuCell>(span.pmu_offset, span.row_count, bytes)) return false;
             initialize(span.pmu_offset, span.row_count * sizeof(CalendarPmuCell));

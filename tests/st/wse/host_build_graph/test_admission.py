@@ -209,8 +209,8 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
         "explicit_core_0 accepted",
-        "truncated_urma_table rejected",
-        "missing_urma_port rejected",
+        "truncated_boundary_table rejected",
+        "boundary_without_urma_port accepted",
         "incomplete_urma_port rejected",
         "truncated_descriptor rejected",
         "truncated_calendar_rows rejected",
@@ -238,7 +238,8 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
         "premature_after_control rejected",
     ], result.stderr
     assert "invalid WSE descriptor table" in result.stderr
-    assert "missing WSE URMA port" in result.stderr
+    # Ordinary callable boundaries do not imply that URMA must be enabled.
+    assert "missing WSE URMA port" not in result.stderr
     assert "incomplete WSE URMA port" in result.stderr
     assert "core=0 section=block_queue" in result.stderr
     assert "invalid WSE calendar Block task=0 block=1 core=0 tick=0" in result.stderr
@@ -256,11 +257,11 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         ["src/wse/runtime/host_build_graph/pe", "src/common/platform/sim/sim_context", "src/wse/platform/sim/host"],
         with_host=True,
     )
-    for mode in ("independent", "sync_start", "fail", "core_fail", "cancel"):
+    for mode in ("independent", "deferred", "sync_start", "fail", "core_fail", "cancel"):
         output = tmp_path / mode
         output.mkdir()
         subprocess.run([str(probe), mode, str(output)], check=True, timeout=20)
-        if mode in ("fail", "core_fail", "cancel"):
+        if mode in ("deferred", "fail", "core_fail", "cancel"):
             assert not (output / "chip_swimlane_records.json").exists()
             continue
         trace = convert_swimlane(output)["traceEvents"]

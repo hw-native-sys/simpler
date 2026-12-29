@@ -156,9 +156,14 @@ int main(int argc, char **argv) {
                                     if (event->phase == wse::BarrierEventPhase::ARRIVE) ++c.arrivals;
                                     if (event->phase == wse::BarrierEventPhase::RELEASE) ++c.releases;
                                 }};
+    const bool deferred = mode == "deferred";
+    if (deferred) {
+        binding.defer_leaves = true;
+        binding.observe = nullptr;
+    }
     auto *execution = wse_create_run_with_gm_windows(
-        &d, core_count, memory.regions.data(), core_count, 1, nullptr, 0, &binding, 3, error, sizeof(error), nullptr,
-        nullptr, 0, nullptr, &trace
+        &d, core_count, memory.regions.data(), core_count, 1, nullptr, 0, &binding, deferred ? 0 : 3, error,
+        sizeof(error), nullptr, nullptr, 0, nullptr, &trace
     );
     if (!execution) {
         std::fprintf(stderr, "%s\n", error);
@@ -183,7 +188,11 @@ int main(int argc, char **argv) {
     }
 
     bool witnessed = false;
-    if (predecessor) {
+    if (deferred) {
+        witnessed = native::wait_until(deadline, [&] {
+            return peer_kernels == 2 && !same_core_b_kernels && wse_completed_tasks(execution) == 0;
+        });
+    } else if (predecessor) {
         witnessed = native::wait_until(deadline, [&] {
             return counts.peer_checks >= 2 && !counts.same_dispatched && !same_core_b_kernels && !peer_kernels;
         });
@@ -212,6 +221,11 @@ int main(int argc, char **argv) {
     if (cancel) wse_cancel_run(execution);
     release_gate();
     threads.join();
+    if (deferred) {
+        const bool valid = threads.all(0) && words.empty() && wse_completed_tasks(execution) == 2;
+        wse_destroy_run(execution);
+        return valid ? 0 : 1;
+    }
 
     const auto log = native::collect_events(execution, core_count);
     unsigned ready = 0, release = 0, begin = 0;
@@ -244,8 +258,9 @@ int main(int argc, char **argv) {
     if (predecessor) ordered = busy_end_seq < delayed_pe_seq && busy_end_seq < last_peer_seq;
     if (fail) ordered = busy_end_seq == 0 && delayed_pe_seq == 0;
     const bool lifecycle = go_seen && (fail || (last_retired_core != UINT32_MAX && last_retired_core == run_done_core));
-    // One contribution per Block, even for two-PE Blocks. Failed runs cannot publish success.
-    bool publications = words.size() == (predecessor ? 2u : 1u) &&
+    // The observer still sees TASK_DONE for an independent distributed
+    // leaf, without allocating a chip completion word for it.
+    bool publications = words.size() == unsigned(predecessor) + unsigned(sync_start) &&
                         native::count_events(log, WseEventKind::TASK_DONE) == (fail ? 0u : 2u);
     for (const auto &word : words) {
         const auto target = word.task == 0 ? 0u : 1u;

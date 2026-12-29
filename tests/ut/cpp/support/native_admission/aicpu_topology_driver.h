@@ -9,12 +9,19 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
-#include "wse/urma.h"
-#include <stdexcept>
-
-inline void complete(int64_t *args, wse::UrmaEvent event) {
-    wse::urma_wait(args, event);
-    if (!wse::urma_test(args, event)) throw std::runtime_error("URMA event incomplete after wait");
-    wse::urma_release(args, event);
-}
+#include "ascend_hal.h"
+constexpr unsigned int DSMI_MAIN_CMD_SOC_INFO = 0;
+extern "C" int dsmi_get_device_info(unsigned int, unsigned int, unsigned int, void *, unsigned int *);
+namespace pto::driver {
+inline constexpr int32_t kCpuTopoHalInfoType = 59;
+inline constexpr unsigned int kCpuTopoDsmiSubcommand = 2;
+inline constexpr unsigned int kCpuTopoCapacity = 64;
+struct SingleCpuTopology {
+    unsigned long long cpu_mask;
+    unsigned char cpu_id, is_share, phy_cpu_id, hyperthread_id;
+};
+struct CpuTopology {
+    unsigned int total_nums;
+    SingleCpuTopology single_cpu_topo_info[kCpuTopoCapacity];
+};
+}  // namespace pto::driver

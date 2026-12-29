@@ -24,12 +24,15 @@ run_pair() {
     --device 0-1 --manual include --max-parallel 1 --require-pto-isa \
     --pto-session-timeout 7200 -v
 }
-run_pair "$base/urma/test_urma_reuse.py" "$base/urma/test_urma.py" \
-  -k 'sram_reuse or managed_boundary or single_device_domains or startup_rollback'
-run_pair "$case_dir/test_moe_ep2.py"
+run_pair "$case_dir/test_moe_ep2.py::test_moe_ep2"
+run_pair "$case_dir/test_l0_l39_ep2.py" --collect-only -q
 for n in 1 4 40; do
-  run_pair "$case_dir/test_l0_l39_ep2.py::test_backbone_ep2[$n]" || break
+  run_pair "$case_dir/test_l0_l39_ep2.py::test_backbone_ep2[$n]" || exit 1
 done
+python -m pytest "$case_dir/test_moe_ep2.py::test_moe_ep2_relaunch" \
+  --platform wsesim --runtime host_build_graph --manual include --device 4-7 \
+  --max-parallel 1 --require-pto-isa --pto-session-timeout 7200 -v
+run_pair "$base/urma/test_urma_reuse.py"
 python -m pytest "$base/dsv41/cases/multilayers/l0_l39/test_l0_l39.py::test_backbone" \
   --platform wsesim --runtime host_build_graph --manual include --device 0 \
   --max-parallel 1 --require-pto-isa --pto-session-timeout 7200 -v
@@ -44,52 +47,26 @@ record per layer and rank). The raw trace is per test, in pytest's temporary
 directory. The test checks each expected submit, destination copy, notify,
 acquire and ticket release and rejects extra traffic, cancellation or timeout.
 
-## Validation scope
+## Addressing and ownership
 
-After the review fixes, Linux wsesim passed standalone MoE, EP2 depths
-1/4/40, the six-layer selection history and the original single-rank
-40-layer run. Both ranks passed 40/40 matched-input checks and 39 handoffs.
-Maximum owner NRMS was 0.00465620 (limit 0.008). Independent recurrence
-drift reached 0.640064; this diagnostic compares against a separately
-advanced CPU chain, not the matched-input acceptance metric. Peak SRAM
-per Core was 147,261,312 bytes including 2 MiB reserved. The trace recorded
-13,040 requests and as many destination copies, consumes and releases:
-10,152,960 dispatch bytes and 19,660,800 return bytes across both ranks.
+Use the [public URMA API](../../../../../../../../src/wse/docs/sram.md#cross-device-urma-reads-and-writes)
+from [PR 4043](https://github.com/hw-native-sys/simpler/pull/4043) at
+`f5b635a02`. The profile enables 100 MiB of Batcher GM per Device.
+The simulator owns staging grants and destination DMA. Ordinary INOUT
+Tensor bindings authorize the full frames, including notification words.
 
-The Linux GCC 15 / pinned PTO run at `288f373b1` completed both 40-layer
-graphs (80 rank-layer checks) and the single-rank regression (40 checks).
-That revision still sent Gate ACKs. Do not use its raw request count for
-the current protocol.
+`rank_plans` selects actual L3 children by Device ID. The index in the
+submitted child list determines the communication rank. Each rank records
+its own Gate and Combine allocations. After planning, `paired_records`
+adds both TX logical L2 addresses per slot or owner to the signed argument
+table. Each kernel derives RX and notification addresses relative to the
+corresponding side's TX. No address equality between Devices is required.
+Native pointers remain local. Only the trace uses global addresses.
 
-### Earlier macOS checks
-
-On macOS arm64 the native extension and wsesim were rebuilt in an isolated
-build directory using AppleClang. For PTO compilation a local Clang header
-overlay allowed const input pointers to the static `global_tensor`
-constructor, in place of GCC's permissive conversion. This is not a result
-from the pinned Linux toolchain.
-
-The standalone MoE case checked both directions byte-for-byte against the
-other device's packed Down results, plus independent CPU references. The
-one-layer and four-layer tests passed. Across both ranks at L0–L3 the
-maximum matched-input owner NRMS was 0.00465620 (limit 0.008). The largest
-independent recurrence NRMS was 0.05669370; as in the original backbone,
-this is a separate drift diagnostic, not the matched-input metric. The
-four-layer trace accounted for 1,015,296 dispatch and 1,966,080 combine
-bytes, both directions summed. The peak per Core was 19,297,792 bytes.
-
-An allocation-only probe planned all 40 layer pairs, discarded the staged
-byte strings after each layer and stopped before H2D. It checked 39
-resident handoffs per rank and measured 147,546,880 bytes peak per Core
-including runtime reserve, 14,282,542,592 bytes of reservations per rank,
-and 21,539,989,784 bytes of initialization writes across the pair. These
-are planning numbers, not actual disk usage or proof of a 40-layer run.
-The test host had 16 GiB RAM and about 28 GiB free storage, insufficient
-headroom for simultaneous staging, file-backed SRAM, generated fixtures
-and swap. Full two-rank execution and its trace were not verified on macOS.
-The original single-rank L0 SWA test passed. The original single-rank
-40-layer regression was interrupted by the local disk guard when free
-space dropped below 8 GiB, before a verdict was available.
+The relaunch test reserves four simulator IDs but runs only the first and
+last. It pads all active Cores of one child, checks distinct TX addresses,
+then reverses the submission order on the same Worker. Each launch gets a
+fresh graph and initialized SRAM; no Host intervention occurs between layers.
 
 ## Fixed route and data ownership
 
@@ -103,7 +80,7 @@ returns are supplied by the host.
 
 - K238 already gathers each complete activation at three routed roots.
   Use the actual physical root from the role word on both devices. Packet
-  identity is `(source device, layer, slot)` from the descriptor and window;
+  identity is `(source device, layer, slot)` from the endpoint table;
   row offset encodes token 0–7. Each row carries 5120 FP8 codes, 160 E8M0
   scales and an 8-byte selection/weight pair. Each direction sends
   3 × 42,304 = 126,912 bytes per layer. The first eight rows stay local;
@@ -119,53 +96,28 @@ returns are supplied by the host.
   Each DMA completes before the block barrier and PE0's URMA submission.
   This is not a dedicated communication-Core performance model.
 - Each sender waits and releases one ticket before sending another.
-  The service multiplexes the 80 producers over eight outbox entries.
-  Each device uses nine private Gate registrations per layer and 240
-  reusable Combine registrations, 600 total at depth 40. Gate never
+  Each Gate slot owns 84,612 bytes: TX, RX and an explicitly zeroed
+  32-bit Ready at offset 84,608. Gate uses epoch 1 and never
   overwrites a previous layer's destination and needs no ACK. Combine
   reuses one explicit workspace Tensor per owner after consumer ACK.
   Each direction issues 3 dispatches, 80 returns and 80 zero-byte ACKs
   per layer. No request exceeds 256 KiB. Per-layer traffic totals exclude
   control descriptors and do not estimate physical UB bandwidth.
 
-## URMA review record
+## Reuse and validation
 
-Source: [PR 4043](https://github.com/hw-native-sys/simpler/pull/4043),
-head `b7ffbdc95`, including the
-[runtime review](https://github.com/hw-native-sys/simpler/pull/4043#issuecomment-8115640538)
-and [EP2 review](https://github.com/hw-native-sys/simpler/pull/4043#issuecomment-8118549137).
+Each Combine owner starts with a zeroed 7,176-byte workspace. Shared
+scratch occupies the first 1,024 bytes. TX, RX, Ready and ACK start at
+1,024, 4,096, 7,168 and 7,172 respectively. After the block drains its
+local DMA, PE0 writes the payload with Ready = layer + 1, waits and releases
+the event, then waits for local Ready. Event completion means visibility,
+not consumption. Only after all four PEs drain their RX reads and synchronize
+does PE0 send a notification-only ACK and wait for its peer's ACK.
 
-- The old Markdown delimiter failure is obsolete: the inline thread was
-  outdated and head pre-commit succeeded. The head already defers clearing
-  Notify until group admission and includes a one-peer failure test.
-- Cancellation could leave a process armed after the marker was removed.
-  The injector now treats `ENOENT` at thread creation as disarmed. The
-  deterministic marker test and all three startup rollback cases passed.
-- The main branch replaced the old signature array. The migration reads
-  the accepted tensor direction and still forbids reads at entry from OUT.
-  All nine managed boundary cases passed, including OUT Read, ReadWrite
-  and Write. Shared descriptor validation and test completion helpers
-  replace the duplicate implementations. The engine unit test passed.
-- Shared Packet, Region, Header and Endpoint now require trivial copying
-  and standard layout. This is a same-build native ABI, not a portable
-  wire format. Registration describes a local extent and access rights.
-  Region publishes the checked backing offset. A Window names its device,
-  physical Core, ID, generation and memory kind. The orchestration owns
-  these IDs for one invocation; generation 1 suffices without rebinding.
-  A packet carries the descriptor and sequence, not the payload.
-- `Packet.destination` transitions from target to committed. Write commits
-  after destination copy and optional Notify; Read commits at source grant,
-  before the issuer's copy. Only the issuing PE's completed Event covers
-  the copy and optional Notify. Release recycles the ticket, not the receive
-  buffer. The consumer sends a separate ACK after draining reads. Gate
-  uses distinct windows per layer; Combine uses ready and ACK words at
-  offsets 0 and 4 with increasing epochs. The shared bell wakes waiters
-  to recheck state; it is not itself a completion.
-- Both default-domain 80-epoch tests passed, including the slow consumer,
-  240/256 KiB requests, rejection of 260 KiB, three-part recovery with
-  a new Worker, and asymmetric empty traffic. These are transport tests,
-  not evidence for arbitrary sparse expert routing.
-
-Capacity policy, shared-bell wake-all scalability and long-term cross-team
-ABI ownership still need platform/runtime/kernel agreement. No resource
-limits were changed.
+Trace validation matches global addresses, Devices, physical Cores, epochs,
+sequence and ticket completion. Payloads require a Batcher grant, stage
+publication and completed internal DMA. ACKs require none of these.
+At 40 layers expect 240 dispatches (10,152,960 bytes), 6,400 returns
+(19,660,800 bytes) and 6,400 ACKs. Check 39 handoffs per rank, cache
+reuse and the original matched-input owner NRMS limit of 0.008.
+The independently advanced CPU chain reports accumulated drift separately.

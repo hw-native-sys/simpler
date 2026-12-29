@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.host_binding import encode_bf16, launch_registered, preparation
 from ...common.role_frames import root_arguments
 from ...common.topology import device_id, placement_override
-from .kernels.orchestration.deploy import DOWN_GROUPS, HIDDEN_OWNERS, LOCAL_TOKENS, WIDTH, bind_combine
+from .kernels.orchestration.deploy import DOWN_GROUPS, HIDDEN_OWNERS, LOCAL_TOKENS, WIDTH, bind_combine, weight_matrices
 from .kernels.orchestration.deploy import prepare as bind
 
 
@@ -68,6 +68,62 @@ class Program:
         return [(244, self.compute)]
 
 
+def draft_weight_shards(inputs):
+    """Partition routed FP4 and shared FP8 weights in logical rank order."""
+    slots = (0, 3)
+    matrices = weight_matrices(encode_weights(inputs, slots=slots), slots=slots)
+    result = []
+    for rank in range(80):
+        up = bytes(64)
+        if rank < 60:
+            if rank < 24:
+                matrix, pack, start, width = matrices[0], 2, rank * 96, 96
+            else:
+                matrix, pack, start, width = matrices[1], 1, (rank - 24) * 64, 64
+            up = b"".join(
+                matrix[i][:, start // pack : (start + width) // pack].tobytes()
+                + matrix[i + 1][start : start + width].tobytes()
+                for i in (0, 2)
+            )
+        down = b"".join(
+            matrix[4][:, rank * 64 // pack : (rank + 1) * 64 // pack].tobytes()
+            + matrix[5][rank * 64 : (rank + 1) * 64].tobytes()
+            for matrix, pack in zip(matrices, (2, 1), strict=True)
+        )
+        result.append((up, down))
+    return result
+
+
+def draft_children(*, build_dir):
+    """Build the Draft ffn variant with its own block signature."""
+    compiler = KernelCompiler("wsesim")
+    root = Path(__file__).parent / "kernels/incore"
+    children = []
+    for kernel, source, signature in (
+        (244, "draft.cpp", [D.IN] * 4 + [D.OUT] * 2 + [D.INOUT]),
+        (136, "draft_combine.cpp", [D.IN] * 7 + [D.OUT] * 2 + [D.SCALAR]),
+    ):
+        target = Path(build_dir) / str(kernel)
+        target.mkdir(parents=True, exist_ok=True)
+        core = CoreCallable.build(
+            signature=signature,
+            binary=compiler.compile_incore(
+                str(root / source),
+                core_type="",
+                build_dir=target,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
+        )
+        children.append((kernel, core))
+    return children
+
+
+def draft_orchestration(*, build_dir):
+    return KernelCompiler("wsesim").compile_orchestration(
+        "host_build_graph", str(Path(__file__).parent / "kernels/orchestration/draft.cpp"), build_dir=build_dir
+    )
+
+
 def build(platform="wsesim", *, build_dir, pto_isa_root=None, compensated_projection=False):
     """Build the selected arithmetic mode and the shared FFN deployment."""
     compiler = KernelCompiler(platform)
@@ -95,14 +151,14 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, compensated_projec
     return Program(compute, orchestration, platform)
 
 
-def encode_weights(inputs):
+def encode_weights(inputs, *, slots=range(4)):
     """Encode six complete logical matrices per source expert slot."""
     import numpy as np  # noqa: PLC0415
 
     weights = inputs["expert_weights"]
     seed = inputs.get("options", {}).get("seed", 41112)
     parts = []
-    for slot in range(4):
+    for slot in slots:
         for part in range(2):
             if slot == 3 and "shared_weights" in inputs:
                 matrix, scales = inputs["shared_weights"]
@@ -225,7 +281,7 @@ def build_combine_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.INOUT, D.INOUT, D.IN, D.SCALAR, D.SCALAR],
+        signature=[D.INOUT, D.INOUT, D.IN] + [D.SCALAR] * 4,
         binary=compiler.compile_incore(
             str(root / "incore/combine.cpp"),
             core_type="",

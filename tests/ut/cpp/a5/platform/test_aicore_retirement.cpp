@@ -78,7 +78,21 @@ make_targets(const uint64_t (&addrs)[N], std::array<AicoreTeardownControl, N> &t
 // handful of cores cannot exhaust it on a loaded machine.
 uint64_t short_deadline() { return get_sys_cnt_aicpu() + PLATFORM_PROF_SYS_CNT_FREQ / 10; }
 
+struct CalendarClock {
+    uint32_t pending_ack{};
+    AicoreTeardownControl first_gate{};
+    int reads{};
+};
+thread_local CalendarClock *calendar_clock = nullptr;
+
 }  // namespace
+
+uint64_t get_sys_cnt_aicpu() {
+    if (calendar_clock == nullptr) return sys_cnt_now_ticks();
+    ++calendar_clock->reads;
+    if (calendar_clock->pending_ack == 0) return 140;
+    return calendar_clock->first_gate.post_close_release == 0 ? 190 : 210;
+}
 
 TEST(AicoreRetirement, SimCoreIdsKeepBothVectorsWithTheirCube) {
     for (uint32_t clusters : {2U, 18U, 32U, 36U}) {
@@ -491,6 +505,44 @@ TEST(CalendarHandshakeRetirement, RetiresGroupWhenAllCoresMatchExpectedExitGener
     }
 }
 
+TEST(CalendarHandshakeRetirement, SamplesOnlyTheLastMatchingAckBeforeReleasingTheFirstCore) {
+    constexpr uint32_t kExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    uint32_t ready = kExit;
+    CalendarClock clock{};
+    AicoreTeardownControl second_gate{};
+    const AicoreHandshakeExitTarget targets[] = {{&clock.pending_ack, &clock.first_gate}, {&ready, &second_gate}};
+    auto acknowledge = [](void *ctx, size_t remaining, uint64_t deadline) {
+        EXPECT_EQ(remaining, 1u);
+        static_cast<CalendarClock *>(ctx)->pending_ack = kExit;
+        return deadline;
+    };
+
+    uint64_t poll_end_cycle = 0;
+    calendar_clock = &clock;
+    const auto rc = platform_retire_calendar_handshake_group(
+        targets, 2, kExit, UINT64_MAX, nullptr, acknowledge, &clock, &poll_end_cycle
+    );
+    calendar_clock = nullptr;
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(clock.reads, 1);
+    EXPECT_EQ(poll_end_cycle, 190u);
+    EXPECT_EQ(clock.first_gate.post_close_release, kExit);
+    EXPECT_EQ(second_gate.post_close_release, kExit);
+}
+
+TEST(CalendarHandshakeRetirement, SkipsCounterReadWhenNoAckTimeRequested) {
+    constexpr uint32_t kExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
+    CalendarClock clock{};
+    clock.pending_ack = kExit;
+    const AicoreHandshakeExitTarget target{&clock.pending_ack, &clock.first_gate};
+    calendar_clock = &clock;
+    const auto rc = platform_retire_calendar_handshake_group(&target, 1, kExit, UINT64_MAX);
+    calendar_clock = nullptr;
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(clock.reads, 0);
+    EXPECT_EQ(clock.first_gate.post_close_release, kExit);
+}
+
 TEST(CalendarHandshakeRetirement, DeadlineRejectsStaleGenerationsAndIsolatesSilentCores) {
     constexpr uint32_t kPriorExit = 0x2U | AICORE_LIFECYCLE_EXIT_BIT;
     constexpr uint32_t kCurrentExit = 0x4U | AICORE_LIFECYCLE_EXIT_BIT;
@@ -501,7 +553,16 @@ TEST(CalendarHandshakeRetirement, DeadlineRejectsStaleGenerationsAndIsolatesSile
     };
     bool released[3]{true, true, true};
 
-    EXPECT_EQ(platform_retire_calendar_handshake_group(targets.data(), targets.size(), kCurrentExit, 0, released), -1);
+    CalendarClock clock{};
+    uint64_t poll_end_cycle = 0;
+    calendar_clock = &clock;
+    const auto rc = platform_retire_calendar_handshake_group(
+        targets.data(), targets.size(), kCurrentExit, 139, released, nullptr, nullptr, &poll_end_cycle
+    );
+    calendar_clock = nullptr;
+    EXPECT_EQ(rc, -1);
+    EXPECT_EQ(clock.reads, 1);
+    EXPECT_EQ(poll_end_cycle, 140u);
     EXPECT_TRUE(released[0]);
     EXPECT_FALSE(released[1]);
     EXPECT_FALSE(released[2]);
@@ -536,10 +597,21 @@ TEST(CalendarHandshakeRetirement, RejectsInvalidInputsAndInitializesReleasedBuff
     AicoreTeardownControl control{};
     const AicoreHandshakeExitTarget valid_target{&ack, &control};
 
-    EXPECT_EQ(platform_retire_calendar_handshake_group(nullptr, 0, 0x3U, 0, nullptr), 0);
+    uint64_t poll_end_cycle = 42;
+    EXPECT_EQ(
+        platform_retire_calendar_handshake_group(nullptr, 0, 0x3U, 0, nullptr, nullptr, nullptr, &poll_end_cycle), 0
+    );
+    EXPECT_EQ(poll_end_cycle, 0u);
 
     bool released_zero_signal = true;
-    EXPECT_EQ(platform_retire_calendar_handshake_group(&valid_target, 1, 0U, 0, &released_zero_signal), -1);
+    poll_end_cycle = 42;
+    EXPECT_EQ(
+        platform_retire_calendar_handshake_group(
+            &valid_target, 1, 0U, 0, &released_zero_signal, nullptr, nullptr, &poll_end_cycle
+        ),
+        -1
+    );
+    EXPECT_EQ(poll_end_cycle, 0u);
     EXPECT_FALSE(released_zero_signal);
     EXPECT_EQ(__atomic_load_n(&control.post_close_release, __ATOMIC_ACQUIRE), 0U);
 

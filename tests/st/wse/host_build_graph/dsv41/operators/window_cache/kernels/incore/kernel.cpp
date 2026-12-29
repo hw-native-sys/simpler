@@ -150,6 +150,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *frame = bytes(3);
     auto *kv = bytes(0), *rotation = bytes(1);
     operator_linx::invoke(args, [&] {
+        if (rank / 4 >= static_cast<unsigned>(args[6])) return;
         dsv41::prepare_cache_shard(
             80 + rank, pe, reinterpret_cast<const float *>(kv), reinterpret_cast<const float *>(rotation),
             reinterpret_cast<const Bf16 *>(bytes(2)), frame, rms_epsilon

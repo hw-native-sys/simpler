@@ -147,6 +147,120 @@ TEST(PercounterScalarMemory, BitmapSnapshotOrdersSlotReadsOncePerSweep) {
     EXPECT_EQ(observation.phases(), (std::vector{load, fence, load, load, load, fence, load}));
 }
 
+TEST(PercounterScalarMemory, IdlePollPrecedesLocalRetirementAndObservesExit) {
+    using Event = PercounterTaskEventKind;
+    for (bool ready : {false, true}) {
+        SCOPED_TRACE(ready);
+        struct Image {
+            PercounterControl control;
+            UrmaRunBinding binding;
+        } image{};
+        struct Program {
+            CalendarHeader header;
+            CalendarExecutionRow row;
+            CalendarDispatch dispatch;
+            CalendarExecutionExtra extra;
+        } program{};
+        simpler::test::UrmaQueueFixture queues;
+        UrmaRowOwner owners[simpler::test::kRows]{};
+        image.binding = {queues.addr(), queues.workspace_size(), reinterpret_cast<uint64_t>(owners), 0, 4, 2, 2};
+        image.control.urma = {offsetof(Image, binding), 1, URMA_RUN_BINDING_EXCLUSIVE_ROWS};
+        image.control.image_bytes = sizeof(image);
+        queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+        queues.set_cqe(4, 0, ready);
+        alignas(32) uint32_t done = 0;
+        PercounterCounter counter{};
+        counter.completion_notify_address = reinterpret_cast<uint64_t>(&done);
+        counter.calendar_defer_bit = 1U << 24;
+        PercounterSsbufRegion cluster{};
+        PercounterAsyncCompletion group{};
+        DeferredCompletionEntry entry{};
+        std::array<PercounterTaskEvent, 16> events{};
+        LaneConfig cfg{};
+        std::remove_pointer_t<decltype(cfg.async_group)> scratch{};
+        alignas(32) uint32_t lifecycle = ready ? 0 : AICORE_LIFECYCLE_EXIT_BIT;
+        cfg.lifecycle_notify = &lifecycle;
+        cfg.cluster_lane = 1;
+        cfg.bind_ssbuf(&cluster);
+        cfg.control = &image.control;
+        cfg.counters = &counter;
+        cfg.task_count = 1;
+        cfg.async_group = &scratch;
+        cfg.async_entries = &entry;
+        cfg.async_completions = &group;
+        cfg.async_completion_capacity = 1;
+        cfg.urma_sender_plus_one = 1;
+        cfg.task_events = events.data();
+        cfg.task_event_capacity = events.size();
+        cfg.profile_level = 3;
+
+        DispatchPayload payload{};
+        payload.args[0] = reinterpret_cast<uint64_t>(&cfg);
+        payload.args[1] = queues.addr();
+        const PercounterKernelFunc send = [](int64_t *args) {
+            auto &lane = *reinterpret_cast<LaneConfig *>(args[0]);
+            *lane.async_entries = {(uint64_t{4} << 32) | 1, static_cast<uint64_t>(args[1]),    1,
+                                   COMPLETION_ENGINE_URMA,  COMPLETION_TYPE_URMA_EVENT_HANDLE, 0};
+            lane.async_group->count = 1;
+            percounter_ssbuf_store_field(&lane.lane_context->async_touched, uint32_t{1});
+        };
+        program.row.block_count = 1;
+        program.row.dispatch_and_barriers = offsetof(Program, dispatch);
+        program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(send);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+        program.dispatch.done_add_cmd = percounter_soc_sram_add_address(counter.completion_notify_address);
+        program.dispatch.extra_offset = offsetof(Program, extra);
+        program.extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+        CalendarLane lane{};
+        lane.rows_offset = offsetof(Program, row);
+        lane.row_count = lane.business_end = 1;
+        CalendarSyncState boundaries{};
+        Observation observation;
+        cfg.scalar = &observation.trace;
+        // Record the pending loop at the function level, without a record per load.
+        if (!ready) observation.binding.attach(nullptr);
+        const bool finished = percounter_calendar_execute_lane<true, true>(
+            cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+        );
+        ASSERT_EQ(finished, ready);
+        EXPECT_EQ(scratch.count, 0U);
+        EXPECT_EQ(image.control.async_registered, 1U);
+        EXPECT_EQ(image.control.async_settled, ready ? 1U : 0U);
+        EXPECT_EQ(done, ready ? 1U : 0U);
+        EXPECT_EQ(owners[4].exclusive_span, 0U);
+        EXPECT_EQ(observation.trace.poll_loops, ready ? 0U : CALENDAR_EXIT_POLL_INTERVAL);
+        const auto phases = observation.phases();
+        EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::AsyncPoll), 1);
+        ASSERT_EQ(cfg.task_event_dropped, 0U);
+        const auto event = [&](Event kind) {
+            return std::find_if(events.begin(), events.begin() + cfg.task_event_count, [=](const auto &e) {
+                return e.kind == kind;
+            });
+        };
+        const auto retired = event(Event::LocalRetired);
+        const auto issued = event(Event::CompletionIssue);
+        const auto end = events.begin() + cfg.task_event_count;
+        EXPECT_EQ(event(Event::DeferRegistered), end);
+        if (!ready) {
+            EXPECT_EQ(issued, end);
+            EXPECT_EQ(retired, end);
+            continue;
+        }
+        ASSERT_NE(issued, end);
+        ASSERT_NE(retired, end);
+        EXPECT_LT(issued, retired);
+        const auto seal = std::find(phases.begin(), phases.end(), ProfilePhase::AsyncSeal);
+        ASSERT_NE(seal, phases.end());
+        const auto flush = std::find(phases.begin(), seal, ProfilePhase::DcciSingle);
+        ASSERT_NE(flush, seal);
+        EXPECT_NE(std::find(flush, seal, ProfilePhase::DsbAll), seal);
+        const auto poll = std::find(seal, phases.end(), ProfilePhase::AsyncPoll);
+        ASSERT_NE(poll, phases.end());
+        EXPECT_NE(std::find(seal, poll, ProfilePhase::BypassLoad), poll);
+        EXPECT_EQ(std::count(seal, poll, ProfilePhase::DcciSingle), 0);
+    }
+}
+
 TEST(PercounterScalarMemory, ExclusiveScanKeepsTheProbeAcrossFirstReadyAndBusyPeers) {
     simpler::test::UrmaQueueFixture queues;
     UrmaRowOwner owners[simpler::test::kRows]{};
@@ -322,3 +436,8 @@ TEST(PercounterScalarMemory, SimulatedCcuReadAndClearRetainEveryAccess) {
     );
 }
 }  // namespace
+
+volatile uint8_t *sim_get_reg_base() {
+    alignas(64) static std::array<uint8_t, 4096> registers{};
+    return registers.data();
+}

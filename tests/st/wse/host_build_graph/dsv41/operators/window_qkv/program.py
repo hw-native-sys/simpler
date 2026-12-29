@@ -55,9 +55,11 @@ def capture_projection_inputs(opts):
     )
 
 
-def encode_inputs(inputs):
+def encode_inputs(inputs, *, kv_only=False):
     encoded = {}
     for name, (shape, _) in deployment.SPECS.items():
+        if kv_only and name in ("qr_input", "qr_scales", "wq", "sq"):
+            continue
         if name not in inputs and name in ("qr_input", "qr_scales", "hidden"):
             continue
         value = inputs[name]
@@ -125,9 +127,9 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     include = compiler.get_orchestration_include_dirs("host_build_graph")
     result = []
     for kernel_id, source, signature in (
-        (17, "incore/standard.cpp", [D.INOUT]),
-        (137, "incore/compensated.cpp", [D.INOUT]),
-        (18, "incore/kernel.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 3),
+        (17, "incore/standard.cpp", [D.INOUT, D.IN]),
+        (137, "incore/compensated.cpp", [D.INOUT, D.IN]),
+        (18, "incore/kernel.cpp", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 3),
     ):
         result.append(
             (

@@ -100,7 +100,7 @@ def test_update_slot_rejects_logical_block_overflow() -> None:
         benchmark._update_slot(slot, golden, 0, page_size=128, blocks_per_row=32)
 
 
-def test_trace_summary_uses_steady_completion_intervals(tmp_path: Path) -> None:
+def _write_dual_trace(log: Path, sched_invocations: tuple[int, ...]) -> None:
     lines = []
     for inv, timestamp in ((1, 1_000_000_000), (2, 1_040_000_000)):
         common = f"[STRACE] v=1 pid=1 tid=1 inv={inv} hid=abc depth=2"
@@ -108,22 +108,29 @@ def test_trace_summary_uses_steady_completion_intervals(tmp_path: Path) -> None:
             [
                 (
                     f"{common} name=chip.run ts={timestamp} dur=40000000 "
-                    f"dispatch_id={inv} slot_id=0 generation={inv} prepare_only=0"
+                    f"dispatch_id={inv} slot_id={inv - 1} generation=1 prepare_only={inv - 1}"
                 ),
                 (
                     f"{common} name=node.dispatch ts={timestamp} dur=1 "
-                    f"dispatch_id={inv} slot_id=0 generation={inv} prepare_only=0"
+                    f"dispatch_id={inv} slot_id={inv - 1} generation=1 prepare_only={inv - 1}"
                 ),
                 f"{common} name=node.graph_build ts={timestamp} dur=2000000",
                 f"{common} name=chip.run.bind ts={timestamp} dur=1000000",
                 f"{common} name=chip.run.runner_run ts={timestamp} dur=39000000",
-                f"{common} name=chip.run.runner_run.device_wall ts={timestamp} dur=38000000",
+                f"{common} name=chip.run.runner_run.device_wall ts=0 dur=38000000 clk=dev",
                 f"{common} name=chip.run.validate ts={timestamp} dur=1000000",
             ]
         )
-    log = tmp_path / "strace.log"
+        if inv in sched_invocations:
+            dur = 25_000_000 if inv == 1 else 30_000_000
+            lines.append(f"{common} name=chip.run.runner_run.device_wall.sched ts=500000 dur={dur} clk=dev")
     log.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+
+@pytest.mark.parametrize("sched_invocations", [(), (1,), (2,), (1, 2)])
+def test_trace_summary_uses_steady_completion_intervals(tmp_path: Path, sched_invocations: tuple[int, ...]) -> None:
+    log = tmp_path / "strace.log"
+    _write_dual_trace(log, sched_invocations)
     rows = trace_effective.invocation_rows(trace_effective.parse_spans(log))
     summary = trace_effective.summarize_campaign(rows, warmup_runs=0, measured_runs=1, steps=2, steady_skip=1)
 
@@ -135,6 +142,46 @@ def test_trace_summary_uses_steady_completion_intervals(tmp_path: Path) -> None:
     assert summary["official_metrics"]["graph_build_ms"]["pooled_steady_stats"]["mean"] == pytest.approx(2.0)
     assert summary["official_metrics"]["bind_ms"]["pooled_steady_stats"]["mean"] == pytest.approx(1.0)
     assert summary["effective_source"] == "chip.run.runner_run.device_wall"
+    assert [row["effective_ms"] for row in rows] == [38.0, 38.0]
+    assert "sched_ms" not in summary["official_metrics"]
+    if 2 in sched_invocations:
+        sched = summary["diagnostic_metrics"]["sched_ms"]["pooled_steady_stats"]
+        assert sched["count"] == 1 and sched["mean"] == pytest.approx(30.0)
+    else:
+        assert "sched_ms" not in summary["diagnostic_metrics"]
+
+
+def test_dual_validation_checks_effective_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "trace_effective", trace_effective)
+    validator = _load_module("qwen3_14b_hbg_validate_dual_result", CASE_DIR / "validate_dual_result.py")
+    log = tmp_path / "run.log"
+    _write_dual_trace(log, (2,))
+    rows = trace_effective.invocation_rows(trace_effective.parse_spans(log))
+    summary = trace_effective.summarize_campaign(rows, warmup_runs=0, measured_runs=1, steps=2, steady_skip=0)
+    assert summary["official_metrics"]["effective_ms"]["pooled_steady_stats"]["count"] == 2
+    assert summary["diagnostic_metrics"]["sched_ms"]["pooled_steady_stats"]["count"] == 1
+    assert summary["runs"][0]["diagnostic_metrics"]["sched_ms"]["mean"] == pytest.approx(30.0)
+    benchmark_data = {
+        "scenario": {**summary["aggregation"], "mode": "dual", "decode_dispatches": 2},
+        "correctness": {"all_runs_valid": True},
+        "runs": [{"valid": True, "token_rows": [[1], [2]]}],
+    }
+    (tmp_path / "benchmark.json").write_text(json.dumps(benchmark_data))
+    trace = tmp_path / "trace_summary.json"
+    trace.write_text(json.dumps(summary))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["validate", "--result", str(tmp_path), "--steps", "2", "--fixture", "unused", "--golden-manifest", "unused"],
+    )
+    assert validator.main() == 0
+    result = json.loads((tmp_path / "dual_validation.json").read_text())
+    assert result["effective_source"] == "chip.run.runner_run.device_wall"
+    assert result["effective_ms"]["mean"] == pytest.approx(38.0)
+
+    trace.write_text(json.dumps({**summary, "effective_source": "chip.run.runner_run.device_wall.sched"}))
+    with pytest.raises(ValueError, match="effective source"):
+        validator.main()
 
 
 def test_trace_summary_associates_child_process_spans_by_root_window(tmp_path: Path) -> None:

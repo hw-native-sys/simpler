@@ -75,7 +75,14 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
     try:
         memory = worker.device_memory()
         assert not hasattr(memory, "malloc")
+        assert not hasattr(memory, "alloc")
         assert not hasattr(memory, "free")
+        gm = memory.urma_alloc("global", offset=0, shape=(4,), dtype=DataType.UINT8)
+        local_alloc = memory.urma_alloc("local", coreid=0, shape=(4,), dtype=DataType.UINT8)
+        assert gm.identity == memory.get_base_addr(memory="global").identity
+        assert local_alloc.nbytes == 4 and gm.l2_addr != local_alloc.l2_addr
+        memory.urma_free(gm)
+        memory.free_local((local_alloc,))
         for core, size in enumerate(sizes):
             local = memory.get_base_addr(coreid=core)
             assert local.nbytes == size
@@ -89,7 +96,9 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
         sync_total = spec["hardware"]["kernel_sync_sram_bytes"] + spec["hardware"]["calendar_sync_sram_bytes"]
         with pytest.raises(ValueError):
             memory.get_base_addr(memory="sync")
-        assert worker._chip_worker.committed_device_memory == sum(capacities) + global_bytes + sync_total
+        batcher_bytes = spec["hardware"].get("batcher_gm_bytes", 0)
+        expected_bytes = sum(capacities) + global_bytes + sync_total + batcher_bytes
+        assert worker._chip_worker.committed_device_memory == expected_bytes
         compiler = KernelCompiler(st_platform)
         source = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
         callable_ = ChipCallable.build(
@@ -120,7 +129,14 @@ def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
             worker.device_memory()
         memory = worker.device_memory(worker_id=0)
         assert not hasattr(memory, "malloc")
+        assert not hasattr(memory, "alloc")
         assert not hasattr(memory, "free")
+        gm = memory.urma_alloc("global", offset=0, shape=(4,), dtype=DataType.UINT8)
+        local_alloc = memory.urma_alloc("local", coreid=0, shape=(4,), dtype=DataType.UINT8)
+        assert gm.identity == memory.get_base_addr(memory="global").identity
+        assert local_alloc.nbytes == 4 and gm.l2_addr != local_alloc.l2_addr
+        memory.urma_free(gm)
+        memory.free_local((local_alloc,))
         local = memory.get_base_addr(coreid=0)
         global_mem = memory.get_base_addr(memory="global")
         with pytest.raises(ValueError):

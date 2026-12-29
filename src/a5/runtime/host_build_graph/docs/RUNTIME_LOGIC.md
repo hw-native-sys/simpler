@@ -17,8 +17,11 @@
    phases and use the same hardware handoff on every participating lane.
 5. Each AICore checks its row's conditions, performs any MIX or
    `sync_start` rendezvous, runs the kernel and retires the row. The output
-   fence precedes DONE publication. A deferred row frees the physical lane
-   before its DONE credit, which a polling consumer or lane boundary publishes.
+   fence precedes DONE publication. A lane with further work hands deferred
+   conditions to a polling consumer or lane boundary. A final AIV dispatch
+   with no remaining duties can poll one exclusive URMA request locally
+   until it completes, fails or observes an exit request. See the
+   [completion protocol](../README.md#completion-and-defer).
 6. On normal completion in `Start`, each calendar lane derives `EXIT` from
    `START` and self-retires into coherent `Handshake::retired_lifecycle`
    (only pre-start `Retire` lanes retire from the observed

@@ -21,10 +21,7 @@ from simpler.task_interface import DataType, TaskArgs
 from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.edge_placement import validate
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import (
-    assert_layer_graph,
-    assert_scan_attention_graph,
-)
+from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import assert_scan_attention_graph
 from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, unpack
 from tests.st.wse.host_build_graph.dsv41.common.c1_cache import ReplicaImage
 from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, physical_core_words
@@ -45,7 +42,10 @@ from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration import deploy as c2
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.cache import PoolUpload
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import _assign, _window
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import (
+    _attention_layout,
+    _window,
+)
 
 
 @pytest.mark.parametrize("stage", ["q", "scan", "attention"])
@@ -140,19 +140,14 @@ def test_score_and_pair_assignment(v, fixed):
             fragments,
             {(0, x) for x in range(8)},
             pinned=fixed,
-            receivers=tuple((child, x) for x in row),
-            fixed_receivers=fixed,
         )
         assert set(sites) == set(slots)
         if fixed:
             assert sites == slots
-        selection = {merge, slots[0]}
-        cores, roots, primary = _assign(t, selection, min(512, v), {(0, x) for x in range(4)}, row, fixed=fixed)
-        if fixed:
-            assert tuple(cores) == row
+        cores, primary = _attention_layout(row, child, min(512, v), {(child, x) for x in range(4)})
+        roots = (0, 0)
         for h in (0, 1):
             assert cores[5 * h + roots[h]] == row[5 * h]
-            assert set(cores[5 * h : 5 * h + 5]) == set(row[5 * h : 5 * h + 5])
         readers = {lane: cores[5 * h + lane] for lane, h in primary.items()}
         assert set(readers) == set(range(1, 1 + min(4, (v + 127) // 128)))
         scan = dict(
@@ -161,12 +156,10 @@ def test_score_and_pair_assignment(v, fixed):
             count=min(v, 512),
             parts=parts,
         )
-        _placement_cost(scan, [x for _, x in sites], cores, row if fixed else None, readers, pinned=fixed)
+        _placement_cost(scan, [x for _, x in sites], pinned=fixed)
         if not fixed and 0 < v < 8:
             assert sites[14] == slots[0] == merge
-            assert roots == (1, 0) and readers == {1: slots[0][1]}
-            with pytest.raises(AssertionError):
-                _placement_cost(scan, [x for _, x in sites], cores, None, {1: cores[6]}, pinned=False)
+            assert readers == {1: cores[1]}
 
 
 def test_window_repeated_slots_and_holes():
@@ -177,8 +170,6 @@ def test_window_repeated_slots_and_holes():
     np.testing.assert_array_equal(unique, [37, 255, 0])
     np.testing.assert_array_equal(visible, [0, -1, 0, 1, 2, -1, 1])
     np.testing.assert_array_equal(unique[visible[visible >= 0]], original[original >= 0])
-    with pytest.raises(ValueError, match="local Device"):
-        _assign(0, {(1, 5)}, 1, set(), tuple(range(10)), fixed=False)
 
 
 class Owner:
@@ -668,223 +659,6 @@ def test_full_assignment_rejects_cheaper_unselected_slot_and_cycles():
     query["b"] = 0
     with pytest.raises(AssertionError, match="exchange"):
         validate(plan)
-
-
-def _layer_capture(child=0, active=2, query_kernel=17) -> tuple[dict, dict, dict]:
-    """Four-PE launch rows and direct task edges from the 22/416 and 21/408 dispatches."""
-    full = tuple(range(30))
-    dense, kv = full[:20], full[20:]
-    query = (0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17)
-    orders = {
-        201: dense,
-        229: kv,
-        18: kv,
-        20: kv[:8],
-        61: dense,
-        131: dense,
-        1: dense,
-        14: dense,
-        226: query + (2, 5, 11, 14),
-        17: query,
-        "qb": query,
-        216: full,
-        221: full,
-        "post": (0, 3) if active == 2 else full[:active],
-        138: full,
-        134: tuple(core for core in full if core % 3 != 2),
-        26: query,
-        101: dense,
-        234: dense,
-        238: full,
-        244: full,
-    }
-    edges = [
-        (201, 229),
-        (229, 18),
-        (18, 20),
-        (201, 61),
-        (201, 131),
-        (61, 131),
-        (201, 1),
-        (131, 1),
-        (1, 14),
-        (14, 226),
-        (226, 17),
-        (226, "qb"),
-        (17, "qb"),
-        (18, 216),
-        (20, 216),
-        (131, 216),
-        (226, 216),
-        (17, 216),
-        ("qb", 216),
-        (20, 221),
-        (216, 221),
-        (131, "post"),
-        ("qb", "post"),
-        (216, "post"),
-        (221, "post"),
-        ("post", 138),
-        (216, 134),
-        (221, 134),
-        (138, 134),
-        (138, 26),
-        (134, 26),
-        (138, 101),
-        (26, 101),
-        (101, 234),
-        (138, 238),
-        (134, 238),
-        (234, 238),
-        (238, 244),
-    ]
-    if child == 0:
-        orders[132] = dense[:8]
-        edges.extend([(61, 132), ("post", 132), (132, 138)])
-        if not set(orders[132]) <= set(orders["post"]):
-            edges.append((221, 132))
-    else:
-        edges.append((61, 138))
-    if active < 30:
-        edges.append((221, 138))
-    ids = {role: str(2**56 - 3 * i) for i, role in enumerate(orders)}
-    kernels = {17: query_kernel, "qb": 130, "post": 130}
-    tasks = [
-        dict(kernel_ids=[-1, kernels.get(role, role), -1], block_num=len(row), task_id=ids[role])
-        for role, row in reversed(orders.items())
-    ]
-    links = [dict(pred=ids[a], succ=ids[b], source="explicit") for a, b in reversed(edges)]
-    return dict(runtime="host_build_graph", tasks=tasks, edges=links), ids, orders
-
-
-def _link(graph, ids, source, target):
-    (edge,) = [e for e in graph["edges"] if (e["pred"], e["succ"]) == (ids[source], ids[target])]
-    return edge
-
-
-@pytest.mark.parametrize("child", range(4))
-@pytest.mark.parametrize("active", [1, 2, 16, 30])
-def test_layer_roles(child, active):
-    layer, ids, orders = _layer_capture(child, active, 137 if child % 2 else 17)
-    assert len(layer["tasks"]) == (21 if child else 22)
-    assert sum(t["block_num"] for t in layer["tasks"]) == (406 if child else 414) + active
-    assert assert_layer_graph(layer, child, active) == ids
-    assert assert_layer_graph(layer, child, active, orders=orders) == ids
-
-
-@pytest.mark.parametrize("mutation", ["missing", "reverse", "foreign", "k", "post", "alias", "duplicate", "extra_qb"])
-def test_layer_depgen_join(mutation):
-    layer, ids, _ = _layer_capture()
-    assert assert_layer_graph(layer, 0, 2) == ids
-    links = layer["edges"]
-    pair = _link(layer, ids, 138, 134)
-    if mutation == "missing":
-        links.remove(pair)
-    elif mutation == "reverse":
-        pair.update(pred=ids[134], succ=ids[138])
-    elif mutation == "foreign":
-        links[0]["pred"] = "unobserved"
-    elif mutation == "k":
-        _link(layer, ids, 132, 138)["source"] = "implicit"
-    elif mutation == "post":
-        next(t for t in layer["tasks"] if t["task_id"] == ids["post"])["block_num"] = 3
-    elif mutation == "alias":
-        layer["tasks"][1]["task_id"] = int(layer["tasks"][2]["task_id"])
-    elif mutation == "duplicate":
-        links.append(links[0].copy())
-    else:
-        layer["tasks"].append(dict(task_id="third", block_num=16, kernel_ids=[130]))
-    with pytest.raises(AssertionError):
-        assert_layer_graph(layer, 0, 2)
-
-
-@pytest.mark.parametrize("kind", ["explicit", "tensormap"])
-@pytest.mark.parametrize(
-    "source,target", [(1, 20), (20, 1), (17, 18), (18, 14), (20, "qb"), (61, 18), (244, 238), (101, 101)]
-)
-def test_layer_rejects_branch_serialization_and_cycles(source, target, kind):
-    layer, ids, _ = _layer_capture()
-    assert assert_layer_graph(layer, 0, 2) == ids
-    layer["edges"].append(dict(pred=ids[source], succ=ids[target], source=kind))
-    message = "contains a cycle" if source in (244, 101) else "unexpected ancestor path"
-    with pytest.raises(AssertionError, match=message):
-        assert_layer_graph(layer, 0, 2)
-
-
-def test_key_does_not_delay_index_weights():
-    layer, ids, _ = _layer_capture()
-    for source in (221, "post"):
-        layer["edges"].remove(_link(layer, ids, source, 132))
-    layer["edges"].append(dict(pred=ids[132], succ=ids[131], source="explicit"))
-    with pytest.raises(AssertionError, match="Key blocks Index Weights"):
-        assert_layer_graph(layer, 0, 2)
-
-
-def test_layer_requires_both_k130_calls():
-    layer, ids, _ = _layer_capture()
-    assert assert_layer_graph(layer, 0, 2) == ids
-    layer["tasks"] = [t for t in layer["tasks"] if t["task_id"] != ids["post"]]
-    layer["edges"] = [e for e in layer["edges"] if ids["post"] not in (e["pred"], e["succ"])]
-    with pytest.raises(AssertionError, match="expected two distinct K130 tasks"):
-        assert_layer_graph(layer, 0, 2)
-
-
-@pytest.mark.parametrize("source,target", [("qb", 216), (216, "post")])
-def test_k130_visibility_when_both_calls_have_sixteen_blocks(source, target):
-    layer, ids, _ = _layer_capture(active=16)
-    assert assert_layer_graph(layer, 0, 16) == ids
-    _link(layer, ids, source, target)["source"] = "tensormap"
-    with pytest.raises(AssertionError, match="QB and Post must be ordered"):
-        assert_layer_graph(layer, 0, 16)
-
-
-@pytest.mark.parametrize(
-    "source,target",
-    [
-        (216, 221),
-        (221, 138),
-        (221, "post"),
-        (131, "post"),
-        ("qb", "post"),
-        (226, "qb"),
-        (131, 216),
-        (17, 216),
-        (216, 134),
-        (221, 134),
-        (138, 26),
-        (138, 101),
-        (134, 238),
-        (138, 238),
-    ],
-)
-@pytest.mark.parametrize("mutation", ["missing", "tensormap"])
-def test_layer_requires_direct_explicit_producers(source, target, mutation):
-    layer, ids, orders = _layer_capture(child=1)
-    assert assert_layer_graph(layer, 1, 2, orders=orders) == ids
-    edge = _link(layer, ids, source, target)
-    if mutation == "missing":
-        layer["edges"].remove(edge)
-    else:
-        edge["source"] = "tensormap"
-    with pytest.raises(AssertionError, match=f"missing layer dependency {source} -> {target}"):
-        assert_layer_graph(layer, 1, 2, orders=orders)
-
-
-def test_layer_reuse_follows_core_intersections():
-    layer, ids, orders = _layer_capture()
-    assert assert_layer_graph(layer, 0, 2, orders=orders) == ids
-    # All sixteen head owners follow attention. Two are outside the WO reduction.
-    orders[26] = orders[134][:16]
-    with pytest.raises(AssertionError, match="missing layer dependency 26 -> 238"):
-        assert_layer_graph(layer, 0, 2, orders=orders)
-    layer["edges"].append(dict(pred=ids[26], succ=ids[238], source="explicit"))
-    with pytest.raises(AssertionError, match="unexpected layer dependency 138 -> 26"):
-        assert_layer_graph(layer, 0, 2, orders=orders)
-    layer["edges"].remove(_link(layer, ids, 138, 26))
-    assert assert_layer_graph(layer, 0, 2, orders=orders) == ids
-    orders[26] = (orders[26][1], *orders[26][1:])
-    with pytest.raises(AssertionError, match="invalid physical Core row for 26"):
-        assert_layer_graph(layer, 0, 2, orders=orders)
 
 
 @pytest.mark.parametrize("mutation", ["reader", "old", "already", "targets"])

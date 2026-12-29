@@ -78,7 +78,7 @@ def expert_rows(x, w1, s1, w3, s3, w2, s2, limit=SWIGLU_LIMIT):
     return bf16(_gemv(hidden, dequant_fp4(w2, s2)))
 
 
-def checkpoint_weights(seed, expert):
+def checkpoint_weights(seed, expert, *, weights=fixture_weights):
     """FP4 weights in the existing fixture layout, keyed by remote expert ID."""
     down_widths = np.diff(16 * (320 * np.arange(37) // 36))
     projections = {}
@@ -88,7 +88,7 @@ def checkpoint_weights(seed, expert):
 
         # Slot 3 in the WSE fixture denotes shared FP8. Use the routed FP4
         # generator and place the remote expert ID in the seed instead.
-        blocks = [fixture_weights(seed + expert, 0, rank, part, int(width), k) for rank, width in enumerate(widths)]
+        blocks = [weights(seed + expert, 0, rank, part, int(width), k) for rank, width in enumerate(widths)]
         codes = np.concatenate([q for q, _ in blocks])
         scales = np.concatenate([s for _, s in blocks])
         packed = np.frombuffer(pack_fp4(codes), "u1").reshape(len(codes), k // 2)
@@ -96,7 +96,7 @@ def checkpoint_weights(seed, expert):
     return projections
 
 
-def expert_outputs(x, expert_ids, seed):
+def expert_outputs(x, expert_ids, seed, *, weights=fixture_weights):
     """Unweighted rows of the remote experts, [token, expert - 3, hidden].
 
     A token that is not routed to an expert keeps a zero row. The WSE
@@ -105,7 +105,7 @@ def expert_outputs(x, expert_ids, seed):
     rows = np.zeros((len(expert_ids), 3, x.shape[-1]), dtype=np.float32)
     for expert in np.unique(expert_ids[expert_ids >= 3]):
         tokens = np.flatnonzero((expert_ids == expert).any(axis=1))
-        projections = checkpoint_weights(seed, int(expert))
+        projections = checkpoint_weights(seed, int(expert), weights=weights)
         rows[tokens, expert - 3] = expert_rows(
             x[tokens],
             *projections["w1"],

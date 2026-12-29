@@ -18,6 +18,8 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
+    if (root.tensor_count() != backbone::RootTensors || root.scalar_count())
+        throw std::invalid_argument("invalid EP2 MoE root");
     backbone::layer = 0;
     orchestration::Composition graph;
     const auto gate_args = backbone_bindings::gate(root);

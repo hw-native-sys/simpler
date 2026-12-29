@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Verify out-of-order completion independently of the host scheduler's timing."""
+"""Verify DMA completion and independent Batcher receive progress without scheduler timing."""
 
 import subprocess
 from pathlib import Path

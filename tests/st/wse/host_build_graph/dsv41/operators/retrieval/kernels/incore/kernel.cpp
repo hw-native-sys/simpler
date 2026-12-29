@@ -41,7 +41,7 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
         wse::init_group(args, layer).sync();
     }
     const Plan *plan = nullptr;
-    if (roles & (Role::Active | Role::Root | Role::Merge | Role::C1 | Role::Observe))
+    if (roles & (Role::Active | Role::Root | Role::Merge | Role::C1 | Role::Observe | Role::FaReplica))
         plan = reinterpret_cast<const Plan *>(frame);
     if (plan && plan->capacity) {
         const auto *candidates = roles & Role::Rescan ? scan_tensor<uint32_t>(args[4]) : nullptr;
@@ -90,14 +90,15 @@ extern "C" void retrieval_scan_and_select(int64_t *args) {
         pipe_sync();
         group.sync();
     }
-    if (roles & Role::C1) {
-        const peer::Endpoint *headers = nullptr;
-        const peer::Endpoint *candidates = nullptr;
-        if (roles & Role::FaReplica) headers = reinterpret_cast<const peer::Endpoint *>(frame + plan->header);
-        if (roles & Role::PoolReplica)
-            candidates = reinterpret_cast<const peer::Endpoint *>(frame + plan->block_output);
-        dsv41::publish_selection_fa(group, pe, headers, candidates);
+    const bool c1 = roles & Role::C1;
+    const peer::Endpoint *headers = nullptr;
+    if (roles & Role::FaReplica) {
+        headers = reinterpret_cast<const peer::Endpoint *>(frame + (c1 ? plan->header : plan->returned));
+        if (!c1 && (roles & Role::Merge) && (roles & Role::Return)) ++headers;
     }
+    const auto *candidates =
+        roles & Role::PoolReplica ? reinterpret_cast<const peer::Endpoint *>(frame + plan->block_output) : nullptr;
+    dsv41::publish_selection_fa(group, pe, headers, candidates);
     pipe_sync();
     // Empty stripes participate too. Do not release the cross-chip cache readers early.
     if (layer) wse::init_group(args, layer).sync();

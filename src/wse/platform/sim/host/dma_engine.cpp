@@ -279,4 +279,123 @@ void DmaEngine::run() {
         }
     }
 }
+BatcherDmaEngine::BatcherDmaEngine(MemoryWindow batcher, std::vector<MemoryWindow> destinations) :
+    batcher_(batcher),
+    destinations_(std::move(destinations)) {
+    if (!batcher_.base || !batcher_.bytes || destinations_.empty())
+        throw std::invalid_argument("invalid WSE Batcher DMA memory");
+    worker_ = std::thread(&BatcherDmaEngine::run, this);
+}
+
+BatcherDmaEngine::~BatcherDmaEngine() {
+    unbind();
+    {
+        std::lock_guard lock(mutex_);
+        stopping_ = true;
+    }
+    changed_.notify_all();
+    worker_.join();
+}
+
+void BatcherDmaEngine::bind(std::function<void()> completion) {
+    std::lock_guard lock(mutex_);
+    if (accepting_ || pending_) throw std::logic_error("WSE Batcher DMA already bound");
+    completion_ = std::move(completion);
+    accepting_ = true;
+}
+
+void BatcherDmaEngine::clear_observer() noexcept {
+    std::lock_guard lock(mutex_);
+    completion_ = {};
+}
+
+std::optional<DmaEvent> BatcherDmaEngine::submit(const DmaTransfer &t) {
+    std::lock_guard lock(mutex_);
+    if (!accepting_) throw std::logic_error("WSE Batcher DMA is unavailable");
+    if (t.notify_address || (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) ||
+        !fits(batcher_, t.src, t.rows, t.row_bytes, t.src_stride_bytes) ||
+        std::none_of(destinations_.begin(), destinations_.end(), [&](MemoryWindow window) {
+            return fits(window, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes);
+        }))
+        throw std::out_of_range("WSE Batcher DMA requires private Batcher GM to local application GM/SRAM");
+    uint32_t i = 0;
+    while (i < slots && requests_[i].id)
+        ++i;
+    if (i == slots) return std::nullopt;
+    if (last_id_ == std::numeric_limits<uint64_t>::max())
+        throw std::overflow_error("WSE Batcher DMA event ID exhausted");
+    requests_[i] = {t, ++last_id_, false};
+    ++pending_;
+    changed_.notify_all();
+    return DmaEvent{i, last_id_, reinterpret_cast<uintptr_t>(this)};
+}
+
+BatcherDmaEngine::Request &BatcherDmaEngine::request(DmaEvent event) {
+    if (event.engine != reinterpret_cast<uintptr_t>(this) || event.slot >= slots || !event.id ||
+        requests_[event.slot].id != event.id)
+        throw std::invalid_argument("invalid or released WSE Batcher DMA event");
+    return requests_[event.slot];
+}
+
+bool BatcherDmaEngine::test(DmaEvent event) {
+    std::lock_guard lock(mutex_);
+    return request(event).complete;
+}
+
+void BatcherDmaEngine::release(DmaEvent event) {
+    std::lock_guard lock(mutex_);
+    auto &entry = request(event);
+    if (!entry.complete) throw std::logic_error("WSE Batcher DMA event is still active");
+    entry = {};
+}
+
+void BatcherDmaEngine::drain() noexcept {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] {
+        return !pending_;
+    });
+}
+
+void BatcherDmaEngine::unbind() noexcept {
+    std::unique_lock lock(mutex_);
+    accepting_ = false;
+    changed_.wait(lock, [&] {
+        return !pending_;
+    });
+    requests_.fill({});
+    completion_ = {};
+}
+
+void BatcherDmaEngine::run() {
+#if defined(__APPLE__)
+    pthread_setname_np("wse-batcher-dma");
+#elif defined(__linux__)
+    pthread_setname_np(pthread_self(), "wse-batcher-dma");
+#endif
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        changed_.wait(lock, [&] {
+            return stopping_ || pending_;
+        });
+        if (!pending_) return;
+        uint32_t slot = next_;
+        while (!requests_[slot].id || requests_[slot].complete)
+            slot = (slot + 1) % slots;
+        next_ = (slot + 1) % slots;
+        const auto t = requests_[slot].transfer;
+        lock.unlock();
+        for (uint64_t row = 0; row < t.rows; ++row)
+            std::memcpy(
+                reinterpret_cast<void *>(t.dst + row * t.dst_stride_bytes),
+                reinterpret_cast<const void *>(t.src + row * t.src_stride_bytes), t.row_bytes
+            );
+        lock.lock();
+        requests_[slot].complete = true;
+        --pending_;
+        // The observer only wakes the URMA service. Holding the mutex prevents
+        // a completion from racing with detachment or engine destruction.
+        if (completion_) completion_();
+        changed_.notify_all();
+    }
+}
 }  // namespace wse

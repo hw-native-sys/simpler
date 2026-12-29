@@ -655,11 +655,11 @@ extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
     const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
-    uint32_t device_id
+    uint32_t device_id, bool communication_enabled
 );
 
 int WseHostRunner::bind_callable_to_runtime(
-    Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args
+    Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args, bool communication_enabled
 ) {
     // Clear before anything else, including before the registry lookup: an id
     // that is gone is exactly the case where the reference still standing names
@@ -691,7 +691,7 @@ int WseHostRunner::bind_callable_to_runtime(
 
     return bind_callable_to_runtime_impl(
         &runtime, api, args, state.host_orch_func_ptr, worker_layout_.get(), global_memory_windows(),
-        kernel_sync_windows(), sram_allocations(), device_id_
+        kernel_sync_windows(), sram_allocations(), device_id_, communication_enabled
     );
 }
 

@@ -10,6 +10,7 @@
  */
 #include "graph_builder.h"
 #include "submission.h"
+#include "ordinary_boundary.h"
 #include <algorithm>
 #include <set>
 #include <cstdio>
@@ -108,18 +109,6 @@ void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint>
     }
 }
 
-void register_urma_window(OrchContext *ctx, const wse::UrmaRegistration &region) {
-    auto &state = launch_state(ctx);
-    try {
-        if (active_graph_recording(ctx->orchestrator))
-            throw std::invalid_argument("WSE URMA windows cannot be registered during Graph recording");
-        std::lock_guard lock(state.launches_mutex);
-        state.launches.urma_windows.push_back(region);
-    } catch (const std::exception &e) {
-        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
-    }
-}
-
 void require_auto(OrchContext *ctx) {
     if (active_graph_recording(ctx->orchestrator) || ctx->orchestrator->in_manual_scope())
         throw std::invalid_argument("managed WSE SRAM requires direct Auto Scope submission");
@@ -191,6 +180,7 @@ TaskOutputTensors submit_impl(
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
+        std::vector<WseBoundaryView> independent_gm_views;
         if (comm) captured.comm = *comm;
         if (managed) {
             require_auto(ctx);
@@ -200,7 +190,7 @@ TaskOutputTensors submit_impl(
         if (!launch.collective_peers.empty()) {
             std::set<std::pair<uint32_t, uint32_t>> unique;
             for (const auto &peer : launch.collective_peers) {
-                if (peer.device_id == state.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
+                if (peer.device_id == state.launches.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
                     !unique.emplace(peer.device_id, peer.core_id).second)
                     throw std::invalid_argument("Invalid or duplicate remote collective Core");
             }
@@ -240,6 +230,7 @@ TaskOutputTensors submit_impl(
             if (input->tensor_count() != first->tensor_count() || input->scalar_count() != first->scalar_count())
                 throw std::invalid_argument("WSE Blocks must use the same Kernel argument signature");
             auto &block = captured.blocks[b];
+            static_assert(WSE_GROUP_COUNT <= UINT16_MAX);
             block.plan.group_count = captured.groups.size();
             const auto &where = launch.placement[b];
             if (where.core_id >= static_cast<uint32_t>(orch.total_cluster_count) ||
@@ -297,6 +288,8 @@ TaskOutputTensors submit_impl(
                 }
                 block.tensors[i].copy(tensor);
                 if (collect_accesses) {
+                    if (state.communication_enabled && !recording)
+                        wse::collect_home_gm_view(state, tensor, input->tag(i), independent_gm_views);
                     // AutoSram tracks exact ranges, including holes in pitched DMA.
                     tensors[tags.size()] = &tensor;
                     tags.push_back(managed && !tensor.manual_dep ? TensorArgType::NO_DEP : input->tag(i));
@@ -318,8 +311,8 @@ TaskOutputTensors submit_impl(
             }
             if (managed && collect_accesses)
                 state.sram.track_block(
-                    *input, captured.comm, orch.task_allocator.active_count(), b, !per_block && count > 1, deps,
-                    state.launches
+                    *input, captured.comm, orch.task_allocator.active_count(),
+                    !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b, sync_start, deps, state.launches
                 );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
@@ -351,6 +344,8 @@ TaskOutputTensors submit_impl(
         std::lock_guard lock(state.launches_mutex);
         auto &dest = recording ? state.launches.graphs[recording->graph_key] : state.launches.ordinary;
         dest.emplace(result.task_id().local_id(), std::move(captured));
+        for (const auto &view : independent_gm_views)
+            state.independent_gm_views.push_back({view, static_cast<uint32_t>(result.task_id().local_id())});
         return result;
     } catch (const std::exception &error) {
         std::fprintf(
@@ -437,14 +432,13 @@ TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const 
 
 void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     static_cast<OrchOps &>(ops) = *ctx->ops;
-    ops.device_id = state.device_id;
+    ops.device_id = state.launches.device_id;
     ops.global_tensor = global_tensor;
     ops.kernel_sync_address = kernel_sync_address;
     ops.define_group = define_group;
     ops.submit_wse = submit;
     ops.submit_comm = submit_comm;
     ops.bind_sram = bind_sram;
-    ops.register_urma_window = register_urma_window;
     ops.tensor = create_tensor;
     ops.launch_state = &state;
     ctx->ops = &ops;

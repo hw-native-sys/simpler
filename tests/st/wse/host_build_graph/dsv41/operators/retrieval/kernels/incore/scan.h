@@ -181,7 +181,7 @@ inline void scan(
     const unsigned start = meta[0], ratio = meta[1], pages = meta[2], padded = meta[3], local_k = meta[4],
                    local_b = meta[5], token = meta[6], capacity = meta[9];
     const unsigned pe = get_pe_id();
-    const bool publish_fa = meta[11];
+    const bool cutoff_last = meta[11];
     peer::Group lane{arena + summary_offset(padded, capacity),
                      uint64_t(2 + 2 * (local_k + local_b)) * 4,
                      stripe,
@@ -199,9 +199,8 @@ inline void scan(
         reinterpret_cast<int32_t *>(arena + received_offset(padded, capacity, local_k, local_b)),
         reinterpret_cast<int32_t *>(arena + selected_offset(padded, capacity, local_k, local_b)),
         reinterpret_cast<int32_t *>(arena + block_output_offset(padded, capacity, local_k, local_b)), key_group,
-        scale_group, lane, block, !publish_fa
+        scale_group, lane, block, cutoff_last
     );
-    if (!publish_fa) return;
     const uint64_t root_address =
         meta[16] + selected_offset(padded, capacity, local_k, local_b) - summary_offset(padded, capacity);
     const uint64_t output = stripe ? received_offset(padded, capacity, local_k, local_b) :

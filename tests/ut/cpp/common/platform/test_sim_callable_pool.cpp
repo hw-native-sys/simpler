@@ -45,9 +45,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <thread>
 
@@ -55,8 +58,10 @@
 #include "chip_callable_layout.h"
 #include "device_runner_base.h"
 #include "cpu_sim_context.h"
+#include "host/device_phase_trace.h"
 #include "host/raii_scope_guard.h"
 #include "host/sim_thread_start_gate.h"
+#include "host_log.h"
 #include "runtime.h"
 #include "profiler_test_allocator.h"
 
@@ -130,6 +135,9 @@ int sim_bank_free(void *ptr) {
 // accessors read the production pool published by registration.
 class PoolRunner : public SimDeviceRunnerBase {
 public:
+    using SimDeviceRunnerBase::DeviceTiming;
+    using SimDeviceRunnerBase::read_device_timing;
+
     const char *cpu_sim_target_family() const override { return "a2a3sim"; }
     int prepare_execution(
         Runtime & /*runtime*/, const CallConfig & /*config*/, uint32_t /*pipeline_slot*/,
@@ -280,6 +288,76 @@ protected:
     PoolRunner runner_;
     std::vector<uint8_t> kernel_;
 };
+
+TEST(SimDeviceTiming, RuntimeSlotsMapToTraceNamesTracksAndParents) {
+    std::map<std::string_view, simpler::device_trace::DevicePhaseDescriptor> phases;
+    auto next = static_cast<unsigned>(runtime_phase<0>());
+    for (const auto &phase : simpler::device_trace::kRuntimeDevicePhases) {
+        EXPECT_EQ(static_cast<unsigned>(phase.slot), next++) << phase.id;
+        EXPECT_TRUE(phases.emplace(phase.id, phase).second) << phase.id;
+    }
+    const auto &sched = phases.at("sched");
+    EXPECT_EQ(sched.slot, device_phase::Sched);
+    EXPECT_STREQ(sched.track, "AICPU_Scheduler");
+    EXPECT_STREQ(sched.label, "AICPU_Sched");
+    EXPECT_EQ(sched.parent, AicpuPhase::Executor);
+    if (std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph") {
+        EXPECT_EQ(phases.size(), 1u);
+    } else {
+        const auto &build = phases.at("graph_build");
+        EXPECT_EQ(build.parent, AicpuPhase::Executor);
+        EXPECT_EQ(phases.at("config_validate").parent, build.slot);
+        EXPECT_EQ(phases.at("sm_reset").parent, build.slot);
+    }
+}
+
+TEST(SimDeviceTiming, MixedCapturePreservesTheSimClockAndDisabledRunsClearPreviousResults) {
+    using simpler::log::LogLevel;
+    constexpr auto key = "SIMPLER_DEVICE_STRACE_ENABLE";
+    std::optional<std::string> saved;
+    if (const char *env = std::getenv(key)) saved = env;
+    auto &logger = HostLogger::get_instance();
+    const auto previous = static_cast<LogLevel>(logger.level());
+    auto restore = RAIIScopeGuard([&] {
+        if (saved) setenv(key, saved->c_str(), 1);
+        else unsetenv(key);
+        logger.set_level(previous, true);
+    });
+    logger.set_level(LogLevel::TIMING, true);
+
+    PoolRunner runner;
+    PoolRunner::DeviceTiming timing;
+    ASSERT_EQ(setenv(key, "0", 1), 0);
+    EXPECT_EQ(timing.arm(false), 0u);
+    auto *buffer = reinterpret_cast<void *>(timing.arm(true));
+    ASSERT_NE(buffer, nullptr);
+    timing.wall_ns[0] = 7000;
+    timing.wall_ns[1] = 3000;
+    auto *phases = device_phase_records(buffer);
+    phases[static_cast<int>(AicpuPhase::RunWall)] = {1, 500};
+    phases[static_cast<int>(AicpuPhase::Executor)] = {2, 400};
+    constexpr auto runtime_slot = runtime_phase<0>();
+    phases[static_cast<int>(runtime_slot)] = {100, 200};
+    device_phase_buffer_header(buffer)->task_timing_tail_used = 1;
+    task_timing_tail_records(buffer, PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH)[0] = {120, 130};
+    runner.read_device_timing(timing);
+
+    constexpr uint64_t ns_per_tick = 1'000'000'000 / PLATFORM_PROF_SYS_CNT_FREQ;
+    EXPECT_EQ(runner.last_device_wall_ns(), 7000u);
+    EXPECT_EQ(runner.last_device_phase_ns(AicpuPhase::RunWall), 7000u);
+    EXPECT_EQ(runner.last_device_phase_ns(AicpuPhase::Executor), 0u);
+    EXPECT_EQ(runner.last_device_phase_ns(runtime_slot), 100 * ns_per_tick);
+    EXPECT_EQ(runner.last_task_slot_dispatch_ns(0), 20 * ns_per_tick);
+
+    ASSERT_EQ(setenv(key, "1", 1), 0);
+    EXPECT_NE(timing.arm(false), 0u);
+    logger.set_level(LogLevel::WARN, true);
+    EXPECT_EQ(timing.arm(true), 0u);
+    runner.read_device_timing(timing);
+    EXPECT_EQ(runner.last_device_wall_ns(), 0u);
+    EXPECT_EQ(runner.last_device_phase_ns(runtime_slot), 0u);
+    EXPECT_EQ(runner.last_task_slot_dispatch_ns(0), 0u);
+}
 
 // A registration whose child kernel cannot be loaded must publish nothing: no
 // pool entry, and therefore no chip_dev any caller could reach. The successful

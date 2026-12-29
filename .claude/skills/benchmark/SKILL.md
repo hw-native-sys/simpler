@@ -54,9 +54,10 @@ the full sequence; do not submit one job per example or run the script bare.
 - `host_build_graph`
 
 Each architecture/runtime quadrant has its own list at the top of the script.
-TMR reports Host / Device / Effective / Orch / Sched. HBG reports Host / Device
-because its orchestration runs on the host and has no device-side Orch/Sched
-windows. `--serial-orch-sched` is TMR-only and must be rejected for HBG.
+Both runtimes report the captured Host, Device, Orch, Sched and AICore
+metrics. HBG measures Orch on the Host and TMR measures it on the AICPU.
+Both measure Sched on the AICPU.
+`--serial-orch-sched` is TMR-only and must be rejected for HBG.
 
 ## Evidence for a performance claim
 
@@ -315,52 +316,47 @@ runtime-inapplicable columns are not zero measurements and must not be printed.
 
 | Metric | Source | What it captures |
 | ------ | ------ | ---------------- |
-| Host | `[STRACE]` `chip.run` span | steady_clock around dispatch (Python overhead included); rendered from markers by `strace_timing --rounds-table` |
-| Device | `[STRACE]` `chip.run.runner_run.device_wall` span | full on-NPU AICPU run wall (`AicpuPhase::RunWall`, `max(end) − min(start)` across threads); on TMR this whole run + teardown is strictly larger than the windows below |
-| Effective | TMR orch/sched markers' device-domain `ts`+`dur` | TMR only: `max(orch_end,sched_end) − min(orch_start,sched_start)` — the orch∪sched merged window |
-| Orch | `[STRACE]` `…device_wall.orch` span (`--rounds-table`) | TMR only: device orchestrator (graph-build) window |
-| Sched | `[STRACE]` `…device_wall.sched` span (`--rounds-table`) | TMR only: scheduler dispatch/execution window |
+| Host | `chip.run` | Host wall time around dispatch, including Python overhead |
+| Device | `chip.run.runner_run.device_wall` | AICPU RunWall from the first callback entry to the last return |
+| Orch | TMR `…device_wall.orch` or HBG `chip.run.bind.orch` | TMR AICPU orchestration or the sum of HBG Host graph preparation intervals, excluding resource waits and H2D |
+| Sched | `…device_wall.sched` | AICPU scheduling window for either runtime |
+| AICore | `…runner_run.aicore_wall` | First business kernel start through the last output fence across cores, when measured |
 
-The scene test only *emits* `[STRACE]` markers to stderr; `benchmark_rounds.sh`
-tees the run and renders the Host/Device/Effective/Orch/Sched table with
-`python -m simpler_setup.tools.strace_timing <log> --rounds-table`. All columns
-come from the markers (onboard and sim) — no CANN device log is read.
+`benchmark_rounds.sh` captures the scene's `[STRACE]` markers and runs
+`python -m simpler_setup.tools.strace_timing <log> --rounds-table`. The
+table and Host Swimlane use the same [phase checks](../../../docs/dfx/device-phases.md#fixed-phases-implemented).
+A missing parent, duplicate declaration or out-of-bounds phase excludes
+that measurement from the average. Check the capture before interpreting
+a missing column.
 
-Use Effective as the TMR headline metric. HBG has no equivalent phase window:
-report Host and Device independently and do not synthesize an overall score
-from one of them.
+Report Host and Device independently. Orch, Sched and AICore can overlap.
+Use each window to diagnose its own work and avoid adding them together.
 
-For a per-stage breakdown of `Host`/`Device` (host `bind`/`runner_run`/`validate`
-plus TMR's AICPU `preamble`/`so_load`/`graph_build`
-(`config_validate`/`arena_wire`/`sm_reset` prep sub-phases)/`post_orch`
-subdivision), parse the `[STRACE]` markers with
-`simpler_setup/tools/strace_timing.py` (add `--tree` for the nested view) — see
-[docs/dfx/host-trace.md](../../../docs/dfx/host-trace.md). Host markers remain enabled by default.
+Use `strace_timing --tree` to inspect Host preparation under `bind` and
+the AICPU entry, execute and exit phases under `device_wall`. See
+[Host trace](../../../docs/dfx/host-trace.md). Host markers are enabled by default.
 `benchmark_rounds.sh` sets `SIMPLER_DEVICE_STRACE_ENABLE=1` for the benchmarked
 process. Set it explicitly for manual runs that need device timing.
 
 ### Single Mode
 
-Use the runtime's actual column set; the five-column example below is TMR. An
-HBG table contains only Host and Device.
+Show only the columns captured in the run.
 
 ```text
 Benchmark at: <short SHA>
 Args: -d 4 -n 100
 
-Example                          Host (us)   Device (us)   Effective (us)    Orch (us)   Sched (us)
--------------------------------  ---------   -----------   --------------   ----------   ----------
-alternating_matmul_add           480000.0        9050.0         1235.5          820.3       1235.4
-benchmark_bgemm                  370000.0        7100.0          892.1          650.2        892.0
+Example                          Host (us)   Device (us)    Orch (us)   Sched (us)   AICore (us)
+-------------------------------  ---------   -----------   ----------   ----------   -----------
+alternating_matmul_add            480000.0        9050.0        820.3       1235.4        1090.7
+benchmark_bgemm                   370000.0        7100.0        650.2        892.0         850.6
 ...
 ```
 
 ### Compare Mode
 
-Show a comparison table per metric (one row per metric per example), **grouped
-by runtime**. For TMR, `Effective` is the headline metric used in the overall
-summary and the other four are context. HBG has no combined headline metric:
-show Host and Device as independent rows and summarize regressions separately.
+Group results by runtime with one row per metric per example. Compare each
+metric only when both runs captured it with the same measurement boundaries.
 
 ```text
 Merge-base: <short SHA>  →  HEAD: <short SHA> (+ uncommitted)
@@ -371,19 +367,17 @@ Device: baseline=4, current=4  (or baseline=4, current=6)
 
 Example                      Base (us)   HEAD (us)   Delta (us)   Change (%)
 ---------------------------  ---------   ---------   ----------   ----------
-alternating_matmul_add         1240.1      1235.5        -4.6       -0.37%
+alternating_matmul_add
   (host)                     480000.0    470000.0    -10000.0       -2.08%
   (device)                     9000.0      8800.0       -200.0       -2.22%
   (orch)                        830.0       820.3        -9.7       -1.17%
   (sched)                      1240.0      1235.4        -4.6       -0.37%
-benchmark_bgemm                 890.3       892.1        +1.8       +0.20%
+benchmark_bgemm
   (host)                     370000.0    370500.0      +500.0       +0.14%
   (device)                     7100.0      7080.0       -20.0       -0.28%
   (orch)                        650.0       650.2        +0.2       +0.03%
   (sched)                       890.2       892.0        +1.8       +0.20%
 ...
-
-Overall: X of Y examples improved, Z regressed   (based on Effective)
 ```
 
 If baseline and current ran on **different devices**, add a note:
@@ -422,6 +416,6 @@ If any example shows > 5% regression, highlight it explicitly.
 - [ ] (Compare mode) Baseline completed — venv activated, `pwd` confirmed worktree path before running
 - [ ] Current completed in main workspace
 - [ ] Worktree cleaned up (compare mode)
-- [ ] Results table uses TMR's five columns or HBG's Host / Device columns
+- [ ] Results include every captured metric and identify the clock domain of Orch
 - [ ] (Compare mode) Device difference noted if applicable
 - [ ] (Compare mode) Regressions > 2% flagged

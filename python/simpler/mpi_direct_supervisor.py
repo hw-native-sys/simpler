@@ -442,18 +442,15 @@ def _load_launch_topology(path: str) -> tuple[MpiDirectTopology, dict[int, bytes
         data = json.load(stream)
     if not isinstance(data, dict):
         raise ValueError("MPI direct topology root must be an object")
-    preparation = data.pop("scheduler_startup", None)
+    artifacts = data.pop("startup_artifacts", [])
     topology = MpiDirectTopology.from_dict(data)
-    if preparation:
-        if not isinstance(preparation, dict):
-            raise ValueError("scheduler_startup must be an object")
+    if artifacts:
         schedulers = [spec.rank for spec in topology.executors if spec.level >= 3]
         if not schedulers:
-            raise ValueError("scheduler_startup requires a non-root scheduler")
+            raise ValueError("startup_artifacts require a non-root scheduler")
         # Only the local supervisor can open the application's paths. The
         # encoded, path-free record is shared by every non-root scheduler.
-        preparation["startup_artifacts"] = read_startup_artifacts(preparation.get("startup_artifacts", []))
-        payload = encode_startup(preparation)
+        payload = encode_startup({"startup_artifacts": read_startup_artifacts(artifacts)})
         return topology, dict.fromkeys(schedulers, payload)
     return topology, None
 

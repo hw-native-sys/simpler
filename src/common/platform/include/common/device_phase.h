@@ -40,29 +40,26 @@
 #include <cstdint>
 #include <type_traits>
 
-// Fixed AICPU run phases. Each fires at most once per slot. RunWall (slot 0)
-// is the whole-run wall preserved from the original device_wall buffer; the
-// rest subdivide the on-NPU portion of simpler_run's blocking wait. Append new
-// fixed phases before Count (this is a small, closed set by design — variable
-// phases go to the chip swimlane ring, not here).
+// The platform owns the outer two windows. Each runtime assigns the
+// intervening slots to its own fixed phases in runtime_device_phases.h.
 enum class AicpuPhase : uint32_t {
-    RunWall = 0,  // onboard callback entry through cleanup, including filtered callbacks
-    Preamble,     // executor initialization before orchestration
-    SoLoad,       // orchestration SO dlopen
-    GraphBuild,   // orchestrate(): submit tasks (scheduler dispatches concurrently)
-    PostOrch,     // AICore exec tail + drain after orchestration returns
-    OrchWindow,   // orchestrator thread's submit window (former device-log orch_start/end)
-    SchedWindow,  // scheduler thread's dispatch window (former device-log sched_start/end)
-    // graph_build front-matter sub-phases (orchestrator thread only, before the
-    // OrchWindow opens): the per-run prep the scheduler threads spin-wait on. New
-    // entries appended (not reordered) so existing slot indices stay stable.
-    ConfigValidate,  // config_func() + arg-count validate
-    SmReset,         // SM/ring reset + finalize + bind, up to releasing the schedulers
-    Executor,        // onboard aicpu_execute() call per selected role, enclosing the runtime phases
+    RunWall = 0,
+    RuntimeBegin = 1,
+    Executor = 9,
     Count,
 };
 
 constexpr int NUM_AICPU_PHASES = static_cast<int>(AicpuPhase::Count);
+
+template <unsigned Index>
+constexpr AicpuPhase runtime_phase() {
+    constexpr auto slot = static_cast<unsigned>(AicpuPhase::RuntimeBegin) + Index;
+    static_assert(
+        Index < static_cast<unsigned>(AicpuPhase::Executor) - static_cast<unsigned>(AicpuPhase::RuntimeBegin),
+        "runtime phase capacity exceeded"
+    );
+    return static_cast<AicpuPhase>(slot);
+}
 
 // One phase's start/end in raw sys-counter cycles. start == kPhaseUnset marks a
 // slot that was never stamped (host skips it on readback).
@@ -147,9 +144,8 @@ constexpr int aicpu_phase_buffer_slots(int max_threads) { return max_threads * N
 // (`end_cycle > start_cycle`) are considered, so a thread that stamped a start
 // but never an end (early exit / error / timeout, leaving end_cycle == 0) does
 // not pull `min_start` down and inflate the span. The start cycles let the host
-// place each phase on a common device-clock timeline — needed to compute the
-// orch∪sched merged window and to position the sub-phases relative to each
-// other. `out_start` and `out_span` each hold NUM_AICPU_PHASES entries.
+// place phases on a common device-clock timeline. `out_start` and `out_span`
+// each hold NUM_AICPU_PHASES entries.
 inline void
 reduce_aicpu_phase_windows(const AicpuPhaseRecord *buf, int threads, uint64_t *out_start, uint64_t *out_span) {
     for (int p = 0; p < NUM_AICPU_PHASES; ++p) {

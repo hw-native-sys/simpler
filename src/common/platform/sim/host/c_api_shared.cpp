@@ -39,6 +39,7 @@
 
 #include <dlfcn.h>
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
@@ -48,9 +49,11 @@
 #include <vector>
 
 #include "common/device_phase.h"
+#include "common/host_span_scope.h"
 #include "host/device_phase_request.h"
 #include "common/module_thread_value.h"
 #include "common/strace.h"
+#include "host/device_phase_trace.h"
 #include "host/host_clock_alignment_log.h"
 #include "common/unified_log.h"
 #include "cpu_sim_context.h"
@@ -514,16 +517,15 @@ static int acquire_scheduler_notifications(
     void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
 ) {
     if (purpose != SchedulerNotificationPurpose::CALENDAR_COUNTER) {
-        *out = {std::vector<uint64_t>(count), std::vector<uint64_t>(count), {}};
+        *out = {std::vector<uint64_t>(count), {}};
         return 0;
     }
     auto slots = std::make_shared<std::vector<SimCalendarSlot>>(count);
-    SchedulerDoneNotifications lease{std::vector<uint64_t>(count), std::vector<uint64_t>(count), slots};
+    std::vector<uint64_t> addresses(count);
     for (size_t index = 0; index < count; ++index) {
-        lease.addresses[index] = reinterpret_cast<uint64_t>(&(*slots)[index].value);
-        lease.add_addresses[index] = lease.addresses[index] + 8;
+        addresses[index] = reinterpret_cast<uint64_t>(&(*slots)[index].value);
     }
-    *out = std::move(lease);
+    *out = {std::move(addresses), std::move(slots)};
     return 0;
 }
 
@@ -979,9 +981,6 @@ int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, cons
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
-// Emit device-domain phase markers (RunWall + its 4 AICPU subdivisions),
-// mirroring the onboard c_api. Phases never stamped (0 ns) are skipped.
-// STRACE_DEV_SPAN_AT self-compiles to nothing when profiling is off.
 static void emit_device_phase_markers(SimDeviceRunnerBase *runner, uint32_t pipeline_slot) {
     if (!device_phase_requested(runner->host_clock_alignment_log_required(pipeline_slot))) return;
     if (runner->last_aicore_wall_ns() != 0) {
@@ -992,60 +991,24 @@ static void emit_device_phase_markers(SimDeviceRunnerBase *runner, uint32_t pipe
     }
     const uint64_t run_wall_ns = runner->last_device_phase_ns(AicpuPhase::RunWall);
     if (run_wall_ns != 0) {
-        STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2);
+        STRACE_DEV_SPAN_AT_A(
+            simpler::device_trace::kWallName, 0, static_cast<long long>(run_wall_ns), 2,
+            simpler::device_trace::kWallAttributes
+        );
     }
-    struct PhaseName {
-        AicpuPhase phase;
-        const char *name;
-    };
-    static const PhaseName kPhases[] = {
-        {AicpuPhase::Preamble, "chip.run.runner_run.device_wall.preamble"},
-        {AicpuPhase::SoLoad, "chip.run.runner_run.device_wall.so_load"},
-        {AicpuPhase::GraphBuild, "chip.run.runner_run.device_wall.graph_build"},
-        {AicpuPhase::ConfigValidate, "chip.run.runner_run.device_wall.config_validate"},
-        {AicpuPhase::SmReset, "chip.run.runner_run.device_wall.sm_reset"},
-        {AicpuPhase::PostOrch, "chip.run.runner_run.device_wall.post_orch"},
-        {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
-        {AicpuPhase::SchedWindow, "chip.run.runner_run.device_wall.sched"},
-    };
-    // RunWall is emitted above. Only onboard callbacks record Executor.
-    static_assert(
-        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 2,
-        "kPhases[] must list every AicpuPhase except RunWall and Executor"
+    simpler::device_trace::emit_runtime_phases(
+        false,
+        [&](AicpuPhase phase) {
+            return runner->last_device_phase_start_ns(phase);
+        },
+        [&](AicpuPhase phase) {
+            return runner->last_device_phase_ns(phase);
+        }
     );
-    for (const auto &p : kPhases) {
-        const uint64_t ns = runner->last_device_phase_ns(p.phase);
-        if (ns != 0) {
-            STRACE_DEV_SPAN_AT(
-                p.name, static_cast<long long>(runner->last_device_phase_start_ns(p.phase)), static_cast<long long>(ns),
-                3
-            );
-        }
-    }
-
-    // Selective task-timing slots: one span per complete slot, start = dispatch
-    // and duration = finish - dispatch, both on the phase timeline so cross-slot
-    // intervals (e.g. finish(slot_1) - dispatch(slot_0)) stay recoverable.
-    // Untagged / incomplete slots read back 0/0 and are skipped.
-    static const char *const kTaskSlotNames[NUM_TASK_TIMING_SLOTS] = {
-        "chip.run.runner_run.device_wall.task_slot_0",  "chip.run.runner_run.device_wall.task_slot_1",
-        "chip.run.runner_run.device_wall.task_slot_2",  "chip.run.runner_run.device_wall.task_slot_3",
-        "chip.run.runner_run.device_wall.task_slot_4",  "chip.run.runner_run.device_wall.task_slot_5",
-        "chip.run.runner_run.device_wall.task_slot_6",  "chip.run.runner_run.device_wall.task_slot_7",
-        "chip.run.runner_run.device_wall.task_slot_8",  "chip.run.runner_run.device_wall.task_slot_9",
-        "chip.run.runner_run.device_wall.task_slot_10", "chip.run.runner_run.device_wall.task_slot_11",
-        "chip.run.runner_run.device_wall.task_slot_12", "chip.run.runner_run.device_wall.task_slot_13",
-        "chip.run.runner_run.device_wall.task_slot_14", "chip.run.runner_run.device_wall.task_slot_15",
-    };
-    for (int s = 0; s < NUM_TASK_TIMING_SLOTS; ++s) {
-        const uint64_t dispatch_ns = runner->last_task_slot_dispatch_ns(s);
-        const uint64_t finish_ns = runner->last_task_slot_finish_ns(s);
-        if (finish_ns > dispatch_ns) {
-            STRACE_DEV_SPAN_AT(
-                kTaskSlotNames[s], static_cast<long long>(dispatch_ns), static_cast<long long>(finish_ns - dispatch_ns),
-                3
-            );
-        }
+    for (int i = 0; i < NUM_TASK_TIMING_SLOTS; ++i) {
+        simpler::device_trace::emit_task_slot(
+            i, runner->last_task_slot_dispatch_ns(i), runner->last_task_slot_finish_ns(i)
+        );
     }
 }
 
@@ -1066,17 +1029,24 @@ static SimNativeRunContext *native_run_context(DeviceContextHandle ctx, RuntimeH
 }
 
 static void emit_native_run_host_wall(uint64_t trace_inv, uint64_t trace_hid, long long trace_start_ns) {
+    if (!simpler::host_trace::enabled()) return;
     const long long end_ns = STRACE_NOW_NS();
     STRACE_CONTEXT(trace_inv, trace_hid, 0);
-    STRACE_HOST_SPAN_AT("chip.run", trace_start_ns, end_ns - trace_start_ns, 0);
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+    std::snprintf(attrs, sizeof(attrs), "ht=Host_Call hi=c%llx", static_cast<unsigned long long>(trace_inv));
+    STRACE_HOST_SPAN_AT_A("chip.run", trace_start_ns, end_ns - trace_start_ns, 0, attrs);
 }
 
 static void emit_native_run_runner_wall(SimNativeRunContext *state) {
     if (state->runner_trace_start_ns == 0) return;
+    const long long start_ns = state->runner_trace_start_ns;
+    state->runner_trace_start_ns = 0;
+    if (!simpler::host_trace::enabled()) return;
     const long long end_ns = STRACE_NOW_NS();
     STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
-    STRACE_HOST_SPAN_AT("chip.run.runner_run", state->runner_trace_start_ns, end_ns - state->runner_trace_start_ns, 1);
-    state->runner_trace_start_ns = 0;
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
+    std::snprintf(attrs, sizeof(attrs), "ht=Host_Call hp=c%llx", static_cast<unsigned long long>(state->trace_inv));
+    STRACE_HOST_SPAN_AT_A("chip.run.runner_run", start_ns, end_ns - start_ns, 1, attrs);
 }
 
 static int cleanup_failed_prepare(SimNativeRunContext *state, int execution_rc) {
@@ -1128,6 +1098,7 @@ int simpler_prepare_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (descriptor->framework_operator) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (!is_valid_calendar_pgo_mode(config->calendar_pgo_mode)) {
         LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;

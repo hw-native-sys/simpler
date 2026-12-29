@@ -17,6 +17,7 @@ from simpler.task_interface import ChipCallable, CoreCallable, Tensor
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
+from ...common.compiler import flash_norm_compiler
 from ...common.host_binding import encode_bf16, invocation_args, preparation
 from ...common.topology import device_id, placement_override
 from .kernels.orchestration import deploy as deployment
@@ -153,3 +154,29 @@ __all__ = [
     "resident_endpoints",
     "resident_norm",
 ]
+
+
+def head_children(build_dir):
+    """Output HC normalization and replication onto all vocabulary ranks."""
+    compiler = flash_norm_compiler(flash_norm=True)
+    root = Path(__file__).parent / "kernels/incore"
+    children = []
+    for kernel_id, source, signature in (
+        (253, "head.cpp", [D.IN, D.IN, D.IN, D.OUT, D.OUT, D.INOUT, D.SCALAR]),
+        (255, "distribute.cpp", [D.IN, D.INOUT, D.OUT]),
+    ):
+        children.append(
+            (
+                kernel_id,
+                CoreCallable.build(
+                    signature=signature,
+                    binary=compiler.compile_incore(
+                        str(root / source),
+                        core_type="",
+                        build_dir=str(build_dir),
+                        extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+                    ),
+                ),
+            )
+        )
+    return children

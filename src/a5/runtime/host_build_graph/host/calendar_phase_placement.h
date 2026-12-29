@@ -508,7 +508,7 @@ inline bool build_trained_ordinary_plans_for_placed_phases(
                 return false;
             if (!range_calendar_detail::encode_calendar_protocol(phase, *baseline, clusters)) return false;
             PhaseOptimizationResult opt;
-            if (!optimize_sampled_phase(phase, clusters, baseline, combined, nullptr, log_key_id, training_start, &opt))
+            if (!optimize_sampled_phase(phase, clusters, baseline, combined, {}, log_key_id, training_start, &opt))
                 return false;
             result.cycles += opt.selected_cycles;
             plan = std::move(opt.selected);
@@ -593,20 +593,18 @@ inline void compute_single_rank_ordinary_placement(
 
 namespace simpler::percounter {
 
-inline void OuterCalendarTraining::finish(const HostApi &api, const std::vector<const void *> &device_timings) {
+inline void OuterCalendarTraining::finish(const std::vector<CalendarTimingView> &records_by_slot) {
     CalendarPlanningScope scope(&CalendarPlanningObserver::feedback);
     const size_t slot_count = baselines.size();
-    if (slot_count == 0 || device_timings.size() != slot_count || ordinary_phase_indices.size() != slot_count) return;
+    if (slot_count == 0 || records_by_slot.size() != slot_count || ordinary_phase_indices.size() != slot_count) return;
 
-    std::vector<std::vector<CalendarTiming>> records_by_slot(slot_count);
     std::vector<std::vector<CalendarRowCost>> costs_by_slot(slot_count);
     size_t total_deferred_rows = 0;
     for (size_t s = 0; s < slot_count; ++s) {
         const auto &phase = initial_phases[ordinary_phase_indices[s]];
         size_t slot_deferred = 0;
         if (!read_sampled_phase_costs(
-                api, device_timings[s], phase, *baselines[s], cluster_count, &records_by_slot[s], &costs_by_slot[s],
-                &slot_deferred
+                records_by_slot[s], phase, *baselines[s], cluster_count, &costs_by_slot[s], &slot_deferred
             )) {
             return;
         }
@@ -624,7 +622,7 @@ inline void OuterCalendarTraining::finish(const HostApi &api, const std::vector<
         const auto &phase = initial_phases[ordinary_phase_indices[s]];
         PhaseOptimizationResult opt;
         if (!optimize_sampled_phase(
-                phase, cluster_count, baselines[s], costs_by_slot[s], &records_by_slot[s], outer_hash, training_start,
+                phase, cluster_count, baselines[s], costs_by_slot[s], records_by_slot[s], outer_hash, training_start,
                 &opt
             )) {
             return;

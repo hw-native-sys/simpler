@@ -737,6 +737,16 @@ struct GroupService::Invocation {
             fail_locked("WSE submission cancelled before Device launch");
         if (state->failed) throw std::runtime_error(state->error);
     }
+    std::vector<int32_t> participants() {
+        Lock lock(*this);
+        if (state->failed || state->ready != state->count)
+            throw std::logic_error("WSE invocation participants are not ready");
+        std::vector<int32_t> devices;
+        devices.reserve(state->count);
+        for (uint32_t i = 0; i < state->count; ++i)
+            devices.push_back(peers()[i].device);
+        return devices;
+    }
     ~Invocation() {
         if (owned) finish();
         if (state) munmap(state, bytes);
@@ -1067,6 +1077,8 @@ void GroupRun::prepared() {
     invocation_->prepared();
     prepared_ = true;
 }
+std::vector<int32_t> GroupRun::participants() const { return invocation_->participants(); }
+
 void GroupRun::await_ready(const int32_t *cancel_request) {
     try {
         invocation_->await_ready(cancel_request);

@@ -8,8 +8,13 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <cstdio>
 #include "arguments.h"
 #include "bindings.h"
+#if DSV41_TARGET_HIDDEN
+#include "../../../../operators/dspark_target_hidden/kernels/orchestration/deploy.h"
+#endif
+#include "sparse_bindings.h"
 #if DSV41_HAS_SWA
 #define DSV41_L0_WITH_SWA
 #include "../../../../layers/l0_swa/kernels/orchestration/deploy.h"
@@ -27,14 +32,17 @@
 #endif
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = dsv41::backbone::RootTensors};
+    return {.expected_arg_count = dsv41::backbone::RootTensors + 120};
 }
 
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
     using namespace dsv41;
     using namespace dsv41::backbone;
-    static_assert(RootTensors <= wse::ChipArgLimits::kMaxSignatureArgs);
-    if (root.tensor_count() != RootTensors || root.scalar_count()) throw std::invalid_argument("invalid backbone root");
+    static_assert(RootTensors + 120 <= wse::ChipArgLimits::kMaxSignatureArgs);
+    if (root.tensor_count() != RootTensors + 120 || root.scalar_count())
+        throw std::invalid_argument("invalid backbone root");
+    rt_wse_bind_sram(RootTensors);
+    if (rt_is_fatal()) throw std::runtime_error("missing receiver pools");
     orchestration::Composition graph(resolve_kernel);
     orchestration::Tasks ready;
 #if DSV41_HAS_C1_REINDEX
@@ -74,5 +82,24 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
             throw std::logic_error("unexpected layer in backbone schedule");
         }
         if (ready.empty()) throw std::logic_error("missing layer output dependency");
+#if DSV41_TARGET_HIDDEN
+        if (Capture[layer]) {
+            target_hidden::Shards x, features;
+            target_hidden::Cores cores{};
+            for (unsigned r = 0; r < cores.size(); ++r) {
+                const auto &[slot, core, src, dst] = FeatureOffsets[Capture[layer] - 1][r];
+                const auto &window = root.tensor(slot).ref();
+                cores[r] = core;
+                x[r] = window.slice(0, src, src + 4096);
+                features[r] = window.slice(0, dst, dst + 1024);
+            }
+            target_hidden::preflight(x, features, cores);
+            // The legacy Combine publishes its completion explicitly.
+            target_hidden::deploy(x, features, cores, ready);
+        }
+#endif
     }
+} catch (const std::exception &error) {
+    std::fprintf(stderr, "DSv4.1 backbone at layer index %u failed with %s\n", dsv41::backbone::layer, error.what());
+    throw;
 }

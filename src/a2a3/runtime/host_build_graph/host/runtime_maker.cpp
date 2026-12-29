@@ -21,7 +21,9 @@
  * bind_callable_to_runtime_impl:
  *   - Binds HOST tensors by argument index. With execution input storage, read-only inputs
  *     use that storage and tensors requiring readback use the retained buffer.
- *     Readable inputs are copied H2D before host orchestration builds the graph.
+ *     Readable input values are fixed before host orchestration builds the graph.
+ *     Retained pinned snapshots upload at launch; borrowed sources and temporary
+ *     packing buffers copy synchronously during bind.
  *   - Runs the resolved orchestration entry to build the graph
  *   - Sets up runtime state for host orchestration
  *
@@ -81,6 +83,7 @@
 #include "common/host_log_binding.h"
 #include "common/host_phase_kind.h"
 #include "common/platform_config.h"
+#include "common/strace.h"
 #include "common/unified_log.h"
 #include "host_log.h"
 #include "host/raii_scope_guard.h"
@@ -669,6 +672,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         "a sub-task's storage alignment must be covered by the heap region's base alignment"
     );
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
+    // The image uses the granted heap base. Each attempt ends before returning to the resource queue.
+    STRACE_A("chip.run.bind.orch", "part=image");
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
     // The publication contains the runtime header followed by the compact SM
@@ -855,6 +860,8 @@ int32_t run_host_orchestration(
         entry_points->bind(nullptr);
     });
 
+    // Graph construction, binding and heap planning finish before this plan can park.
+    STRACE_A("chip.run.bind.orch", "part=graph");
     const BindPhaseMark orch_phase = bind_phase_begin();
     {
         // Recorder jobs borrow this build's state and execute code from its SO.
@@ -931,12 +938,15 @@ int32_t run_host_orchestration(
     // Test the raw fallback against the same span bind will commit.
     const uint64_t raw_required_bytes = required_heap_span(orchestrator.task_allocator.heap_used_bytes());
     simpler::hbg::HeapPlanStats heap_stats;
-    if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, simpler::hbg::HeapPlanOptions::for_bind(raw_required_bytes, heap_capacity),
-            &heap_stats
-        )) {
-        LOG_ERROR("host-orch: failed to plan the tensor heap");
-        return PTO_RUNTIME_ERR_INTERNAL;
+    {
+        STRACE_DETAIL("chip.run.bind.orch.heap_plan");
+        if (!simpler::hbg::plan_and_rewrite_host_heap(
+                orchestrator, total_tasks, simpler::hbg::HeapPlanOptions::for_bind(raw_required_bytes, heap_capacity),
+                &heap_stats
+            )) {
+            LOG_ERROR("host-orch: failed to plan the tensor heap");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
     }
     {
         char attrs[kBindAttrsCapacity];
@@ -1017,7 +1027,7 @@ int32_t run_host_orchestration(
 int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan) {
     if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
     api->set_prepare_plan(plan);
-    plan->resume(*runtime);
+    plan->resume(*runtime, *api);
     host_phase_trace_note_submitted(static_cast<uint64_t>(plan->total_tasks));
     if (plan->staging_bytes != 0) {
         void *staging = nullptr;
@@ -1029,7 +1039,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         if (rc != 0) {
             if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
                 if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-                plan->park(*runtime);
+                plan->park(*runtime, *api);
             }
             return rc;
         }
@@ -1040,7 +1050,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-        plan->park(*runtime);
+        plan->park(*runtime, *api);
         return result;
     }
     if (result < 0) return result;
@@ -1487,7 +1497,7 @@ extern "C" int bind_callable_to_runtime_impl(
     plan->heap_bytes = heap_capacity;
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
-    plan->park(*runtime);
+    plan->park(*runtime, *api);
     const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 
@@ -1559,7 +1569,7 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
     return 0;
 }
 
-// Bind copies H2D inputs synchronously and registers separate HOST/NONE controls.
+// Bind stages H2D inputs, deferring pinned uploads to launch, and registers separate HOST/NONE controls.
 extern "C" int copy_in_run_inputs_impl(const Runtime * /*runtime*/, const HostApi * /*api*/) { return 0; }
 
 /**

@@ -49,6 +49,7 @@
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "native_graph_plan.h"
 #include "calendar_plan.h"
+#include "release_order.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/scheduler_types.h"
 #include "host_build_graph/host/host_tensor_access.h"
@@ -58,6 +59,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "submission.h"
+#include "ordinary_boundary.h"
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
@@ -452,10 +454,38 @@ bool groups_ordered(
     return true;
 }
 
+// Match GroupRun::bind_tasks: the nth placement of each local member belongs
+// to the nth use of this declaration. A later use can have different Tasks.
+void collect_group_uses(
+    uint32_t device, const WseGroupDefinition &group, const std::vector<uint32_t> &users,
+    const std::vector<const WseKernelLaunch *> &launches, wse::CalendarGroupUses &uses
+) {
+    std::map<std::pair<uint32_t, uint32_t>, size_t> next_use;
+    for (const auto &member : group.members)
+        if (member.device_id == device) next_use.emplace(std::make_pair(member.core_id, member.pe_id), 0);
+    wse::CalendarGroupUses rounds;
+    for (auto task : users) {
+        for (const auto &block : launches[task]->blocks) {
+            const auto &plan = block.plan;
+            for (uint32_t i = 0; i < plan.thread_num; ++i) {
+                const auto member = next_use.find({plan.core_id, plan.thread_pes[i]});
+                if (member == next_use.end()) continue;
+                const auto use = member->second++;
+                if (use == rounds.size()) rounds.emplace_back();
+                auto &round = rounds[use];
+                if (round.empty() || round.back() != task) round.push_back(task);
+            }
+        }
+    }
+    for (auto &round : rounds)
+        if (round.size() > 1) uses.push_back(std::move(round));
+}
+
 bool allocate_group_slots(
     const std::vector<wse::CalendarTask> &tasks, const std::vector<const WseKernelLaunch *> &launches,
-    const std::vector<WseGroupDefinition> &definitions, std::vector<WseGroupPlan> &plans
+    const WseLaunchRecords &records, std::vector<WseGroupPlan> &plans, wse::CalendarGroupUses &uses
 ) {
+    const auto &definitions = records.groups;
     std::vector<std::vector<uint32_t>> users(plans.size());
     std::vector<uint32_t> order;
     for (uint32_t task = 0; task < tasks.size(); ++task) {
@@ -472,6 +502,8 @@ bool allocate_group_slots(
     std::array<bool, WSE_GROUP_COUNT> reserved{};
     std::vector<bool> shared(plans.size());
     for (auto index : order) {
+        if (users[index].size() > 1 && (!records.tensor_waits.empty() || !records.releases.empty()))
+            collect_group_uses(records.device_id, definitions[index], users[index], launches, uses);
         const auto &members = definitions[index].members;
         shared[index] = std::any_of(members.begin(), members.end(), [&](const auto &member) {
             return member.device_id != members.front().device_id;
@@ -537,6 +569,32 @@ bool allocate_group_slots(
     return true;
 }
 
+// The planner still sees each Block's own dependencies. Share a list
+// only after placement, so compression cannot change the calendar.
+std::vector<WseTensorWait>
+pack_tensor_waits(const std::vector<WseTensorWait> &waits, const std::vector<wse::CalendarTask> &tasks) {
+    std::vector<WseTensorWait> packed;
+    for (auto first = waits.begin(); first != waits.end();) {
+        auto end = first;
+        while (end != waits.end() && end->consumer == first->consumer)
+            ++end;
+        const auto blocks = tasks[first->consumer].block_cores.size();
+        const size_t entries = end - first;
+        bool common = blocks > 1 && entries % blocks == 0;
+        const size_t width = common ? entries / blocks : entries;
+        for (size_t i = 0; common && i < entries; ++i) {
+            const auto &a = first[i], &b = first[i % width];
+            common = a.block == i / width && a.notify_index == b.notify_index && a.count == b.count;
+        }
+        if (common) {
+            for (size_t i = 0; i < width; ++i)
+                packed.push_back({first->consumer, WseTensorWait::ALL_BLOCKS, first[i].notify_index, first[i].count});
+        } else packed.insert(packed.end(), first, end);
+        first = end;
+    }
+    return packed;
+}
+
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const sm_layout::SegmentOffsets &device_segments, NativeGraphHostPlan &native_plan,
@@ -581,10 +639,10 @@ bool create_scheduler_state(
     };
     const auto &notifications = launch_records.notifications;
     const auto &tensor_waits = launch_records.tensor_waits;
+    auto releases = launch_records.releases;
     const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
-    const auto tensor_waits_offset = reserve(tensor_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
-    const auto &urma = launch_records.urma_windows;
-    const auto urma_offset = reserve(urma.size() * sizeof(wse::UrmaRegistration), alignof(wse::UrmaRegistration));
+    const auto &boundary = launch_records.boundary_views;
+    const auto boundary_offset = reserve(boundary.size() * sizeof(WseBoundaryView), alignof(WseBoundaryView));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
     const auto storage_offset =
         reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
@@ -684,6 +742,7 @@ bool create_scheduler_state(
         if (launches[ref] && launches[ref]->comm.kind != WseCommKind::NONE) {
             if (communications.size() == UINT32_MAX) return false;
             communications.push_back(launches[ref]->comm);
+            tasks[ref].async_push = launches[ref]->comm.kind == WseCommKind::WRITE_WITH_NOTIFY;
             plan.comm_index = static_cast<uint32_t>(communications.size());
         } else if (scheduled) {
             SchedulerTaskShape shape{};
@@ -770,6 +829,7 @@ bool create_scheduler_state(
             if (!plan.host_done && !plans[producer].host_done) task.waits.push_back(producer);
         }
         if (launches[ref] && !launches[ref]->groups.empty()) {
+            task.uses_group = true;
             plan.group_count = launches[ref]->groups.size();
             plan.groups_offset = reserve(plan.group_count * sizeof(uint32_t), alignof(uint32_t));
         }
@@ -781,14 +841,18 @@ bool create_scheduler_state(
         plan.waits_offset = task.waits.empty() ? 0 : reserve(task.waits.size() * sizeof(uint32_t), alignof(uint32_t));
         expected += !plan.host_done;
     }
-    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records.groups, group_plans))
-        return false;
+    wse::CalendarGroupUses uses;
+    if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, group_plans, uses)) return false;
     wse::CoreCalendar calendar;
-    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits) ||
+    if (!wse::build_core_calendar(tasks, core_count, calendar, notifications, tensor_waits, uses, releases) ||
         !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
         LOG_ERROR("WSE failed to plan the Core calendar");
         return false;
     }
+    const auto packed_waits = pack_tensor_waits(tensor_waits, tasks);
+    wse::prune_chain_releases(tasks, calendar, notifications, packed_waits, releases);
+    const auto tensor_waits_offset = reserve(packed_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
+    const auto releases_offset = reserve(releases.size() * sizeof(WseReleaseUse), alignof(WseReleaseUse));
     const auto peers_offset =
         reserve(collective_peers.size() * sizeof(wse::CollectiveMember), alignof(wse::CollectiveMember));
     const auto comm_offset = reserve(communications.size() * sizeof(WseCommPlan), alignof(WseCommPlan));
@@ -846,11 +910,14 @@ bool create_scheduler_state(
     descriptor->notify_count = notifications.size();
     copy_table(notify_offset, notifications);
     descriptor->tensor_waits_offset = tensor_waits_offset;
-    descriptor->tensor_wait_count = tensor_waits.size();
-    copy_table(tensor_waits_offset, tensor_waits);
-    descriptor->urma_offset = urma_offset;
-    descriptor->urma_count = urma.size();
-    copy_table(urma_offset, urma);
+    descriptor->tensor_wait_count = packed_waits.size();
+    copy_table(tensor_waits_offset, packed_waits);
+    descriptor->releases_offset = releases_offset;
+    descriptor->release_count = releases.size();
+    copy_table(releases_offset, releases);
+    descriptor->boundary_offset = boundary_offset;
+    descriptor->boundary_count = boundary.size();
+    copy_table(boundary_offset, boundary);
     descriptor->pool_offset = pool_offset;
     descriptor->pool_count = launch_records.pools.size();
     copy_table(pool_offset, launch_records.pools);
@@ -1014,7 +1081,8 @@ int32_t run_host_orchestration(
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted
+    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted,
+    bool communication_enabled
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1049,7 +1117,8 @@ int32_t run_host_orchestration(
     OrchestratorState orchestrator{};
     const auto *entry_points = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     WseLaunchState launch_state(
-        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count
+        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count,
+        communication_enabled
     );
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
@@ -1250,6 +1319,15 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
+    if (communication_enabled) {
+        if (!wse::collect_graph_home_gm_views(*graph_state, launch_state)) {
+            LOG_ERROR("host-orch: invalid Graph boundary roles for WSE communication");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        wse::record_boundary_views(
+            launch_state.launches, orch_l2, accepted, entry_points->pool_count, launch_state.independent_gm_views
+        );
+    }
     plan.launches = std::move(launch_state.launches);
     return total_tasks;
 }
@@ -1259,7 +1337,7 @@ int32_t run_host_orchestration(
 int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan) {
     if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
     api->set_prepare_plan(plan);
-    plan->resume(*runtime);
+    plan->resume(*runtime, *api);
     host_phase_trace_note_submitted(static_cast<uint64_t>(plan->total_tasks));
     if (plan->staging_bytes != 0) {
         void *staging = nullptr;
@@ -1271,7 +1349,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         if (rc != 0) {
             if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
                 if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-                plan->park(*runtime);
+                plan->park(*runtime, *api);
             }
             return rc;
         }
@@ -1282,7 +1360,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-        plan->park(*runtime);
+        plan->park(*runtime, *api);
         return result;
     }
     if (result < 0) return result;
@@ -1445,7 +1523,7 @@ extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *worker_layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
     const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
-    uint32_t device_id
+    uint32_t device_id, bool communication_enabled
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1660,7 +1738,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, sync_windows, sram, device_id, *orch_args
+            *plan, global_windows, sync_windows, sram, device_id, *orch_args, communication_enabled
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();
@@ -1674,7 +1752,7 @@ extern "C" int bind_callable_to_runtime_impl(
     }
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
-    plan->park(*runtime);
+    plan->park(*runtime, *api);
     const int commit_rc = commit(plan);
     if (commit_rc != 0) return commit_rc;
 

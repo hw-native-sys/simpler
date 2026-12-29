@@ -26,7 +26,7 @@ import traceback
 from collections import deque
 from pathlib import Path
 from stat import S_ISDIR
-from typing import TYPE_CHECKING, Any, Callable, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, TypedDict
 
 from ._parent_cancel import SessionCancellation
 from ._runtime_env import unpack_runtime_env
@@ -54,6 +54,7 @@ from .mpi_direct_topology import (
     supports_direct_mpi,
 )
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES, mpi_staging_limit
+from .startup_artifacts import _install_node_artifacts
 
 COMMAND_REQUEST_TAG = int(MpiDirectTag.COMMAND_REQUEST)
 COMMAND_REPLY_TAG = int(MpiDirectTag.COMMAND_REPLY)
@@ -67,18 +68,12 @@ if TYPE_CHECKING:
     from .remote_l3_protocol import Frame, FrameHeader
 
 
-class _UnconfirmedExecutorDrain(RuntimeError):
-    pass
-
-
 class _CommandLoopOptions(TypedDict, total=False):
     cancellation: SessionCancellation | None
     forward_mapped_host: bool
-    task_scope: Callable[[Any], contextlib.AbstractContextManager[Any]]
     poll_staging: bool
     defer_early_launch: Callable[[int], bool]
     cleanup_errors: list[BaseException]
-    task_completed: Callable[[], None] | None
     run_task: Callable[..., None]
     before_fatal_close: Callable[[BaseException], None]
 
@@ -911,7 +906,6 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     worker,
     reporter: _RankCleanupReporter | None = None,
     *,
-    hook_state=None,
     failure: _RankFailureDrain | None = None,
     parent_progress: _SchedulerProgress | None = None,
 ) -> int:
@@ -969,21 +963,12 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
         if parent_progress is not None:
             kwargs["forward_mapped_host"] = True
-            task_scope = getattr(hook_state, "task_scope", None)
-            if task_scope is not None:
-                if not callable(task_scope):
-                    raise TypeError("startup hook task_scope must be callable")
-                kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
-        if hook_state is not None:
-            kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
         if parent_progress is not None and _supports_l3_staging(topology, spec):
-            # Startup hooks own invocation state through delivery. A hook
-            # shared by two parent requests cannot overlap its invocations.
             assert worker._orch is not None  # noqa: SLF001
             depth = worker._orch._o._admissible_depth  # noqa: SLF001
             siblings_on_host = sum(rank.host == spec.host for rank in siblings)
             budget = mpi_staging_limit(siblings_on_host, topology.max_pending_frame_bytes, executor=True)
-            manifest["staging_grant"] = min(2, depth, budget) if hook_state is None else 1
+            manifest["staging_grant"] = min(2, depth, budget)
             kwargs["poll_staging"] = True
         if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
             if spec.platform == "a2a3" and failure is not None:
@@ -1001,18 +986,17 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     failures = [cleanup_failure("command-loop buffer release", exc) for exc in cleanup_errors]
     if fatal_error is None:
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)
-    if isinstance(fatal_error, _UnconfirmedExecutorDrain):
-        failures.append(cleanup_failure(f"L{spec.level} Worker.close", fatal_error))
-    elif any(isinstance(exc, ProviderRegionDrainUnconfirmed) for exc in cleanup_errors):
+    region_error = next((exc for exc in cleanup_errors if isinstance(exc, ProviderRegionDrainUnconfirmed)), None)
+    if region_error is not None:
         # Resetting the device here could reclaim provider memory whose Host mappings
         # are still live. Let the supervisor handle the failed rank after its report.
-        fatal_error = fatal_error or _UnconfirmedExecutorDrain("provider Region device cleanup is unconfirmed")
+        fatal_error = fatal_error or region_error
     else:
         try:
-            _close_executor_resources(worker, hook_state)
+            worker.close()
         except BaseException as exc:  # noqa: BLE001
             failures.append(cleanup_failure(f"L{spec.level} Worker.close", exc))
-            if isinstance(exc, _UnconfirmedExecutorDrain) or (fatal_error is None and not isinstance(exc, Exception)):
+            if fatal_error is None and not isinstance(exc, Exception):
                 fatal_error = exc
     try:
         channel.close()
@@ -1021,7 +1005,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         fatal_error = fatal_error or exc
     if reporter is not None:
         reporter.finish(failures)
-    if isinstance(fatal_error, _UnconfirmedExecutorDrain) and (failure is None or not failure.requested.is_set()):
+    if isinstance(fatal_error, ProviderRegionDrainUnconfirmed) and (failure is None or not failure.requested.is_set()):
         print(str(fatal_error), file=sys.stderr, flush=True)
         os._exit(124)
     if fatal_error is not None:
@@ -1029,54 +1013,8 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     return 1 if failures else 0
 
 
-def _close_executor_resources(worker, hook_state):
-    error = None
-    try:
-        worker.close()
-    except BaseException as exc:
-        error = exc
-    if hook_state is not None:
-        try:
-            drained = (
-                callable(getattr(worker, "_has_live_resources", None))
-                and not worker._has_live_resources()
-                and not getattr(worker, "_accepted_run_handles", ())
-                and not getattr(worker, "_abandoned_run_handles", ())
-                and not getattr(worker, "_active_ops", 0)
-            )
-        except BaseException:
-            drained = False
-        if not drained:
-            raise _UnconfirmedExecutorDrain("worker teardown is unconfirmed; retaining hook state") from error
-        hook_state.close()
-    if error is not None:
-        raise error
-
-
 def _init_executor(worker, spec: MpiDirectExecutorSpec, deadline) -> None:
     worker.init(runtime_env=unpack_runtime_env(spec.runtime_env), _startup_deadline=deadline)
-
-
-def _prepare_executor(worker, spec, record, state) -> None:
-    from .startup_preparation import (  # noqa: PLC0415
-        NodeStartupContext,
-        _install_node_artifacts,
-        _invoke_node_hook,
-        _validate_node_hook_completion,
-    )
-
-    roots = _install_node_artifacts(record.get("startup_artifacts", []))
-    hook = _invoke_node_hook(
-        record.get("startup_hook"),
-        NodeStartupContext(
-            rank=spec.public_worker_id,
-            artifact_roots=roots,
-            inner_worker=worker,
-            parameters={},
-        ),
-    )
-    state[0] = hook
-    _validate_node_hook_completion(hook)
 
 
 def _receive_rank_startup(host, port, token, rank, deadline):
@@ -1126,7 +1064,6 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share t
     spec = topology.executor_for_rank(rank)
     deadline = time.monotonic() + topology.startup_timeout_s
     worker = None
-    hook_state = [None]
     startup_error: BaseException | None = None
     MPI = world = progress = intercomm = None
     cleanup_started = False
@@ -1149,23 +1086,17 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share t
     )
     failure = _RankFailureDrain(reporter) if reporter is not None else None
 
-    def cleanup_startup() -> bool:
-        if worker is None:
-            return True
-        _close_executor_resources(worker, hook_state[0])
-        return not worker._has_live_resources()  # noqa: SLF001
-
     def report_startup_cleanup() -> bool:
         nonlocal cleanup_started
         cleanup_started = True
         failures = []
         try:
-            if not cleanup_startup():
-                failures.append("startup rollback retained live Worker resources")
+            if worker is not None:
+                worker.close()
+                if worker._has_live_resources():  # noqa: SLF001
+                    failures.append("startup rollback retained live Worker resources")
         except BaseException as exc:
             failures.append(cleanup_failure("startup rollback", exc))
-            if isinstance(exc, _UnconfirmedExecutorDrain):
-                raise
             traceback.print_exc(file=sys.stderr)
         finally:
             if reporter is not None:
@@ -1211,7 +1142,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share t
                 configure_direct_worker(worker)
                 if data.get("bootstrap"):
                     record, deadline = _receive_rank_startup(startup_host, startup_port, startup_token, rank, deadline)
-                    _prepare_executor(worker, spec, record, hook_state)
+                    _install_node_artifacts(record["startup_artifacts"])
     except BaseException as exc:
         startup_error = exc
 
@@ -1230,14 +1161,9 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share t
         deadline = min(deadline, root_deadline)
         if startup_error is not None:
             raise startup_error
-    except _UnconfirmedExecutorDrain:
-        os._exit(124)
     except BaseException as gate_error:
         if not cleanup_started:
-            try:
-                report_startup_cleanup()
-            except _UnconfirmedExecutorDrain:
-                os._exit(124)
+            report_startup_cleanup()
         if startup_error is not None and startup_error is not gate_error:
             raise startup_error from gate_error
         raise
@@ -1269,7 +1195,6 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank admission and cleanup share t
             spec,
             worker,
             reporter,
-            hook_state=hook_state[0],
             failure=failure,
             parent_progress=progress,
         )

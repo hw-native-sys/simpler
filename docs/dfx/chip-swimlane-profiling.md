@@ -236,8 +236,11 @@ the producer records the issue of its DONE credit. The difference can include
 previous work, checks of other inputs and the polling interval. L4 also shows
 individual instrumented reads and their observed values.
 
-Deferred completion links registration, the polling core's first check,
-its signal observation and its DONE issue to the original producer.
+For a shared deferred record, the trace links registration, the polling
+core's first check, its signal observation and its DONE issue to the
+original producer. When a final AIV dispatch retires its exclusive URMA
+request locally, L2 shows the producer's `completion_issue` for DONE.
+There is no handoff or separate timestamp for its first CQE check.
 DAG arrows from `deps.json` reach visible consumers. In L2, a handoff bar belongs
 to the worker on which its timestamps were captured. Within
 `percounter_calendar_execute_lane`, `percounter_load_calendar_binding`

@@ -14,9 +14,13 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "host_log.h"
+#include "profiling_config.h"
+
 // The Host and device clock domains need a common window when a mixed
 // swimlane capture exports its alignment log. Ordinary runs opt in separately.
 inline bool device_phase_requested(bool clock_alignment) {
+    if (!SIMPLER_HOST_STRACE || !HostLogger::get_instance().is_enabled(simpler::log::LogLevel::TIMING)) return false;
     if (clock_alignment) return true;
     const char *value = std::getenv("SIMPLER_DEVICE_STRACE_ENABLE");
     return value != nullptr && std::strcmp(value, "1") == 0;

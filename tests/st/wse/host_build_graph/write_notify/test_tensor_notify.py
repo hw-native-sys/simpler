@@ -22,13 +22,13 @@ from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, Te
 from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import build_profile
-from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, byte_args, capture_config
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
 @cache
-def _program(platform):
+def _program(platform, capacity=4096):
     return build_callable(
         platform,
         Path(__file__).parent / "kernels",
@@ -38,19 +38,10 @@ def _program(platform):
             ("notify_producer.cpp", [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR]),
             ("copy.cpp", [D.IN, D.OUT]),
             ("notify_gate.cpp", [D.SCALAR]),
+            ("block_reader.cpp", [D.IN, D.IN, D.OUT, D.SCALAR, D.SCALAR]),
         ],
-        pools=((2, 4096),),
+        pools=((2, capacity),),
     )
-
-
-def _args(buffers, *scalars):
-    args = TaskArgs()
-    for index, buffer in enumerate(buffers):
-        tag = TensorArgType.INPUT if not index else TensorArgType.OUTPUT_EXISTING
-        args.add_tensor(buffer.tensor((1024,), DataType.UINT8), tag)
-    for value in scalars:
-        args.add_scalar(value)
-    return args
 
 
 def _check_trace(path, mode):
@@ -88,6 +79,7 @@ def _check_trace(path, mode):
         assert max(reads) < writes[2]
     assert not b["sync_waits"] and not c["sync_waits"]
     assert b["tensor_waits"] == c["tensor_waits"]
+    assert sorted((b["ready_checks"], c["ready_checks"])) == [0, 1]
     (x,) = b["tensor_waits"]
     assert (x["slot"], x["target"]) == (1, 1024)
     assert [s["notify_bytes"] for s in sends[:2]] == [512, 512]
@@ -119,7 +111,7 @@ def test_tensor_notify(tmp_path, st_platform, st_device_ids):
             worker.copy_to(buffers[0], data)
             path = tmp_path / str(run)
             path.mkdir()
-            args = _args(buffers, mode, *(gate if mode else (0, 0)))
+            args = byte_args(buffers, mode, *(gate if mode else (0, 0)))
             # Arrival progress must also work with both tracing and capture disabled.
             if run == 4:
                 worker.submit(handle, args).wait(timeout=30)
@@ -132,6 +124,27 @@ def test_tensor_notify(tmp_path, st_platform, st_device_ids):
                 assert actual == expected
         memory.free_local(buffers)
         worker.unregister(handle)
+
+
+def test_joint_delivery(tmp_path, st_platform, st_device_ids):
+    """Two PEs write both views. The pool fits the payload and exactly one counter."""
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        handle = worker.register(_program(st_platform, capacity=2052))
+        memory = worker.device_memory()
+        buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
+        data = bytearray(i % 251 for i in range(1024))
+        worker.copy_to(buffers[0], data)
+        worker.submit(handle, byte_args(buffers, 11, 0, 0), capture_config(tmp_path)).wait(timeout=30)
+        actual = bytearray(1024)
+        worker.copy_from(actual, buffers[1])
+        assert actual == data
+        memory.free_local(buffers)
+    (pool,) = json.loads((tmp_path / "wse_sram.json").read_text())["hbg_pools"]
+    assert pool["counter_values"] == [2048]
+    (row,) = json.loads((tmp_path / "calendar.json").read_text())["cores"][2]
+    assert row["ready_checks"] == 1
+    assert [(x["slot"], x["bytes"], x["target"]) for x in row["tensor_waits"]] == [(1, 1024, 2048), (2, 1024, 2048)]
 
 
 @pytest.mark.parametrize("limited", [False, pytest.param(True, marks=pytest.mark.manual(["wsesim"]))])
@@ -165,10 +178,10 @@ def test_notify_counter_ownership(tmp_path, st_platform, st_device_ids, limited,
         if limited:
             # Core 3 has no second slot and cannot borrow the free slot on Core 2.
             with pytest.raises(RunPreparationRefused):
-                worker.submit(handle, _args(buffers, 3), capture_config(tmp_path)).wait(timeout=30)
+                worker.submit(handle, byte_args(buffers, 3), capture_config(tmp_path)).wait(timeout=30)
             assert "counters exhausted on Core 3 capacity=1" in capfd.readouterr().err
             assert not (tmp_path / "wse_events.jsonl").exists()
-        worker.submit(handle, _args(buffers, 2), capture_config(tmp_path)).wait(timeout=30)
+        worker.submit(handle, byte_args(buffers, 2), capture_config(tmp_path)).wait(timeout=30)
         for output in buffers[1:]:
             actual = bytearray(len(data))
             worker.copy_from(actual, output)
@@ -193,6 +206,156 @@ def test_notify_counter_ownership(tmp_path, st_platform, st_device_ids, limited,
     for wait in (x, y, z):
         pool = pools[wait["core"]]
         assert wait["counter"] == pool["base"] + pool["bytes"] - pool["counter_bytes"] + 4 * wait["counter_id"]
+
+
+@cache
+def _block_program(platform, pool_core):
+    return build_callable(
+        platform,
+        Path(__file__).parent / "kernels",
+        "block_notify.cpp",
+        [D.IN, D.IN, D.OUT, D.OUT] + [D.SCALAR] * 5,
+        [
+            ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+            ("block_reader.cpp", [D.IN, D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+            ("notify_gate.cpp", [D.SCALAR]),
+        ],
+        pools=((pool_core, 128 * 1024), (3, 4096)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_waits", "ticks"),
+    [
+        pytest.param(0, [[0], [1]], [1, 1], id="distinct"),
+        pytest.param(1, [[0], [0, 1]], [1, 2], id="same-core"),
+        pytest.param(2, [[0, 1], [0, 1]], [1, 1], id="sync-start"),
+        pytest.param(3, [[0, 1], [0, 1]], [1, 2], id="shared"),
+        pytest.param(4, [[], [0]], [2, 2], id="group"),
+        pytest.param(5, None, None, id="group-tasks"),
+        pytest.param(6, None, None, id="fanout"),
+        pytest.param(7, None, None, id="fanout-permuted"),
+        pytest.param(8, None, None, id="group-successor"),
+        pytest.param(9, [[0], [0, 1]], [1, 2], id="reverse-rows"),
+    ],
+)
+def test_block_tensor_notify(tmp_path, st_platform, st_device_ids, mode, expected_waits, ticks):
+    with ExitStack() as stack:
+        start, finish = os.pipe(), os.pipe()
+        for fd in (*start, *finish):
+            stack.callback(os.close, fd)
+        worker = stack.enter_context(
+            Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
+        )
+        worker.init()
+        pool_core = 0 if mode == 8 else 2
+        handle = worker.register(_block_program(st_platform, pool_core))
+        memory = worker.device_memory()
+        other_core = pool_core if mode in (1, 3, 8, 9) else 3
+        source_cores = {4: (2, 2), 5: (6, 3), 8: (2, 2), 9: (6, 6)}.get(mode, (6, 7))
+        fanout = mode in (6, 7)
+        size = 128 * 512 if fanout else 1024
+        sources = [memory.alloc_local([c], shape=(512,), dtype=DataType.UINT8)[0] for c in source_cores]
+        outputs = [memory.alloc_local([c], shape=(size,), dtype=DataType.UINT8)[0] for c in (pool_core, other_core)]
+        data = bytearray(i % 251 for i in range(1024))
+        args = TaskArgs()
+        for i, source in enumerate(sources):
+            worker.copy_to(source, data[512 * i : 512 * (i + 1)])
+            args.add_tensor(source.tensor((512,), DataType.UINT8), TensorArgType.INPUT)
+        for output in outputs:
+            args.add_tensor(output.tensor((size,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
+        for value in (mode, *start, *finish):
+            args.add_scalar(value)
+        worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=30)
+        expected = [data] if mode == 3 else [data[:512], data if mode == 1 else data[512:]]
+        if mode == 5:
+            expected = [data[:512] * 2, data[512:]]
+        if fanout:
+            expected = [data[:512] * 128]
+        if mode == 9:
+            expected = [data, data[:512]]
+        for i, value in enumerate(expected):
+            actual = bytearray(len(value))
+            worker.copy_from(actual, outputs[i])
+            assert actual == value
+        memory.free_local([*sources, *outputs])
+        worker.unregister(handle)
+
+    _check_block_calendar(tmp_path, mode, other_core, expected_waits, ticks)
+
+
+def _check_block_calendar(tmp_path, mode, other_core, expected_waits, ticks):
+    cal = json.loads((tmp_path / "calendar.json").read_text())
+    if mode == 8:
+        rows = cal["cores"][0]
+        assert [(r["task"], r["block"]) for r in rows] == [(0, 0), (3, 0), (4, 0), (4, 1)]
+        assert cal["waits"] == [[], [], [], [], [2]]
+        for i, row in enumerate(rows[2:]):
+            (wait,) = row["tensor_waits"]
+            assert (wait["task"], wait["block"]) == (1, i)
+        return
+    if mode == 5:
+        assert [row["task"] for row in cal["cores"][3]] == [2, 3]
+        assert cal["cores"][2][0]["tick"] == 1
+        assert cal["waits"] == [[], [], [0], [1], [1, 2]]
+        assert not any(row["sync_start"] for core in cal["cores"] for row in core)
+        return
+    if mode in (6, 7):
+        rows = cal["cores"][2]
+        assert len(rows) == 128 and all(len(row["tensor_waits"]) == 128 for row in rows)
+        assert cal["tensor_wait_bytes"] <= (16 if mode == 6 else 128 * 3 * 16)
+        # The shared runtime table must not reorder the declared inputs in the calendar.
+        assert all(row["tensor_waits"][0]["block"] == (row["block"] if mode == 7 else 0) for row in rows)
+        memory = json.loads((tmp_path / "wse_sram.json").read_text())
+        deps = [s["bytes"] for s in memory["sections"] if s["owner"] == 2 and s["name"] == "dependencies"]
+        assert deps == [16]
+        assert cal["waits"] == [[], []] and not cal["sync_words"]
+        assert [row["ready_checks"] for row in rows] == [1] + [0] * 127
+        assert {(w["counter_id"], w["bytes"], w["target"]) for w in rows[0]["tensor_waits"]} == {(0, 512, 65536)}
+        (pool,) = [p for p in memory["hbg_pools"] if p["core"] == 2]
+        assert pool["counter_count"] == 1 and pool["counter_values"] == [65536]
+        return
+    if mode == 4:
+        assert cal["waits"] == [[], [0], []]
+        writer, left = cal["cores"][2]
+        (right,) = cal["cores"][3]
+        assert writer["task"] == 1 and writer["tick"] < left["tick"]
+        assert [row["tick"] for row in (left, right)] == ticks
+        assert [[w["block"] for w in row.get("tensor_waits", [])] for row in (left, right)] == expected_waits
+        for row in (left, right):
+            assert row["task"] == 2 and not row["sync_start"] and not row["sync_waits"]
+        (wait,) = right["tensor_waits"]
+        assert wait["task"] == 1 and wait["core"] == 3
+        return
+    assert cal["waits"] == [[], [], [1]]
+    rows = cal["cores"][2] if other_core == 2 else [cal["cores"][2][0], cal["cores"][other_core][0]]
+    assert [r["block"] for r in rows] == ([1, 0] if mode == 9 else [0, 1])
+    assert all(r["thread_pes"] == [r["block"]] for r in rows)
+    assert [r["ready_checks"] for r in rows] == {2: [2, 2], 3: [1, 0]}.get(mode, [1, 1])
+    assert all(r["task"] == 1 and not r["sync_waits"] for r in rows)
+    waits = [[w["block"] for w in row["tensor_waits"]] for row in rows]
+    assert waits == expected_waits
+    assert [r["tick"] for r in rows] == ticks
+    events = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()[1:]]
+    if mode == 9:
+        ended = [e for e in events if e["task"] == 1 and e["kind"] == 5]
+        (done,) = [e for e in events if e["task"] == 1 and e["kind"] == 6]
+        (successor,) = [e for e in events if e["task"] == 2 and e["kind"] == 4]
+        assert len(ended) == 2 and done["block"] == 0
+        assert max(r["seq"] for r in ended) < done["seq"] < successor["seq"]
+        return
+    begin = {e["block"]: e["monotonic_ns"] for e in events if e["task"] == 1 and e["kind"] == 16}
+    dma = json.loads((tmp_path / "chip_swimlane_records.json").read_text())["dma_records"]
+    writes = {r["pe_id"]: r["last_write_ns"] for r in dma if "last_write_ns" in r}
+    end = {e["block"]: e["monotonic_ns"] for e in events if e["task"] == 0 and e["kind"] == 17}
+    assert max(begin.values()) < min(end.values())
+    if mode < 2:
+        assert writes[0] <= begin[0] < writes[1] <= begin[1]
+    else:
+        assert max(writes.values()) <= min(begin.values())
+    if mode == 2:
+        (release,) = [e for e in events if e["task"] == 1 and e["kind"] == 19]
+        assert release["monotonic_ns"] <= min(begin.values())
 
 
 def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
@@ -270,6 +433,8 @@ def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
         pytest.param(5, "exceeds a contiguous output", id="overflow"),
         pytest.param(6, "unwritten data-driven WSE Tensor", id="gap"),
         pytest.param(7, "overlapping data-driven WSE outputs", id="overlap"),
+        pytest.param(9, "expected=1024 actual=512", id="shared-short"),
+        pytest.param(10, "notification exceeds its view", id="shared-overpayment"),
     ],
 )
 def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode, reason):
@@ -279,5 +444,5 @@ def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode
         memory = worker.device_memory()
         buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
         with pytest.raises(RunPreparationRefused if mode in (6, 7) else RuntimeError):
-            worker.submit(handle, _args(buffers, mode, 0, 0), capture_config(tmp_path)).wait(timeout=30)
+            worker.submit(handle, byte_args(buffers, mode, 0, 0), capture_config(tmp_path)).wait(timeout=30)
         assert reason in capfd.readouterr().err

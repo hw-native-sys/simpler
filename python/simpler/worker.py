@@ -103,6 +103,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _read_group_member,
     _region_vmm_granularity,
     _RunBufferUses,
+    _RunRetirementError,
     _set_host_span_level_prefix,
     _snapshot_local_task_args,
     _UnadmittedAllocationError,
@@ -121,6 +122,7 @@ from _task_interface import (
 
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
+from . import wse_logical_address as _wse_logical_address
 from ._callable_args import borrow_arguments, retain_root_arguments
 from ._chip_affinity import bind_chip_affinity, plan_chip_affinity
 from ._host_exports import HostMemfd
@@ -438,24 +440,35 @@ def _host_spans_active() -> bool:
     return HOST_STRACE_ENABLED and _native_host_spans_active()
 
 
-def _trace_work(name: str, start: int, owner: int | _RunEntryIdentity, attrs: str = "") -> None:
+def _trace_work(name: str, start: int, owner: int | _TracedDispatch, attrs: str = "") -> None:
     if not start:
         return
     end = time.monotonic_ns()
-    if isinstance(owner, _RunEntryIdentity):
-        run_id = owner.run_id
-        attrs = f"dispatch_id={owner.dispatch_id} {attrs}"
-    else:
+    if isinstance(owner, int):
         run_id = owner
-    _emit_host_span(name, run_id, 0, 0, start, end - start, f"run_id={run_id} {attrs}".rstrip())
+        identity = f"run_id={run_id}"
+    else:
+        run_id = owner.identity.run_id
+        identity = owner.trace_attrs
+        if not identity:
+            owner.trace_attrs = identity = f"run_id={run_id} dispatch_id={owner.identity.dispatch_id}"
+    _emit_host_span(name, run_id, 0, 0, start, end - start, f"{identity} {attrs}".rstrip() if attrs else identity)
+
+
+_INACTIVE_SCOPE = contextlib.nullcontext()
+
+
+def _worker_scope(
+    name: str, owner: int | _TracedDispatch, *, detail: bool = False
+) -> contextlib.AbstractContextManager[None]:
+    """Time synchronous worker work. Do not enter on an empty mailbox poll."""
+    if not _host_spans_active() or (detail and not _host_trace_detail()):
+        return _INACTIVE_SCOPE
+    return _timed_worker_scope(name, owner)
 
 
 @contextlib.contextmanager
-def _worker_scope(name: str, owner: int | _RunEntryIdentity, *, detail: bool = False) -> Iterator[None]:
-    """Time synchronous worker work. Do not enter on an empty mailbox poll."""
-    if not _host_spans_active() or (detail and not _host_trace_detail()):
-        yield
-        return
+def _timed_worker_scope(name: str, owner: int | _TracedDispatch) -> Iterator[None]:
     start = time.monotonic_ns()
     try:
         yield
@@ -489,6 +502,9 @@ _PIPELINE_LEASE_FMT = struct.Struct("=IIQ")
 _CHIP_STARTUP_FMT = struct.Struct("=I4xQ")
 assert _CHIP_STARTUP_FMT.size == _PIPELINE_LEASE_FMT.size
 _CHIP_FIXED_MEMORY_WINDOWS = 1
+_CHIP_PINNED_INPUTS = 1 << 1
+# Two maximum-sized coalesced uploads. Capacity never limits task admission.
+_CHIP_INPUT_POOL_BYTES = 32 * 1024 * 1024
 _OFF_PIPELINE_LEASE = (_OFF_CONFIG + _CFG_FMT.size + 7) & ~7
 _OFF_ARGS = (_OFF_PIPELINE_LEASE + _PIPELINE_LEASE_FMT.size + 7) & ~7
 assert _OFF_ARGS % 8 == 0, "_OFF_ARGS must be 8-aligned for Tensor.data"
@@ -536,7 +552,8 @@ _OFF_ENTRY_OBSERVATION_REQUESTED = _OFF_ENTRY_ADMISSIBLE_SETS + 4
 _OFF_ENTRY_PEER_CANCEL_REQUESTED = _OFF_ENTRY_OBSERVATION_REQUESTED + 4
 _OFF_ENTRY_PREPARE_ORDERED = _OFF_ENTRY_PEER_CANCEL_REQUESTED + 4
 _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS = _OFF_ENTRY_PREPARE_ORDERED + 4
-_ENTRY_BYTES = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
+_OFF_ENTRY_INPUT_PACK_OFFSET = _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS + 4
+_ENTRY_BYTES = _OFF_ENTRY_INPUT_PACK_OFFSET + 4
 _HELD_ENQUEUED = 2  # Child acknowledgement on the separate enqueue grant word.
 # Mirrors MAILBOX_OFF_SHUTDOWN / MAILBOX_SHUTDOWN_REQUESTED: termination is a
 # sticky one-way word on the control frame, not a MailboxState. _OFF_STATE has
@@ -697,6 +714,7 @@ def _assert_mailbox_wire_constants() -> None:
             _OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS,
             MAILBOX_RUN_ENTRY_OFFSETS["enqueue_before_success"],
         ),
+        "entry.input_pack_offset": (_OFF_ENTRY_INPUT_PACK_OFFSET, MAILBOX_RUN_ENTRY_OFFSETS["input_pack_offset"]),
         # And the request frame's header, which binds a payload to its entry.
         "frame.entry_index": (_OFF_FRAME_ENTRY_INDEX, MAILBOX_REQUEST_FRAME_OFFSETS["entry_index"]),
         "frame.entry_generation": (
@@ -805,6 +823,8 @@ _CLOSE_CANCEL_UNWIND_TIMEOUT_S = 60.0
 # terminal state and notifying), a parked waiter re-observes that state within
 # this interval instead of blocking forever.
 _RUN_HANDLE_WAIT_RECHECK_S = 1.0
+# Bound ordinary enqueue work even when the host queue stops consuming callbacks.
+_KERNEL_POLLS_PER_ENQUEUE = 8
 
 
 def _strided_byte_span(shapes: Sequence[int], strides: Sequence[int], itemsize: int) -> int:
@@ -916,6 +936,10 @@ _CTRL_BUFFER_EXPORT = 30
 _CTRL_FIXED_MEMORY_WINDOW = 31
 # Chip-child command 32 belongs to Global CommDomain unmapping.
 _CTRL_WSE_GM_RANGE = 33
+_CTRL_WSE_LOGICAL_WINDOWS = _wse_logical_address.CTRL_LOGICAL_WINDOWS
+_CTRL_WSE_BATCHER_ATTACH = _wse_logical_address.CTRL_BATCHER_ATTACH
+_CTRL_OP_NAMES[_CTRL_WSE_LOGICAL_WINDOWS] = "wse_logical_windows"
+_CTRL_OP_NAMES[_CTRL_WSE_BATCHER_ATTACH] = "wse_batcher_attach"
 _CTRL_OP_NAMES[_CTRL_WSE_GM_RANGE] = "wse_gm_range"
 _WSE_GM_FRAME = struct.Struct("<QIIQQQQ")
 assert _WSE_GM_FRAME.size == 48
@@ -1222,7 +1246,7 @@ def _raise_first(step, items) -> None:
         raise first_error
 
 
-def _raise_cleanup_first(step, items) -> None:
+def _raise_cleanup_first(step, items, resources: _RunResources | None = None) -> None:
     """Apply ``step`` to every item; terminal cleanup failures outrank clean deferrals."""
     first_terminal: BaseException | None = None
     first_deferred_interrupt: BaseException | None = None
@@ -1242,6 +1266,10 @@ def _raise_cleanup_first(step, items) -> None:
                     first_deferred_interrupt = exc
             elif first_terminal is None:
                 first_terminal = exc
+            elif resources is not None and not isinstance(exc, Exception) and resources.domain_interrupt is None:
+                # The first error determines result(), but a later interrupt
+                # leaves reclamation unconfirmed even when that error wins.
+                resources.domain_interrupt = exc
     if first_terminal is not None:
         raise first_terminal
     if first_deferred_interrupt is not None:
@@ -2045,6 +2073,9 @@ def _read_request_frame_header(buf: memoryview) -> tuple[int, int, int]:
     )
 
 
+_ENTRY_IDENTITY = struct.Struct("=7Q")
+
+
 class _RunEntryIdentity(NamedTuple):
     run_id: int
     slot_id: int
@@ -2054,14 +2085,36 @@ class _RunEntryIdentity(NamedTuple):
     group_index: int
     group_size: int
 
+    def matches(self, buf: memoryview) -> bool:
+        return _ENTRY_IDENTITY.unpack_from(buf, _OFF_ENTRY_RUN_ID) == self
 
-def _dispatch_trace_key(parent_pid: int, item: _RunEntryIdentity) -> str:
-    # Match the dispatching parent's endpoint, including the Group member.
-    return f"{parent_pid:x}.{item.run_id:x}.{item.task_slot:x}.{item.group_index:x}.{item.dispatch_id:x}"
+
+class _TracedDispatch:
+    """Trace fields belong to one dispatch, even when the parent reuses the mailbox entry."""
+
+    identity: _RunEntryIdentity
+    trace_attrs: str = ""
+    trace_key: str = ""
+
+    def dispatch_trace_key(self, parent_pid: int) -> str:
+        if not self.trace_key:
+            item = self.identity
+            self.trace_key = (
+                f"{parent_pid:x}.{item.run_id:x}.{item.task_slot:x}.{item.group_index:x}.{item.dispatch_id:x}"
+            )
+        return self.trace_key
 
 
 def _read_run_entry_identity(buf: memoryview) -> _RunEntryIdentity:
-    return _RunEntryIdentity(*struct.unpack_from("=7Q", buf, _OFF_ENTRY_RUN_ID))
+    return _RunEntryIdentity(*_ENTRY_IDENTITY.unpack_from(buf, _OFF_ENTRY_RUN_ID))
+
+
+def _can_deliver_unrequested(live_execution: bool, pending_activation: bool, entry_addrs: list[int]) -> bool:
+    """Prefer activation, then deliver on idle or when every entry is occupied."""
+    if pending_activation:
+        return False
+    # An odd generation denotes an occupied entry. One free entry rules out pressure.
+    return not live_execution or all(_mailbox_load_u64(addr + _OFF_ENTRY_GENERATION) & 1 for addr in entry_addrs)
 
 
 def _write_error_fields(buf, code: int, msg: str, code_offset: int, message_offset: int) -> None:
@@ -3563,6 +3616,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_UNAVAILABLE, 0, 0, 0)
                     except ValueError:
                         _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_INVALID_CORE, 0, 0, 0)
+            elif sub_cmd == _CTRL_WSE_LOGICAL_WINDOWS:
+                with _ctrl_payload(buf, what="WSE logical windows") as payload:
+                    _wse_logical_address.write_logical_windows(payload, cw.fixed_logical_windows)
+            elif sub_cmd == _CTRL_WSE_BATCHER_ATTACH:
+                with _ctrl_payload(buf, what="WSE Batcher attach"):
+                    cw.prepare_batcher_peers()
             elif sub_cmd == _CTRL_WSE_GM_RANGE:
                 with _ctrl_payload(buf, what="WSE GM grant") as payload:
                     if len(payload) != _WSE_GM_FRAME.size:
@@ -3908,6 +3967,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             for index in range(MAILBOX_REQUEST_FRAMES)
         ]
         frame_addrs = [mailbox_addr + (1 + index) * MAILBOX_FRAME_SIZE for index in range(MAILBOX_REQUEST_FRAMES)]
+        state_addr0, state_addr1 = (addr + _OFF_STATE for addr in frame_addrs)
+        ready_states = (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
         _, args_capacity, args_offsets = _chip_mailbox_layout(granted_sets, chip_platform)
         args_addrs = [mailbox_addr + offset for offset in args_offsets]
         entry_bufs = [
@@ -3923,7 +3984,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         ]
 
         @dataclass
-        class _StagedRun:
+        class _StagedRun(_TracedDispatch):
             index: int
             entry_buf: memoryview
             entry_addr: int
@@ -3934,6 +3995,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             provenance: _DispatchProvenance
             activated: bool
             digest: bytes
+            input_pack_offset: int | None
             prepare_front: bool = False
             chip_run: Any = None
             launched_published: bool = False
@@ -3986,7 +4048,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     0,
                     publish_ns,
                     0,
-                    f"hk=i ho=c{_dispatch_trace_key(parent_pid, item)} run_id={item.run_id} "
+                    f"hk=i ho=c{staged.dispatch_trace_key(parent_pid)} run_id={item.run_id} "
                     f"dispatch_id={item.dispatch_id} outcome={code}",
                 )
 
@@ -4121,6 +4183,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     provenance=staged_provenance,
                     activated=frame_state in (_TASK_READY, _ACTIVATE),
                     digest=digest,
+                    input_pack_offset=(
+                        _mailbox_load_i32(entry_addr + _OFF_ENTRY_INPUT_PACK_OFFSET)
+                        if chip_platform == "a5" and chip_runtime == "host_build_graph"
+                        else None
+                    ),
                     prepare_front=frame_state == _ACTIVE_PREPARE_READY,
                 )
                 staged.pending_args = args  # type: ignore[attr-defined]
@@ -4141,7 +4208,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     "chip.read_request",
                     request_start,
                     run_id,
-                    f"hf=d{_dispatch_trace_key(parent_pid, identity)} hz=L2_Worker hn=Host_Main "
+                    f"hf=d{staged.dispatch_trace_key(parent_pid)} hz=L2_Worker hn=Host_Main "
                     f"dispatch_id={dispatch_id} task_slot={_task_slot} group_index={group_index}",
                 )
             return staged
@@ -4166,7 +4233,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if registration not in registrations:
                         registrations.append(registration)
                 staged.ccu_binding = ChipCcuRunSet(cw, base_comm_handle, registrations, dispatch_id, dispatch_id)
-            with _worker_scope("chip.check_arguments", staged.identity, detail=True):
+            with _worker_scope("chip.check_arguments", staged, detail=True):
                 _validate_chip_directions(registry.get(staged.cid), args)
                 Worker._validate_map_aliases(args)
             if staged.config.output_prefix:
@@ -4175,13 +4242,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if import_registry.host_mappings is not None:
                 import_registry.host_mappings.acquire(staged.identity, args)
             try:
-                with _worker_scope("chip.resolve_addresses", staged.identity, detail=True):
+                with _worker_scope("chip.resolve_addresses", staged, detail=True):
                     chip_args = _materialize_chip_task_args(args, import_registry, wse=chip_platform == "wsesim")
             except BaseException:
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
-            _trace_work("chip.prepare_arguments", params_start, staged.identity)
+            _trace_work("chip.prepare_arguments", params_start, staged)
             try:
                 staged.chip_run = cw._submit_chip_run_materialized(
                     staged.cid,
@@ -4194,6 +4261,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     staged.entry_addr + _OFF_ENTRY_ACCEPTED,
                     _TASK_ACCEPTED,
                     False,
+                    input_pack_offset=staged.input_pack_offset,
                     **staged.provenance._asdict(),
                 )
                 staged.pending_args = None  # type: ignore[attr-defined]
@@ -4215,7 +4283,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
-            _write_entry_error(staged.entry_buf, 0, "")
             staged.published_disposition = disposition
             if defer_staged_publish:
                 return
@@ -4314,7 +4381,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.ccu_binding.begin()
                 staged.ccu_started = True
             try:
-                with _worker_scope("chip.activate", staged.identity):
+                with _worker_scope("chip.activate", staged):
                     staged.chip_run.activate()
                 staged.native_activated = True
             except BaseException:
@@ -4368,15 +4435,23 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             return True
 
         def publish_completed_run(staged: _StagedRun, ccu_error: Exception | None = None) -> tuple[int, str]:
-            with _worker_scope("chip.deliver_result", staged.identity):
+            trace_start = time.monotonic_ns() if _host_spans_active() else 0
+            try:
                 return finish_and_publish(staged, ccu_error)
+            finally:
+                if trace_start:
+                    _trace_work("chip.deliver_result", trace_start, staged)
 
         def finish_and_publish(staged: _StagedRun, ccu_error: Exception | None) -> tuple[int, str]:
             code = 0
             msg = ""
             try:
-                with _worker_scope("chip.observe_result", staged.identity):
+                trace_start = time.monotonic_ns() if _host_spans_active() else 0
+                try:
                     staged.chip_run._raise_if_failed()
+                finally:
+                    if trace_start:
+                        _trace_work("chip.observe_result", trace_start, staged)
                 if ccu_error is not None:
                     raise ccu_error
                 finish_ccu_run(staged)
@@ -4406,10 +4481,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id}: task completion hook", e)
             code, msg = finish_task_logging(staged.config, code, msg)
-            # rc and text first, the terminal state last: from the instant the parent observes
-            # that state it is the entry's sole accessor, so everything it will read has to be
-            # in place before the store that hands it over. This is the child's final access.
-            _write_entry_error(staged.entry_buf, code, msg)
+            # The parent clears both fields before publishing each generation.
+            # Only failure or a nonempty hook message replaces that initial pair.
+            # Finish all writes before the terminal store hands the entry back.
+            if code or msg:
+                _write_entry_error(staged.entry_buf, code, msg)
             # What this endpoint can hold, measured after this run released its
             # own resources. Published here for the same reason and under the
             # same ordering as the rc: the parent reads it only once it owns the
@@ -4440,10 +4516,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 or _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
             ):
                 return True
-            if (
-                _mailbox_load_u64(staged.entry_addr + _OFF_ENTRY_GENERATION) != staged.entry_generation
-                or _read_run_entry_identity(staged.entry_buf) != staged.identity
-            ):
+            if _mailbox_load_u64(
+                staged.entry_addr + _OFF_ENTRY_GENERATION
+            ) != staged.entry_generation or not staged.identity.matches(staged.entry_buf):
                 shutdown_message = f"chip_process dev={device_id}: stale held enqueue authorization"
                 return False
             try:
@@ -4470,11 +4545,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             for staged in list(staged_runs.values()):
                 entry_state = _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_STATE)
                 if entry_state == _CANCEL_STAGED:
-                    if (
-                        staged.activated
-                        or staged.native_activated
-                        or _read_run_entry_identity(staged.entry_buf) != staged.identity
-                    ):
+                    if staged.activated or staged.native_activated or not staged.identity.matches(staged.entry_buf):
                         shutdown_message = f"chip_process dev={device_id}: stale staged cancellation"
                         return False
                     try:
@@ -4483,16 +4554,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         shutdown_message = _format_exc("chip run cancellation", e)
                         return False
                     continue
+                if staged.native_activated:
+                    continue
                 if (
                     not staged.prepare_ordered
-                    and not staged.native_activated
                     and _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PREPARE_ORDERED)
                     and not _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
                 ):
-                    if (
-                        _mailbox_load_u64(staged.entry_addr + _OFF_ENTRY_GENERATION) != staged.entry_generation
-                        or _read_run_entry_identity(staged.entry_buf) != staged.identity
-                    ):
+                    if _mailbox_load_u64(
+                        staged.entry_addr + _OFF_ENTRY_GENERATION
+                    ) != staged.entry_generation or not staged.identity.matches(staged.entry_buf):
                         shutdown_message = f"chip_process dev={device_id}: stale preparation authorization"
                         return False
                     try:
@@ -4505,13 +4576,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         return False
                 if not enqueue_held_if_authorized(staged, entry_state):
                     return False
-                if (
-                    staged.native_activated
-                    or staged.cancelled_before_launch
-                    or (entry_state != _ACTIVATE and not staged.activated)
-                ):
+                if staged.cancelled_before_launch or (entry_state != _ACTIVATE and not staged.activated):
                     continue
-                if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                if not staged.identity.matches(staged.entry_buf):
                     stale_message = f"chip_process dev={device_id}: stale activation identity"
                     try:
                         abandon_before_launch(staged, stale_message)
@@ -4532,7 +4599,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         def reject_terminal_frames():
             for frame_index in range(MAILBOX_REQUEST_FRAMES):
                 state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                if state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
+                if state in ready_states:
                     staged = stage_request(frame_index, state)
                     if staged is not None:
                         fail_run(staged, shutdown_message)
@@ -4616,9 +4683,15 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
                 new_runs: list[_StagedRun] = []
                 invalid_header: str | None = None
-                for frame_index in range(MAILBOX_REQUEST_FRAMES):
-                    frame_state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
-                    if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE):
+                # The parent publishes serially and can refill a frame as soon as stage_request
+                # returns it. Sample both before either handback. Acquiring frame 1 also makes
+                # any earlier publication to frame 0 visible to a second read.
+                state0 = _mailbox_load_i32(state_addr0)
+                state1 = _mailbox_load_i32(state_addr1)
+                if state1 in ready_states and state0 not in ready_states:
+                    state0 = _mailbox_load_i32(state_addr0)
+                for frame_index, frame_state in enumerate((state0, state1)):
+                    if frame_state in ready_states:
                         try:
                             staged = stage_request(frame_index, frame_state)
                         except _RequestHeaderInvalid as header_error:
@@ -4653,7 +4726,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         continue
                     defer_publish = fast_cohort_wait
                     try:
-                        with _worker_scope("chip.submit_request", staged.identity):
+                        with _worker_scope("chip.submit_request", staged):
                             submit_run(staged, defer_staged_publish=defer_publish)
                     except Exception as e:  # noqa: BLE001
                         message = _format_exc(f"chip_process dev={device_id}: chip run submit", e)
@@ -4674,7 +4747,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                                 continue
                             direct_activate = staged.ccu_binding is None
                             try:
-                                with _worker_scope("chip.wait_and_activate", staged.identity):
+                                with _worker_scope("chip.wait_and_activate", staged):
                                     outcome = _publish_staged_and_wait_activate(
                                         staged.chip_run,
                                         mailbox_addr,
@@ -4715,7 +4788,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if not staged.observation_requested and _mailbox_load_i32(
                         staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED
                     ):
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        if not staged.identity.matches(staged.entry_buf):
                             shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
                             break
                         staged.observation_requested = True
@@ -4759,13 +4832,17 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                                 break
                             # Physical retirement returns execution credit only. The entry,
                             # native carrier, IO and strong observer remain this call's owners.
-                            with _worker_scope("chip.publish_execution_end", staged.identity):
+                            trace_start = time.monotonic_ns() if _host_spans_active() else 0
+                            try:
                                 _write_entry_admissible_sets(
                                     staged.entry_addr,
                                     cw._admissible_run_resource_sets if reports_admissible_sets else 0,
                                 )
                                 _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_ENDED)
                                 staged.ended_published = True
+                            finally:
+                                if trace_start:
+                                    _trace_work("chip.publish_execution_end", trace_start, staged)
                     except Exception as e:  # noqa: BLE001
                         shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run progress", e)
                         stop_progress = True
@@ -4776,12 +4853,15 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # Every activation above is processed before a blocking observer. The
                 # staged loop already polls this shared mailbox continuously, so a
                 # parent request needs no new sleeping waiter or wakeup primitive.
-                live_execution = any(run.launched_published and not run.ended_published for run in staged_runs.values())
-                pending_activation = any(not run.activated for run in staged_runs.values())
-                occupied_entries = sum(
-                    _mailbox_load_u64(address + _OFF_ENTRY_GENERATION) % 2 for address in entry_addrs
-                )
-                pressure = occupied_entries == live_entry_count and not pending_activation
+                # Snapshot both flags before observation can activate or retire another entry.
+                live_execution = pending_activation = False
+                for run in staged_runs.values():
+                    if not run.activated:
+                        pending_activation = True
+                        break
+                    if run.launched_published and not run.ended_published:
+                        live_execution = True
+                deliver_unrequested = None
                 for staged in ordered:
                     # Activation can terminal-publish and remove another member
                     # of this snapshot. Its entry is then the parent's to reuse.
@@ -4792,7 +4872,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     )
                     newly_requested = requested and not staged.observation_requested
                     if newly_requested:
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        if not staged.identity.matches(staged.entry_buf):
                             shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
                             stop_progress = True
                             break
@@ -4806,21 +4886,24 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if staged_runs.get(staged.index) is not staged:
                             continue
                     # Only a published physical END can enter the strong observer.
-                    idle_delivery = not live_execution and not pending_activation
-                    if not staged.ended_published or not (requested or idle_delivery or pressure):
+                    if not staged.ended_published:
                         continue
+                    if not requested:
+                        # Share the fallback decision only within this progress pass.
+                        if deliver_unrequested is None:
+                            deliver_unrequested = _can_deliver_unrequested(
+                                live_execution, pending_activation, entry_addrs
+                            )
+                        if not deliver_unrequested:
+                            continue
                     # Native preparation or launch above can take longer than a
                     # parent publication. Service any frame that arrived since
                     # the scan before entering the stream-wide observer, which
                     # would otherwise prevent this thread from staging it.
-                    if any(
-                        _mailbox_load_i32(address + _OFF_STATE)
-                        in (_TASK_READY, _PREPARE_READY, _ACTIVE_PREPARE_READY, _ACTIVATE)
-                        for address in frame_addrs
-                    ):
+                    if _mailbox_load_i32(state_addr0) in ready_states or _mailbox_load_i32(state_addr1) in ready_states:
                         break
                     try:
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        if not staged.identity.matches(staged.entry_buf):
                             raise RuntimeError("stale observation request identity")
                         code, msg = publish_completed_run(staged)
                         if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
@@ -4935,6 +5018,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     device_group: tuple[str, Sequence[int]] | None = None,
+    input_pool: mmap.mmap | None = None,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -4953,7 +5037,11 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
 
     reports_admissible_sets = False
     try:
-        cw = _ChipWorker() if device_group is None else _ChipWorker._for_device_group(*device_group)
+        cw = (
+            _ChipWorker()
+            if device_group is None
+            else _ChipWorker._for_device_group(*device_group, owner=platform == "wsesim")
+        )
         reports_admissible_sets = _initialize_chip_runtime(
             cw,
             device_id,
@@ -4977,6 +5065,9 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
         granted_sets = int(cw._run_slot_grant)
         if granted_sets < 1 or _chip_mailbox_layout(granted_sets, platform)[0] > len(buf):
             raise ValueError(f"invalid chip run-slot grant {granted_sets} for a {len(buf)}-byte mailbox")
+        pinned_inputs = input_pool is not None and cw._register_program_input_pool(
+            _buffer_field_addr(input_pool, 0), len(input_pool)
+        )
     except Exception as e:
         _tb.print_exc()
         _write_error(buf, 1, _format_exc(f"chip_process dev={device_id} prepare", e))
@@ -5019,6 +5110,8 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     # per-rank host-side stream sync budget only covers actual op execution
     # rather than absorbing peer-rank init skew.
     capabilities = _CHIP_FIXED_MEMORY_WINDOWS if getattr(cw, "has_fixed_memory_windows", False) is True else 0
+    if pinned_inputs:
+        capabilities |= _CHIP_PINNED_INPUTS
     _CHIP_STARTUP_FMT.pack_into(buf, _OFF_PIPELINE_LEASE, granted_sets, capabilities)
     _mailbox_store_i32(state_addr, _INIT_READY)
     sys.stderr.write(f"[chip_process pid={os.getpid()} dev={device_id}] ready\n")
@@ -5592,14 +5685,24 @@ class _CloseAttempt:
     likewise leaves the native tree intact for a later attempt.
     """
 
-    __slots__ = ("_outcome", "draining_chip_runs", "framework_run_error", "transferred_run_error")
+    __slots__ = (
+        "_outcome",
+        "draining_chip_runs",
+        "framework_run_cancelled",
+        "framework_run_error",
+        "owner_thread_id",
+        "transferred_run_error",
+    )
 
     def __init__(self) -> None:
+        self.owner_thread_id = threading.get_ident()
         self._outcome: _CloseOutcome | None = None
         # Error-delivery fact retained across retries once close takes these
         # runs. Their completion still requires each actual fence.
         self.draining_chip_runs = False
         self.framework_run_error: BaseException | None = None
+        # A delayed submit failure can supersede a queue cancellation on retry.
+        self.framework_run_cancelled = False
         # A transferred ticket's cleanup proof is independent of the first error.
         self.transferred_run_error = False
 
@@ -5763,6 +5866,7 @@ class _RunResources:
     retained_domain_uses: dict[_DomainAllocationKey, CommDomainHandle] = field(default_factory=dict)
     sweep_attempted_domain_ids: set[int] = field(default_factory=set)
     domains_fenced: bool = False
+    domain_interrupt: BaseException | None = None
     declared_comm_domains: dict[int, CommDomainHandle] | None = None
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
     pending_release_global_domains: list[GlobalCommDomainHandle] = field(default_factory=list)
@@ -5815,20 +5919,15 @@ class _PendingRemoteImportReleaseState:
 
 
 @dataclass
-class _RunFinalizationCursor:
-    """Own the boundary between each one-shot run cleanup operation."""
+class _RunCleanup:
+    """Collect errors while the elected waiter runs each operation once, in order."""
 
-    steps: tuple[tuple[str, Any], ...]
-    next_step: int = 0
+    after_step: Callable[[str], None] | None = None
     cleanup_error: BaseException | None = None
     deferred_error: CommTeardownDeferred | None = None
     deferred_interrupt: KeyboardInterrupt | None = None
     boundary_error: BaseException | None = None
-    incomplete: bool = False
-
-    @property
-    def exhausted(self) -> bool:
-        return self.next_step == len(self.steps)
+    incomplete: bool = True
 
     def _remember_cleanup_error(self, exc: BaseException) -> None:
         if isinstance(exc, CommTeardownDeferred):
@@ -5842,11 +5941,12 @@ class _RunFinalizationCursor:
         if self.boundary_error is None:
             self.boundary_error = exc
 
-    def _advance(self, after_step) -> None:
-        index = self.next_step
-        name, operation = self.steps[index]
+    def step(self, name: str, operation: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         try:
-            operation()
+            if kwargs:
+                operation(*args, **kwargs)
+            else:
+                operation(*args)
         except _DeferredReleaseInterrupted as exc:
             self._remember_cleanup_error(exc.deferred)
             if self.deferred_interrupt is None:
@@ -5854,22 +5954,11 @@ class _RunFinalizationCursor:
                 self.deferred_interrupt = exc.interrupt
         except Exception as exc:  # noqa: BLE001
             self._remember_cleanup_error(exc)
-        self.next_step = index + 1
-        if after_step is not None:
-            after_step(name)
-
-    def drain(self, after_step) -> None:
-        while not self.exhausted:
-            starting_step = self.next_step
-            try:
-                self._advance(after_step)
-            except BaseException as exc:  # noqa: BLE001
-                self.remember_boundary_error(exc)
-                if self.next_step == starting_step:
-                    # An uncommitted operation has ambiguous ownership and is
-                    # not replayable: its native side effect may have landed.
-                    self.incomplete = True
-                    return
+        try:
+            if self.after_step is not None:
+                self.after_step(name)
+        except BaseException as exc:  # noqa: BLE001 -- this operation already committed
+            self.remember_boundary_error(exc)
 
 
 class _AbandonedRunKeepaliveCursor:
@@ -5954,7 +6043,7 @@ class RunHandle:
         # be admitted while that teardown is still outstanding.
         self._cleanup_published = False
         self._success_predecessor: RunHandle | None = None
-        self._success_successors: list[int] = []
+        self._success_successors: list[int] | None = None
         self._completion_callback: Callable[[BaseException | None], None] | None = None
         self._completion_callback_thread: _CompletionCallbackThread | None = None
         self._outer_completion_pending = False
@@ -5979,7 +6068,7 @@ class RunHandle:
         # Nothing was ever admitted, so there is no cleanup owing.
         handle._cleanup_published = True
         handle._success_predecessor = None
-        handle._success_successors = []
+        handle._success_successors = None
         handle._completion_callback = None
         handle._completion_callback_thread = None
         handle._outer_completion_pending = False
@@ -6180,13 +6269,16 @@ class RunHandle:
         self._success_predecessor = None
 
     def _resolve_success_successors(self) -> None:
+        pending = self._success_successors
+        if pending is None:
+            return
         with self._cv:
-            successors = tuple(self._success_successors)
+            successors = tuple(pending)
         for run_id in successors:
             self._worker._resolve_held_run(run_id, self._error is None)
             with self._cv:
-                if run_id in self._success_successors:
-                    self._success_successors.remove(run_id)
+                if run_id in pending:
+                    pending.remove(run_id)
 
     def wait(self, timeout: float | None = None) -> None:  # noqa: PLR0912 -- one owner spans fence through publication
         """Wait for completion, raising ``TimeoutError`` or the run's error."""
@@ -6237,10 +6329,10 @@ class RunHandle:
             assert run_id is not None
             remaining = None if deadline is None else max(0.0, deadline - _monotonic())
             try:
-                if remaining == 0:
+                if remaining == 0 or not _host_spans_active():
                     completed = self._worker._wait_run_handle(completion, remaining)
                 else:
-                    with _worker_scope("worker.wait_result", run_id):
+                    with _timed_worker_scope("worker.wait_result", run_id):
                         completed = self._worker._wait_run_handle(completion, remaining)
             except ExecutionContextRefused:
                 # No native completion verdict exists; the elected waiter
@@ -6256,13 +6348,10 @@ class RunHandle:
             if not completed:
                 raise TimeoutError("RunHandle.wait() timed out")
 
-            if native_error is None:
-                with self._cv:
-                    self._execution_done = True
-
-            # The native result is terminal. An elected acceptance observer
-            # retains its task reference until its own wait returns.
+            # An elected acceptance observer retains its task reference until its own wait returns.
             with self._cv:
+                if native_error is None:
+                    self._execution_done = True
                 while self._accept_wait_in_progress:
                     remaining = None if deadline is None else deadline - _monotonic()
                     if remaining is not None and remaining <= 0:
@@ -6276,11 +6365,15 @@ class RunHandle:
             # An escape after this flag takes conservative abandonment rather
             # than re-entering cleanup or native run release.
             finalization_started = True
-            with _worker_scope("worker.finalize_result", run_id):
+            start_ns = time.monotonic_ns() if _host_spans_active() else 0
+            try:
                 final_error = self._worker._finalize_run_handle(self, run_id, native_error)
                 if boundary_hook is not None:
                     boundary_hook("after_finalize")
                 published_error = self._publish_terminal(final_error)
+            finally:
+                if start_ns:
+                    _trace_work("worker.finalize_result", start_ns, run_id)
         except BaseException as exc:  # noqa: BLE001
             if not elected:
                 raise
@@ -6296,14 +6389,10 @@ class RunHandle:
             published_error = self._recover_and_publish_terminal(preferred_error)
 
         self._resolve_success_successors()
-        self._teardown_delegated_fatal_after_wait(published_error)
+        if getattr(self._worker, "_delegated_session_fatal", None) is not None:
+            self._worker._teardown_delegated_fatal_if_safe(published_error)
         if published_error is not None:
             raise published_error
-
-    def _teardown_delegated_fatal_after_wait(self, primary_error: BaseException | None = None) -> None:
-        teardown = getattr(self._worker, "_teardown_delegated_fatal_if_safe", None)
-        if callable(teardown):
-            teardown(primary_error)
 
     def result(self, timeout: float | None = None) -> None:
         """Alias for :meth:`wait`; successful runs have no return value."""
@@ -6393,11 +6482,15 @@ class PreparedSubmission(RunHandle):
             raise RuntimeError("framework-owned submission cannot be publicly observed")
         super().wait(timeout)
 
-    def _claim_framework_observation(
-        self, stream_owner: object, binding_identity: tuple[int, int, int, int], resolve_stream: Callable[[], int]
-    ) -> None:
-        """Privately move this unexported token's observation to its existing Worker."""
-        self._worker._claim_framework_observation(self, stream_owner, binding_identity, resolve_stream)
+    def _claim_framework(self) -> None:
+        """Transfer private retirement to this worker before the capsule leaves Python."""
+        try:
+            self._native_submission._claim_framework()
+            self._framework_claimed = True
+        except BaseException:
+            # An interrupt can arrive after native ownership has changed.
+            self._framework_claimed = self._native_submission._framework_claimed
+            raise
 
     def _retire_framework(self, *, wait_for_own_completion: bool = False) -> bool:
         return self._framework_progress(wait_for_own_completion=wait_for_own_completion)
@@ -6442,10 +6535,25 @@ class PreparedSubmission(RunHandle):
         error = None
         try:
             safe = self._progress_framework_native(wait_for_own_completion, explicit_wait, deadline)
-        except ExecutionContextRefused:
-            # Context validation precedes observation and preserves the carrier.
-            raise
         except BaseException as exc:  # noqa: BLE001
+            if self._native_submission._framework_submit_failed:
+                # Submission settled without a run to poll. A partial launch
+                # is possible, so use ordinary L2 abandonment and keep every
+                # source and external owner until successful native teardown.
+                assert self._run_id is not None
+                try:
+                    self._worker._finalize_run_handle(self, self._run_id, exc)
+                    self._publish_terminal(exc)
+                except BaseException:
+                    self._recover_and_publish_terminal(exc)
+                raise
+            if isinstance(exc, ExecutionContextRefused):
+                # A refused poll preserves the carrier for the original context.
+                raise
+            if isinstance(exc, RunPreparationRefused) and self._native_submission._framework_cancelled:
+                # Native retirement changes Cancelled to Retired. Remember
+                # which refusals came from discarded queue entries first.
+                self._framework_cancelled = True
             error = exc
             # A known no-publication refusal or an actual native destruction
             # fact permits per-call cleanup even when error delivery failed.
@@ -6482,7 +6590,7 @@ class PreparedSubmission(RunHandle):
         except RuntimeError as primary:
             if (
                 self._error is primary
-                and not self.safe_to_release
+                and not self._terminal
                 and not self._framework_source_release_unknown
                 and _monotonic() < deadline
             ):
@@ -6525,11 +6633,12 @@ class PreparedSubmission(RunHandle):
     def cancel(self) -> bool:
         """Cancel before native submit starts and attempt retirement.
 
-        True means submission was cancelled, not that cleanup succeeded. Check
-        safe_to_release before dropping owners; failed retirement retains them
-        for Worker.close(). False means the token was already consumed/cancelled.
-        An exception is not proof that cancellation did not take effect: keep
-        tracking the ticket until safe retirement or successful owner close.
+        True confirms cancellation. Check safe_to_release before dropping
+        owners. A consumed, already cancelled or model-owned token returns
+        False. For a registered graph, done and wait remain pending until
+        model destruction and checked resource release, even if the token
+        went unused or submission failed before launch. If cancellation
+        raises, keep tracking the ticket until safe retirement.
         """
         if not self._native_submission.cancel():
             return False
@@ -6844,6 +6953,8 @@ class Worker:
 
     def _initialize(self, plan: WorkerPlan, *, local: bool = False) -> None:  # noqa: PLR0915
         self._worker_plan = plan
+        # A forked executor also inherits a copy of the root and its registration references.
+        self._root_pid = os.getpid() if plan.topology.worker_id is None else None
         self._use_default_l3_mpi = False
         level = plan.topology.level
         # Device buffers at a leaf name its own local device in slot zero.
@@ -6922,8 +7033,8 @@ class Worker:
         # such a reentrant call (e.g. worker.close() from inside an orch fn).
         # Guarded by _hierarchical_start_cv.
         self._lease_depth: dict[int, int] = {}
-        # Per-thread run-finalization depth. Delegated release during the one-shot
-        # cleanup cursor must latch fatal without re-entering Worker.close().
+        # Per-thread run-finalization depth. Delegated release during cleanup
+        # must latch fatal errors without re-entering Worker.close().
         self._run_finalization_depth: dict[int, int] = {}
         # Thread that claimed the current startup epoch (set at NEW->INITIALIZING).
         # Native objects (ChipWorker / _Worker) bind the device to the calling
@@ -6983,6 +7094,8 @@ class Worker:
         # L2 handles are installed before the submission lease ends. Retirement
         # follows fence-owned cleanup, so close() drains the exact accepted set.
         self._accepted_run_handles: set[RunHandle] = set()
+        # Eager subset in round-robin poll order, under the same lifecycle lock.
+        self._pending_kernels: OrderedDict[PreparedSubmission, None] = OrderedDict()
         # A nonterminal cancellation or ambiguous finalization boundary has no
         # fence-owned cleanup Python can safely replay. Keep that run's callback
         # and resource references alive outside close()'s drain set; whole-tree
@@ -7026,10 +7139,6 @@ class Worker:
         # is the admission authority and holds its own FIFO; this only maps a
         # handle back to its run so waiting and finalization can find it.
         self._chip_runs: dict[int, Any] = {}
-        # Original stream owners survive per-call retirement until an explicit
-        # successful observation acknowledges every binding in the native ledger.
-        self._framework_observation_roots: dict[tuple[int, int, int, int], tuple[object, Callable[[], int]]] = {}
-        self._framework_observation_error: BaseException | None = None
         self._chip_run_callable_ids: dict[int, int] = {}
         self._chip_run_seq: int = 0
         # Mirrors _chip_runs' own lifecycle so release_buffer() sees the actual
@@ -7041,8 +7150,10 @@ class Worker:
 
         # Level-3+ internals
         self._worker: _Worker | None = None
+        self._run_retirement_error: _RunRetirementError | None = None
         self._orch: Orchestrator | None = None
         self._chip_shms: list[SharedMemory] = []
+        self._chip_input_pools: dict[int, mmap.mmap] = {}
         self._chip_pids: list[int] = []
         self._child_reap_timeouts: dict[int, float] = {}
         # Run-slot grant published by each initialized chip, in device order.
@@ -8128,19 +8239,22 @@ class Worker:
         self._release_remote_slot_refs(refs)
 
     def _flush_pending_remote_frees(self) -> None:  # noqa: PLR0912
-        errors: list[str] = []
-        first_async_error: BaseException | None = None
-
-        def remember_error(exc: BaseException, context: str) -> None:
-            nonlocal first_async_error
-            if isinstance(exc, Exception):
-                errors.append(f"{context}: {exc}")
-            elif first_async_error is None:
-                first_async_error = exc
-
         with self._remote_import_release_mu:
             release_states = self._pending_remote_import_release_states
             pending_imports = self._pending_remote_import_releases
+            if not pending_imports and not release_states and not self._pending_remote_buffer_frees:
+                return
+
+            errors: list[str] = []
+            first_async_error: BaseException | None = None
+
+            def remember_error(exc: BaseException, context: str) -> None:
+                nonlocal first_async_error
+                if isinstance(exc, Exception):
+                    errors.append(f"{context}: {exc}")
+                elif first_async_error is None:
+                    first_async_error = exc
+
             self._pending_remote_import_releases = []
             for handle in release_states:
                 if handle not in pending_imports:
@@ -8825,11 +8939,14 @@ class Worker:
 
     def child(self, key: str | WorkerTopology) -> WorkerRef:
         """Select a direct child by name or by node in this Worker's topology."""
-        if self.spec is None:
-            raise TypeError("child() requires Worker(spec)")
         return child_ref(self, self.topology, key)
 
+    def _require_application_root(self) -> None:
+        if self._root_pid != os.getpid():
+            raise RuntimeError("Registration and submission require the application root in its owning process")
+
     def _check_scope_open(self) -> None:
+        self._require_application_root()
         with self._hierarchical_start_cv:
             self._wait_out_init_locked("child")
 
@@ -8984,8 +9101,11 @@ class Worker:
                 with self._registry_lock:
                     handle, _is_new = self._install_registration_locked(reg)
                 return handle
-        with self._operation_lease("register"), self._callable_transaction_lock(reg.digest):
-            return self._post_start_register_l2(reg, reg.target)
+        with self._operation_lease("register"):
+            # Native registration rejects fresh callables while kernels still hold reservations.
+            self._reap_kernels()
+            with self._callable_transaction_lock(reg.digest):
+                return self._post_start_register_l2(reg, reg.target)
 
     def _registration_transaction(self, program: _CallableRegistration | CallableHandle, *, unregister=False):
         if program.target_namespace == "LOCAL_PYTHON" and self._python_unregister_pending(program.digest):
@@ -9125,9 +9245,13 @@ class Worker:
           KeyError: handle was never registered.
           RuntimeError: the last registration still has an unretired use.
         """
+        self._require_application_root()
         if self.level >= 3:
             self._unregister_scoped(self.topology, handle_or_slot)
-            return
+        else:
+            self._unregister_direct(handle_or_slot)
+
+    def _unregister_direct(self, handle_or_slot) -> None:
         if self._pre_start_unregister_if_needed(handle_or_slot):
             return
         # Every post-start path takes the READY-only lease before touching the
@@ -9137,6 +9261,7 @@ class Worker:
         with self._operation_lease("unregister"):
             if not isinstance(handle_or_slot, CallableHandle):
                 raise TypeError("Worker.unregister expects a CallableHandle returned by Worker.register")
+            self._reap_kernels()
             with self._callable_transaction_lock(handle_or_slot.digest), self._registry_lock:
                 _, _, state = self._coerce_handle_state(handle_or_slot)
                 if state.ref_count == 1:
@@ -9500,6 +9625,13 @@ class Worker:
             disable_pgo=self._disable_pgo,
         )
 
+        # The optional logical directory is immutable for the context lifetime.
+        # Ordinary native-memory calls consume only this cached metadata.
+        if platform == "wsesim" and _wse_logical_address.device_id_supported(device_id):
+            self._fixed_global_windows = _wse_logical_address.device_logical_windows(
+                device_id, self._chip_worker.fixed_logical_windows()
+            )
+
         # Pre-warm any registered ChipCallable so the first run(handle, …)
         # does not pay the H2D upload cost.
         for cid, target in self._callable_registry.items():
@@ -9634,6 +9766,10 @@ class Worker:
             from .chip_process import launch_chip  # noqa: PLC0415
 
             return launch_chip(self, idx, dev_id, chip_log_level, deadline)
+        if self._config["platform"] == "a5" and self._config["runtime"] == "host_build_graph":
+            # The child pins its inherited mapping. Without a pool, this rank uses ordinary staging.
+            with contextlib.suppress(OSError):
+                self._chip_input_pools[idx] = mmap.mmap(-1, _CHIP_INPUT_POOL_BYTES, flags=mmap.MAP_SHARED)
         return os.fork()
 
     def _start_hierarchical(self, group_directory: str | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
@@ -9751,6 +9887,7 @@ class Worker:
                             chip_rank=idx,
                             chip_count=len(device_ids),
                             shared_heap_files=self._shared_heap_files,
+                            input_pool=self._chip_input_pools.get(idx),
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             disable_pgo=self._disable_pgo,
                             automatic_admission=self._automatic_admission_requested,
@@ -9906,12 +10043,31 @@ class Worker:
         # Start Scheduler + WorkerThreads (C++ threads start here, after fork)
         dw.init()
 
+        for worker_id, pool in self._chip_input_pools.items():
+            dw._set_program_input_pool(worker_id, _buffer_field_addr(pool, 0), len(pool), self._burn_buffer_identity())
+
+        if self.level == 3 and self._config["platform"] == "wsesim" and self._fixed_memory_chips:
+            self._init_wse_logical_directory(deadline)
+
         self._orch = Orchestrator(dw.get_orchestrator(), self)
 
         self._connect_mpi_host_links(deadline)
         # Publish pending programs only after every route has joined the tree.
         for registration in self._scoped_handles.values():
             registration.publish(self, deadline=deadline)
+
+    def _init_wse_logical_directory(self, deadline: float) -> None:
+        worker = self._worker
+        assert worker is not None
+        directory = _wse_logical_address.collect_logical_directory(
+            self._config["device_ids"],
+            self._fixed_memory_chips,
+            lambda child, opcode, payload: worker.control_payload(
+                WorkerType.NEXT_LEVEL, child, opcode, payload, self._registration_timeout(deadline)
+            ),
+        )
+        if directory is not None:
+            self._fixed_global_windows = directory
 
     def _await_children_ready(self, shms, pids, kind: str, deadline: float) -> None:
         """Block until every forked child reports INIT_READY, or abort.
@@ -11844,14 +12000,23 @@ class Worker:
         with resources.domain_lock:
             resources.domains_fenced = True
             resources.retired = True
-            stragglers = list(resources.pending_release_domains)
-            global_stragglers = list(resources.pending_release_global_domains)
             resources.live_global_domains.clear()
             resources.live_domains.clear()
+            stragglers = resources.pending_release_domains
+            global_stragglers = resources.pending_release_global_domains
+            if stragglers or global_stragglers:
+                stragglers = stragglers.copy()
+                global_stragglers = global_stragglers.copy()
+        uses = resources.retained_domain_uses
+        if not stragglers and not global_stragglers and not uses:
+            return
 
-        straggler_ids = {id(handle) for handle in (*stragglers, *global_stragglers)}
+        straggler_ids = (
+            {id(handle) for handle in (*stragglers, *global_stragglers)} if stragglers or global_stragglers else ()
+        )
 
-        def retire_use(handle: CommDomainHandle) -> None:
+        def retire_use(item: tuple[_DomainAllocationKey, CommDomainHandle]) -> None:
+            key, handle = item
             try:
                 # A clean backend deferral belongs to explicit release or close.
                 # A later native lifetime hold does not own that retry.
@@ -11875,15 +12040,20 @@ class Worker:
             finally:
                 with handle._run_use_lock:
                     handle._run_uses.pop(id(resources), None)
-                resources.retained_domain_uses.pop(self._domain_provenance_key(handle), None)
+                uses.pop(key, None)
+
+        if not stragglers and not global_stragglers:
+            _raise_cleanup_first(retire_use, tuple(uses.items()), resources)
+            return
 
         _raise_cleanup_first(
             lambda drain: drain(),
             (
                 lambda: self._drain_pending_domain_snapshot(resources, stragglers),
                 lambda: self._drain_pending_global_domain_snapshot(resources, global_stragglers),
-                lambda: _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values())),
+                lambda: _raise_cleanup_first(retire_use, tuple(uses.items()), resources),
             ),
+            resources,
         )
 
     def _drain_pending_domain_snapshot(self, resources: _RunResources, pending: list[CommDomainHandle]) -> None:
@@ -11920,7 +12090,7 @@ class Worker:
             # after it is safe because the allocation is already gone.
             _remove_pending(handle)
 
-        _raise_cleanup_first(_release, pending)
+        _raise_cleanup_first(_release, pending, resources)
 
     def _drain_pending_global_domain_snapshot(
         self,
@@ -11960,7 +12130,7 @@ class Worker:
                         del resources.pending_release_global_domains[index]
                         break
 
-        _raise_cleanup_first(_release, pending)
+        _raise_cleanup_first(_release, pending, resources)
 
     @staticmethod
     def _domain_free_reclaimed(results: dict[int, BaseException | None], key: int) -> bool:
@@ -13494,7 +13664,7 @@ class Worker:
                 live_domains.pop(handle.name)
 
         try:
-            _raise_cleanup_first(_release, list(live_domains.values())[::-1])
+            _raise_cleanup_first(_release, list(live_domains.values())[::-1], resources)
         except BaseException as exc:
             if (
                 resources is None
@@ -13632,7 +13802,7 @@ class Worker:
                 live_domains.pop(handle.name)
 
         try:
-            _raise_cleanup_first(_release, list(live_domains.values())[::-1])
+            _raise_cleanup_first(_release, list(live_domains.values())[::-1], resources)
         except BaseException as exc:
             if (
                 resources is None
@@ -13680,6 +13850,8 @@ class Worker:
         # op never leaves an identity resolving to memory that is already gone. Cleared on close().
         self._child_alloc = _DeviceAllocations()
         self._fixed_windows: dict[tuple[int, int, int], Buffer] = {}
+        # Published at init; an empty directory means unsupported, not uncollected.
+        self._fixed_global_windows: dict[tuple[int, int], tuple[int, int]] = {}
         self._fixed_sram_windows: dict[tuple[int, int], Buffer] = {}
         self._fixed_memory_lock = threading.RLock()
         self._fixed_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
@@ -14489,6 +14661,7 @@ class Worker:
             for window in self._fixed_windows.values():
                 window.closed = True
             self._fixed_windows.clear()
+            self._fixed_global_windows.clear()
             self._fixed_sram_windows.clear()
             for allocation, *_ in self._fixed_allocations.values():
                 allocation.closed = True
@@ -14577,6 +14750,25 @@ class Worker:
             raise RuntimeError(f"unknown fixed memory window query status {status}")
         return base, nbytes
 
+    def _fixed_global_base(self, source: int, core: int) -> int | None:
+        region = self._fixed_global_windows.get((source, core))
+        return region[0] if region is not None else None
+
+    def _get_fixed_global_address(self, worker_id: int, memory, coreid, deviceid) -> int:
+        _, core, device = _fixed_window_request(memory, coreid, deviceid)
+        # Pure directory lookup: neither mailbox access nor device-state
+        # mutation occurs, so it remains valid after task submission.
+        with (
+            self._operation_lease("device_memory().get_global_addr", requires_execution_context=False),
+            self._fixed_memory_lock,
+        ):
+            self._check_device_memory_rank(worker_id)
+            source = self._fixed_memory_source_device(worker_id, device)
+            base = self._fixed_global_base(source, core)
+            if base is None:
+                raise ValueError("WSE global address region is not available in this Worker")
+            return base
+
     def _get_fixed_memory_address(
         self, worker_id: int, memory: str | None, coreid: int | None, deviceid: int | None = None
     ) -> FixedMemoryAddress:
@@ -14591,13 +14783,14 @@ class Worker:
                 raise NotImplementedError("chip runtime does not expose fixed memory windows")
             with self._fixed_memory_lock, self._child_prov_worker_lock(worker_id):
                 key = (worker_id, core, device)
+                source = self._fixed_memory_source_device(worker_id, device)
+                global_base = self._fixed_global_base(source, core)
                 with self._child_prov_lock:
                     window = self._fixed_windows.get(key)
                 if window is None:
                     base, nbytes = self._query_fixed_memory_window(worker_id, core, device)
                     if not base or not nbytes:
                         raise ValueError(f"{memory} memory window is unavailable")
-                    source = self._fixed_memory_source_device(worker_id, device)
                     if core >= 0:
                         with self._child_prov_lock:
                             window = self._fixed_sram_windows.get((source, core))
@@ -14623,7 +14816,7 @@ class Worker:
                             raise RuntimeError("same source storage has inconsistent virtual addresses")
                         with self._child_prov_lock:
                             self._fixed_windows[key] = window
-                        return FixedMemoryAddress(window)
+                        return FixedMemoryAddress(window, _global_base=global_base)
                     identity = self._burn_buffer_identity()
                     window = wrap_vmm_window(
                         base,
@@ -14650,7 +14843,7 @@ class Worker:
                                 self._fixed_sram_windows.pop((source, core))
                         window.closed = True
                         raise
-        return FixedMemoryAddress(window)
+        return FixedMemoryAddress(window, _global_base=global_base)
 
     def _fixed_memory_source_device(self, worker_id: int, device: int) -> int:
         if device != -1:
@@ -14844,7 +15037,15 @@ class Worker:
                     self._fixed_by_window.setdefault(plan.window.identity, set()).add(buffer.identity)
                     if owner is not None:
                         self._run_local_allocations[buffer.identity] = plan
-            addresses = tuple(FixedMemoryAddress(buffer) for buffer in created)
+            addresses = tuple(
+                FixedMemoryAddress(
+                    buffer,
+                    _global_base=(
+                        plan.window.global_addr + plan.offset if plan.window._global_base is not None else None
+                    ),
+                )
+                for buffer, plan in zip(created, plans, strict=True)
+            )
             if owner is not None:
                 owner.blocks.extend(addresses)
             return addresses
@@ -14853,6 +15054,30 @@ class Worker:
                 for buffer in created:
                     self._drop_fixed_allocation_locked(buffer)
             raise
+
+    def _release_urma_gm_view(self, worker_id: int, address: FixedMemoryAddress) -> bool:
+        """Recognize a live home GM view without creating or retiring any registration."""
+        if not isinstance(address, FixedMemoryAddress):
+            raise ValueError("urma_free requires an ordinary fixed memory address")
+        api = "device_memory().urma_free"
+        with self._operation_lease(api), self._fixed_memory_lock:
+            self._require_fixed_memory_live()
+            self._check_device_memory_rank(worker_id)
+            home = self._fixed_windows.get((worker_id, -1, -1))
+            if home is not address._window:
+                # The legacy fixed-window API may have first queried home GM
+                # using an explicit physical Device ID. Its root is equally
+                # valid and no new native mapping is needed for this no-op.
+                physical = self._fixed_memory_source_device(worker_id, -1)
+                home = self._fixed_windows.get((worker_id, -1, physical))
+            if home is None or home is not address._window:
+                return False  # SRAM release uses the existing alloc_local/free_local contract.
+            if address._relative_offset(0) >= home.nbytes:
+                raise ValueError("GM view address is outside the home window")
+        # This is only a known-use check; raw scalar/native GM accesses are
+        # part of the caller's placement and completion contract.
+        self._refuse_free_while_in_flight(home)
+        return True
 
     def _free_fixed_local(self, worker_id: int, addresses) -> None:
         self._require_fixed_memory_live()
@@ -16715,6 +16940,8 @@ class Worker:
                 if owner is not buffer:
                     raise ValueError("Worker.release_buffer requires a Buffer created by this Worker")
         if not buffer.closed:
+            if self.level == 2:
+                self._reap_kernels(for_buffer_release=True)
             # Exclusive, not shared: `shared()` would already exclude admission and so
             # satisfy the "never mid-callback" argument above, but this keeps the
             # ordering identical to the plain lock this used to be, and buffer release
@@ -16963,6 +17190,7 @@ class Worker:
         the final error when no earlier error exists. Use it to include outer
         copyback or cleanup in the predecessor-success boundary.
         """
+        self._require_application_root()
         submit_options = {}
         if completion_callback is not None:
             if self.level == 2 or not hasattr(completion_callback, "__call__"):
@@ -17006,13 +17234,13 @@ class Worker:
         assert self._orch is not None
         return active < self._orch._o._admissible_depth and self._cleanup_bearing_predecessor() is None
 
-    def _submit_dispatched(self, graph: Callable, args, config) -> RunHandle:
+    def _submit_dispatched(self, graph: Callable | CallableHandle, args, config) -> RunHandle:
         """Build one parent dispatch and keep its result owned by the receiving endpoint."""
         with self._submission_lease():
             return self._submit_locked(graph, args, config)
 
-    def _run_dispatched(self, graph: Callable, args, config) -> None:
-        """Execute the orchestration resolved by the parent-facing dispatch registry."""
+    def _run_dispatched(self, graph: Callable | CallableHandle, args, config) -> None:
+        """Run the program selected by the parent and wait for completion."""
         self._submit_dispatched(graph, args, config).wait()
 
     def prepare_submission(
@@ -17028,41 +17256,156 @@ class Worker:
         ticket keeps its owners until the model destroy notice and checked native
         release. Capture supports Kernels on direct L2 Workers.
         """
+        self._require_application_root()
         if self.level != 2:
             raise ValueError("prepare_submission requires a direct L2 Worker")
         stream = _nonzero_uint64(caller_stream, "caller_stream")
         owners = tuple(keepalive)
         with self._operation_lease("prepare_submission"):
-            cfg = config if config is not None else CallConfig()
-            state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
-            if self._local_program_for(callable) is not None:
-                raise ValueError("run-local storage requires direct submit")
-            if self._config.get("platform") == "wsesim":
-                raise NotImplementedError("wsesim does not support caller_stream for prepare_submission")
-            self._validate_chip_submit_config(cfg)
-            if getattr(cfg, "output_prefix", ""):
-                _bind_host_log_session_directory()
-            run_id, args, chip_args, values, _ = self._prepare_l2_args(
-                state.slot_id, args, caller_stream=stream, original_handle=callable, snapshot_only=True
+            return self._prepare_submission_locked(callable, args, config, stream, owners)
+
+    def enqueue_kernel(
+        self,
+        callable: CallableHandle,
+        args=None,
+        config=None,
+        *,
+        caller_stream: int,
+        enqueue: Callable[[object], object],
+        keepalive: tuple[Any, ...] = (),
+    ) -> None:
+        """Enqueue one eager DEVICE/NONE kernel on a borrowed framework stream.
+
+        The caller stream must use ACL_STOP_ON_FAILURE outside capture.
+        Disable diagnostics. ``enqueue(capsule)`` must submit immediately
+        or retain the native submission reference in the queue. It can raise or return
+        a nonzero integer to reject the enqueue. Keep the caller stream and
+        external storage alive with ``keepalive``. The framework owns stream
+        ordering and async device errors. Later enqueues poll a rotating batch.
+        Registration, unregistration and buffer release check all pending kernels.
+        Close drains outstanding calls. These operations report deferred failures.
+        Use prepare_submission for graph capture and model-owned lifetimes.
+        """
+        self._require_application_root()
+        if self.level != 2:
+            raise ValueError("enqueue_kernel requires a direct L2 Worker")
+        stream = _nonzero_uint64(caller_stream, "caller_stream")
+        owners = tuple(keepalive)
+        with self._operation_lease("enqueue_kernel"):
+            self._reap_kernels(bounded=True)
+            handle = self._prepare_submission_locked(callable, args, config, stream, owners)
+            try:
+                handle._claim_framework()
+                # Retain the capsule until a synchronous queue refusal has
+                # been handled, even if the adapter never took a reference.
+                capsule = handle.native_handle
+                result = enqueue(capsule)
+                if isinstance(result, int) and result != 0:
+                    raise RuntimeError(f"kernel enqueue failed with status {result}")
+                self._track_enqueued_kernel(handle)
+            except BaseException as primary:
+                try:
+                    if not handle.cancel():
+                        # The queue may already have started native submit.
+                        self._track_enqueued_kernel(handle)
+                except BaseException as cleanup_error:
+                    raise primary from cleanup_error
+                raise
+
+    def _track_enqueued_kernel(self, handle: PreparedSubmission) -> None:
+        with self._hierarchical_start_cv:
+            if handle in self._accepted_run_handles:
+                self._pending_kernels[handle] = None
+
+    def _ordered_accepted_runs_locked(self) -> tuple[RunHandle, ...]:
+        """Keep eager failures in admission order regardless of set iteration."""
+        handles = tuple(self._accepted_run_handles)
+        if self.level == 2 and self._pending_kernels:
+            return tuple(sorted(handles, key=lambda handle: handle._run_id or 0))
+        return handles
+
+    def _reap_kernels(self, *, bounded: bool = False, for_buffer_release: bool = False) -> None:
+        """Poll prior eager calls without holding the lifecycle lock across native code."""
+        with self._hierarchical_start_cv:
+            if for_buffer_release and self._lifecycle is not _Lifecycle.READY:
+                return
+            if bounded:
+                pending = tuple(itertools.islice(self._pending_kernels, _KERNEL_POLLS_PER_ENQUEUE))
+                # Rotate before dropping the lock. Another operation can retire
+                # any of these calls while the native poll releases the GIL.
+                for handle in pending:
+                    self._pending_kernels.move_to_end(handle)
+            else:
+                pending = tuple(self._pending_kernels)
+        if not pending:
+            return
+
+        failures: list[tuple[PreparedSubmission, Exception]] = []
+
+        def poll(batch):
+            for handle in batch:
+                try:
+                    handle._retire_framework()
+                except Exception as exc:  # noqa: BLE001
+                    failures.append((handle, exc))
+
+        # release_buffer also serves detached Host buffers and has no outer
+        # lease. Pin the live tree only if it needs to poll a kernel.
+        lease = self._operation_lease("release_buffer") if for_buffer_release else contextlib.nullcontext()
+        with lease:
+            poll(pending)
+            if not failures:
+                return
+            # A discarded callback can be in a different batch from its
+            # original submit failure. Settle the rest before choosing an error.
+            if bounded:
+                with self._hierarchical_start_cv:
+                    remaining = tuple(h for h in self._pending_kernels if h not in pending)
+                poll(remaining)
+            failures.sort(
+                key=lambda item: (
+                    item[0]._framework_cancelled and isinstance(item[1], RunPreparationRefused),
+                    item[0]._run_id,
+                )
             )
-            assert self._chip_worker is not None
-            try:
-                native = self._chip_worker._prepare_chip_submission(state.slot_id, values, cfg, caller_stream=stream)
-            except BaseException:
-                self._discard_l2_reservation(run_id, safe=True)
-                raise
-            handle = None
-            try:
-                owners = (state.slot_id, args, cfg, chip_args, values, *owners)
-                handle = PreparedSubmission(self, run_id, owners)
-                handle._native_submission = native
-                handle._framework_caller_stream = stream
-                _native_submission_roots[handle] = (self, owners)
-                self._accept_l2_run(run_id, native, handle)
-            except BaseException:
-                self._rollback_unpublished_submission(run_id, native, handle)
-                raise
-            return handle
+            with self._hierarchical_start_cv:
+                for handle, _ in reversed(failures):
+                    if handle in self._pending_kernels:
+                        self._pending_kernels.move_to_end(handle, last=False)
+            raise failures[0][1]
+
+    def _prepare_submission_locked(
+        self, callable, args, config, stream: int, owners: tuple[Any, ...]
+    ) -> PreparedSubmission:
+        cfg = config if config is not None else CallConfig()
+        state = self._resolve_handle(callable, expected_namespace="LOCAL_CHIP")
+        if self._local_program_for(callable) is not None:
+            raise ValueError("run-local storage requires direct submit")
+        if self._config.get("platform") == "wsesim":
+            raise NotImplementedError("wsesim does not support caller_stream for prepare_submission")
+        self._validate_chip_submit_config(cfg)
+        if getattr(cfg, "output_prefix", ""):
+            _bind_host_log_session_directory()
+        run_id, args, chip_args, values, _ = self._prepare_l2_args(
+            state.slot_id, args, caller_stream=stream, original_handle=callable, snapshot_only=True
+        )
+        assert self._chip_worker is not None
+        try:
+            native = self._chip_worker._prepare_chip_submission(state.slot_id, values, cfg, caller_stream=stream)
+        except BaseException:
+            self._discard_l2_reservation(run_id, safe=True)
+            raise
+        handle = None
+        try:
+            owners = (state.slot_id, args, cfg, chip_args, values, *owners)
+            handle = PreparedSubmission(self, run_id, owners)
+            handle._native_submission = native
+            _native_submission_roots[handle] = (self, owners)
+            self._accept_l2_run(run_id, native, handle)
+        except BaseException:
+            self._rollback_unpublished_submission(run_id, native, handle)
+            raise
+        return handle
 
     def run(self, callable: CallableHandle, args=None, config=None, *, caller_stream: int | None = None) -> None:
         """Execute one task or DAG synchronously as ``submit(...).wait()``.
@@ -17373,7 +17716,7 @@ class Worker:
                 held.discard(id(self))
 
     def _read_chip_startup_grants(self) -> tuple[list[int], set[int]]:
-        """Read each ready child's run-slot grant and memory capability from its base frame."""
+        """Read run-slot grants and retain only the pools pinned by their chip child."""
         grants: list[int] = []
         fixed_memory_chips: set[int] = set()
         for worker_id, shm in enumerate(self._chip_shms):
@@ -17388,6 +17731,11 @@ class Worker:
             grants.append(granted_sets)
             if capabilities & _CHIP_FIXED_MEMORY_WINDOWS:
                 fixed_memory_chips.add(worker_id)
+            if capabilities & _CHIP_PINNED_INPUTS:
+                if worker_id not in self._chip_input_pools:
+                    raise RuntimeError(f"unexpected pinned input pool for chip worker {worker_id}")
+            elif worker_id in self._chip_input_pools:
+                self._chip_input_pools.pop(worker_id).close()
         return grants, fixed_memory_chips
 
     @property
@@ -17638,45 +17986,6 @@ class Worker:
         handle._native_submission._retire()
         _native_submission_roots.pop(handle, None)
 
-    def _claim_framework_observation(
-        self,
-        handle: PreparedSubmission,
-        stream_owner: object,
-        binding_identity: tuple[int, int, int, int],
-        resolve_stream: Callable[[], int],
-    ) -> None:
-        if not callable(resolve_stream) or stream_owner is None:
-            raise ValueError("framework observation requires its original stream owner and resolver")
-        identity = tuple(operator.index(value) for value in binding_identity)
-        if len(identity) != 4 or any(value < 0 for value in identity):
-            raise ValueError("framework stream identity must contain four nonnegative integers")
-        environment = self._chip_worker._execution_environment if self._chip_worker is not None else None
-        if (
-            environment is None
-            or not environment[4]
-            or identity[:2] != (environment[2], environment[3])
-            or identity[3] != handle._framework_caller_stream
-            or operator.index(resolve_stream()) != identity[3]
-        ):
-            raise ExecutionContextRefused("framework stream identity no longer matches its borrowed context")
-        with self._registry_lock:
-            previous = self._framework_observation_roots.get(identity)
-            if previous is not None and previous[0] is not stream_owner:
-                raise ExecutionContextRefused("framework stream identity belongs to another stream owner")
-            try:
-                self._framework_observation_roots[identity] = (stream_owner, resolve_stream)
-                handle._framework_binding_identity = identity
-                handle._framework_claimed = True
-                handle._native_submission._claim_framework()
-            except BaseException:
-                handle._framework_claimed = handle._native_submission._framework_claimed
-                if not handle._framework_claimed:
-                    if previous is None:
-                        self._framework_observation_roots.pop(identity, None)
-                    else:
-                        self._framework_observation_roots[identity] = previous
-                raise
-
     def _finish_framework_submission(self, handle: PreparedSubmission) -> None:
         """Commit source cleanup before discarding the per-call ownership record."""
         if handle._framework_source_release_unknown:
@@ -17713,52 +18022,9 @@ class Worker:
             self._chip_runs.pop(run_id, None)
             self._forget_l2_use_locked(run_id)
         with self._hierarchical_start_cv:
-            handle._cleanup_published = True
-            self._accepted_run_handles.discard(handle)
-            self._hierarchical_start_cv.notify_all()
+            self._publish_cleanup_locked(handle)
         handle._publish_terminal(handle._error)
         _native_submission_roots.pop(handle, None)
-
-    def _observe_framework_submissions(self) -> None:
-        """Observe original bindings, retaining active or unproven roots and the first error."""
-        with self._registry_lock:
-            roots = tuple(self._framework_observation_roots.items())
-            if not roots:
-                if self._framework_observation_error is not None:
-                    raise self._framework_observation_error
-                return
-            active_before = {
-                item._framework_binding_identity
-                for item in tuple(_native_submission_roots)
-                if item._worker is self and item._framework_claimed and not item._terminal
-            }
-        try:
-            environment = self._chip_worker._execution_environment if self._chip_worker is not None else None
-            for identity, (_, resolve_stream) in roots:
-                if (
-                    environment is None
-                    or identity[:2] != (environment[2], environment[3])
-                    or operator.index(resolve_stream()) != identity[3]
-                ):
-                    raise ExecutionContextRefused("framework original stream mapping changed before observation")
-            assert self._chip_worker is not None
-            rc, all_observed = self._chip_worker._observe_framework_submissions()
-            if all_observed:
-                # This is binding-debt proof only, never proof for active tokens.
-                with self._registry_lock:
-                    for identity, root in roots:
-                        # An earlier active ticket may transfer after the native
-                        # observation, and a new claim installs a fresh root tuple.
-                        if identity not in active_before and self._framework_observation_roots.get(identity) is root:
-                            self._framework_observation_roots.pop(identity, None)
-            if rc != 0:
-                raise RuntimeError(f"framework original stream observation failed: {rc}")
-        except BaseException as exc:  # noqa: BLE001
-            if self._framework_observation_error is None:
-                self._framework_observation_error = exc
-            raise self._framework_observation_error
-        if self._framework_observation_error is not None:
-            raise self._framework_observation_error
 
     def _submit_l2_locked(
         self,
@@ -18013,6 +18279,10 @@ class Worker:
         run_id = handle._run_id
         assert run_id is not None
         with predecessor._cv:
+            # A terminal publisher can skip the lock while this list is
+            # absent. A later registration observes terminal and resolves itself.
+            if predecessor._success_successors is None:
+                predecessor._success_successors = []
             terminal = predecessor._terminal
             if not terminal:
                 predecessor._success_successors.append(run_id)
@@ -18051,6 +18321,8 @@ class Worker:
 
     def _publish_cleanup_locked(self, handle: RunHandle) -> None:
         handle._cleanup_published = True
+        if isinstance(handle, PreparedSubmission):
+            self._pending_kernels.pop(handle, None)
         self._accepted_run_handles.discard(handle)
         self._hierarchical_start_cv.notify_all()
 
@@ -18166,6 +18438,74 @@ class Worker:
             self._retire_native_submission(handle)
         return native_error
 
+    @staticmethod
+    def _needs_domain_sweep(domains: dict[str, CommDomainHandle], ordered: bool) -> bool:
+        if ordered or not domains:
+            return bool(domains)
+        for domain in domains.values():
+            if not domain.retain_after_run or domain.released:
+                return True
+        return False
+
+    def _release_host_mapping_uses(self, resources: _RunResources, run_id: int) -> None:
+        if self._host_group_mappings is not None:
+            self._host_group_mappings.release(run_id)
+        resources.retained_host_run_id = None
+        resources.release_mpi_host_backings()
+
+    def _release_native_run(self, orch: Orchestrator | None, run_id: int) -> None:
+        if orch is None:
+            raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
+        orch._release_run(run_id)
+
+    def _cleanup_run(
+        self,
+        cleanup: _RunCleanup,
+        resources: _RunResources,
+        run_id: int,
+        orch: Orchestrator | None,
+        native_error: BaseException | None,
+        l2_draining: bool,
+    ) -> None:
+        """Retire run-owned resources after the execution fence, in ownership order."""
+        step = cleanup.step
+        failed = native_error is not None
+
+        if native_error is not None:
+            step("endpoint_poison", self._poison_run_endpoint, native_error, resources, l2_draining)
+        if resources.remote_slot_refs:
+            step("remote_slot_refs", self._release_active_remote_slot_refs, resources)
+        # Earlier runs may have left pending frees even if this run holds no slots.
+        step("remote_frees", self._flush_pending_remote_frees)
+        step("region_instances", self._region_instance_registry.cleanup_run, resources)
+        if resources.worker_chip_orch_comm_host_buffers:
+            step("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear)
+        # release() moves domains from live to pending under this lock.
+        # Each tier observes releases accepted while earlier steps were running.
+        with resources.domain_lock:
+            pending_global = bool(resources.pending_release_global_domains)
+            sweep_global = self._needs_domain_sweep(
+                resources.live_global_domains, failed or resources.requires_ordered_cleanup
+            )
+        if pending_global:
+            step("pending_global_domains", self._execute_pending_global_domain_releases, resources)
+        if sweep_global:
+            step("live_global_domains", self._release_all_live_global_domains, resources, include_retained=failed)
+        with resources.domain_lock:
+            pending_local = bool(resources.pending_release_domains)
+            sweep_local = self._needs_domain_sweep(resources.live_domains, failed or resources.requires_ordered_cleanup)
+        if pending_local:
+            step("pending_domains", self._execute_pending_domain_releases, resources)
+        if sweep_local:
+            step("live_domains", self._release_all_live_domains, resources, include_retained=failed)
+        step("retire_domains", self._retire_run_domains, resources)
+        if resources.domain_interrupt is not None:
+            raise resources.domain_interrupt
+        step("native_run", self._release_native_run, orch, run_id)
+        if resources.retained_host_run_id is not None or resources.mpi_host_views:
+            step("host_mapping_uses", self._release_host_mapping_uses, resources, run_id)
+        cleanup.incomplete = False
+
     def _finalize_run_handle_unlocked(  # noqa: PLR0912 -- one extra branch for the L2 pop-under-lock guard
         self,
         handle: RunHandle,
@@ -18174,18 +18514,13 @@ class Worker:
         *,
         _after_step: Any | None = None,
     ) -> BaseException | None:
-        # A direct-chip run owns no orchestration state: its lane attempts native
-        # finalization before reaching terminal, and this worker built no domains,
-        # remote slots or chip regions for it. Failed native cleanup is retained
-        # for owner close; no direct-chip run enters the orchestration cursor below —
-        # driving those steps here would report a cleanup failure for state that
-        # was never created. The membership check and both removals share one lock
-        # acquisition (pop(..., None), not del) so a concurrent Worker.close() clearing
-        # these same dicts can never make this raise KeyError or read a half-updated pair.
-        with self._registry_lock:
-            chip_run = self._chip_runs.pop(run_id, None)
-            was_l2_run = chip_run is not None
-        if was_l2_run:
+        # Only direct L2 registers chip runs. Claim the entry under the
+        # registry lock so concurrent close cannot claim it a second time.
+        chip_run = None
+        if self.level == 2:
+            with self._registry_lock:
+                chip_run = self._chip_runs.pop(run_id, None)
+        if chip_run is not None:
             prepared = isinstance(handle, PreparedSubmission)
             # A failed run ends its native uses only with the lane's recovery proof
             # (native context destroyed and caller last use proven). Without it, the
@@ -18207,9 +18542,7 @@ class Worker:
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
             with self._hierarchical_start_cv:
-                handle._cleanup_published = True
-                self._accepted_run_handles.discard(handle)
-                self._hierarchical_start_cv.notify_all()
+                self._publish_cleanup_locked(handle)
             return native_error
 
         # Two different failures, deliberately not merged. A task that failed is
@@ -18217,8 +18550,7 @@ class Worker:
         # failed leaves collective device state nobody can describe, and poisons
         # the worker. Reporting a task failure as a cleanup failure would
         # permanently poison a worker whose cleanup was fine.
-        cursor: _RunFinalizationCursor | None = None
-        outer_error: BaseException | None = None
+        cleanup = _RunCleanup(_after_step)
         try:
             resources = handle._resources
             orch = self._orch
@@ -18238,10 +18570,11 @@ class Worker:
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
             try:
-                self._stop_run_ccu_domains(resources, native_error)
+                if native_error is not None:
+                    self._stop_run_ccu_domains(resources, native_error)
             except BaseException:
-                # This is a release barrier, not an independent cursor action:
-                # every peer window and run keepalive survives until close retries it.
+                # Every peer window and run keepalive survives until close
+                # retries the CCU stop barrier.
                 assert native_error is not None
                 handle._cache_finalization_error(native_error)
                 self._publish_abandoned_run(handle, native_error)
@@ -18250,59 +18583,16 @@ class Worker:
             # Another run may reclaim a shared window as soon as this flag is visible.
             resources.domains_fenced = True
 
-            def _release_native_run() -> None:
-                if orch is None:
-                    raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
-                orch._release_run(run_id)
-
-            def _release_host_mapping_uses() -> None:
-                if self._host_group_mappings is not None:
-                    self._host_group_mappings.release(run_id)
-                resources.retained_host_run_id = None
-                resources.release_mpi_host_backings()
-
-            cursor = _RunFinalizationCursor(
-                steps=(
-                    ("endpoint_poison", lambda: self._poison_run_endpoint(native_error, resources, l2_draining)),
-                    ("remote_slot_refs", lambda: self._release_active_remote_slot_refs(resources)),
-                    ("remote_frees", self._flush_pending_remote_frees),
-                    ("region_instances", lambda: self._region_instance_registry.cleanup_run(resources)),
-                    ("worker_chip_host_buffers", resources.worker_chip_orch_comm_host_buffers.clear),
-                    (
-                        "pending_global_domains",
-                        lambda: self._execute_pending_global_domain_releases(resources),
-                    ),
-                    (
-                        "live_global_domains",
-                        lambda: self._release_all_live_global_domains(
-                            resources,
-                            include_retained=native_error is not None,
-                        ),
-                    ),
-                    ("pending_domains", lambda: self._execute_pending_domain_releases(resources)),
-                    (
-                        "live_domains",
-                        lambda: self._release_all_live_domains(resources, include_retained=native_error is not None),
-                    ),
-                    ("retire_domains", lambda: self._retire_run_domains(resources)),
-                    ("native_run", _release_native_run),
-                    ("host_mapping_uses", _release_host_mapping_uses),
-                )
-            )
-            cursor.drain(_after_step)
+            self._cleanup_run(cleanup, resources, run_id, orch, native_error, l2_draining)
         except BaseException as exc:  # noqa: BLE001
-            # Any escape outside a committed cursor edge has ambiguous cleanup
-            # ownership. Native teardown is its only safe reclamation boundary.
-            outer_error = exc
-            if cursor is not None:
-                cursor.remember_boundary_error(exc)
-                cursor.incomplete = True
+            # An interrupted operation can have side effects and cannot be replayed.
+            cleanup.remember_boundary_error(exc)
 
-        cleanup_error = None if cursor is None else cursor.cleanup_error
-        deferred_error = None if cursor is None else cursor.deferred_error
-        deferred_interrupt = None if cursor is None else cursor.deferred_interrupt
-        boundary_error = outer_error if cursor is None else cursor.boundary_error
-        incomplete = cursor is None or cursor.incomplete or not cursor.exhausted
+        cleanup_error = cleanup.cleanup_error
+        deferred_error = cleanup.deferred_error
+        deferred_interrupt = cleanup.deferred_interrupt
+        boundary_error = cleanup.boundary_error
+        incomplete = cleanup.incomplete
         abandonment_error: RuntimeError | None = None
         if incomplete:
             abandonment_error = RuntimeError(
@@ -18480,6 +18770,7 @@ class Worker:
             or self._comm_generation is not None
             or bool(self._sub_pids or self._chip_pids or self._next_level_pids)
             or bool(self._sub_shms or self._chip_shms or self._next_level_shms)
+            or bool(self._chip_input_pools)
             or bool(self._region_instance_registry._instances)
             or bool(self._live_domains)
             or bool(self._live_global_domains)
@@ -18500,6 +18791,8 @@ class Worker:
         n_shms = len(self._sub_shms) + len(self._chip_shms) + len(self._next_level_shms)
         if n_shms:
             parts.append(f"{n_shms} child shm(s)")
+        if self._chip_input_pools:
+            parts.append(f"{len(self._chip_input_pools)} Program input pool(s)")
         n_instances = len(self._region_instance_registry._instances)
         if n_instances:
             parts.append(f"{n_instances} region instance(s)")
@@ -18524,7 +18817,8 @@ class Worker:
         continue until teardown. Put the call in a ``finally`` — a worker that is
         never closed keeps its device held.
 
-        - Reentrant ``close()`` from inside a leased operation is rejected.
+        - Reentrant ``close()`` from inside a leased operation or the same
+          thread's unfinished ``close()`` is rejected.
         - Live Host-domain CPU exports reject close with ``BufferError`` before
           the claim. Drop arrays and release memoryviews, then retry. If an
           admitted run leaves a live export during drain, teardown is deferred
@@ -18559,7 +18853,7 @@ class Worker:
     def _close_impl(self) -> _CloseOutcome:  # noqa: PLR0912, PLR0915 -- one owner linearizes close, drain, teardown and immutable publication
         # close() is a permanent commitment against a resource, not a reversible
         # attempt: CLOSED fences new work and never reverts to READY. Contract:
-        #   - reentrant close() (from inside a leased op) is rejected;
+        #   - reentry from a leased op or the closing thread is rejected;
         #   - close() while init() is INITIALIZING latches a cancel token and
         #     waits (bounded) for the init thread to unwind the epoch;
         #     closing from the init-owner thread is rejected;
@@ -18594,6 +18888,7 @@ class Worker:
         drain_deadline_expired = False
         import_timeout: TimeoutError | None = None
         prior_framework_error: BaseException | None = None
+        discarded_kernel: BaseException | None = None
         forwarded_retirement_error: RuntimeError | None = None
         handles_to_drain: tuple[RunHandle, ...] = ()
         try:
@@ -18644,6 +18939,9 @@ class Worker:
                 # teardown). Only a fresh entry (below) may retry a drain-timeout.
                 joined = self._close_completion
                 if joined is not None and not joined.done:
+                    # Retiring a kernel can run a keepalive finalizer inline.
+                    if joined.owner_thread_id == tid:
+                        raise RuntimeError("Worker.close(): reentrant close on the same thread")
                     # Bounded re-check so a skipped notify (async exception
                     # between publishing `done` and notify_all()) cannot block a
                     # joiner forever — it re-observes `done` within the interval.
@@ -18694,7 +18992,9 @@ class Worker:
                 attempt.draining_chip_runs = prior is not None and prior.draining_chip_runs
                 if prior is not None:
                     attempt.transferred_run_error = prior.transferred_run_error
-                    if prior.error is prior.framework_run_error:
+                    if prior.framework_run_cancelled:
+                        discarded_kernel = prior.framework_run_error
+                    elif prior.error is prior.framework_run_error:
                         prior_framework_error = attempt.framework_run_error = prior.framework_run_error
                 self._close_completion = attempt
                 self._hierarchical_start_cv.notify_all()
@@ -18721,7 +19021,7 @@ class Worker:
                             f"({_ROLLBACK_GRACEFUL_TIMEOUT_S}s); teardown deferred (worker stays CLOSED)"
                         )
                 if result is None:
-                    handles_to_drain = tuple(self._accepted_run_handles)
+                    handles_to_drain = self._ordered_accepted_runs_locked()
                     attempt.draining_chip_runs = attempt.draining_chip_runs or (
                         self.level == 2 and bool(handles_to_drain)
                     )
@@ -18751,9 +19051,8 @@ class Worker:
                         remaining = min(remaining, quantum)
                     try:
                         if isinstance(handle, PreparedSubmission) and handle._framework_claimed:
-                            # One close operation observes stream debt only at
-                            # the final Worker-owned observer, never once per
-                            # claimed ticket before that pass.
+                            # Only wait for this call's native retirement. The
+                            # framework owns stream errors and synchronization.
                             deadline = min(drain_deadline, now + remaining) if rotate else drain_deadline
                             if not handle._drain_framework_for_close(deadline):
                                 primary = handle._error
@@ -18767,6 +19066,14 @@ class Worker:
                         else:
                             handle.wait(remaining)
                     except BaseException as exc:  # noqa: BLE001
+                        if (
+                            isinstance(handle, PreparedSubmission)
+                            and handle._framework_cancelled
+                            and isinstance(exc, RunPreparationRefused)
+                        ):
+                            if discarded_kernel is None:
+                                discarded_kernel = exc
+                            continue
                         if rotate and isinstance(exc, TimeoutError):
                             # Only retry an expired slice. A terminal TimeoutError
                             # is cached on the handle and must reach the caller.
@@ -18799,6 +19106,9 @@ class Worker:
                         if isinstance(exc, TimeoutError) and _monotonic() >= drain_deadline:
                             drain_deadline_expired = True
                             break
+                if attempt.framework_run_error is None and discarded_kernel is not None:
+                    attempt.framework_run_error = discarded_kernel
+                    attempt.framework_run_cancelled = True
                 with self._hierarchical_start_cv:
                     if self._accepted_run_handles:
                         # A timeout or asynchronous interruption left at least
@@ -18865,18 +19175,11 @@ class Worker:
                     deferred_native_cleanup_error = self._consume_worker_host_mapped_cleanup_error("close")
                     if result is None and deferred_native_cleanup_error is not None:
                         result = deferred_native_cleanup_error
-                    # A retained journal action can outlive the attempt whose
-                    # local error list it captured. The original stream verdict
-                    # therefore belongs to this owner, independently of whether
-                    # a later attempt actually discharged its cleanup debt.
+                    # A cleanup retry must preserve the first retirement error.
                     if prior_framework_error is not None:
                         result = prior_framework_error
                     elif result is None and attempt.framework_run_error is not None:
                         result = attempt.framework_run_error
-                    elif self._framework_observation_error is not None and (
-                        result is None or not attempt.transferred_run_error
-                    ):
-                        result = self._framework_observation_error
                     if result is None and import_timeout is not None:
                         result = import_timeout
                     # A successful tree teardown is the reclamation boundary
@@ -19023,7 +19326,6 @@ class Worker:
                 return False
         if self._has_live_resources() or any(
             (
-                self._framework_observation_roots,
                 self._active_remote_slot_refs,
                 self._pending_remote_import_release_states,
                 self._fork_tensor_handles,
@@ -19344,6 +19646,10 @@ class Worker:
         self._sub_shms.clear()
         self._chip_shms.clear()
         self._next_level_shms.clear()
+        # Native submission has stopped. A surviving child retains its own mapping through device teardown.
+        for pool in self._chip_input_pools.values():
+            pool.close()
+        self._chip_input_pools.clear()
 
         namespace_cleanup = [
             (f"startup namespace {self._shm_token[:8]}", lambda: self._unlink_shm_namespace(protected_names)),
@@ -19416,11 +19722,6 @@ class Worker:
                             if not recovering_abandoned_runs:
                                 raise
                             lane_error = exc
-                    try:
-                        self._observe_framework_submissions()
-                    except BaseException as exc:  # noqa: BLE001
-                        if self._framework_observation_roots or exc is not self._framework_observation_error:
-                            raise
                     registry = self._chip_import_registry
                     if registry is not None and registry.host_mappings is not None:
                         registry.host_mappings.close_idle()
@@ -19443,9 +19744,6 @@ class Worker:
                     self._chip_worker = None
                     if lane_error is not None:
                         errors.append(lane_error)
-                    # Observation errors remain in the original owner's sticky
-                    # result. They do not skip the journal's retirement tail
-                    # after every native cleanup above actually succeeds.
 
             # Abandoned run owners keep backing alive until native close. The
             # native owner classifies fatal Program recovery; a borrowed or
@@ -19577,7 +19875,12 @@ class Worker:
 
             def _close_worker() -> None:
                 if self._worker:
-                    self._worker.close()
+                    try:
+                        self._worker.close()
+                    except _RunRetirementError as exc:
+                        # Native shutdown succeeded. Reap every child before
+                        # reporting the error, even across journal retries.
+                        self._run_retirement_error = exc
                     self._worker = None
                     self._orch = None
                 for link in self._mpi_host_links.values():
@@ -19748,7 +20051,7 @@ class Worker:
                 raise error
             if exit_error is None:
                 exit_error = self._cleanup_journal.drive_kinds({"domain-retirement"})
-        return exit_error
+        return exit_error or self._run_retirement_error
 
     def __enter__(self) -> Worker:
         return self

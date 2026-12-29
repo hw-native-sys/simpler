@@ -638,9 +638,7 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, f
             valid = np.arange(128) < count if lane else plan["visible"] >= 0
             static(end + SINK_BYTES, np.where(valid, 0.0, -np.inf).astype("<f4"), DataType.FLOAT32)
         workspace(batch, field, initialized, compact=compact, root=lane == plan["root"])
-        if compact:
-            plan["query"] = plan["query"].tensor
-        else:
+        if not compact:
             padded = np.zeros((4, 16, 512), "<u2")
             padded[:, :8] = inputs["query"][t, 32 * h : 32 * (h + 1)].reshape(4, 8, 512)
             plan["query"] = static(QUERY, padded.reshape(64, 512), DataType.BFLOAT16).tensor

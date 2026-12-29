@@ -3,12 +3,20 @@
 One batch of eight tokens traverses the backbone on one WSEsim Worker.
 The scope starts with the embedding-shaped residual and ends at L39's
 combined residual. It excludes the embedding lookup, LM head and sampling.
-The Host submits one group to four Devices. Each Device receives a single
-root containing all forty layers. The previous Combine tasks are explicit
+The Host submits one root containing all forty layers to one Device. The previous Combine tasks are explicit
 dependencies of the next Engram or HC stage. The Host waits once at the end.
 The root uses 120 SRAM windows and four compressed-pool GM views. Registration and dispatch
 use the same mapping for layer-specific binaries. All variants below
 count as compute tasks. Other operators keep their standalone IDs.
+
+The optional DSpark entry takes externally embedded X[8,4,5120] and
+pre_mix[8,4]. After each Combine at L36, L37 and L38, K230 reads the
+producer's 80 BF16 shards in logical column order. Each Core keeps
+a separate BF16[8,64] output, totaling 3 KiB extra on each participating
+Core. The next layer still consumes the original four streams. The
+root retains its 124 INOUT tensors and zero scalars. Only after completion
+can the caller copy these features and the L39 residual and mixing weights
+out of the batch. The standalone backbone omits all three taps.
 
 | Operator | SWA | C2 Full | C2 Reuse | C1 |
 | -------- | --- | ------- | -------- | -- |

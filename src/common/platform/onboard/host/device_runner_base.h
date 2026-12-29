@@ -39,6 +39,7 @@
 #pragma once
 #include "host/aligned_image_storage.h"
 #include "host/executor_binary_abi.h"
+#include "host/program_input_upload.h"
 #include "native_execution_gate.h"
 
 #include <runtime/rt.h>
@@ -91,6 +92,7 @@
 #include "host/kernel_entry_validation.h"
 #include "host/kernel_execution_state.h"
 #include "host/memory_allocator.h"
+#include "calendar_sample_service.h"
 #include "host/reported_pool.h"
 #include "host/auto_admission.h"
 #include "host/run_resource_cost.h"
@@ -138,6 +140,7 @@ struct OnboardRunResult {
     DeviceRunResultRegion region{};
     RunRecordRead read{RunRecordRead::NotAttempted};
     int transfer_rc{0};
+    bool errors_only{false};
     bool retain_evidence{false};
     bool cancel_attempted{false};
     bool evidence_observed{false};
@@ -146,6 +149,9 @@ struct OnboardRunResult {
 
 enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
+
+extern "C" const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
+    __attribute__((weak));
 
 /**
  * Common base class for both a2a3 and a5 onboard `DeviceRunner`s.
@@ -271,11 +277,7 @@ public:
     bool owns_native_run_observation(const void *owner) const;
     bool native_runs_outstanding(bool include_caller_owners = true) const;
     bool has_retirable_predecessor(uint32_t preparing_slot) const;
-    struct RunStreams;
-    // Only fresh callable additions may ignore already-retired observer debt.
     bool fresh_callable_addition_allowed() const;
-    void retain_framework_observation(const RunStreams &streams);
-    int observe_framework_submissions(int *all_observed);
 
     /**
      * Whether a live reservation other than `owner`'s holds `arena_bank`.
@@ -339,6 +341,7 @@ public:
 
     // Publish capacities only after successful initialization.
     void complete_program_init(WorkerLayoutPtr layout) {
+        calendar_samples_.reopen();
         worker_layout_ = std::move(layout);
         program_initialized_ = true;
     }
@@ -482,7 +485,10 @@ public:
 
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
+    // Attached once during Worker initialization, before accepting runs.
+    void attach_program_input_pool(void *base, size_t bytes, int (*unregister_pool)(void *));
     int allocate_program_input(size_t bytes, size_t alignment, std::shared_ptr<void> &out);
+    std::shared_ptr<const void> retain_program_input(const void *src, size_t bytes);
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
         std::vector<HbgImageReference> *owner = nullptr
@@ -647,6 +653,10 @@ public:
         SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner = nullptr
     );
     void submit_calendar_feedback(std::function<void()> feedback);
+    int reserve_calendar_sample(uint32_t slot, size_t bytes, void **device, std::shared_ptr<void> &owner);
+    void submit_calendar_sample(std::shared_ptr<void> owner, std::function<void(const void *)> train) {
+        calendar_samples_.submit(std::move(owner), std::move(train));
+    }
     virtual int
     acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
         return -1;
@@ -1116,9 +1126,6 @@ public:
      */
     struct DeviceRunTiming {
         uint64_t wall_ns{0};
-        // Parts of RunWall before the first executor call and after the last return.
-        uint64_t entry_ns{0};
-        uint64_t exit_ns{0};
         uint64_t aicore_wall_ns{0};
         uint64_t aicore_start_cycle{0};
         uint64_t aicore_end_cycle{0};
@@ -1212,7 +1219,9 @@ public:
      * remains distinct from missing or unpublished detail.
      */
     int read_device_run_result(const OnboardRunResultHandle &result, bool failure_only = false);
-    int release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved);
+    int release_device_run_result(
+        const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success = false
+    );
     DeviceRunTerminal device_run_terminal(const OnboardRunResultHandle &result) const;
     RunRecordRead device_run_result_read_status(const OnboardRunResultHandle &result) const;
     int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
@@ -1544,6 +1553,11 @@ public:
         bool ready() const { return aicpu != nullptr && aicore != nullptr; }
     };
 
+    struct SampleRegion {
+        void *base{};
+        size_t bytes{};
+        size_t device_capacity{};
+    };
     struct PreparedExecution {
         PreparedExecution(
             const NativeRunIdentity &identity_in, Runtime &runtime_in, const CallConfig &config_in,
@@ -1563,6 +1577,7 @@ public:
         PreparedExecution(PreparedExecution &&other) noexcept :
             identity(other.identity),
             runtime(std::exchange(other.runtime, nullptr)),
+            program_uploads(std::move(other.program_uploads)),
             output_staging(std::move(other.output_staging)),
             phase_staging(std::exchange(other.phase_staging, nullptr)),
             direct_output_copy(std::exchange(other.direct_output_copy, false)),
@@ -1577,6 +1592,7 @@ public:
             gate_swimlane_admitted(other.gate_swimlane_admitted),
             gate_swimlane_withdrawn(other.gate_swimlane_withdrawn),
             prepared_use(std::move(other.prepared_use)),
+            sample(std::exchange(other.sample, SampleRegion{})),
             urma_report_source(std::exchange(other.urma_report_source, 0)),
             urma_report_target(std::exchange(other.urma_report_target, nullptr)),
             streams(std::exchange(other.streams, RunStreams{})),
@@ -1611,6 +1627,7 @@ public:
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
+        std::vector<ProgramInputUpload> program_uploads;
         // The stream owns these bytes until its completion is proved. The slot may then reuse them.
         std::shared_ptr<std::byte> output_staging;
         // The timing image follows the tensor slices in the same per-slot pinned allocation.
@@ -1639,6 +1656,7 @@ public:
         bool gate_swimlane_admitted{false};
         bool gate_swimlane_withdrawn{false};
         std::shared_ptr<PreparedRunUse> prepared_use;
+        SampleRegion sample;
         uint64_t urma_report_source{0};
         void *urma_report_target{nullptr};
         // Bound before publication under the execution claim, unchanged through
@@ -2256,6 +2274,7 @@ protected:
     // A failed device bind can still leave a process-level SDK reference.
     virtual int finalize_unbound() { return 0; }
     void begin_fatal_close() {
+        calendar_samples_.stop_for_device_failure();
         if (!terminal_close_generation_.has_value()) terminal_close_generation_ = device_health_.generation();
     }
     void stop_shared_collectors_for_device_failure();
@@ -2435,7 +2454,8 @@ protected:
      * backing before recording. Reuse preserves any existing replay evidence.
      */
     int ensure_device_run_result_region(
-        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx,
+        bool errors_only = false
     );
 
     /**
@@ -2507,6 +2527,7 @@ protected:
      * still submitted nothing and can roll back.
      */
     int arm_run_fence(const PreparedExecution &prepared);
+    int queue_program_inputs(const PreparedExecution &prepared, LaunchProgressSink &sink);
     int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish = {});
     int queue_caller_exit(const PreparedExecution &prepared);
     RunStreams borrowed_run_streams() const;
@@ -3020,26 +3041,8 @@ protected:
     const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
-    struct NativeRunObservation {
-        enum class Kind { RunOwner, FrameworkBinding };
-        Kind kind{Kind::RunOwner};
-        const void *owner{nullptr};
-        RunStreams streams{};
-        bool caller_owned{false};  // Payload, not part of the observation identity.
-        bool operator==(const NativeRunObservation &other) const {
-            return kind == other.kind && owner == other.owner && streams.aicpu == other.streams.aicpu &&
-                   streams.aicore == other.streams.aicore;
-        }
-    };
-    struct NativeRunObservationHash {
-        size_t operator()(const NativeRunObservation &value) const {
-            const auto first = std::hash<const void *>{}(value.owner);
-            const auto cpu = std::hash<const void *>{}(value.streams.aicpu);
-            const auto core = std::hash<const void *>{}(value.streams.aicore);
-            return first ^ (cpu << 1) ^ (core << 2) ^ static_cast<size_t>(value.kind);
-        }
-    };
-    std::unordered_set<NativeRunObservation, NativeRunObservationHash> native_run_observations_;
+    // A run owner can outlive its reservation. The value marks caller-owned capture leases.
+    std::unordered_map<const void *, bool> native_run_observations_;
     std::optional<uint64_t> terminal_close_generation_;
     struct NativeRunClaim {
         const void *owner{nullptr};
@@ -3067,6 +3070,9 @@ protected:
 
     /** Index of `owner` among the claim holders, or the array size when absent. */
     size_t native_run_claim_index(const void *owner) const;
+
+    // Program reservations execute exclusively or behind the newest run's whole-operator boundary.
+    bool has_ordered_calendar_reservation(uint32_t pipeline_slot) const;
 
     // ---- State shared by both a2a3 and a5 ---------------------------------
     //
@@ -3214,6 +3220,7 @@ protected:
     struct SchedulerBindStorage {
         SchedulerBindRegion execution;
         SchedulerBindRegion profiling;
+        SampleRegion sample;
     };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     struct HostTransferStagingSlot {
@@ -3227,7 +3234,11 @@ protected:
     RunResourceSlots<HostTransferStagingSlot> host_transfer_staging_;
     // Admission precedes slot selection. Each pending call leases one distinct block.
     std::vector<std::shared_ptr<AlignedImageStorage>> program_input_storage_;
+    std::shared_ptr<void> program_input_pool_;
+    size_t program_input_pool_bytes_{0};
+    int (*unregister_program_pool_)(void *){nullptr};
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;
+    CalendarSampleService calendar_samples_;
     std::mutex calendar_feedback_mutex_;
     std::future<void> calendar_feedback_;
     bool can_start_calendar_feedback_locked() const;

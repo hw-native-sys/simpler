@@ -109,6 +109,67 @@ def test_prepare_is_not_submit_and_unregister_refusal_preserves_handle(prepared)
     chip.worker.unregister(chip.callable)
 
 
+@pytest.mark.parametrize("outcome", ["cancel", "submit_refused"])
+def test_registered_model_holds_call_and_source_until_checked_release(prepared, monkeypatch, outcome):
+    from simpler.buffer import Buffer  # noqa: PLC0415
+
+    from .test_l2_argument_binding import arguments  # noqa: PLC0415
+
+    chip, pending = prepared
+    chip.impl._execution_environment = (*chip.impl._execution_environment[:4], True)
+    worker = chip.worker
+    buf = Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location)
+    ticket = worker.prepare_submission(chip.callable, arguments(buf), caller_stream=123)
+    native = pending[0]
+    cancel = native.cancel
+    notice = threading.Event()
+    releases = []
+    release = worker._device_buffer_source.release
+
+    def release_source(identities):
+        release(identities)
+        releases.extend(identities)
+
+    # The native model owns cancellation and withholds its terminal status
+    # until checked release. Exercise the public Worker and its real source.
+    def release_model():
+        if not notice.is_set():
+            raise RunPreparationRefused("model still live")
+        if outcome == "cancel":
+            return cancel()
+        native.error = RunPreparationRefused("submit refused")
+        native.ready.set()
+        return False
+
+    monkeypatch.setattr(worker._device_buffer_source, "release", release_source)
+    monkeypatch.setattr(native, "cancel", lambda: False)
+    monkeypatch.setattr(native, "_release_model_resources", release_model, raising=False)
+    assert not ticket.cancel()
+    with pytest.raises(RunPreparationRefused, match="model still live"):
+        native._release_model_resources()
+    for _ in range(2):
+        assert not ticket.done and not ticket.safe_to_release
+        with pytest.raises(TimeoutError):
+            ticket.wait(timeout=0)
+        with pytest.raises(RuntimeError, match="in-flight"):
+            worker.release_buffer(buf)
+        with pytest.raises(RuntimeError, match="unretired L2 use"):
+            worker.unregister(chip.callable)
+        assert not releases and not native.retired
+        notice.set()
+
+    assert native._release_model_resources() is (outcome == "cancel")
+    for _ in range(2):
+        with pytest.raises(RunPreparationRefused) as failure:
+            ticket.wait(timeout=0)
+        assert failure.value is native.error
+    assert ticket.safe_to_release and native.retired
+    worker.unregister(chip.callable)
+    worker.release_buffer(buf)
+    worker.close()
+    assert releases == [buf.identity] and buf.closed
+
+
 def test_borrowed_host_control_wait_releases_buffer(prepared):
     from simpler.task_interface import ArgDirection, ChipCallable, DataType, TaskArgs, TensorTransfer  # noqa: PLC0415
 

@@ -46,7 +46,6 @@
 #include "utils/retained_scheduler_storage.h"
 #include "common/hardware_spec.h"
 #include "common/kernel_args.h"
-#include "common/device_phase.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/platform_config.h"
 #include "common/unified_log.h"
@@ -288,7 +287,10 @@ public:
     // host_orch_func_ptr. `api` is bound to this run; `orch_args` is a
     // const PlatformChipArgs* (void* keeps task_interface headers out of this
     // header). Returns 0 on success, non-zero on failure.
-    int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
+    virtual bool supports_group_urma() const { return false; }
+    int bind_callable_to_runtime(
+        Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args, bool communication_enabled
+    );
 
     // Publish PE geometry from the fixed SRAM Core count and PEs per Core before
     // bind_callable_to_runtime builds the graph. WSE rejects unsupported diagnostics.
@@ -326,20 +328,6 @@ public:
     void clear_program_initialized() { program_initialized_ = false; }
 
     uint64_t last_device_wall_ns() const { return device_wall_ns_; }
-    // Per-phase AICPU wall (ns) from the most recent run; RunWall aliases
-    // last_device_wall_ns(). 0 for a phase that was never stamped. Used to emit
-    // device-phase trace markers from the sim c_api, mirroring onboard.
-    uint64_t last_device_phase_ns(AicpuPhase phase) const { return device_phase_ns_[static_cast<int>(phase)]; }
-    // Per-phase start offset (ns) on a common device-clock timeline (origin =
-    // earliest sub-phase start), so device spans carry a device-domain `ts` and
-    // the orch∪sched "Effective" window is computable. 0 for RunWall / unstamped.
-    uint64_t last_device_phase_start_ns(AicpuPhase phase) const {
-        return device_phase_start_ns_[static_cast<int>(phase)];
-    }
-    // Per-slot task-timing dispatch/finish (ns) on the same device-clock timeline
-    // as the phases. Both 0 for an untagged or incomplete slot. `slot` is 0..15.
-    uint64_t last_task_slot_dispatch_ns(int slot) const { return task_slot_dispatch_ns_[slot]; }
-    uint64_t last_task_slot_finish_ns(int slot) const { return task_slot_finish_ns_[slot]; }
 
     void set_pmu_enabled(bool enabled) { pmu_enabled_ = enabled; }
     /** The runner's applied PMU selection, used by legacy HostApi callers; see the onboard base. */
@@ -527,21 +515,8 @@ protected:
     // AICore execute functions via the platform-regs setter functions.
     KernelArgs kernel_args_;
 
-    // Platform-level device wall buffer: 8-byte device-resident slot whose
-    // address rides on KernelArgs.device_wall_data_base. AICPU writes the
-    // run wall (ns) through that pointer; this DeviceRunner pulls it back
-    // via copy_from_device after stream sync and caches it for
-    // last_device_wall_ns(). Allocated lazily at enqueue, freed in finalize().
-    void *device_wall_dev_ptr_{nullptr};
+    // Elapsed host time from releasing the simulated PEs through drain.
     uint64_t device_wall_ns_{0};
-    uint64_t device_phase_ns_[NUM_AICPU_PHASES] = {0};
-    // Per-phase start offset (ns) from the earliest sub-phase start; see
-    // last_device_phase_start_ns().
-    uint64_t device_phase_start_ns_[NUM_AICPU_PHASES] = {0};
-    // Per-slot task-timing dispatch/finish (ns), offset from the same origin as
-    // the phases; see last_task_slot_dispatch_ns() / last_task_slot_finish_ns().
-    uint64_t task_slot_dispatch_ns_[NUM_TASK_TIMING_SLOTS] = {0};
-    uint64_t task_slot_finish_ns_[NUM_TASK_TIMING_SLOTS] = {0};
 
     // Chip-callable buffer pool (sim path). Keyed by FNV-1a 64-bit content
     // hash. Each entry owns a host scratch holding the ChipCallable with each

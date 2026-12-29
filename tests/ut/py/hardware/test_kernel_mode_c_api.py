@@ -1862,6 +1862,7 @@ class NativeRunDescriptor(ctypes.Structure):
         ("joinable_boundary", ctypes.c_uint32),
         ("provenance", NativeRunProvenance),
         ("chip_args_size", ctypes.c_uint32),
+        ("framework_operator", ctypes.c_uint32),
         ("ccu_workspace_addr", ctypes.c_uint64),
         ("wait_owner", ctypes.c_void_p),
         ("program_inputs", ctypes.c_void_p),

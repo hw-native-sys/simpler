@@ -153,14 +153,23 @@ validates that the mailbox has room for all entries in this grant.
 
 ### Who writes what
 
-| Field | Sole writer | Reader |
-| ----- | ----------- | ------ |
+| Field | Writer and phase | Reader |
+| ----- | ---------------- | ------ |
 | `E.identity{…}`, `E.entry_generation` | parent, on allocate and free | child, identity check |
 | `F.state` (`TASK_READY`) | parent | child, acquire |
 | `E.frame_consumed_generation` | **child**, once | parent — a **level** |
-| `E.state` `FRAME_STAGED → ACTIVATE` | **parent**, identity-checked CAS | child, acquire |
-| `E.state` later, `E.error`, `E.error_text` | **child** writes the return code and text before the terminal state, its **final** access | parent, acquire |
+| `E.state` at `FRAME_STAGED` | parent, identity-checked CAS to `ACTIVATE` or `CANCEL_STAGED` | child, acquire |
+| `E.error`, `E.error_text` | parent initializes each generation, then the child may replace the result | parent, after acquiring the terminal state |
+| `E.state` at completion | child, terminal release store as its final entry access | parent, acquire |
 | `E.accepted` | **child's native runner**, at the kernel-launch marker | parent and child |
+
+Before publishing the request frame, the parent sets `E.error` to zero and
+clears `E.error_text` for **every** generation, including reuse after failure.
+The chip child keeps these defaults for ordinary success. If the code is
+nonzero or the message is nonempty, it writes both fields before publishing
+the terminal state. The parent acquires that state, checks the identity and
+reads the result before recycling the entry. Returning the request frame
+alone never transfers ownership of the result.
 
 Both reclaim decisions are levels rather than pulses, so an observation a poll
 misses the next one sees. Every cross-side reference carries
@@ -305,8 +314,14 @@ required to join. If the check fails the successor keeps its FIFO place.
 Shutdown, stale activation and pre-launch errors require cleanup of
 unlaunched native tokens exactly once.
 
-The local chip child orders the staged entries by dispatch ID once per
-pass. `ChipRun::progress_mailbox` advances the executing head under the
+The local chip child reads both request frame states before returning
+either frame. If only frame 1 appears ready, the child reads frame 0
+again. The parent may have published an earlier dispatch to frame 0
+between the two reads. The child copies only the requests selected by
+this scan and submits them in dispatch ID order. The parent can reuse
+each frame as soon as the child acknowledges the copy.
+
+`ChipRun::progress_mailbox` advances the executing head under the
 lane lock. It proceeds to the next head only when the previous one leaves
 the execution queue. It returns preparation, launch, END and terminal
 status for each entry. The child publishes launch before END even for

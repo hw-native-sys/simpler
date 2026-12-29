@@ -67,7 +67,7 @@ def deploy_ep2(worker, samples, *, device_ids, build_dir, depth=40):
                     peer = devices[1 - index]
                     if sample.options.get("ep2_peer") != peer or sample.ep_mx is not None:
                         raise ValueError("EP2 requires the other physical device and no external expert input")
-                    remote = Ep2Config(peer, step.layer, workspaces[index])
+                    remote = Ep2Config(peer, step.layer, workspaces[index], rank=index)
                     models[index].plan(plans[index][1], step, sample, remote)
         left.run = right.run = execute(left, batch, peer=right)
         yield left, right

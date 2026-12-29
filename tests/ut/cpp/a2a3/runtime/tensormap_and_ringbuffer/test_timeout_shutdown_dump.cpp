@@ -87,7 +87,7 @@ public:
         EXPECT_TRUE(latch_scheduler_error(&header, lane, code));
     }
     static int32_t deadline(SchedulerContext &ctx, int32_t lane, SharedMemoryHeader &header, Runtime &runtime) {
-        return ctx.handle_timeout_exit(lane, &header, &runtime, 1, 0, 0);
+        return ctx.handle_timeout_exit(lane, &header, &runtime, 1, 0);
     }
 };
 

@@ -35,6 +35,9 @@ from __future__ import annotations
 
 import pathlib
 import re
+from io import StringIO
+
+from simpler_setup.tools.strace_timing import bucket_by_hid, group_invocations, parse_spans, print_tree
 
 # A start timestamp in a log line is the marker of an interval reported outside
 # `[STRACE]`. `[STRACE]` itself writes `ts=`, and it is not emitted through
@@ -160,3 +163,27 @@ def test_a_reintroduced_interval_line_is_caught(tmp_path):
     offenders = _interval_carrying_lines(source_root)
 
     assert offenders == ["src/runtime/offender.cpp: bind phase=%s start_ns=%llu dur_ns=%llu"]
+
+
+def test_program_input_enqueue_renders_inside_launch():
+    source = (_SOURCE_ROOT / "common/platform/onboard/host/device_runner_base.cpp").read_text(encoding="utf-8")
+    names = re.findall(r'\bSTRACE_A\(\s*"([^"\n]*\.enqueue_program_inputs)"\s*,', source)
+    assert len(names) == 1
+    records = [
+        ("chip.run", 0, 100, 100_000),
+        ("chip.run.launch", 1, 200, 10_000),
+        (names[0], 2, 300, 2_000),
+    ]
+    lines = [
+        f"[STRACE] v=1 pid=1 tid=1 inv=1 hid=abc depth={depth} name={name} ts={start} dur={duration}"
+        for name, depth, start, duration in records
+    ]
+    lines[-1] += " h2d_count=1 h2d_bytes=2052 shared_pool=1"
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations(parse_spans(lines))), stream=output)
+    rows = [line for line in output.getvalue().splitlines() if line.strip()]
+    assert [line[: len(line) - len(line.lstrip())] + line.split()[0] for line in rows[1:]] == [
+        "run",
+        "  launch",
+        "    enqueue_program_inputs",
+    ]

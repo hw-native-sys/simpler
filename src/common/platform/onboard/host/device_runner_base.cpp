@@ -51,6 +51,7 @@
 #include "chip_callable_layout.h"
 #include "common/core_type.h"
 #include "common/aicore_runtime_packet.h"
+#include "common/host_span_attributes.h"
 #include "common/host_api.h"
 #include "common/platform_config.h"
 #include "common/sdma_warmup_layout.h"
@@ -146,11 +147,10 @@ void trace_event_return(const char *name, void *event, int rc, bool status_valid
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs), "e=%p rc=%d status_valid=%d status=%d timeout_ms=%d fresh=1", event, rc,
-            status_valid ? 1 : 0, status, timeout_ms
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "e=", event, " rc=", rc, " status_valid=", status_valid, " status=", status,
+                " timeout_ms=", timeout_ms, " fresh=1"
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -162,10 +162,9 @@ void trace_stream_return(const char *role, void *stream, int rc, int timeout_ms)
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs), "role=%s s=%p rc=%d timeout_ms=%d fresh=1", role, stream, rc, timeout_ms
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "role=", role, " s=", stream, " rc=", rc, " timeout_ms=", timeout_ms, " fresh=1"
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -177,12 +176,10 @@ void trace_observation_start(const NativeRunIdentity &identity, void *aicpu, voi
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs), "gen=%llu disp=%llu slot=%u aicpu=%p aicore=%p",
-            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
-            identity.pipeline_slot, aicpu, aicore
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "gen=", identity.generation, " disp=", identity.dispatch_id, " slot=", identity.pipeline_slot,
+                " aicpu=", aicpu, " aicore=", aicore
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -197,14 +194,11 @@ void trace_observation_return(
     try {
         if (!SIMPLER_HOST_STRACE || !unified_log_host_span_enabled()) return;
         char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY];
-        const int size = std::snprintf(
-            attrs, sizeof(attrs),
-            "gen=%llu disp=%llu slot=%u rc=%d cached=%d physical=%d polled=%d poll=%d retained=%d",
-            static_cast<unsigned long long>(identity.generation), static_cast<unsigned long long>(identity.dispatch_id),
-            identity.pipeline_slot, rc, cached ? 1 : 0, physical ? 1 : 0, polled ? 1 : 0, poll_result,
-            static_cast<int>(retained)
-        );
-        if (size < 0 || static_cast<size_t>(size) >= sizeof(attrs)) {
+        if (!simpler::host_trace::format_attributes(
+                attrs, "gen=", identity.generation, " disp=", identity.dispatch_id, " slot=", identity.pipeline_slot,
+                " rc=", rc, " cached=", cached, " physical=", physical, " polled=", polled, " poll=", poll_result,
+                " retained=", static_cast<int>(retained)
+            )) {
             STRACE_HOST_SPAN_AT_A("chip.run.proof.invalid", STRACE_NOW_NS(), 0, 1, "truncated=1");
             return;
         }
@@ -1714,6 +1708,19 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     return -1;
 }
 
+int DeviceRunnerBase::reserve_calendar_sample(
+    uint32_t slot, size_t bytes, void **device, std::shared_ptr<void> &owner
+) {
+    if (!can_accept_run() || slot >= scheduler_state_storage_.size()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    size_t device_capacity{};
+    const int rc = calendar_samples_.reserve(
+        bytes, device, device_capacity, owner, mem_alloc_, scheduler_state_storage_.size(),
+        timeout_config_.stream_sync_timeout_ms
+    );
+    if (rc == 0) scheduler_state_storage_[slot].sample = {*device, bytes, device_capacity};
+    return rc;
+}
+
 bool DeviceRunnerBase::can_start_calendar_feedback_locked() const {
     return can_accept_run() && (!calendar_feedback_.valid() ||
                                 calendar_feedback_.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
@@ -1788,6 +1795,33 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
     return rc;
 }
 
+void DeviceRunnerBase::attach_program_input_pool(void *base, size_t bytes, int (*unregister_pool)(void *)) {
+    if (!base || !bytes || !unregister_pool || reinterpret_cast<uintptr_t>(base) > UINTPTR_MAX - bytes)
+        throw std::invalid_argument("invalid Program input pool");
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    if (program_input_pool_) throw std::logic_error("Program input pool already attached");
+    // The Worker owns the mapping. Only the runner may unregister it after drain.
+    program_input_pool_ = std::shared_ptr<void>(base, [](void *) {});
+    program_input_pool_bytes_ = bytes;
+    unregister_program_pool_ = unregister_pool;
+}
+
+std::shared_ptr<const void> DeviceRunnerBase::retain_program_input(const void *src, size_t bytes) {
+    const auto address = reinterpret_cast<uintptr_t>(src);
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    const auto pool = reinterpret_cast<uintptr_t>(program_input_pool_.get());
+    if (pool && address >= pool && bytes <= program_input_pool_bytes_ &&
+        address - pool <= program_input_pool_bytes_ - bytes)
+        return std::shared_ptr<const void>(program_input_pool_, src);
+    for (const auto &storage : program_input_storage_) {
+        if (!storage || storage.use_count() == 1 || bytes > storage->pinned_capacity) continue;
+        const auto base = reinterpret_cast<uintptr_t>(storage->pinned_storage);
+        if (address >= base && address - base <= storage->pinned_capacity - bytes)
+            return std::shared_ptr<const void>(storage, src);
+    }
+    return {};
+}
+
 int DeviceRunnerBase::acquire_host_transfer_staging(
     uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **host_out
 ) {
@@ -1849,7 +1883,7 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
         if (!slot.checked_out || slot.checked_out->load(std::memory_order_acquire)) continue;
         if (int rc = reclaim(slot.storage); rc != 0) return rc;
     }
-    return 0;
+    return calendar_samples_.reclaim_idle_host(reclaimed);
 }
 
 int DeviceRunnerBase::allocate_required_pinned_host(void **ptr, size_t bytes, int (*allocate)(void **, size_t)) {
@@ -2650,6 +2684,7 @@ void DeviceRunnerBase::stop_shared_collectors_for_device_failure() {
 }
 
 void DeviceRunnerBase::abandon_shared_collectors_after_device_reset() {
+    calendar_samples_.abandon();
     chip_swimlane_collector_.abandon_after_device_reset();
     dump_collector_.abandon_after_device_reset();
     pmu_collector_.abandon_after_device_reset();
@@ -4030,7 +4065,12 @@ int DeviceRunnerBase::launch_aicpu_payload(
     return load_aicpu_op_.LaunchBuiltInOp(stream, args, args_size, aicpu_num, kernel_name, relocations);
 }
 
-int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }
+int DeviceRunnerBase::finalize_common() {
+    // The arch has attached the closing thread. Propagate failures through
+    // its normal retry or fatal-reset policy before sweeping the allocator.
+    const int rc = calendar_samples_.close();
+    return rc != 0 ? rc : finalize_common_impl(false);
+}
 
 int DeviceRunnerBase::abandon_common_after_device_failure() { return finalize_common_impl(true); }
 
@@ -4060,6 +4100,15 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // on the healthy path so teardown never grows retired_pinned_host_storage_.
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        if (program_input_pool_) {
+            if (!abandon_device_resources) {
+                if (program_input_pool_.use_count() != 1) return PTO_RUNTIME_ERR_INVALID_STATE;
+                if (const int rc = unregister_program_pool_(program_input_pool_.get()); rc != 0) return rc;
+            }
+            program_input_pool_.reset();
+            program_input_pool_bytes_ = 0;
+            unregister_program_pool_ = nullptr;
+        }
         // Late destruction of a host lease must never call RTS on a closed context.
         for (auto &storage : program_input_storage_) {
             if (!storage) continue;
@@ -4643,7 +4692,7 @@ int DeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
 }
 
 int DeviceRunnerBase::ensure_device_run_result_region(
-    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
+    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx, bool errors_only
 ) {
     const uint32_t pipeline_slot = identity.pipeline_slot;
     kernel_args.args.run_result_data_base = 0;
@@ -4672,8 +4721,14 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         // Checked frees preserve the platform status in both execution modes.
         return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
+    if (errors_only && !dfx.diagnostics_any() && !execution_mode_latch().is_kernel() &&
+        result->lease.follows_success()) {
+        // The previous invocation cannot have left Error. AICPU invalidates Ok on entry.
+        result->errors_only = true;
+        result->lease.mark_initialized();
+    }
     if (!result->lease.initialized()) {
-        // Clear before exposing the address, even if AICPU never enters.
+        // Readers of success need an undecided record even if AICPU never enters.
         // Only a cold allocation needs its evidence and cancellation lines initialized.
         const NativeInvocationResultStorage cold{};
         const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
@@ -4816,6 +4871,8 @@ int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &resul
         return rc;
     lock.lock();
     if (decided()) return result->transfer_rc;
+    // A retained Ok cannot distinguish this invocation from one that never entered.
+    if (result->errors_only && rc == 0 && region.verdict != static_cast<uint32_t>(DeviceRunVerdict::Error)) return 0;
     result->region = rc == 0 ? region : DeviceRunResultRegion{};
     result->transfer_rc = rc;
     result->read = rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
@@ -4896,7 +4953,9 @@ int DeviceRunnerBase::finalize_device_run_results() {
     return first_error != 0 ? first_error : pool_rc;
 }
 
-int DeviceRunnerBase::release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved) {
+int DeviceRunnerBase::release_device_run_result(
+    const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success
+) {
     if (!last_use_proved || !result) return 0;
     std::lock_guard<std::mutex> lock(run_result_mu_);
     if (!result->lease.device_ptr()) return 0;
@@ -4905,8 +4964,13 @@ int DeviceRunnerBase::release_device_run_result(const OnboardRunResultHandle &re
     // A poisoned context retains the region until verified reset or quarantine.
     if (!can_accept_run()) return 0;
     const bool reuse = !result->retain_evidence && !result->cancel_attempted;
-    const int rc =
-        reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease) : reported_pool_.release(result->lease);
+    // Never carry a contradictory or unreadable record across calls.
+    const bool success =
+        observed_success && (result->read == RunRecordRead::NotAttempted ||
+                             (result->read == RunRecordRead::Ok &&
+                              device_run_result_terminal(result->region).state == DeviceRunTerminalState::Succeeded));
+    const int rc = reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease, success) :
+                           reported_pool_.release(result->lease);
     if (rc == 0) outstanding_results_.erase(result);
     return rc;
 }
@@ -5136,11 +5200,45 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
             aclrtSynchronizeStreamWithTimeout(prepared.caller_stream, timeout_config_.stream_sync_timeout_ms);
     if (rc != 0) return rc;
     auto &storage = *prepared.prepared_use->resources()->submission_;
-    int retire_rc = storage.caller_order->end_external_use(prepared.identity);
+    int retire_rc = storage.caller_order->confirm_caller_drained(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.caller_order->retire(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.fence->retire(prepared.identity);
     if (retire_rc == 0) note_prepared_waits_consumed(prepared.prepared_use);
     return retire_rc;
+}
+
+int DeviceRunnerBase::queue_program_inputs(const PreparedExecution &prepared, LaunchProgressSink &sink) {
+    if (prepared.program_uploads.empty()) return 0;
+#if SIMPLER_HOST_STRACE
+    char attrs[SIMPLER_HOST_SPAN_ATTRIBUTES_CAPACITY]{};
+    if (unified_log_host_span_enabled()) {
+        size_t bytes = 0;
+        bool shared = true;
+        for (const auto &part : prepared.program_uploads) {
+            bytes += part.bytes;
+            shared &= !part.source.owner_before(program_input_pool_) && !program_input_pool_.owner_before(part.source);
+        }
+        simpler::host_trace::format_attributes(
+            attrs, "h2d_count=", prepared.program_uploads.size(), " h2d_bytes=", bytes, " shared_pool=", int(shared)
+        );
+    }
+    STRACE_A("chip.run.launch.enqueue_program_inputs", attrs);
+#endif
+    // Run-private inputs can overlap the predecessor. AICPU consumes them in
+    // stream order and queue_run_entry forks AICore after these submissions.
+    // Even a failed enqueue may have reached the device and requires a drain.
+    sink.mark_submitted();
+    for (const auto &upload : prepared.program_uploads) {
+        const int rc = aclrtMemcpyAsync(
+            upload.destination, upload.bytes, upload.source.get(), upload.bytes, ACL_MEMCPY_HOST_TO_DEVICE,
+            prepared.streams.aicpu
+        );
+        if (rc != 0) {
+            LOG_ERROR("Program input upload failed: %d (%zu bytes)", rc, upload.bytes);
+            return rc;
+        }
+    }
+    return 0;
 }
 
 int DeviceRunnerBase::queue_run_entry(
@@ -5148,6 +5246,13 @@ int DeviceRunnerBase::queue_run_entry(
 ) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
         int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
+        if (rc == 0 && prepared.sample.base != nullptr) {
+            // A launch that never reaches the AICPU must not inherit a successful sample.
+            sink.mark_submitted();
+            rc = aclrtMemsetAsync(
+                prepared.sample.base, prepared.sample.bytes, 0, prepared.sample.bytes, prepared.streams.aicpu
+            );
+        }
         if (rc == 0 && after_publish) rc = after_publish();
         return rc;
     });
@@ -5209,10 +5314,12 @@ int DeviceRunnerBase::retain_prepared_run_resources(
     cost.image_bytes = arena_banks_[banks.image]->runtime_pool->arena.total_size();
     cost.shared_memory_bytes = arena_banks_[banks.sm]->gm_sm->arena.total_size();
     auto &scheduler_storage = scheduler_state_storage_[slot];
+    prepared.sample = std::exchange(scheduler_storage.sample, SampleRegion{});
     auto &scheduler = scheduler_storage.execution.device;
     auto &scheduler_profile = scheduler_storage.profiling.device;
     if (scheduler) cost.scheduler_bytes = scheduler->device_capacity();
-    if (scheduler_profile) cost.reported_bytes = scheduler_profile->device_capacity();
+    cost.reported_bytes = prepared.sample.device_capacity;
+    if (scheduler_profile) cost.reported_bytes += scheduler_profile->device_capacity();
     {
         std::lock_guard<std::mutex> result_lock(run_result_mu_);
         if (prepared.kernel_args.run_result) cost.reported_bytes += prepared.kernel_args.run_result->lease.bytes();
@@ -5611,6 +5718,7 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     {
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         if (slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        scheduler_state_storage_[slot].sample = {};
         scheduler_state_storage_[slot].execution.device.reset();
         scheduler_state_storage_[slot].profiling.device.reset();
         auto &current = submission_storage_[slot];
@@ -5827,7 +5935,10 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
     const std::optional<int> caller_rc =
         cooperative ?
             caller_order.progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
-            std::optional<int>(caller_order.discharge(prepared.identity, timeout_ms, true, false));
+            std::optional<int>(caller_order.discharge(
+                prepared.identity, timeout_ms, /*boundaries_complete=*/true,
+                /*allow_stream_sync=*/active.progress == LaunchProgress::Partial
+            ));
     if (!caller_rc || *caller_rc != 0) return caller_rc;
     const std::optional<int> wait_rc =
         cooperative ?
@@ -6014,9 +6125,16 @@ int DeviceRunnerBase::poll_boundary_waits(const PreparedExecution &prepared) {
 }
 
 int DeviceRunnerBase::discharge_boundary_waits(const PreparedExecution &prepared, bool boundaries_complete) {
-    const int caller_rc = submission_storage_[prepared.pipeline_slot]->caller_order->discharge(
-        prepared.identity, timeout_config_.stream_sync_timeout_ms, boundaries_complete
-    );
+    auto &caller_order = *submission_storage_[prepared.pipeline_slot]->caller_order;
+    // An unfenced launch can reach this point with complete boundaries
+    // only through a successful stream drain. On A3 it covered the caller too.
+    const bool caller_drained = boundaries_complete && prepared.physical_complete &&
+                                prepared.boundary_completion == RunCompletionFence::Completion::Unfenced &&
+                                prepared.caller_stream && prepared.caller_stream == prepared.streams.aicpu;
+    const int caller_rc =
+        caller_drained ?
+            caller_order.confirm_caller_drained(prepared.identity) :
+            caller_order.discharge(prepared.identity, timeout_config_.stream_sync_timeout_ms, boundaries_complete);
     if (caller_rc != 0) {
         recover_device_or_mark_unusable(caller_rc);
         return caller_rc;
@@ -6263,9 +6381,7 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
     // when an AICPU callback failed before reaching its entry gate.
     if (buf.header.phase_generation != submission_storage_[pipeline_slot]->phase_generation) return;
 
-    // Reduce across threads: per phase, min(start) + span = max(end) - min(start)
-    // in cycles. RunWall (slot 0) is published as wall_ns for backward
-    // compatibility; its duration is the whole-run wall.
+    // Callback and execution-role indices are independent. Reduce each slot separately.
     uint64_t start_cycles[NUM_AICPU_PHASES];
     uint64_t span_cycles[NUM_AICPU_PHASES];
     reduce_aicpu_phase_windows(buf.phases, kThreads, start_cycles, span_cycles);
@@ -6280,42 +6396,27 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot, const std::by
     // Sub-phases and task slots share the callback start as their time origin.
     // With no complete RunWall, place them relative to the first complete phase.
     const uint64_t run_wall_start = start_cycles[static_cast<int>(AicpuPhase::RunWall)];
+    constexpr int executor = static_cast<int>(AicpuPhase::Executor);
     uint64_t origin = run_wall_start;
     if (origin == kPhaseUnset) {
         origin = *std::min_element(start_cycles, start_cycles + NUM_AICPU_PHASES);
     }
 
-    for (int p = 0; p < NUM_AICPU_PHASES; ++p) {
-        out.phase_ns[p] = span_cycles[p] > 0 ? static_cast<uint64_t>(cycles_to_us(span_cycles[p]) * 1000.0) : 0;
-        if (p != static_cast<int>(AicpuPhase::RunWall) && start_cycles[p] != kPhaseUnset && origin != kPhaseUnset &&
-            start_cycles[p] >= origin) {
-            out.phase_start_ns[p] = static_cast<uint64_t>(cycles_to_us(start_cycles[p] - origin) * 1000.0);
-        }
-    }
-    out.wall_ns = out.phase_ns[static_cast<int>(AicpuPhase::RunWall)];
-
-    // The offsets above are rebased on this run's origin, so they cannot express
-    // the interval between two runs. Keep RunWall's bounds as raw sys-counter
-    // ticks: that counter is a monotone rescaling of CNTVCT_EL0 and is not reset
-    // per run, so consecutive runs' ticks are directly comparable, and a
-    // consumer differences the ticks before converting rather than converting
-    // each bound first.
     if (run_wall_start != kPhaseUnset) {
+        // Retain the absolute ticks for gaps between consecutive runs.
         out.run_wall_start_cycles = run_wall_start;
         out.run_wall_end_cycles = run_wall_start + span_cycles[static_cast<int>(AicpuPhase::RunWall)];
-
-        // Reduce callbacks and execution roles independently. A per-thread
-        // difference would miss filtered callbacks at either end.
-        constexpr int executor = static_cast<int>(AicpuPhase::Executor);
-        const uint64_t last_return = start_cycles[executor] + span_cycles[executor];
-        if (span_cycles[executor] != 0 && start_cycles[executor] >= run_wall_start &&
-            last_return <= out.run_wall_end_cycles) {
-            out.entry_ns = out.phase_start_ns[executor];
-            // Convert the boundary relative to RunWall so rounding cannot
-            // invent an exit when the two end ticks are identical.
-            out.exit_ns = out.wall_ns - static_cast<uint64_t>(cycles_to_us(last_return - run_wall_start) * 1000.0);
-        }
     }
+    // Convert shared boundaries from the same origin. Rounding each duration
+    // separately can push a child a nanosecond past the end of its parent.
+    for (int p = 0; p < NUM_AICPU_PHASES; ++p) {
+        if (start_cycles[p] == kPhaseUnset || start_cycles[p] < origin) continue;
+        const auto end = start_cycles[p] + span_cycles[p];
+        if (p == executor && (run_wall_start == kPhaseUnset || end > out.run_wall_end_cycles)) continue;
+        out.phase_start_ns[p] = static_cast<uint64_t>(cycles_to_us(start_cycles[p] - origin) * 1000.0);
+        out.phase_ns[p] = static_cast<uint64_t>(cycles_to_us(end - origin) * 1000.0) - out.phase_start_ns[p];
+    }
+    out.wall_ns = out.phase_ns[static_cast<int>(AicpuPhase::RunWall)];
 
     // Only dispatched timing slots contribute to the phase timeline.
     constexpr int kTailRecords = task_timing_buffer_slots(kThreads);
@@ -7118,9 +7219,7 @@ bool DeviceRunnerBase::try_reserve_native_run(
 
     for (NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == nullptr) {
-            native_run_observations_.insert(
-                NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}, independent_preparation}
-            );
+            native_run_observations_.emplace(owner, independent_preparation);
             reservation = NativeRunReservation{
                 owner, pipeline_slot, arena_bank, allow_prepared_successor, independent_preparation
             };
@@ -7182,13 +7281,12 @@ void DeviceRunnerBase::release_native_run_reservation(const void *owner) {
 
 void DeviceRunnerBase::release_native_run_observation(const void *owner) {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    native_run_observations_.erase(NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}});
+    native_run_observations_.erase(owner);
 }
 
 bool DeviceRunnerBase::owns_native_run_observation(const void *owner) const {
     std::lock_guard<std::mutex> lock(native_run_mu_);
-    return native_run_observations_.find(NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}}) !=
-           native_run_observations_.end();
+    return native_run_observations_.count(owner) != 0;
 }
 
 bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const {
@@ -7199,17 +7297,26 @@ bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const 
         // An ended eager run retains its observation until result collection. Capture and
         // caller-owned leases have no retirement that the eager lane can drive.
         return std::any_of(native_run_observations_.begin(), native_run_observations_.end(), [&](const auto &row) {
-            return row.kind == NativeRunObservation::Kind::RunOwner && !row.caller_owned &&
-                   row.owner != reservation.owner;
+            const auto &[owner, caller_owned] = row;
+            return !caller_owned && owner != reservation.owner;
         });
     }
     return false;
 }
 
+bool DeviceRunnerBase::has_ordered_calendar_reservation(uint32_t pipeline_slot) const {
+    if (execution_mode_latch_.latched_mode() != SIMPLER_MODE_PROGRAM) return false;
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    return std::any_of(native_run_reservations_.begin(), native_run_reservations_.end(), [&](const auto &reservation) {
+        return reservation.owner != nullptr && reservation.pipeline_slot == pipeline_slot &&
+               !reservation.independent_preparation;
+    });
+}
+
 bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const {
     std::lock_guard<std::mutex> lk(native_run_mu_);
-    for (const auto &observation : native_run_observations_) {
-        if (include_caller_owners || !observation.caller_owned) return true;
+    for (const auto &[owner, caller_owned] : native_run_observations_) {
+        if (include_caller_owners || !caller_owned) return true;
     }
     for (const NativeRunReservation &reservation : native_run_reservations_) {
         if (reservation.owner == nullptr) continue;
@@ -7224,80 +7331,14 @@ bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const
 }
 
 bool DeviceRunnerBase::fresh_callable_addition_allowed() const {
-    const auto control = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
-    bool bindings = false;
-    {
-        std::lock_guard<std::mutex> lock(native_run_mu_);
-        for (const auto &row : native_run_observations_) {
-            if (row.caller_owned) continue;
-            if (row.kind == NativeRunObservation::Kind::RunOwner) return false;
-            bindings = true;
-            // Registration may wait its own control task, never an old caller pair.
-            if (row.streams.aicpu == control || row.streams.aicore == control) return false;
-        }
-        for (const auto &reservation : native_run_reservations_)
-            if (reservation.owner != nullptr) return false;
-        if (bindings && active_native_run_count_ != 0) return false;
-    }
-    if (!bindings) return true;
-    return execution_mode_latch_.is_kernel() && kernel_exec_state_.accepts_dispatch() && accepts_new_run() &&
-           !prepared_storage_in_use();
-}
-
-void DeviceRunnerBase::retain_framework_observation(const RunStreams &streams) {
     std::lock_guard<std::mutex> lock(native_run_mu_);
-    native_run_observations_.insert(
-        NativeRunObservation{NativeRunObservation::Kind::FrameworkBinding, nullptr, streams}
-    );
-}
-
-int DeviceRunnerBase::observe_framework_submissions(int *all_observed) {
-    if (all_observed == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    *all_observed = 0;
-    if (!execution_mode_latch_.is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
-    const int context_rc = validate_current_context();
-    if (context_rc != 0) {
-        kernel_exec_state_.poison(context_rc);
-        return kernel_exec_state_.last_runtime_error();
+    for (const auto &[owner, caller_owned] : native_run_observations_) {
+        if (!caller_owned) return false;
     }
-    try {
-        std::vector<RunStreams> bindings;
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            for (const auto &row : native_run_observations_)
-                if (row.kind == NativeRunObservation::Kind::FrameworkBinding) bindings.push_back(row.streams);
-        }
-        // The caller serializes this pass with launch/transfer. A nonzero raw
-        // return is not a terminal-error classifier or permission to clear debt.
-        for (const auto &streams : bindings) {
-            int rc = PTO_RUNTIME_ERR_INTERNAL;
-            try {
-                rc = sync_stream_pair(streams.aicpu, streams.aicore);
-            } catch (...) {}
-            if (rc != 0) {
-                kernel_exec_state_.poison(rc);
-                continue;
-            }
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            native_run_observations_.erase(
-                NativeRunObservation{NativeRunObservation::Kind::FrameworkBinding, nullptr, streams}
-            );
-        }
-        {
-            std::lock_guard<std::mutex> lock(native_run_mu_);
-            *all_observed = std::none_of(
-                                native_run_observations_.begin(), native_run_observations_.end(),
-                                [](const auto &row) {
-                                    return row.kind == NativeRunObservation::Kind::FrameworkBinding;
-                                }
-                            ) ?
-                                1 :
-                                0;
-        }
-    } catch (...) {
-        kernel_exec_state_.poison(PTO_RUNTIME_ERR_INTERNAL);
+    for (const auto &reservation : native_run_reservations_) {
+        if (reservation.owner != nullptr) return false;
     }
-    return kernel_exec_state_.last_runtime_error();
+    return true;
 }
 
 void DeviceRunnerBase::install_credit_release_notifiers() {

@@ -151,7 +151,10 @@ def run_case(output, devices, platform="wsesim", *, chip_level=1, hardware=None)
             } == {(device, domain, gm_bytes) for device, domain in zip(devices, domains, strict=True)}
         capacities = hardware["sram_bytes_per_core"]
         local_bytes = capacities * hardware["core_count"] if isinstance(capacities, int) else sum(capacities)
-        private_bytes = local_bytes + hardware["kernel_sync_sram_bytes"] + hardware["calendar_sync_sram_bytes"]
+        batcher_bytes = hardware.get("batcher_gm_bytes", 0) if width == 1 else 0
+        private_bytes = (
+            local_bytes + hardware["kernel_sync_sram_bytes"] + hardware["calendar_sync_sram_bytes"] + batcher_bytes
+        )
         committed = [worker.committed_device_memory(worker_id=i) for i in range(2)]
         for rank, device in enumerate(devices):
             members = [member for member in devices if member // width == domains[rank]]
@@ -446,6 +449,8 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
         assert directory.name.startswith("simpler-device-group-")
         domains = {device // width for device in devices}
         expected = {"gm", "address-space"} | {f"{kind}-{domain}" for kind in ("sram", "sync") for domain in domains}
+        if width == 1 and hardware_spec().get("batcher_gm_bytes", 0):
+            expected |= {"batcher-space", *(f"batcher-{device}" for device in devices)}
         assert {path.name for path in directory.iterdir()} == expected
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0

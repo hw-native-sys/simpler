@@ -2,9 +2,9 @@
 
 ## Single-Device invocations
 
-Use a level-2 Worker with the standard 144-Core wsesim runtime. The DSv4.1
-operator and layer entry points submit a single Chip callable through the
-original `orchestration.cpp` entry points. A layer shares
+Use a level-2 Worker with the standard 144-Core wsesim runtime. The resident
+backbone layers submit a single Chip callable through their
+`orchestration.cpp` entry points. A resident layer shares
 one SRAM preparation batch across its producers and consumers. Use
 `batch.wait(run)` at the existing completion point before reusing or closing
 that batch.
@@ -27,6 +27,93 @@ cases and the file-backed L20 → L24 → L25 runs are in `test_context_128k.py`
 cases=tests/st/wse/host_build_graph/dsv41
 flags=(--platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include)
 python -m pytest "$cases" --ignore="$cases/cases/multilayers" "${flags[@]}"
+```
+
+## Graph-managed MLA inputs
+
+The single-Device backbone uses one graph Tensor per layer, receiving
+Core and delivery. The Core owns the following logical inputs.
+
+| Delivery | Receivers per layer | Bytes per receiver | Readers |
+| -------- | ------------------- | ------------------ | ------- |
+| K229 Hidden | 40 | 2,048 | KV projection |
+| K226 QR | 64 | 10,560 | Q projection and the Indexer on layers that compute selections |
+| K216 Query | 80 | 32,768 | Window or paged Attention |
+
+The C++ orchestration creates a logical Tensor with `rt_wse_tensor` on
+each receiving Core and passes it directly to the consuming operators.
+KV projection reads Hidden. Q projection and the Indexer share the same
+QR Tensor, with the Indexer reading slices for 10,240 code bytes and
+320 scale bytes. Attention selects the Query Tensor by producer rank.
+The host supplies peer tables and placement. Simpler assigns SRAM addresses
+and tracks the lifetime of each Tensor across all readers. Weight frames,
+producer buffers, peer directories and cross-layer cache storage keep
+their original ownership.
+
+The L0 through L39 submission reserves 43,392 bytes on each of its 120
+Cores for the graph allocator. Each Core can have one Query and at most
+one of Hidden and QR in a layer. The existing Group tasks and their
+dependencies order layer transitions. Blocks that only join a Group
+barrier have no receiver to write.
+
+Check `l0_l39/summary.json` for the logical count, number of reused
+allocations and peak bytes. The test checks all 7,360 receivers against
+`dispatch/wse_sram.json` for Core placement, size and pool bounds. For
+overlapping allocations it uses the bound views and completion edges in
+`dispatch/calendar.json` to verify that every previous user completes
+before the next writer. Standalone operator and layer calls can still
+supply packed activation frames.
+
+## DSpark verification and drafting
+
+The eight physical rows of a Target block contain one Anchor and seven
+candidates. The optional L0–L39 feature outputs preserve the single
+backbone submission. K230 reads the four streams after L36, L37 and L38
+without changing the next layer's input. The connected Target head
+rounds its FP32 accumulators to BF16 before device-side greedy Sampling.
+Sampling widens the rounded scores to FP32 and breaks ties by smallest ID.
+The Draft head writes BF16 base scores for seven live rows.
+
+After acceptance, one Draft entry submits Projection, Embedding, three
+layers and the Draft head in one L2 Run. Each layer reads the same C
+and updates its private window with its own Wkv. Query reads the current
+window and the preceding X and pre_mix. Each Top3 Combine directly feeds
+the next layer or the head. The Host waits once, checks all three expert
+sets and reads the scores. The seven queries share all visible keys.
+PAD contributes no scores, cache records or routes and still participates
+in synchronization. See [the Draft layer contract](cases/layers/dspark_swa/tensor-shapes.md)
+and [the three-layer test](cases/multilayers/dspark_drafter/tensor-shapes.md).
+
+The Draft deployment owns the kernels and registered entry. Its first
+request establishes the physical layout. Each subsequent request binds
+fresh inputs, cache replicas and workspaces to that layout. The Host
+checks that the placements and view sizes match before submission.
+The C++ entry reads n once and constructs a fresh graph for that request.
+Exiting the deployment releases the registration after the last request.
+
+```bash
+cases=tests/st/wse/host_build_graph/dsv41/cases
+python -m pytest "$cases"/{embedding,dspark_target_hidden,dspark_projection,sampling} \
+  "$cases"/{layers/dspark_swa,layers/lm_head,multilayers/dspark_drafter,multilayers/l0_l39} \
+  --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include
+```
+
+### Single-round decode
+
+The [single-round case](cases/multilayers/decode_dspark/tensor-shapes.md)
+starts from a synthetic previous block. It runs the Target embedding,
+all forty layers, the Target head and greedy selection. The Host accepts
+a prefix and hands its features and new Anchor to the three Draft layers.
+The 40-layer case covers full acceptance and the bonus token (n=8).
+Prefix tests cover every mismatch. The three-layer test reuses one registered
+Draft entry for n=1, 4 and 8 and changes the middle layer's Wkv in place.
+An EOS, budget or position stop skips the Draft submission.
+The complete case checks all seven rows of base scores and stops before Markov selection
+or a cache commit. The original backbone test remains a separate regression.
+
+```bash
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/decode_dspark \
+  --platform wsesim --runtime host_build_graph --device 0 --max-parallel 1 --manual include
 ```
 
 ## Resident L20, L24 and L25 chain

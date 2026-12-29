@@ -33,10 +33,17 @@ ISA 按 `get_block_idx() * get_subblockdim() + get_subblockid()` 选组。
 Host 在每份 prepared payload 的 `GlobalContext` 中预填同一个 lane 的注册区地址、
 边界和 run epoch；设备启动时初始化注册区并写回。正常 dispatch 不改这些地址。
 
-注册区只在一次 kernel 调用期间归该 kernel 使用。kernel 返回后，lane 读取登记状态：
-没有条件时，沿用同步完成；有条件时，先校验一次，再复制到独立的
-`PercounterAsyncCompletion`。复制和注册区复位都完成写回后，注册区可供下一次调用使用。
-后续条件检查不占用注册区，因此等待任务的数量不会阻止通知 kernel 执行。
+kernel 返回后，lane 检查注册区。没有条件时直接完成。后面还有任务时，lane 把通过校验的待处理条件
+复制到独立的 `PercounterAsyncCompletion`，写回记录并复位注册区。下一次调用可以立即复用注册区，
+不需要等通信完成。
+
+最后一行的 AIV 如果有 DONE 命令，且没有后续派发、完成屏障、退出等待或 Graph 退场计数责任，
+可以独自结算单笔独占 URMA 请求。kernel 返回后，调度器校验令牌和队列，记录恢复所需的目标，
+复位注册区，在本行保留轮询信息。此时不发布公共记录，也不置 defer 位。
+发送核持续检查完成队列。就绪时，先更新队尾，再发出一次 DONE。
+完成项出错时保留恢复信息。等待期间收到退出信号时，队尾尚未推进，发送核清除独占标记，
+由停核后的排空流程处理剩余请求。两条异常路径都不发 DONE。
+详见[独占请求的完成条件](../../../src/a5/runtime/host_build_graph/README.md#completion-and-defer)。
 
 完成记录按日历中可能延迟完成的 `(task, block, subtask)` 调用数预留。
 每次调用至多产生一条记录，因此即使所有调用都 defer，也不会因固定 per-lane 槽数耗尽而等待。
@@ -58,7 +65,7 @@ Graph body、AIC、多角色和更宽的任务仍使用链表，记录从同一�
 1. 参数准备、fanin 检查及谓词求值继续使用 prepared payload 协议。
 2. kernel 使用既有接口向固定注册区登记；kernel 返回的 store barrier 先于状态读取。
 3. 有条件时校验类型、对齐、阈值、保留字段、登记错误及未结束的 reservation。
-4. 写入完成记录、复制条件和发布目标、复位注册区，完成相关 cache writeback 后才发布索引或位图。
+4. 本核直接结算的请求跳到第 6 步。需要共享时，写入完成记录、复制条件和发布目标、复位注册区，完成相关 cache writeback 后才发布索引或位图。
 5. 观察依赖的 Core 领取待结算记录。phase 退出检查尚未结算的记录。
 6. 条件全部满足后补上本调用的完成份额；若是 body sink，同时补上 shell 的份额。
 
@@ -91,8 +98,9 @@ notifier 仍未领取。
 
 ## 进度、退出与错误
 
-`async_registered` 只统计实际登记，不计预留的空位置。`async_settled` 在发布该份额后递增。
-两者均单调；每条 defer 记录使用这两次共享进度原子操作。
+`async_registered` 统计实际登记，包含发送核自行处理的请求。`async_settled` 在成功结算后递增。
+这两个计数让 AICPU 在封存和结算时分别看到进展。反复检查未就绪的完成项不会延长超时期限。
+只使用链表时，发送核自行处理的请求也占用一个索引，后继从表头遍历时只会看到公开的记录。
 任务和 shell 自身的计数器仍按现有发布规则更新。
 
 AICPU 观察全部顶层 sink 的完成组件，再检查异步计数。

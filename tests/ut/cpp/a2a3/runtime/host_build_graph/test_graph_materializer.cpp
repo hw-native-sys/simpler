@@ -17,7 +17,9 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <utility>
 #include <vector>
+#include "common/runtime_phase.h"
 #include "runtime.h"
 #include "callable.h"
 #include "scheduler/scheduler_context.h"
@@ -36,6 +38,7 @@ GraphExecution *shell_execution = nullptr;
 bool hold_shell = false;
 std::vector<int> shell_order;
 thread_local std::function<uint64_t()> controlled_clock;
+uint64_t phase_base = 0;
 std::atomic<int> published_registers{0};
 }  // namespace
 uint64_t get_sys_cnt_aicpu() {
@@ -45,7 +48,7 @@ uint64_t get_sys_cnt_aicpu() {
     return (ns / 1000000000ULL) * PLATFORM_PROF_SYS_CNT_FREQ +
            (ns % 1000000000ULL) * PLATFORM_PROF_SYS_CNT_FREQ / 1000000000ULL;
 }
-extern "C" uint64_t get_platform_phase_base() { return 0; }
+extern "C" uint64_t get_platform_phase_base() { return phase_base; }
 uint64_t platform_aicore_exit_deadline() { return 0; }
 int32_t platform_retire_aicore_group(const AicoreExitTarget *, size_t, uint64_t, bool *, AicoreExitReadiness) {
     return 0;
@@ -131,6 +134,16 @@ public:
             c.publish_subtask_to_core(handles[i], 0, 0);
         return c.core_exec_states_[0].running_slot_state == &slot;
     }
+    static int32_t
+    timeout_running_core(SchedulerContext &c, SharedMemoryHeader &header, Runtime &runtime, AicpuPhaseTimer &timer) {
+        c.core_trackers_[0].init(1);
+        c.core_trackers_[0].set_cluster(0, 0, 1, 2);
+        c.core_trackers_[0].change_core_state(0);
+        int32_t idle = 0;
+        int32_t rc = 0;
+        EXPECT_TRUE(c.check_idle_timeout(0, &header, &runtime, 50, 100, idle, 0, rc, timer));
+        return rc;
+    }
     static bool done(SchedulerContext &c) { return c.materializer_.done(); }
     static void stop(SchedulerContext &c) { c.completed_.store(true); }
     static void idle_since(SchedulerContext &c, uint64_t ts) { c.sp_queues_[0].idle_since.store(ts); }
@@ -155,6 +168,15 @@ protected:
     std::atomic<ChipTaskState> task_states[2]{};
     int result = 0;
     std::thread m;
+    static constexpr int kThreads = PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH;
+    DevicePhaseBufferStorage<kThreads> phase_buffer{};
+    void enable_device_timing() {
+        reset_device_phase_buffer(&phase_buffer, kThreads);
+        phase_base = reinterpret_cast<uint64_t>(&phase_buffer);
+    }
+    const AicpuPhaseRecord &sched_window(int role) const {
+        return phase_buffer.phases[role * NUM_AICPU_PHASES + static_cast<int>(device_phase::Sched)];
+    }
     void SetUp() override {
         entered = false;
         released = false;
@@ -193,8 +215,9 @@ protected:
         ordinary.slot.task_kind = TaskKind::KERNEL;
         SchedulerContextTestPeer::bind(*context, *scheduler);
     }
-    void start() {
-        m = std::thread([&] {
+    void start(std::function<uint64_t()> clock = {}) {
+        m = std::thread([this, clock = std::move(clock)]() mutable {
+            controlled_clock = std::move(clock);
             result = context->run_materialization_thread(&runtime, 4);
         });
         std::unique_lock<std::mutex> lock(gate_mutex);
@@ -212,6 +235,7 @@ protected:
     void TearDown() override {
         release();
         if (m.joinable()) m.join();
+        phase_base = 0;
         SchedulerContextTestPeer::free(*context);
     }
 };
@@ -224,6 +248,36 @@ TEST_F(GraphMaterializerTest, PreparesWithoutOpeningExternalGate) {
     EXPECT_EQ(execution.published_tasks.load(), 1);
     EXPECT_FALSE(graph_execution_external_ready(execution));
     EXPECT_TRUE(SchedulerContextTestPeer::done(*context));
+}
+TEST_F(GraphMaterializerTest, RecordsMaterializerWindowWithoutChipSwimlane) {
+    enable_device_timing();
+    std::atomic<uint64_t> tick{100};
+    start([&] {
+        return tick.load(std::memory_order_relaxed);
+    });
+    tick.store(200, std::memory_order_relaxed);
+    release();
+    m.join();
+
+    EXPECT_EQ(sched_window(4).start_cycle, 100u);
+    EXPECT_EQ(sched_window(4).end_cycle, 200u);
+}
+TEST_F(GraphMaterializerTest, SchedulerClosesWindowAtTimeoutBeforeCleanup) {
+    enable_device_timing();
+    AicpuPhaseTimer timer(device_phase::Sched, 0);
+    timer.start(100);
+    controlled_clock = [] {
+        return 200;
+    };
+    EXPECT_EQ(
+        SchedulerContextTestPeer::timeout_running_core(*context, header, runtime, timer),
+        -SIMPLER_ERROR_SCHEDULER_TIMEOUT
+    );
+    controlled_clock = {};
+    timer.finish(300);
+
+    EXPECT_EQ(sched_window(0).start_cycle, 100u);
+    EXPECT_EQ(sched_window(0).end_cycle, 200u);
 }
 TEST_F(GraphMaterializerTest, ResolutionProgressesWhileMaterializerIsHeld) {
     start();
@@ -302,13 +356,16 @@ TEST_F(GraphMaterializerTest, CompletedTasksWaitForPublicationTail) {
 }
 
 TEST_F(GraphMaterializerTest, ResolutionDrainsLateCompletionBeforeTimingOutStalledMaterializer) {
+    enable_device_timing();
     start();
     // Advance past a full timeout interval on each read, starting with a busy S.
     SchedulerContextTestPeer::idle_since(*context, CompletedTaskQueue::kRunning);
     constexpr uint64_t budget = SCHEDULER_TIMEOUT_CYCLES + 1;
     uint64_t ticks = 0;
+    uint64_t last_active_tick = 0;
     controlled_clock = [&] {
         const auto now = ticks;
+        if (header.sched_error_code.load() == SIMPLER_ERROR_NONE) last_active_tick = now;
         ticks += budget;
         if (now == 2 * budget) {
             // A partial retirement of a wide task publishes only the idle timestamp.
@@ -323,6 +380,9 @@ TEST_F(GraphMaterializerTest, ResolutionDrainsLateCompletionBeforeTimingOutStall
     };
     context->run_resolution_thread(&runtime, 3);
     controlled_clock = {};
+    // P closes its own window when the watchdog expires, before diagnostics or cleanup.
+    EXPECT_EQ(sched_window(3).start_cycle, 0u);
+    EXPECT_EQ(sched_window(3).end_cycle, last_active_tick);
     EXPECT_TRUE(header.tasks.is_completed(0));
     EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_FALSE(SchedulerContextTestPeer::done(*context));

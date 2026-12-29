@@ -76,6 +76,7 @@ public:
     GroupPort port();
     void prepared();
     void await_ready(const int32_t *cancel_request = nullptr);
+    std::vector<int32_t> participants() const;
     void abort(const char *reason) noexcept;
 
 private:

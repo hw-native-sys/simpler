@@ -22,6 +22,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.shared_gm.test_shared_gm import hardware_spec
 from tests.st.wse.host_build_graph.shared_sram.program import upload
 from tests.st.wse.host_build_graph.shared_sram.test_shared_sram import _download, _tensor
 
@@ -55,7 +56,7 @@ if options["fault"] == "address":
     libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
     occupied = libc.mmap(address, size, 0, mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS, -1, 0)
     assert occupied != ctypes.c_void_p(-1).value, ctypes.get_errno()
-cw = _ChipWorker._for_device_group(options["directory"], options["devices"])
+cw = _ChipWorker._for_device_group(options["directory"], options["devices"], owner=options["owner"])
 try:
     try:
         _initialize_chip_runtime(cw, options["device"], bins, log_level=40)
@@ -66,7 +67,9 @@ try:
     else:
         assert not options["fault"], "faulted native attachment unexpectedly initialized"
         addresses = {}
-        for source in range(options["device"] // 4 * 4, options["device"] // 4 * 4 + 4):
+        width = options["width"]
+        first = options["device"] // width * width
+        for source in range(first, first + width):
             if source not in options["devices"]:
                 try:
                     cw.get_fixed_memory_window(0, source)
@@ -76,6 +79,9 @@ try:
             addresses[str(source)] = [cw.get_fixed_memory_window(core, source)[0] for core in (0, 29)]
         sample = ctypes.c_float()
         cw.copy_from(ctypes.addressof(sample), addresses[str(options["source"])][0], 4)
+        gm_sample = ctypes.c_float()
+        gm, _ = cw.get_fixed_memory_window(-1)
+        cw.copy_from(ctypes.addressof(gm_sample), gm, 4)
         try:
             base, size = cw.get_fixed_memory_window(0, options["source"])
             cw.copy_from(ctypes.addressof(sample), base + size, 4)
@@ -88,29 +94,60 @@ try:
             cw.copy_to(addresses[str(options["source"])][0], ctypes.addressof(values), ctypes.sizeof(values))
             print(json.dumps({"addresses": addresses, "written": 512, "exited_before_finalize": True}), flush=True)
             os._exit(0)
-        print(json.dumps({"addresses": addresses, "sample": sample.value, "protected": protected}))
+        print(json.dumps({"addresses": addresses, "sample": sample.value, "gm_sample": gm_sample.value,
+                          "protected": protected, "committed": cw.committed_device_memory}))
 finally:
     cw.finalize()
 """
 
 
-def _attach(directory, profile, devices, platform, *, fault="", exit_after_write=False):
-    domain = devices[0] // 4
+def _attach(directory, profile, devices, platform, *, fault="", exit_after_write=False, owner=False):
+    width = profile["hardware"]["devices_per_gm_domain"]
+    home = [device for device in devices if device // width == devices[0] // width]
     command = dict(
         directory=str(directory),
         lib_dir=profile["lib_dir"],
         devices=devices,
         device=devices[0],
-        source=domain * 4 if domain * 4 in devices else devices[-1],
+        source=min(home),
+        width=width,
         fault=fault,
         platform=platform,
         exit_after_write=exit_after_write,
+        owner=owner,
     )
     result = subprocess.run(
         [sys.executable, "-c", _AUXILIARY, json.dumps(command)], capture_output=True, text=True, timeout=90, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(result.stdout.splitlines()[-1])
+
+
+def test_batcher_owner_and_native_attachment_are_independent(st_device_ids, st_platform):
+    hardware = hardware_spec()
+    profile = {"lib_dir": str(RuntimeBuilder._LIB_DIR), "hardware": hardware}
+    assert hardware["devices_per_gm_domain"] == 1 and hardware["batcher_gm_bytes"] > 0
+    devices = list(st_device_ids[:2])
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
+        platform=st_platform,
+        runtime="host_build_graph",
+    ) as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        sram = memory.get_base_addr(coreid=0)
+        gm = memory.get_base_addr(memory="global")
+        upload(worker, sram, np.array([271], dtype=np.float32))
+        upload(worker, gm, np.array([919], dtype=np.float32))
+        directory = Path(worker._device_group_directory.name)
+        attached = _attach(directory, profile, devices, st_platform)
+        assert attached["sample"] == 271 and attached["gm_sample"] == 919 and attached["protected"]
+        assert attached["addresses"][str(devices[0])][0] == sram.base
+        assert worker.committed_device_memory(worker_id=0) - attached["committed"] == hardware["batcher_gm_bytes"]
+        assert _attach(directory, profile, devices, st_platform, owner=True, fault="owner")["refused"]
+        # A refused duplicate owner has no effect on the original group's backing.
+        assert _download(worker, sram, (1,)).tolist() == [271]
+        assert _download(worker, gm, (1,)).tolist() == [919]
 
 
 def test_sparse_domain_native_attachment_and_conflict(tmp_path, st_device_ids, st_platform, monkeypatch):
@@ -126,6 +163,22 @@ def test_sparse_domain_native_attachment_and_conflict(tmp_path, st_device_ids, s
     try:
         worker.init()
         memory = worker.device_memory(worker_id=0)
+        # The legacy shared-GM domain still supports native storage, but
+        # neither its GM nor SRAM may be returned as URMA logical storage.
+        assert not worker._fixed_global_windows
+        initial_windows = dict(worker._fixed_windows)
+        for operands in ({"memory": "local", "coreid": 0}, {"memory": "global", "offset": 128}):
+            with pytest.raises(ValueError, match="WSE global address region is not available"):
+                memory.urma_alloc(shape=(1,), dtype=DataType.FLOAT32, **operands)
+            assert worker._fixed_windows == initial_windows
+            assert not worker._fixed_allocations
+            assert not worker._fixed_by_window
+        local = memory.alloc_local([0], shape=(1,), dtype=DataType.FLOAT32)[0]
+        try:
+            upload(worker, local, np.array([173], dtype=np.float32))
+            assert _download(worker, local, (1,)).tolist() == [173]
+        finally:
+            memory.free_local([local])
         source = memory.get_base_addr(deviceid=devices[1], coreid=0)
         upload(worker, source, np.array([271], dtype=np.float32))
         directory = Path(worker._device_group_directory.name)

@@ -19,6 +19,7 @@ import statistics
 from dataclasses import dataclass
 from pathlib import Path
 
+_RUN_WALL = "chip.run.runner_run.device_wall"
 _STRACE_RE = re.compile(
     r"\[STRACE\]\s+v=(?P<version>\d+)\s+pid=(?P<pid>\d+)\s+tid=(?P<tid>\d+)\s+"
     r"inv=(?P<inv>\d+)\s+hid=(?P<hid>[0-9a-fA-F]+)\s+depth=(?P<depth>\d+)\s+"
@@ -131,13 +132,8 @@ def invocation_rows(spans: list[Span]) -> list[dict[str, float | int | bool | st
                 invocation.extend(group)
         node_dispatch = _span_by_suffix(invocation, "node.dispatch")
         attrs = root.attrs if node_dispatch is None else {**node_dispatch.attrs, **root.attrs}
-        sched_span = _span_by_suffix(invocation, ".runner_run.device_wall.sched")
-        if sched_span is None:
-            effective = _required_duration(invocation, ".runner_run.device_wall")
-            effective_source = "chip.run.runner_run.device_wall"
-        else:
-            effective = sched_span.duration_ms
-            effective_source = "chip.run.runner_run.device_wall.sched"
+        wall_ms = _required_duration(invocation, _RUN_WALL)
+        sched_span = _span_by_suffix(invocation, _RUN_WALL + ".sched")
         rows.append(
             {
                 "dispatch_id": dispatch_id,
@@ -150,9 +146,10 @@ def invocation_rows(spans: list[Span]) -> list[dict[str, float | int | bool | st
                 "graph_build_ms": _required_duration(invocation, "node.graph_build"),
                 "bind_ms": _required_duration(invocation, ".bind"),
                 "runner_run_ms": _required_duration(invocation, ".runner_run"),
-                "effective_ms": effective,
-                "effective_source": effective_source,
-                "device_wall_ms": _required_duration(invocation, ".runner_run.device_wall"),
+                "effective_ms": wall_ms,
+                "effective_source": _RUN_WALL,
+                "device_wall_ms": wall_ms,
+                **({"sched_ms": sched_span.duration_ms} if sched_span is not None else {}),
                 "validate_ms": _required_duration(invocation, ".validate"),
             }
         )
@@ -176,9 +173,6 @@ def summarize_campaign(
         raise ValueError("warmup_runs must be nonnegative and measured_runs must be positive")
 
     measured = rows[warmup_runs * steps :]
-    effective_sources = sorted({str(row["effective_source"]) for row in measured})
-    if len(effective_sources) != 1:
-        raise ValueError(f"mixed Effective sources: {effective_sources}")
     latency_metrics = (
         "graph_build_ms",
         "bind_ms",
@@ -189,7 +183,11 @@ def summarize_campaign(
     )
     run_summaries = []
     pooled = {metric: [] for metric in ("rts_completion_interval_ms", *latency_metrics)}
-    diagnostic_lifecycles = []
+    diagnostic_reasons = {
+        "chip_run_lifecycle_ms": "async-overlapped invocation lifetime is not frame latency or throughput",
+        "sched_ms": "scheduler loop duration covers only part of RunWall",
+    }
+    diagnostics = {metric: [] for metric in diagnostic_reasons}
     for run_index in range(measured_runs):
         start = run_index * steps
         run_rows = measured[start : start + steps]
@@ -210,8 +208,12 @@ def summarize_campaign(
             values = [float(row[metric]) for row in steady_rows]
             metric_stats[metric] = _stats(values)
             pooled[metric].extend(values)
-        lifecycle_values = [float(row["chip_run_lifecycle_ms"]) for row in steady_rows]
-        diagnostic_lifecycles.extend(lifecycle_values)
+        run_diagnostics = {}
+        for metric, samples in diagnostics.items():
+            values = [float(row[metric]) for row in steady_rows if metric in row]
+            if values:
+                run_diagnostics[metric] = _stats(values)
+                samples.extend(values)
         run_summaries.append(
             {
                 "run": run_index + 1,
@@ -219,9 +221,7 @@ def summarize_campaign(
                 "dispatch_last": int(run_rows[-1]["dispatch_id"]),
                 "steady_dispatch_count": len(steady_rows),
                 "metrics": metric_stats,
-                "diagnostic_metrics": {
-                    "chip_run_lifecycle_ms": _stats(lifecycle_values),
-                },
+                "diagnostic_metrics": run_diagnostics,
             }
         )
 
@@ -252,15 +252,17 @@ def summarize_campaign(
             "warmup": warmup_runs * steps,
             "measured": measured_runs * steps,
         },
-        "effective_source": effective_sources[0],
+        "effective_source": _RUN_WALL,
         "runs": run_summaries,
         "official_metrics": official,
         "diagnostic_metrics": {
-            "chip_run_lifecycle_ms": {
+            metric: {
                 "status": "diagnostic_only",
-                "reason": "async-overlapped invocation lifetime is not frame latency or throughput",
-                "pooled_steady_stats": _stats(diagnostic_lifecycles),
+                "reason": diagnostic_reasons[metric],
+                "pooled_steady_stats": _stats(samples),
             }
+            for metric, samples in diagnostics.items()
+            if samples
         },
     }
 

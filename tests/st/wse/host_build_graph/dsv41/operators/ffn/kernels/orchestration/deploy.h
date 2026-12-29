@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <vector>
 #include "layout.h"
-#include "wse/urma_types.h"
 #include "../../../../common/orchestration/composition.h"
 #include <algorithm>
 #include <array>
@@ -23,7 +22,7 @@
 namespace dsv41::ffn {
 inline void bind_combine_block(
     const ChipTaskArgs &args, unsigned index, unsigned rank, unsigned device, uint64_t control, CoreTaskArgs &block,
-    Tensor &frame, Tensor &table, unsigned core, Tensor &workspace
+    Tensor &frame, Tensor &table, Tensor &workspace
 ) {
     frame = args.tensor(index).ref();
     table = args.tensor(index + 1).ref();
@@ -49,15 +48,10 @@ inline void bind_combine_block(
     block.add_inout(frame);
     block.add_inout(workspace);
     block.add_input(table);
-    if (round == 1) {
-        using wse::UrmaAccess;
-        const auto exchange = workspace.buffer.addr + workspace.start_offset + SharedScratch;
-        const unsigned id = window_id(rank);
-        rt_wse_register_urma_window({core, id, 1, UrmaAccess::Read, exchange, ReturnBytes});
-        rt_wse_register_urma_window({core, id + 1, 1, UrmaAccess::Write, exchange + ReturnBytes, ReturnBytes});
-        rt_wse_register_urma_window({core, id + 2, 1, UrmaAccess::Notify, exchange + 2 * ReturnBytes, 8});
-    }
-    block.add_scalar((uint64_t(device) << 32) | rank, control);
+    // Each owner pair already points past SharedScratch on its respective Device.
+    const uint64_t local_tx = round ? args.scalar<uint64_t>(1 + 2 * rank) : 0;
+    const uint64_t remote_tx = round ? args.scalar<uint64_t>(2 + 2 * rank) : 0;
+    block.add_scalar((uint64_t(device) << 32) | rank, control, local_tx, remote_tx);
 }
 
 inline void deploy(const ChipTaskArgs &root) {
@@ -103,12 +97,12 @@ inline void deploy(const ChipTaskArgs &root) {
 
 inline void deploy_combine(const ChipTaskArgs &args) {
     constexpr unsigned Blocks = 80;
-    if (unsigned(args.scalar_count()) != 1) throw std::invalid_argument("invalid Combine arguments");
+    if (!args.scalar_count()) throw std::invalid_argument("missing Combine control");
     const auto device = rt_wse_device_id();
     const auto control = args.scalar<uint64_t>(0);
     const unsigned group = control & 7, round = epoch(control);
-    if (group >= WSE_GROUP_COUNT || control >> 41 || round > 40 || (!round && peer_device(control)) ||
-        (round && peer_device(control) == device))
+    if (group >= WSE_GROUP_COUNT || control >> 41 || round > 40 || (!round && peer_rank(control)) ||
+        unsigned(args.scalar_count()) != (round ? 1 + 2 * Blocks : 1))
         throw std::invalid_argument("invalid Combine Group or EP2 configuration");
     const unsigned stride = round ? 3 : 2;
     if (unsigned(args.tensor_count()) != stride * Blocks) throw std::invalid_argument("invalid Combine tensors");
@@ -123,8 +117,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({device, core, pe});
         bind_combine_block(
-            args, stride * rank, rank, device, control, tasks[rank], views[rank][0], views[rank][1], core,
-            views[rank][2]
+            args, stride * rank, rank, device, control, tasks[rank], views[rank][0], views[rank][1], views[rank][2]
         );
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&tasks[rank]);

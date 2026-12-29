@@ -59,6 +59,7 @@ void TaskSlotState::reset() {
     callable = CallableIdentity{};
     config = CallConfig{};
     group_payload.reset();
+    input_packs.clear();
     task_args.clear();
     task_args_list.clear();
     is_group_ = false;

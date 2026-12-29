@@ -18,6 +18,7 @@
 
 #include "common/unified_log.h"
 #include "aicpu/aicpu_device_config.h"
+#include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
 #include "callable.h"
@@ -25,6 +26,7 @@
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
 #include "runtime_core.h"
+#include "common/runtime_phase.h"
 #include "runtime.h"
 #include "spin_hint.h"
 
@@ -947,13 +949,8 @@ bool SchedulerContext::check_idle_timeout(
     if (idle_elapsed > watchdog.timeout_cycles) {
         if (should_latch_timeout(thread_idx, task_count)) {
             // Leave through the common cleanup to flush diagnostics.
-            watchdog.timeout_rc = handle_timeout_exit(
-                thread_idx, header, runtime, watchdog.idle_iterations, last_progress_count
-#if SIMPLER_DFX
-                ,
-                watchdog.sched_start_ts
-#endif
-            );
+            watchdog.timeout_rc =
+                handle_timeout_exit(thread_idx, header, runtime, watchdog.idle_iterations, last_progress_count);
             return true;
         }
         // Recheck a pending consensus at each idle boundary, without
@@ -1000,9 +997,10 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     constexpr bool pmu_active = false;
 #endif
 
-#if SIMPLER_DFX
-    chip_swimlane.sched_start_ts = get_sys_cnt_aicpu();
-#endif
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx, SIMPLER_SCHED_PROFILING);
+    IdleWatchdog watchdog;
+    watchdog.last_progress_ts = get_sys_cnt_aicpu();
+    sched_timer.start(watchdog.last_progress_ts);
 
 #if SIMPLER_DFX
     // Queue-depth snapshot carried across the iteration boundary: each phase
@@ -1060,14 +1058,11 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     };
     if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
         capture_phase_end(phase_start_shared);
+        // Include the initial queue snapshot in Sched without charging it to the idle deadline.
+        watchdog.last_progress_ts = get_sys_cnt_aicpu();
     }
 #endif
 
-    IdleWatchdog watchdog;
-#if SIMPLER_DFX
-    watchdog.sched_start_ts = chip_swimlane.sched_start_ts;
-#endif
-    watchdog.last_progress_ts = get_sys_cnt_aicpu();
     auto resume = [&]() {
         if (SIMPLER_UNLIKELY(watchdog.idle_reported)) {
             idle_deadlines_.withdraw(thread_idx);
@@ -1558,6 +1553,16 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             chip_swimlane.pop_miss_at_last_emit = chip_swimlane.pop_miss;
         }
     }
+#endif
+
+    // Timeouts and normal exits both finish here, after deferred releases and before collector flushes.
+    [[maybe_unused]] const auto sched_window = sched_timer.finish();
+#if SIMPLER_SCHED_PROFILING
+    LOG_INFO(
+        "Thread %d: sched_start=%" PRIu64 " sched_end%s=%" PRIu64 " sched_cost=%.3fus", thread_idx,
+        sched_window.start_cycle, watchdog.timeout_rc == -SIMPLER_ERROR_SCHEDULER_TIMEOUT ? "(timeout)" : "",
+        sched_window.end_cycle, cycles_to_us(sched_window.end_cycle - sched_window.start_cycle)
+    );
     log_chip_swimlane_summary(thread_idx, cur_thread_completed);
 #endif
 

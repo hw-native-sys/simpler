@@ -42,7 +42,9 @@ Graph 的录制、复用与校验继续用 `graph_key` 和 Config 身份。`grap
 
 ### 训练、重新绑定和释放
 
-**跨 run 的复用保证。** 同一个 Worker 的 Callable 注册项持有 `CalendarCache`，一次 run 结束后缓存继续存活。run A 成功完成并用有效样本发布 plan 后，run B 重新执行 host bind。只要还是同一个 Callable 注册项，且 Graph、桶号和调度签名都相同，且对应条目仍驻留在缓存分区内，run B 就命中该 plan；若旧条目已因分区 LRU 容量上限被驱逐，后续 bind 会上报 `MISS` 并重新训练。两次 bind 各自分配 Graph 的 `graph_key`，Calendar 使用跨 run 稳定的 `graph_id`。注销 Callable 或结束 Worker 后，新注册项从冷缓存开始。 [Callable 缓存所有权](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/platform/onboard/host/device_runner_base.cpp#L2906-L2938) · [完成反馈时机](https://github.com/hw-native-sys/simpler/blob/e5c0a697e90f100bb2d4445d1b8afda7f54ed3cb/src/common/platform/onboard/host/c_api_shared.cpp#L2532-L2552)
+**跨 run 的复用保证。** 同一 Worker 的 Callable 注册项持有 `CalendarCache`。各次 bind 重新编排，分配各自的 `graph_key`，用稳定的 `graph_id` 识别同一 Graph。同一桶的调度签名必须一致。首轮借用独立的设备采样区，执行退役后由后台线程一次回传，另一线程在 Host 上训练。此时用户已经可以获取执行结果。训练期间同桶可借用初始日历（`REUSE`），发布后再绑定才会命中优化日历（`HIT`）。采样失败或条目被淘汰时，后续调用可以再次采样。注销 Callable 或结束 Worker 后，新注册项从冷缓存开始。
+
+Program 和由 Runner 管理的 Kernel 共用这条路径。由调用方管理生命周期的 Kernel 在准备时选表，不发起采样。模型录制后，回放始终使用录入的日历。详见 [A5 HBG 采样和训练](../../../src/a5/runtime/host_build_graph/README.md#online-pgo-and-tracing)。
 
 冷路径继续使用现有初始 Calendar、设备采样和 Host PGO。待训练记录与已发布计划使用同一个完整键，兼容的并发准备可以共享已构造的初始计划，同一键由一个在途训练拥有采样。单次 bind 内有多个匹配调用时，沿用由最后一个匹配调用提供样本的规则。成功完成且样本有效后发布不可变的 `CalendarPlan`。bind 失败、执行失败或样本无效时，待训练记录随现有资源清理释放，后续提交可以重新训练。
 

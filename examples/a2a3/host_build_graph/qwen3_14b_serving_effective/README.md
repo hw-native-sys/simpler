@@ -110,6 +110,14 @@ Those tools use their own fixture manifests and acceptance contracts. Their
 reports identify the source, artifact, model, and runtime identities used for
 each run.
 
+For this HBG benchmark, `trace_effective.py` reports the entire AICPU
+[RunWall](../../../../docs/dfx/device-phases.md#entry-execute-and-exit)
+as `effective_ms`. Both the campaign summary and `dual_validation.json` record
+`chip.run.runner_run.device_wall` as `effective_source`. The campaign summary
+includes `diagnostic_metrics.sched_ms` when steady dispatches report scheduler
+timing. Its count covers only dispatches with that marker. Missing Sched
+markers leave the RunWall statistics unchanged.
+
 ## vLLM Engine Smoke
 
 `run_vllm_eager.py` supports vLLM 0.20.2 / vLLM-Ascend 0.20.2rc1 on a single

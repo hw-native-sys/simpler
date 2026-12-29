@@ -54,21 +54,33 @@ public:
         if (phase_ != Phase::Pending || exported_ || public_observation_ || framework_claimed_)
             throw std::logic_error("framework ownership requires an unexported, unconsumed native token");
         if (!framework_eligible_)
-            throw std::logic_error("native token does not support framework observation transfer");
+            throw std::logic_error(
+                "enqueue_kernel requires a borrowed Kernel runtime, DEVICE/NONE tensors and diagnostics disabled"
+            );
         std::forward<Claim>(claim)();
         framework_claimed_ = true;
     }
 
-    void note_export() {
+    bool note_export() {
         validate_process();
         std::lock_guard<std::mutex> lock(mutex_);
+        if (framework_claimed_ && exported_) throw std::logic_error("framework submission already has a queue capsule");
         exported_ = true;
+        return framework_claimed_;
     }
 
     bool framework_claimed() {
         validate_process();
         std::lock_guard<std::mutex> lock(mutex_);
         return framework_claimed_;
+    }
+
+    std::exception_ptr framework_submit_error() {
+        validate_process();
+        std::lock_guard<std::mutex> lock(mutex_);
+        // A dropped callback is Cancelled. A poll or transfer failure still
+        // has a Run that can make progress on the next retirement attempt.
+        return framework_claimed_ && phase_ == Phase::Submitted && !run_ ? error_ : nullptr;
     }
 
     bool framework_transferred() {
@@ -92,7 +104,7 @@ public:
             if (!framework_claimed_) throw std::logic_error("native submission has no framework owner");
             if (wait_for_publication) {
                 auto ready = [&] {
-                    return phase_ == Phase::Submitted || phase_ == Phase::Retired;
+                    return phase_ == Phase::Submitted || phase_ == Phase::Cancelled || phase_ == Phase::Retired;
                 };
                 if (deadline == Deadline::max()) changed_.wait(lock, ready);
                 else if (!changed_.wait_until(lock, deadline, ready)) return false;
@@ -165,6 +177,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             if (framework_claimed_) throw std::logic_error("framework-owned token cannot be publicly observed");
             public_observation_ = true;
+            if (model_release_pending_) return false;
             if (phase_ == Phase::Retired || error_) return true;
             if (phase_ != Phase::Submitted) return false;
             run = run_;
@@ -185,6 +198,7 @@ private:
                 throw std::logic_error("native submission observation belongs to a different owner");
             if (!framework) public_observation_ = true;
             auto ready = [&] {
+                if (model_release_pending_) return false;
                 return phase_ == Phase::Submitted || phase_ == Phase::Cancelled || phase_ == Phase::Retired;
             };
             if (deadline == Deadline::max()) {
@@ -254,6 +268,9 @@ private:
     bool public_observation_{false};
     bool framework_claimed_{false};
     bool framework_transferred_{false};
+    // A graph owns the token's arguments even if queue submission returned
+    // an error without publishing a Run. Checked model release opens waiters.
+    bool model_release_pending_{false};
     const bool framework_eligible_{true};
     std::function<Run(bool)> action_;
     std::optional<Run> run_;

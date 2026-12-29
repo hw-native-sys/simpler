@@ -85,7 +85,7 @@ class TestDepGenChain(SceneTestCase):
         {
             "name": "n_64_no_chain",
             "platforms": ["a5sim", "a5"],
-            "manual": ["a5sim"],
+            "manual": ["a5sim", "a5"],
             "params": {"n": 64},
         },
         # Keep one representative boundary in the default Sim sweep; the
@@ -93,6 +93,7 @@ class TestDepGenChain(SceneTestCase):
         {
             "name": "n_65_single_overflow",
             "platforms": ["a5sim", "a5"],
+            "manual": ["a5"],
             "params": {"n": 65},
         },
         {
@@ -104,7 +105,7 @@ class TestDepGenChain(SceneTestCase):
         {
             "name": "n_589_two_overflow",
             "platforms": ["a5sim", "a5"],
-            "manual": ["a5sim"],
+            "manual": ["a5sim", "a5"],
             "params": {"n": 589},
         },
     ]

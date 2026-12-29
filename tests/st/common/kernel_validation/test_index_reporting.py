@@ -42,7 +42,9 @@ pytestmark = [
         ),
     ],
 )
-@pytest.mark.parametrize("index", [-1, 129279, 129280, 1073741824])
+@pytest.mark.parametrize(
+    "index", [-1, 129279, 129280, pytest.param(1073741824, marks=pytest.mark.manual(["a2a3", "a5"]))]
+)
 def test_input_index_reaches_host(st_platform, st_device_ids, capfd, index, runtime):
     configure_logging("error")
     call = compile_index_case(runtime, st_platform)

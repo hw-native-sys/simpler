@@ -209,16 +209,14 @@ int32_t platform_retire_aicore_group(
 // PLATFORM_MAX_CORES entries are filled. When `poll_fn` is non-null, it is
 // invoked between poll passes to refresh the deadline (supporting `UINT64_MAX`
 // as an initially unbounded deadline until an abort or watchdog sets one).
+// `poll_end_cycle` receives the tick of the final matching ACK or the deadline
+// check that timed out, before the release fence. It is zero if no poll ran.
 // Return 0 if all targets were released, otherwise -1.
 using AicoreHandshakeRetirePollFn = uint64_t (*)(void *context, size_t remaining, uint64_t current_deadline);
 int32_t platform_retire_calendar_handshake_group(
     const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
-    bool *released = nullptr
-);
-
-int32_t platform_retire_calendar_handshake_group(
-    const AicoreHandshakeExitTarget *targets, size_t count, uint32_t expected_exit_signal, uint64_t deadline,
-    bool *released, AicoreHandshakeRetirePollFn poll_fn, void *poll_context
+    bool *released = nullptr, AicoreHandshakeRetirePollFn poll_fn = nullptr, void *poll_context = nullptr,
+    uint64_t *poll_end_cycle = nullptr
 );
 
 /**

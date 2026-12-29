@@ -53,12 +53,30 @@ class Program:
         return [(238, self.core)]
 
 
+def draft_children(*, build_dir):
+    """Build the Draft gate variant with its own block signature."""
+    compiler = KernelCompiler("wsesim")
+    root = Path(__file__).parent / "kernels/incore"
+    target = Path(build_dir) / "238"
+    target.mkdir(parents=True, exist_ok=True)
+    gate = CoreCallable.build(
+        signature=[D.IN] * 4 + [D.OUT] * 3 + [D.INOUT] + [D.SCALAR] * 2,
+        binary=compiler.compile_incore(
+            str(root / "draft.cpp"),
+            core_type="",
+            build_dir=target,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+        ),
+    )
+    return [(238, gate)]
+
+
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.SCALAR] * 5,
+        signature=[D.INOUT] + [D.SCALAR] * 7,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -99,9 +117,9 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
 def _header(binding, *, group_ids):
     if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
         raise ValueError("Gate requires two distinct groups")
-    # Keep the low word for the single-rank external row count, including when peer == 0.
+    # The low word remains the single-rank external row count, even for peer rank zero.
     config = binding.get("ep2_config")
-    control = binding["external_rows"] | ((config.peer << 32) if config is not None else 0)
+    control = binding["external_rows"] | ((config.peer_rank << 32) if config is not None else 0)
     return (group_ids[0] + 8 * group_ids[1], binding["capacity"], control)
 
 

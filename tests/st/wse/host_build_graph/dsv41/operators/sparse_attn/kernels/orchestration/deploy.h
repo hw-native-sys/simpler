@@ -22,18 +22,18 @@
 namespace dsv41::sparse_attn {
 inline constexpr unsigned Kernel = 134;
 inline constexpr unsigned Blocks = 80;
-inline constexpr unsigned PagedTensors = Blocks * sparse_attn_layout::PAGED_FIELDS + 1;
 
-inline void bind_paged_fields(
-    orchestration::NativeArguments &bound, const ChipTaskArgs &args, unsigned first_block, unsigned first_tensor,
-    unsigned pool_tensor, uint64_t roles
-) {
+inline void
+bind_paged_fields(orchestration::NativeArguments &bound, const ChipTaskArgs &args, unsigned shard, bool graph_query) {
     using namespace sparse_attn_layout;
     constexpr auto input = TensorArgType::INPUT;
+    const auto roles = args.scalar<uint64_t>(1 + shard);
     const bool reuse = roles & REUSE, dynamic = roles & DYNAMIC_COUNTS;
     if (roles >> 42 || (dynamic && !reuse)) throw std::invalid_argument("invalid paged attention roles");
     for (unsigned local = 0; local < 20; ++local) {
-        const unsigned slot = (first_block + local) * FIELDS, work = first_tensor + local * PAGED_FIELDS;
+        const unsigned block = 20 * shard + local;
+        const unsigned work = block * (PAGED_FIELDS - graph_query);
+        const unsigned window = work + (graph_query ? 1 : 2);
         const unsigned lane = local % 5, half = (local / 5) % 2, token = local / 10;
         const unsigned output = (roles >> (20 + 3 * (local / 5))) & 7;
         const bool active = (roles >> local) & 1;
@@ -52,25 +52,24 @@ inline void bind_paged_fields(
             throw std::invalid_argument("paged attention workspace differs from its role");
         }
         const auto unique = lane ? 0u : static_cast<uint32_t>((size - base) / 4);
-        bound.tensor_ref(slot, args, work, TensorArgType::INOUT);
-        bound.tensor_ref(slot + 1, args, work + 1, input);
-        bound.tensor(slot + 2, args, work, end, DataType::FLOAT32, {32}, {1}, input);
-        bound.tensor(slot + 3, args, work, unique ? base : 0, DataType::INT32, {unique ? unique : 1u}, {1}, input);
-        bound.tensor_ref(slot + 4, args, work + 2, input);
-        bound.tensor_ref(slot + 5, args, pool_tensor, input);
-        bound.tensor(slot + 6, args, variable && !primary ? work + 2 : work, 0, DataType::INT32, {1}, {1}, input);
-        bound.tensor(slot + 7, args, work, lane ? 0 : extra, DataType::INT32, {lane ? 1u : 128u}, {1}, input);
-        bound.tensor(
-            slot + 8, args, work, primary ? extra : 0, DataType::UINT8, {primary ? PAIR_BYTES : 1u}, {1}, input
-        );
+        unsigned slot = block * (FIELDS - graph_query);
+        bound.tensor_ref(slot++, args, work, TensorArgType::INOUT);
+        if (!graph_query) bound.tensor_ref(slot++, args, work + 1, input);
+        bound.tensor(slot++, args, work, end, DataType::FLOAT32, {32}, {1}, input);
+        bound.tensor(slot++, args, work, unique ? base : 0, DataType::INT32, {unique ? unique : 1u}, {1}, input);
+        bound.tensor_ref(slot++, args, window, input);
+        bound.tensor_ref(slot++, args, args.tensor_count() - 1, input);
+        bound.tensor(slot++, args, variable && !primary ? window : work, 0, DataType::INT32, {1}, {1}, input);
+        bound.tensor(slot++, args, work, lane ? 0 : extra, DataType::INT32, {lane ? 1u : 128u}, {1}, input);
+        bound.tensor(slot++, args, work, primary ? extra : 0, DataType::UINT8, {primary ? PAIR_BYTES : 1u}, {1}, input);
         const auto count = variable ? size - 4 : (reuse && lane ? 40 : 0);
-        bound.tensor(slot + 9, args, work, count, DataType::UINT32, {1}, {1}, input);
-        bound.tensor_ref(slot + 10, args, work + 3, input);
+        bound.tensor(slot++, args, work, count, DataType::UINT32, {1}, {1}, input);
+        bound.tensor_ref(slot, args, window + 1, input);
     }
 }
 
-template <bool Publish = true>
-inline void deploy(const ChipTaskArgs &args) {
+template <bool Publish>
+inline void launch_attention(const ChipTaskArgs &args, const std::vector<Tensor> &query) {
     constexpr unsigned Fields = sparse_attn_layout::FIELDS;
     constexpr unsigned HeadCores = sparse_attn_layout::HEAD_CORES;
     constexpr unsigned HeadGroups = Blocks / HeadCores;
@@ -78,21 +77,23 @@ inline void deploy(const ChipTaskArgs &args) {
     constexpr unsigned FirstPair = 16;
     static_assert(HeadBase + HeadGroups <= WSE_GROUP_COUNT);
     const auto device = rt_wse_device_id();
-    const bool paged = args.tensor_count() == PagedTensors;
+    // K216 supplies Query directly, so the host omits its Tensor slot.
+    const bool graph_query = !query.empty();
+    const unsigned stride = Fields - graph_query;
+    const bool paged = args.tensor_count() == Blocks * (sparse_attn_layout::PAGED_FIELDS - graph_query) + 1;
     const unsigned placement_start = paged ? 5 : 1;
-    if ((!paged && args.tensor_count() != Blocks * Fields) ||
-        (args.scalar_count() != placement_start && args.scalar_count() != placement_start + Blocks / 8))
+    const unsigned rank_start = placement_start + core_words(Blocks);
+    const bool routed = graph_query && args.scalar_count() == rank_start + core_words(Blocks);
+    if ((graph_query && query.size() != Blocks) || (!paged && args.tensor_count() != Blocks * stride) ||
+        (!routed && args.scalar_count() != placement_start && args.scalar_count() != rank_start))
         throw std::invalid_argument("invalid Attention arguments");
     const unsigned group = args.scalar<unsigned>(0);
     if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid Attention Group ID");
 
-    orchestration::NativeArguments expanded(paged ? Blocks * Fields : 0);
+    orchestration::NativeArguments expanded(paged ? Blocks * stride : 0);
     if (paged) {
         for (unsigned shard = 0; shard < 4; ++shard)
-            bind_paged_fields(
-                expanded, args, 20 * shard, 20 * shard * sparse_attn_layout::PAGED_FIELDS, PagedTensors - 1,
-                args.scalar<uint64_t>(1 + shard)
-            );
+            bind_paged_fields(expanded, args, shard, graph_query);
     }
     const ChipTaskArgs &fields = paged ? expanded.value : args;
 
@@ -122,19 +123,25 @@ inline void deploy(const ChipTaskArgs &args) {
             heads[head].push_back(ep);
             if (active) pairs[token].push_back(ep);
         }
-        for (unsigned field = 0; field < Fields; ++field) {
-            views[index][field] = fields.tensor(index * Fields + field).ref();
+        for (unsigned field = 0; field < stride; ++field) {
+            views[index][field] = fields.tensor(index * stride + field).ref();
             views[index][field].manual_dep = true;
         }
         auto &block = blocks[index];
         block.add_inout(views[index][0]);
-        for (unsigned field = 1; field < Fields; ++field)
+        if (graph_query) {
+            // K216 orders replicas by lane, then local head, then reticle.
+            const auto rank = routed ? physical_core_id(args, rank_start, index, 0) :
+                                       lane * HeadGroups + (local / HeadCores) * ReticleCount + shard;
+            block.add_input(query.at(rank));
+        }
+        for (unsigned field = 1; field < stride; ++field)
             block.add_input(views[index][field]);
         const unsigned reduction = HeadBase + head;
         const unsigned publication = Publish ? group : reduction;
         block.add_scalar(reduction, publication | ((FirstPair + token) << 8));
         for (unsigned i = 0; i < HeadCores; ++i) {
-            const auto &peer = fields.tensor((HeadCores * head + i) * Fields).ref();
+            const auto &peer = fields.tensor((HeadCores * head + i) * stride).ref();
             block.add_scalar(peer.buffer.addr + peer.start_offset);
         }
         launch.placement.emplace_back(core);
@@ -152,5 +159,14 @@ inline void deploy(const ChipTaskArgs &args) {
         launch.group_ids.push_back(FirstPair + token);
     }
     orchestration::submit(sparse_attn::Kernel, invocation, launch);
+}
+
+template <bool Publish = true>
+inline void deploy(const ChipTaskArgs &args) {
+    launch_attention<Publish>(args, {});
+}
+
+inline void deploy_with_query(const ChipTaskArgs &args, const std::vector<Tensor> &query) {
+    launch_attention<true>(args, query);
 }
 }  // namespace dsv41::sparse_attn

@@ -38,12 +38,9 @@ import re
 import statistics
 import sys
 
-from simpler_setup.tools.strace_timing import expand_log_source, parse_spans
+from simpler_setup.tools.strace_timing import bind_segment_name, expand_log_source, parse_spans
 
 FIELDS = ("minflt", "tminflt", "nivcsw", "nvcsw", "cpu_ns", "rec_cpu_ns")
-# The stage the segments subdivide. A name one level below it is a segment; two
-# levels below is an orchestrator operation, which carries none of these counters.
-BIND_SPAN = "chip.run.bind"
 
 
 def parse(paths):
@@ -53,15 +50,12 @@ def parse(paths):
     logger marks such a field with `~` — so a caller can report the row as
     incomplete instead of computing over a missing number.
     """
-    prefix = f"{BIND_SPAN}."
     rows = []
     for path in paths:
         with open(path, errors="replace") as handle:
             for span in parse_spans(handle):
-                if span.is_device or not span.name.startswith(prefix):
-                    continue
-                phase = span.name[len(prefix) :]
-                if "." in phase:
+                phase = bind_segment_name(span)
+                if phase is None:
                     continue
                 row = {
                     "phase": phase,

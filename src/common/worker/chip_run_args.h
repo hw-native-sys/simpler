@@ -12,6 +12,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include "task_interface/call_argument_snapshot.h"
 
 // The lane inspects only the occupied descriptors. Native preparation retains
@@ -20,11 +21,12 @@ struct ChipRunArgs {
     template <typename Storage>
     static ChipRunArgs capture(ChipArgsView args) {
         auto owner = snapshot_chip_args<Storage>(args);
-        return {owner, owner->tensor_data(), owner->tensor_count(), sizeof(Storage)};
+        return {owner, owner->tensor_data(), owner->tensor_count(), sizeof(Storage), args.input_pack_offset};
     }
 
     std::shared_ptr<const void> storage;
     const ChipTensor *tensors;
     int32_t count;
     uint32_t storage_bytes;
+    std::optional<int32_t> input_pack_offset{};
 };

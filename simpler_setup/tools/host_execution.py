@@ -13,15 +13,13 @@ from collections import defaultdict
 from typing import Any
 
 from . import containment
-from .strace_timing import _PIPELINE_IDENTITY_FIELDS, _parsed_attrs
+from .strace_timing import _PIPELINE_IDENTITY_FIELDS, _parsed_attrs, device_phases
 
 CHIP_CLOCK_FIELDS = {"dev_id", "dev_start_cycle", "dev_end_cycle", "dev_cnt_hz"}
 
 
 CLOCK_SAMPLE = "chip.clock_sample"
 CORE_WALL = "chip.run.runner_run.aicore_wall"
-WALL_ENTRY = containment.DEVICE_WALL_SPAN + ".entry"
-WALL_EXIT = containment.DEVICE_WALL_SPAN + ".exit"
 
 
 def _observations(spans):
@@ -98,42 +96,46 @@ def _core_interval(span, frequency):
     return start, end, span.dur
 
 
-def _wall_phases(wall, phases):
-    """Keep only measured edges of this RunWall. Leave contradictory records unplaced."""
-    if wall.ts != 0 or len({s.name for s in phases}) != len(phases):
-        return ()
-    valid = [
-        s
-        for s in phases
-        if (s.tid, s.hid) == (wall.tid, wall.hid)
-        and 0 < s.dur < wall.dur
-        and s.ts == (0 if s.name == WALL_ENTRY else wall.dur - s.dur)
-    ]
-    return valid if sum(s.dur for s in valid) <= wall.dur else ()
-
-
 def _append_wall_phases(events, row):
-    """Nest measured edges under the RunWall just placed on the serial AICPU track."""
-    parent = events[-1]
-    track = parent["args"]
-    track["hi"] = f"RunWall/{track['host_invocation']}"
-    for phase in row["phases"]:
+    """Project each offset from the same measured wall, even across tracks."""
+    wall = events[-1]
+    inv = row["identity"]["host_invocation"]
+    spans = row["device_spans"]
+    phases = device_phases(spans)
+    prefix = wall["name"] + "."
+    unplaced = {s.name.removeprefix(prefix) for s in spans if s.name.startswith(prefix) and s.name not in phases}
+    if unplaced:
+        wall["args"]["unplaced_device_spans"] = ", ".join(sorted(unplaced))
+    for phase in phases.values():
+        fields = dict(
+            di=phase.id,
+            dt=phase.track,
+            dl=phase.label,
+            hi=f"{inv}/{phase.id}",
+            ht=f"{phase.track}_/_device_{row['device_id']}",
+            hs=1,
+        )
+        if phase.parent is None:
+            wall["args"].update(fields)
+            continue
+        args = dict(
+            row["identity"],
+            **fields,
+            dp=phase.parent.id,
+            device_id=row["device_id"],
+            device_ts_ns=phase.span.ts,
+            time_kind=wall["args"]["time_kind"],
+        )
+        if enclosing := phase.track_parent:
+            args["hp"] = f"{inv}/{enclosing.id}"
         events.append(
             dict(
-                parent,
+                wall,
                 cat="host_device_phase",
-                name=phase.name,
-                ts=parent["ts"] + phase.ts / 1000,
-                dur=phase.dur / 1000,
-                args=dict(
-                    row["identity"],
-                    device_id=row["device_id"],
-                    ht=track["ht"],
-                    hs=track["hs"],
-                    hp=track["hi"],
-                    device_ts_ns=phase.ts,
-                    time_kind=track["time_kind"],
-                ),
+                name=phase.span.name,
+                ts=wall["ts"] + phase.span.ts / 1000,
+                dur=phase.span.dur / 1000,
+                args=args,
             )
         )
 
@@ -143,14 +145,13 @@ def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[s
     samples = _clock_samples(spans)
     markers = _observations(spans)
     selected = defaultdict(dict)
-    phases = defaultdict(list)
+    device_spans = defaultdict(list)
     for span in spans:
         key = span.pid, span.inv
         if key not in invocations:
             continue
-        if span.name in (WALL_ENTRY, WALL_EXIT) and span.is_device:
-            phases[key].append(span)
-            continue
+        if span.is_device:
+            device_spans[key].append(span)
         if span.name not in {
             containment.RUN_SPAN,
             containment.RUNNER_SPAN,
@@ -199,7 +200,7 @@ def chip_execution_events(spans, invocations, *, origin_ns) -> tuple[list[dict[s
                 frequency=frequency,
                 device_id=attrs["dev_id"],
                 duration_ns=wall.dur,
-                phases=_wall_phases(wall, phases[key]),
+                device_spans=device_spans[key],
                 placement=placement,
                 core=_core_interval(core, frequency),
                 cpu_observed=observed[1].ts if observed else None,
@@ -295,7 +296,7 @@ def _place_device(rows, origin_ns, samples):
                     ),
                 )
             )
-            if kind == "device" and row["phases"]:
+            if kind == "device":
                 _append_wall_phases(events, row)
         instances.append(item)
     return events, dict(

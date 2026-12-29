@@ -147,9 +147,8 @@ public:
         return discharge_locked(id, timeout_ms, true, false, now);
     }
 
-    // The external owner has ended all uses and drained execution.
-    // External submission uses the caller as its CPU stream without a cross-run reference.
-    int end_external_use(const NativeRunIdentity &id) {
+    // The caller is the CPU stream and its drain already covers the tail.
+    int confirm_caller_drained(const NativeRunIdentity &id) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!active_) return 0;
         if (!owns(id) || reference_.valid() || streams_[Caller] != streams_[Aicpu])
@@ -218,10 +217,11 @@ private:
                 }
             } else {
                 if (!allow_stream_sync || !timeout_ms) return PTO_RUNTIME_ERR_INTERNAL;
-                // Partial enqueue has no tail proof. Both private streams and
-                // the borrowed caller may still name a fork or completion event.
+                // Only the caller can still reference the missing tail once
+                // both execution boundaries have proved their last use.
                 int first = 0;
                 for (size_t i = 0; i < streams_.size(); ++i) {
+                    if (boundaries_complete && i != Caller) continue;
                     void *stream = streams_[i];
                     if (stream == nullptr) continue;
                     bool duplicate = false;

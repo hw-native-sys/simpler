@@ -517,7 +517,7 @@ void AicoreLifecycle::complete_oneshot_abort() {
 }
 
 int32_t AicoreLifecycle::finish_shutdown_partition(
-    int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn, void *poll_context
+    int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn, void *poll_context, uint64_t *poll_end_cycle
 ) {
     if (core_count_ <= 0 || aicpu_thread_num_ <= 0 || thread_idx < 0 || thread_idx >= aicpu_thread_num_ ||
         thread_idx >= PLATFORM_MAX_AICPU_THREADS)
@@ -532,6 +532,7 @@ int32_t AicoreLifecycle::finish_shutdown_partition(
     }
     bool released[kMaxWorkers]{};
     int32_t rc = 0;
+    if (count == 0 && poll_end_cycle != nullptr) *poll_end_cycle = get_sys_cnt_aicpu();
     if (count != 0) {
         const uint64_t shared_deadline = oneshot_teardown_deadline_.load(std::memory_order_acquire);
         const uint64_t deadline = shared_deadline != 0 ?
@@ -547,8 +548,9 @@ int32_t AicoreLifecycle::finish_shutdown_partition(
             }
             rc = platform_retire_calendar_handshake_group(
                 hs_targets, count, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, deadline, released, poll_fn,
-                poll_context
+                poll_context, poll_end_cycle
             );
+            if (rc != 0 && poll_end_cycle != nullptr && *poll_end_cycle == 0) *poll_end_cycle = get_sys_cnt_aicpu();
             // A timeout is still an error. After START the RTS packet must
             // outlive even a late descriptor read. Keep this callback alive
             // until those lanes acknowledge EXIT or the device stops the job.
@@ -561,7 +563,8 @@ int32_t AicoreLifecycle::finish_shutdown_partition(
                     LOG_ERROR("AICore retirement: retaining launch arguments for %zu pending readers", pending);
                     latch_task_image_error(runtime->get_gm_sm_ptr(), SchedulerGraphResult::TIMEOUT);
                     if (platform_retire_calendar_handshake_group(
-                            hs_targets, pending, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, UINT64_MAX, nullptr
+                            hs_targets, pending, lifecycle_start_ | AICORE_LIFECYCLE_EXIT_BIT, UINT64_MAX, nullptr,
+                            nullptr, nullptr
                         ) == 0)
                         std::fill_n(released, count, true);
                 }

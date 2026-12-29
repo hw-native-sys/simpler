@@ -346,6 +346,15 @@ registration operations. The root manages startup, execution and shutdown
 for the whole tree. Looking up the same path again gives access to the
 same registrations.
 
+Only the application process can manage programs through the root and
+its references. For example, an L3 acting as a root can register and run
+its own orchestration. Under an L4, the application calls
+`l4.child("l3_a").register(...)` and submits work through the L4.
+Calls to `register()`, `unregister()`, `run()` or `submit()` on the L3
+executor raise `RuntimeError`. The same restriction applies to a root
+or registration reference inherited across `fork`. A dispatched L3
+orchestration can still submit tasks to its children through `orch`.
+
 ```python
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import TaskArgs

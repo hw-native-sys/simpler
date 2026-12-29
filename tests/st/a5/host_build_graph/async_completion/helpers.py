@@ -243,6 +243,7 @@ class CounterRunner:
         case: Case,
         *,
         profiling_level: int = 4,
+        disable_pgo: bool = False,
         runtime: str = "host_build_graph",
     ):
         self.case = case
@@ -267,7 +268,7 @@ class CounterRunner:
         self.iteration = 0
         self.closed = False
         self.domain = None
-        self.callable_handle = self.worker.register(self.compiled)
+        self.callable_handle = self.worker.register(self.compiled, disable_pgo=disable_pgo)
         try:
             self.worker.init()
             self.signal_staging = self.worker.create_buffer(self.initial_signals.nbytes)
@@ -362,7 +363,8 @@ class CounterRunner:
     def check(self, case: Case | None = None, *, check_guards: bool = True):
         case = case or self.case
         assert_observations(case, self.capacity_waiters, self.records, self.output, self.control)
-        assert_calendar_capture(self.capture)
+        if self.profiling_level:
+            assert_calendar_capture(self.capture)
         if check_guards:
             domain = self.worker.live_domains["async_completion_contract"]
             self.worker.copy_from(self.signal_staging, domain[0].buffers["signals"])

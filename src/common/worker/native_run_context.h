@@ -191,9 +191,6 @@ struct NativeRunContext {
         const int rc = await_peer_cancel_progress();
         return rc == 0 ? runner->drain_execution(*active_execution) : DrainOutcome::device_error(rc);
     }
-    // Captured while the actual arguments exist, before physical retirement
-    // releases their Runtime. HOST views never acquire this entitlement.
-    bool framework_transfer_eligible{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};
     // Managed staging can outlive both preparation and execution slot ownership.

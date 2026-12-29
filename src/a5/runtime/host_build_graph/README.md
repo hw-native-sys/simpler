@@ -336,7 +336,53 @@ atomically. ADD and OR have no return value. A consumer observes the resulting
 word with a separate load from SET. The kernel output fence precedes either
 completion command on the producer.
 
-The Host leases all required SoC SRAM words for DONE, fan-in and Graph-run progress. Quota exhaustion fails bind before launch. This makes the
+For ordinary Program runs, the first calendar preparation queries the driver's
+available CntNotify count. SDK events use the same resource. The first event on
+each fresh AICPU or AICore stream needs one counter. Preparation leaves room for
+both streams of the first run and both streams of its joined successor (four
+counters, or two for a single-slot context). An automatic admission directory
+can name many more slots than this initial pair of runs.
+
+The calendar targets three quarters of the available count, rounded down.
+It raises that target when the first request needs more and caps it at the
+capacity left after accounting for stream events. The shared snapshot may
+overstate what a virtual device can allocate. Preparation therefore creates
+handles for the target and the stream allowance together. A quota error from
+handle creation can reduce the grant. The runtime returns the stream allowance
+unmapped and maps only the calendar handles. For example, with twelve available
+counters the two-slot grant is eight. A five-word request needs at least nine
+available counters for two slots or seven for one slot.
+
+If the first request and stream allowance cannot both fit, preparation fails
+before launch. Query, non-quota creation, ID, mapping and validation failures
+also publish no table. The runtime releases any partial allocation and keeps
+failed cleanup retryable. A subsequent preparation can retry. The returned
+stream capacity is shared, so concurrent allocation by another user or extra
+streams retained beyond this initial depth can still exhaust the SDK pool.
+
+A successful grant stays fixed for the context lifetime. One word is reserved
+for START/EXIT and every round can use all remaining business words for DONE,
+fan-in and Graph-run progress. Further preparations share the immutable SET
+address table, even while an earlier result retains its lease. Binding derives
+ADD aliases from the aligned SET addresses and performs no physical allocation
+or mapping. A request larger than the published grant fails bind with the
+requested and granted counts. Close and reinitialize the Worker to obtain a
+different grant.
+
+The native-run admission contract serializes these Program runs. A joined
+successor queues the predecessor's whole-operator completion wait before its
+own entry and AICore launch, including when using a caller-provided Stream.
+Host preparation only binds addresses. Device initialization clears this round's
+business words after that wait. The lifecycle word has fixed index zero and is
+excluded from the business table regardless of this round's demand.
+
+Independent Kernel preparations and captured/replayable calendars keep separate
+leases; Program capture is unsupported. Active run and replay owners prevent
+physical release. Close stops further acquisition and releases only unleased
+resources; a failed release remains retryable. Device reset abandons old handles
+without SDK release calls, and a new context explicitly reopens the cache.
+
+Quota exhaustion in isolated preparations also fails bind before launch. This makes the
 counter demand visible at the point of failure so it can be investigated.
 The `complete SoC SRAM lease required` error reports `requested`, `received`
 and `status`. Check the requested slot count and the SDK allocation error in
@@ -486,9 +532,10 @@ a task that may defer.
 1. After the output barrier, an execution with no registered signal issues a
    DONE ADD in SoC SRAM. A barrier-only row publishes completion through its
    hardware barrier. The scheduler can take the DONE ADD path after observing
-   that a single monotonic counter wait is already satisfied. A pending
-   deferred execution publishes one record in GM and sets its task's defer bit
-   in SoC SRAM.
+   that a single monotonic counter wait is already satisfied. A final AIV
+   dispatch can keep one exclusive URMA request on the issuing lane as
+   described below. Other pending executions publish one record in GM and
+   set their task's defer bit in SoC SRAM.
 2. A successor reads the DONE word in SRAM. It checks the count first. If the
    count is short and the task's defer bit is set, it visits the task's
    registration records in GM and can claim any unowned record with a CAS.
@@ -591,6 +638,27 @@ and final SQ block, then fences the doorbell and SQ tail before publishing
 the CQ tail to the external tail reader. A second fence covers the CQ tail
 and any timing sample before DONE. The observer clears the intent after
 DONE, before publishing settlement and arriving at SyncAll.
+
+A final AIV dispatch can retire its single exclusive URMA request on the
+issuing lane. This requires a DONE command, no completion barrier, no
+exit waits and no Graph retirement credits. The kernel has returned and
+no other dispatch needs this lane. An input-only capture still runs its
+return boundary before polling. Output capture rejects deferred submission
+before the kernel posts work.
+
+At seal, the lane validates the token and live queue state, arms the
+exclusive recovery intent and releases its registration scratch. It keeps
+the probe local to this row without publishing a shared record or defer
+bit. Both local and shared requests increment `async_registered` at seal
+and `async_settled` after successful retirement. This lets both watchdogs
+observe progress. In a list-only calendar, the local request consumes
+its reserved index without linking it into the list.
+The lane polls until completion, error or a supervisor exit request.
+A valid CQE advances the queue tails before one DONE contribution. A CQE
+error leaves the recovery intent armed. EXIT while pending clears the
+intent without writing any tails, so shutdown can drain the posted prefix.
+Neither failure path contributes DONE. Calendar training records the
+kernel end and communication completion separately.
 
 An observer with a pending exclusive probe skips up to two opportunities
 to claim an unowned bitmap record. An idle lane can take it immediately.
@@ -713,6 +781,35 @@ DAG and execution shapes. When training is enabled, sampled rows record
 kernel start, output barrier completion, defer registration, and defer
 settlement. These samples distinguish physical lane occupancy from logical
 completion.
+
+On A5 hardware, Program and runner-managed Kernel executions share one
+feedback path, including when diagnostics are enabled. A sampled run reserves
+a private device buffer and a pinned Host buffer. The entry stream clears
+the device region before either launch stream can write to it. AICore writes
+the selected timing rows. The last successful AICPU callback commits the
+sample header after any required run result. Neither the header nor the rows
+share storage with the next execution's scheduler state.
+
+After physical retirement the runner hands the sample to its reader thread.
+One asynchronous copy on a dedicated stream transfers the header and all rows.
+Once that stream has drained, the reader releases the device buffer. A second
+thread scores the Host snapshot and releases the Host buffer. The runner
+limits outstanding samples by its execution capacity. If a reservation fails,
+the run uses its initial plan and a later invocation may retry. A failed read
+or an uncommitted header cannot publish a trained plan.
+
+When pinned memory runs out, the runner can reclaim idle Host snapshots
+without waiting for the reader or trainer. A pending stream drain retains
+both buffers. The run's `reported_bytes` includes the usable capacity of the
+leased device block, even when the current sample uses only part of it.
+The workspace budget excludes this separately allocated device memory.
+
+Waiting for a result does not wait for training. A bind during training can
+log `REUSE` before the eventual `STORE` and `HIT`. The application still
+receives execution errors and requested diagnostics through their usual paths.
+Caller-owned preparation, including capture, never requests a new sample. It
+selects a plan at bind time. Replay keeps that plan even if training publishes
+another plan later. The simulator runs feedback inline.
 
 The Host compares the sampled placement with up to ten placement variants
 and can then refine vector lanes using the measured start times. The variants

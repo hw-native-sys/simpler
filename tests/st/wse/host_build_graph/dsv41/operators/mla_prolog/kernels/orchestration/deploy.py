@@ -129,6 +129,22 @@ def _bind_root(result):
     result["bindings"] = native
 
 
+def delivery_storage(batch, core_ids):
+    """Reserve the read-only peer tables for a standard MLA placement."""
+    memory = batch.worker.device_memory()
+    tables = {}
+    for name, owners, width in (
+        ("hidden", range(20, 30), 2),
+        ("qr", range(16), 80),
+        ("query", [i for i in range(30) if i % 3 != 2], 32),
+    ):
+        cores = tuple(core_ids[region_owner(shard, i)] for shard in range(4) for i in owners)
+        addresses = memory.alloc_local(cores, shape=(40 * width,), dtype=DataType.UINT8)
+        batch.callback(memory.free_local, addresses)
+        tables[name] = dict(zip(cores, addresses, strict=True))
+    return tables
+
+
 def prepare(
     batch,
     inputs,
@@ -182,9 +198,11 @@ def prepare(
         publish_bf16=False,
         cores=hc_placement,
     )
+    graph_inputs = inputs.get("graph_inputs", False)
     qkv = window_qkv.prepare(
         batch,
         inputs["qkv"],
+        graph_inputs=graph_inputs,
         device_ids=device_ids,
         query_cores=query_layout,
         kv_cores=kv_layout,
@@ -202,6 +220,7 @@ def prepare(
         device_ids=device_ids,
         group_id=group_ids[1],
         rms_epsilon=window_rms_epsilon,
+        valid_rows=inputs["valid_rows"],
         cores=core_ids,
         compute_cores=tuple(qkv["kv_cores"][shard::4][:8] for shard in range(4)),
     )
@@ -209,29 +228,31 @@ def prepare(
     for child in (qa, qkv, cache):
         cleanup.callback(child["cleanup"].pop_all().close)
     receivers = cache["outputs"]["window"]["cores"]
-    compact_frames, release = allocate(receivers, 32768)
-    cleanup.callback(release.pop_all().close)
-    compact_views = [{} for _ in receivers]
-    for shard, row in enumerate(receivers):
-        child = 0
-        for core, address in zip(row, compact_frames[shard], strict=True):
-            target = batch.view(address.tensor((32, 512), DataType.BFLOAT16), child=child, core=core, address=address)
-            batch.output(target)
-            compact_views[shard][core] = target
-    compact = dict(
-        windows=tuple({core: v.tensor for core, v in row.items()} for row in compact_views),
-        operands=compact_views,
-        cores=receivers,
-        device_ids=tuple(device_ids),
-        layout="fa_source_owner_order",
-        pending=True,
-    )
+    compact = dict(cores=receivers, device_ids=tuple(device_ids), layout="fa_source_owner_order", pending=True)
+    if graph_inputs:
+        # K216 publishes in reticle-interleaved rank order. Attention chooses
+        # its source rank even when a reader is placed on a different Core.
+        compact["ranks"] = {core: 4 * i + shard for shard, row in enumerate(receivers) for i, core in enumerate(row)}
+    else:
+        compact_frames, release = allocate(receivers, 32768)
+        cleanup.callback(release.pop_all().close)
+        views = [{} for _ in receivers]
+        for shard, row in enumerate(receivers):
+            for core, address in zip(row, compact_frames[shard], strict=True):
+                target = batch.view(address.tensor((32, 512), DataType.BFLOAT16), child=0, core=core, address=address)
+                batch.output(target)
+                views[shard][core] = target
+        compact.update(windows=tuple({k: v.tensor for k, v in row.items()} for row in views), operands=views)
     delivery = {}
+    delivery_tables = inputs.get("delivery_tables")
 
     def gather(name, rows, sources, targets, width, starts):
         nbytes = 40 * width
-        addresses, release = allocate(rows, nbytes)
-        cleanup.callback(release.pop_all().close)
+        if delivery_tables is None:
+            addresses, release = allocate(rows, nbytes)
+            cleanup.callback(release.pop_all().close)
+        else:
+            addresses = tuple(tuple(delivery_tables[name][core] for core in row) for row in rows)
         tables = []
         groups = {}
         for rank, first in enumerate(starts):
@@ -242,7 +263,7 @@ def prepare(
             table = batch.view(address.tensor((nbytes,), DataType.UINT8), child=child, core=core, address=address)
             groups.setdefault(first, []).append(table)
             tables.append(table.tensor)
-        if len(tables) != len(targets):
+        if not graph_inputs and len(tables) != len(targets):
             raise ValueError("delivery requires one ordered source list per target")
         for first, group in groups.items():
             prepare_sram_peers(batch, name=name, sources=sources[first : first + width], targets=group)
@@ -286,16 +307,16 @@ def prepare(
         "qr",
         query_cores,
         qr_sources,
-        [qkv["allocations"][core].tensor((10560,), DataType.UINT8) for core in qkv["query_cores"]],
+        [v.address.tensor((10560,), DataType.UINT8) for v in qkv["activations"]["qr_input"]],
         80,
         [0] * 64,
     )
     qkv_query_sources = [
         batch.view(
-            (qkv["allocations"][core] + FIELDS["query"][0]).tensor((8192,), DataType.UINT8),
+            (qkv["allocations"][core] + (FIELDS["query"][0] - qkv["prefix"][core])).tensor((8192,), DataType.UINT8),
             child=0,
             core=core,
-            address=qkv["allocations"][core] + FIELDS["query"][0],
+            address=qkv["allocations"][core] + (FIELDS["query"][0] - qkv["prefix"][core]),
         )
         for core in qkv["query_cores"]
     ]
@@ -303,7 +324,7 @@ def prepare(
         "query",
         receivers,
         qkv_query_sources,
-        ranked(receivers, compact["windows"]),
+        () if graph_inputs else ranked(receivers, compact["windows"]),
         32,
         (32 * (r // 4 % 2) for r in range(80)),
     )
@@ -329,7 +350,7 @@ def prepare(
         rotation=dict(endpoints=tuple(qkv["rotations"]), host=inputs["qkv"]["rotation"]),
         projected_query=qkv["outputs"]["query"],
         qr_codes=qa["outputs"]["qr_codes"],
-        qr_scales=qa["outputs"]["qr_scales"],
+        qa_scales=qa["outputs"]["qr_scales"],
         kv_shards=cache["outputs"]["shard"],
         hc_frames=dict(
             windows=hc["windows"],
@@ -341,6 +362,8 @@ def prepare(
         front_offsets=dict(residual=0, coefficients=hc_qa.FIELDS["coefficients"][0]),
     )
     for name, shape in (("qr_input", (8, 1280)), ("qr_scales", (8, 40))):
+        if graph_inputs:
+            continue
         operands = {}
         for core, operand in zip(qkv["query_cores"], qkv["activations"][name], strict=True):
             start = operand.address
@@ -353,7 +376,6 @@ def prepare(
             layout="qkv_rank_4local_plus_child",
             pending=True,
         )
-    result["outputs"]["qa_scales"] = qa["outputs"]["qr_scales"]
     result["hc_frames"] = result["outputs"]["hc_frames"]
     result["front_offsets"] = result["outputs"]["front_offsets"]
     _bind_root(result)
@@ -430,3 +452,31 @@ def output_bindings(binding):
             for owner, child, core in locations
         }
     return result
+
+
+def prepare_context_kv(batch, projection, window, *, device, cores, valid_rows):
+    """Only K18 and the cache use the legacy argument format."""
+    devices = (device,)
+    qkv = window_qkv.prepare(batch, projection, device_ids=devices, core_ids=cores, kv_only=True, group_id=7)
+    cache = window_cache.prepare(
+        batch,
+        dict(window, kv_sum=qkv["outputs"]["kv_sum"], rotation=qkv["outputs"]["kv_rotation"]),
+        device_ids=devices,
+        cores=cores,
+        group_id=4,
+        rms_epsilon=1e-20,
+        valid_rows=valid_rows,
+    )
+    bindings = NativeBindings(batch.worker, devices, core_ids=cores)
+    bindings.add("history_qkv", window_qkv.arguments(qkv))
+    bindings.add("history_cache", window_cache.arguments(cache))
+    bindings.seal(batch)
+    members = tuple(physical_core_id(region_owner(rank % 4, rank // 4), cores) for rank in range(120))
+    memory = batch.worker.device_memory()
+    buffers = memory.alloc_local(members, shape=(2048,), dtype=DataType.UINT8)
+    batch.callback(memory.free_local, buffers)
+    workspace = tuple(
+        batch.workspace(base.tensor((base.nbytes,), DataType.UINT8), address=base, child=0, core=core, data=0)
+        for core, base in zip(members, buffers, strict=True)
+    )
+    return dict(bindings=bindings, qkv=qkv, cache=cache, workspace=workspace)

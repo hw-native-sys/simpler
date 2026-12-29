@@ -24,6 +24,7 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/string_view.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
@@ -102,24 +103,15 @@ struct PyChipCallable {
     const ChipCallable &get() const { return *reinterpret_cast<const ChipCallable *>(buffer_.data()); }
 };
 
-// A concurrent append under the GIL forks the plan while native readers
-// still own a snapshot. Uncontended submissions share the descriptor storage.
-struct GroupTaskArgsBuilder {
-    std::shared_ptr<GroupTaskArgs> plan = std::make_shared<GroupTaskArgs>();
-
+struct GroupTaskArgsBuilder : GroupTaskArgsEditor {
     std::optional<LocalGroupTemplate> prepare_local(
         std::vector<int32_t> workers, GroupTaskArgs::Contexts contexts, std::string token, const PyChipCallable *chip,
         GroupRequirements needs, const LocalGroupTemplate::BufferVisitor &visit_buffer
     ) const {
         return LocalGroupTemplate::prepare_snapshot(
-            plan, std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr,
+            snapshot(), std::move(workers), std::move(contexts), std::move(token), chip ? &chip->get() : nullptr,
             visit_buffer, needs
         );
-    }
-
-    GroupTaskArgs &edit() {
-        if (!plan.unique()) plan = std::make_shared<GroupTaskArgs>(*plan);
-        return *plan;
     }
 };
 
@@ -2312,7 +2304,7 @@ Tensor index_tensor(const Tensor &src, nb::handle key) {
 
 void add_group_tensor(
     GroupTaskArgsBuilder &self, nb::handle tensor, TensorArgType tag, nb::handle shape, nb::handle strides,
-    int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string name,
+    int64_t offset_bytes, int64_t rank_stride_bytes, std::optional<TensorTransfer> transfer, std::string_view name,
     bool no_dep
 ) {
     validate_tensor_tag(tag);
@@ -2320,31 +2312,38 @@ void add_group_tensor(
         throw std::invalid_argument("GroupTaskArgs requires shape and strides together");
     }
     const bool per_rank = nb::isinstance<nb::list>(tensor) || nb::isinstance<nb::tuple>(tensor);
-    GroupTaskArgs::TensorSlot slot{{},    per_rank, tag, transfer, offset_bytes, rank_stride_bytes, std::move(name),
-                                   no_dep};
+    const auto is_tensor = [](nb::handle item) {
+        return nb::isinstance<Tensor>(item) && nb::inst_ready(item);
+    };
+    std::optional<nb::tuple> members;
     if (per_rank) {
-        if (!nb::try_cast(tensor, slot.sources)) {
-            throw nb::type_error("GroupTaskArgs expects a sequence of Tensor views");
+        members.emplace(tensor);
+        for (nb::handle item : *members) {
+            if (!is_tensor(item)) throw nb::type_error("GroupTaskArgs expects a sequence of Tensor views");
         }
-    } else {
-        if (!nb::isinstance<Tensor>(tensor)) {
-            throw nb::type_error("GroupTaskArgs expects a Tensor, list of Tensors or tuple of Tensors");
-        }
-        slot.sources.push_back(nb::cast<const Tensor &>(tensor));
+    } else if (!is_tensor(tensor)) {
+        throw nb::type_error("GroupTaskArgs expects a Tensor, list of Tensors or tuple of Tensors");
     }
-    if (!shape.is_none()) {
-        Tensor layout{};
-        fill_view(&layout, shape, strides);
-        for (auto &view : slot.sources) {
-            view.ndims = layout.ndims;
-            // A HOST source can have up to eight axes. All slots past the selected view's ndims must be zero.
-            std::copy_n(layout.shapes, MAX_WIRE_TENSOR_DIMS, view.shapes);
-            std::copy_n(layout.strides, MAX_WIRE_TENSOR_DIMS, view.strides);
+    Tensor layout{};
+    if (!shape.is_none()) fill_view(&layout, shape, strides);
+
+    self.add_tensor(per_rank, tag, transfer, offset_bytes, rank_stride_bytes, name, no_dep, [&](auto &sources) {
+        if (members) {
+            sources.reserve(nb::len(*members));
+            for (nb::handle item : *members)
+                sources.push_back(nb::cast<const Tensor &>(item));
+        } else {
+            sources.push_back(nb::cast<const Tensor &>(tensor));
         }
-    }
-    auto &plan = self.edit();
-    if (!plan.scalars.empty()) throw std::logic_error("GroupTaskArgs: cannot add tensor after scalar");
-    plan.tensors.push_back(std::move(slot));
+        if (!shape.is_none()) {
+            for (auto &view : sources) {
+                view.ndims = layout.ndims;
+                // A HOST source can have up to eight axes. All slots past the selected view's ndims must be zero.
+                std::copy_n(layout.shapes, MAX_WIRE_TENSOR_DIMS, view.shapes);
+                std::copy_n(layout.strides, MAX_WIRE_TENSOR_DIMS, view.strides);
+            }
+        }
+    });
 }
 
 void add_dependencies(TaskArgs &args, const nb::args &deps, bool retain) {
@@ -3649,7 +3648,7 @@ NB_MODULE(_task_interface, m) {
                const Orchestrator *orch) -> nb::object {
                 nb::list host;
                 RunBufferUses pending;
-                if (run.ids.empty()) pending.ids.reserve(self.plan->tensors.size() * workers.size());
+                if (run.ids.empty()) pending.ids.reserve(self.plan().tensors.size() * workers.size());
                 bool valid = true;
                 auto group = self.prepare_local(
                     std::move(workers), std::move(contexts), std::move(token), chip,
@@ -3696,7 +3695,7 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_has_host_tensors",
             [](const GroupTaskArgsBuilder &self) {
-                for (const auto &slot : self.plan->tensors) {
+                for (const auto &slot : self.plan().tensors) {
                     for (const auto &source : slot.sources) {
                         if (source.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST)) return true;
                     }
@@ -3708,7 +3707,7 @@ NB_MODULE(_task_interface, m) {
             "_domain_slots",
             [](const GroupTaskArgsBuilder &self) {
                 std::vector<std::pair<size_t, size_t>> slots;
-                const auto &scalars = self.plan->scalars;
+                const auto &scalars = self.plan().scalars;
                 for (size_t i = 0; i < scalars.size(); ++i) {
                     if (const auto *domain = std::get_if<GroupTaskArgs::DomainIndex>(&scalars[i])) {
                         slots.emplace_back(i, domain->value);
@@ -3720,7 +3719,7 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_tensor_name",
             [](const GroupTaskArgsBuilder &self, size_t index) {
-                return self.plan->tensors.at(index).name;
+                return std::string(self.plan().tensors.at(index).name);
             }
         )
         .def(
@@ -3743,7 +3742,7 @@ NB_MODULE(_task_interface, m) {
         .def(
             "expand", [](GroupArgsExpander &pool, const GroupTaskArgsBuilder &args, const std::vector<int32_t> &workers,
                          const GroupTaskArgs::Contexts &contexts) {
-                const std::shared_ptr<const GroupTaskArgs> snapshot = args.plan;
+                const auto snapshot = args.snapshot();
                 nb::gil_scoped_release release;
                 return pool.expand(*snapshot, workers, contexts);
             }
@@ -5007,7 +5006,10 @@ NB_MODULE(_task_interface, m) {
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();
         }))
-        .def_static("_for_device_group", &ChipWorker::for_device_group, nb::arg("directory"), nb::arg("device_ids"))
+        .def_static(
+            "_for_device_group", &ChipWorker::for_device_group, nb::arg("directory"), nb::arg("device_ids"),
+            nb::arg("owner") = false
+        )
         .def(
             "init",
             [](ChipWorker &self, const std::string &host_lib_path, const std::string &aicpu_path,
@@ -5142,8 +5144,10 @@ NB_MODULE(_task_interface, m) {
             [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config, uint32_t slot_id,
                uint64_t generation, uint64_t run_id, uint64_t dispatch_id, uint64_t accepted_state_addr,
                int32_t accepted_value, bool activated, nb::bytes owner_instance_id, uint32_t chip_rank,
-               uint32_t capture_index, uint32_t task_slot, uint32_t group_index, uint32_t group_size) {
-                const auto args = chip_args_view(raw_args);
+               uint32_t capture_index, uint32_t task_slot, uint32_t group_index, uint32_t group_size,
+               std::optional<int32_t> input_pack_offset) {
+                auto args = chip_args_view(raw_args);
+                args.input_pack_offset = input_pack_offset;
                 const NativeRunProvenance provenance = make_run_provenance(
                     owner_instance_id, chip_rank, capture_index, task_slot, group_index, group_size
                 );
@@ -5157,14 +5161,10 @@ NB_MODULE(_task_interface, m) {
             nb::arg("run_id"), nb::arg("dispatch_id"), nb::arg("accepted_state_addr"), nb::arg("accepted_value"),
             nb::arg("activated"), nb::arg("owner_instance_id") = nb::bytes(""), nb::arg("chip_rank") = 0,
             nb::arg("capture_index") = 0, nb::arg("task_slot") = 0, nb::arg("group_index") = 0,
-            nb::arg("group_size") = 0,
+            nb::arg("group_size") = 0, nb::arg("input_pack_offset") = nb::none(),
             "Submit materialized task args to the chip native-run lane. The provenance arguments name the "
             "submission a diagnostic artifact belongs to; an empty owner_instance_id states none. The nonce is "
             "copied into the POD under the GIL, which the submission itself then releases."
-        )
-        .def(
-            "_observe_framework_submissions", &ChipWorker::observe_framework_submissions,
-            nb::call_guard<nb::gil_scoped_release>()
         )
         .def(
             "_close_chip_run_lane", &ChipWorker::close_chip_run_lane, nb::arg("report_run_error") = true,
@@ -5418,6 +5418,10 @@ NB_MODULE(_task_interface, m) {
             "Whether non-diagnostic native preparation may overlap one active run in another slot."
         )
         .def_prop_ro("_host_ddr_mapping_supported", &ChipWorker::host_ddr_mapping_supported)
+        .def(
+            "_register_program_input_pool", &ChipWorker::register_program_input_pool,
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def("_map_host_ddr", &ChipWorker::map_host_ddr, nb::call_guard<nb::gil_scoped_release>())
         .def("_unmap_host_ddr", &ChipWorker::unmap_host_ddr, nb::call_guard<nb::gil_scoped_release>())
         .def("_quiesce_host_uses", &ChipWorker::quiesce_host_uses, nb::call_guard<nb::gil_scoped_release>())
@@ -5531,6 +5535,8 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("core_id"), nb::arg("device_id") = -1
         )
+        .def("fixed_logical_windows", &ChipWorker::fixed_logical_windows)
+        .def("prepare_batcher_peers", &ChipWorker::prepare_batcher_peers)
         .def("import_gm_range", &ChipWorker::import_gm_range)
         .def("release_gm_range", &ChipWorker::release_gm_range)
         .def("_adopt_device_storage", &adopt_device_storage)

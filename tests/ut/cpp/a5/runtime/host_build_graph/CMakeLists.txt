@@ -15,8 +15,9 @@ macro(a5_hbg_case src)
 endmacro()
 
 # These cases share the native admission transport and its allocation hooks.
-target_sources(test_a5_hbg_native_admission PRIVATE test_hbg_capture_metadata.cpp)
+target_sources(test_a5_hbg_native_admission PRIVATE test_hbg_capture_metadata.cpp test_calendar_sample_service.cpp)
 simpler_ut_exclude_case(test_hbg_capture_metadata.cpp)
+simpler_ut_exclude_case(test_calendar_sample_service.cpp)
 
 a5_hbg_case(test_dma_workspace.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     INCLUDES_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/support/prefetch

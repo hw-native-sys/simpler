@@ -14,22 +14,22 @@
 #include "host/scheduler_notifications.h"
 
 namespace scheduler_test {
-template <size_t SlotBytes = 32, size_t AddOffset = 8>
+template <size_t SlotBytes = 32>
 inline int acquire_notifications(SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out) {
     if (out == nullptr) return -1;
-    SchedulerDoneNotifications notifications{std::vector<uint64_t>(count), std::vector<uint64_t>(count), {}};
+    std::vector<uint64_t> addresses(count);
+    std::shared_ptr<const void> owner;
     if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER) {
         struct alignas(SlotBytes) CounterSlot {
             uint32_t set{0};
         };
         auto slots = std::make_shared<std::vector<CounterSlot>>(count);
         for (size_t i = 0; i < count; ++i) {
-            notifications.addresses[i] = reinterpret_cast<uint64_t>(&(*slots)[i].set);
-            notifications.add_addresses[i] = notifications.addresses[i] + AddOffset;
+            addresses[i] = reinterpret_cast<uint64_t>(&(*slots)[i].set);
         }
-        notifications.owner = std::move(slots);
+        owner = std::move(slots);
     }
-    *out = std::move(notifications);
+    *out = {std::move(addresses), std::move(owner)};
     return 0;
 }
 }  // namespace scheduler_test

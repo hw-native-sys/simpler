@@ -9,17 +9,19 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-
 #include "launch.h"
+#include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace wse {
+// A reserved empty table may have a nonzero offset, which still must be valid.
 inline const std::byte *descriptor_region(
     const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count, uint64_t stride, uint64_t alignment
 ) {
     if (count == 0 && offset == 0) return nullptr;
-    if (offset < sizeof(WseGraphDescriptor) || offset > descriptor.descriptor_bytes || offset % alignment ||
-        count > (descriptor.descriptor_bytes - offset) / stride)
+    if (!stride || !alignment || offset < sizeof(WseGraphDescriptor) || offset > descriptor.descriptor_bytes ||
+        offset % alignment || count > (descriptor.descriptor_bytes - offset) / stride)
         throw std::invalid_argument("invalid WSE descriptor table");
     return reinterpret_cast<const std::byte *>(&descriptor) + offset;
 }

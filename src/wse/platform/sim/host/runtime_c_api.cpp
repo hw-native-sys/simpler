@@ -23,7 +23,9 @@
 #include "device_runner.h"
 #include "host_log.h"
 #include "runtime_c_api.h"
+#include <algorithm>
 #include <stdexcept>
+#include <vector>
 
 extern "C" {
 
@@ -45,6 +47,44 @@ int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64
     } catch (const std::invalid_argument &) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int get_fixed_logical_windows_ctx(
+    DeviceContextHandle ctx, FixedLogicalWindow *windows, uint32_t capacity, uint32_t *count
+) {
+    if (!ctx || !count || (!windows && capacity)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *count = 0;
+    auto &runner = *static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard lock(runner.callable_registration_mutex());
+        if (!runner.program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        std::vector<FixedLogicalWindow> regions;
+        for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(runner.fixed_logical_core_count());
+             ++core) {
+            const auto region = runner.fixed_logical_window(core);
+            if (region.bytes) regions.push_back({core, region.base, region.bytes});
+        }
+        if (windows && capacity < regions.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+        if (windows) std::copy(regions.begin(), regions.end(), windows);
+        *count = static_cast<uint32_t>(regions.size());
+        return 0;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+int prepare_batcher_peers_ctx(DeviceContextHandle ctx) {
+    if (!ctx) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto &runner = *static_cast<DeviceRunner *>(ctx);
+    try {
+        std::lock_guard lock(runner.callable_registration_mutex());
+        if (!runner.program_initialized()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        runner.prepare_batcher_peers();
+        return 0;
+    } catch (const std::exception &error) {
+        LOG_ERROR("WSE Batcher attach failed: %s", error.what());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
@@ -113,6 +153,20 @@ DeviceContextHandle
 create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id) {
     try {
         wse::SramStorage::DeviceGroup group{directory ? directory : "", {}, device_id};
+        if (device_ids && count) group.devices.assign(device_ids, device_ids + count);
+        return new DeviceRunner(std::move(group));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+DeviceContextHandle create_device_context_for_group_owner(
+    const char *directory, const int32_t *device_ids, size_t count, int32_t device_id
+) {
+    try {
+        wse::SramStorage::DeviceGroup group{
+            directory ? directory : "", {}, device_id, wse::SramStorage::DeviceGroup::Role::Owner
+        };
         if (device_ids && count) group.devices.assign(device_ids, device_ids + count);
         return new DeviceRunner(std::move(group));
     } catch (...) {

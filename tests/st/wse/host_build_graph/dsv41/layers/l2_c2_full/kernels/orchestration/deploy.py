@@ -61,7 +61,6 @@ class ScanLayout:
     merges: tuple
     cache_sites: frozenset
     receivers: tuple
-    fixed_receivers: bool
     q_placement: tuple | None
     remapped: bool
     receiver_core_ids: tuple | None = None
@@ -85,12 +84,10 @@ def plan_layout(options, placements):
         tuple(physical_core_id(o, receiver_core_ids) for group in FA_GROUPS[i : i + 4] for o in group)
         for i in range(0, 16, 4)
     )
-    fixed = "attention" in placements
     cache = frozenset((0, i) for i in range(8))
     slots, sites, rows, merges = [], [], [], []
     for t, owners in enumerate(LI_GROUPS):
         panel, token = divmod(t, 2)
-        child = 0
         original = tuple((0, physical_core_id(r, q)) for r in owners)
         fragments = layout.partition((start + t + 1) // 2)
         positions, merge = layout.choose_sites(
@@ -98,8 +95,6 @@ def plan_layout(options, placements):
             fragments,
             cache,
             pinned=q is not None or scan is not None,
-            receivers=tuple((child, c) for c in receivers[panel][10 * token : 10 * (token + 1)]),
-            fixed_receivers=fixed,
         )
         slots.append(original)
         sites.append(positions)
@@ -114,7 +109,6 @@ def plan_layout(options, placements):
         tuple(merges),
         cache,
         receivers,
-        fixed,
         q,
         bool(placements),
         receiver_core_ids,
@@ -230,8 +224,13 @@ class Producer:
             raise ValueError("Window initial records or ordered writes changed")
         query = front["outputs"]["query"]
         targets, tables = front["delivery"]["query"]
-        if not (len(targets) == len(tables) == len(front["cache"]["slots"]) == len(front["cache"]["tables"]) == 80):
+        cache = front["cache"]
+        receivers = {core for row in cache["outputs"]["window"]["operands"] for core in row}
+        expected = 0 if "ranks" in query else 80
+        if len(targets) != expected or not len(tables) == len(cache["slots"]) == len(receivers) == 80:
             raise ValueError("incomplete Query or Window delivery")
+        if not receivers.issubset(cache["workspace"]):
+            raise ValueError("missing Window receiver workspace")
         for rank, target in enumerate(targets):
             child = rank % 4
             core = query["cores"][child][rank // 4]
@@ -331,7 +330,6 @@ def prepare_attention(binding, inputs, cache, index, placement):
             front=binding.stages["front"],
             scan=scan,
             main_cache=cache.main_cache,
-            fixed_receivers=placement.fixed_receivers,
         ),
         device_ids=binding.device_ids,
         group_id=2,

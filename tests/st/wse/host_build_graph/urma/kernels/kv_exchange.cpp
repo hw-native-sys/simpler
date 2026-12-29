@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "wse/group.h"
-#include "complete.h"
+#include "urma_test_utils.h"
 #include "tensor.h"
 #include <stdexcept>
 
@@ -32,28 +32,15 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto rank = group.rank();
     const auto &tensor = *reinterpret_cast<const Tensor *>(args[0]);
     auto *pool = reinterpret_cast<uint32_t *>(tensor.buffer.addr) + tensor.start_offset;
-    const uint32_t device = group.member(3).device_id, peer = args[2], rounds = args[3];
-    const wse::UrmaWindow local{device, 2, 1, 1, wse::UrmaMemory::Global};
-    const wse::UrmaWindow remote{peer, 2, 1, 1, wse::UrmaMemory::Global};
-    const wse::UrmaWindow notice{device, 2, 2, 1}, peer_notice{peer, 2, 2, 1};
+    const uint32_t device = args[2], peer = args[3], rounds = args[4];
+    const uint32_t peer_rank = args[5];
+    const uint64_t remote = args[6], peer_notice = args[7];
+    const uint64_t local = args[8], notice = args[9];
     auto signal = [&](uint32_t epoch) {
-        complete(args, wse::urma_submit(args, {local, remote, 0, 0, 0, 0, 0, 0, peer_notice, 0, epoch}));
+        urma_test::complete(args, wse::urma_submit(args, {local, remote, peer_rank, 0, 0, 0, 0, peer_notice, epoch}));
     };
     auto pull = [&](uint32_t slot) {
-        return wse::urma_submit(
-            args, {remote,
-                   local,
-                   Pages[slot] * PageBytes,
-                   slot * PageBytes,
-                   1,
-                   PageBytes,
-                   0,
-                   0,
-                   {},
-                   0,
-                   0,
-                   wse::UrmaOperation::Read}
-        );
+        return wse::urma_read(args, peer_rank, remote + Pages[slot] * PageBytes, local + slot * PageBytes, PageBytes);
     };
 
     for (uint32_t epoch = 1; epoch <= rounds; ++epoch) {
@@ -67,27 +54,25 @@ extern "C" void kernel_entry(int64_t *args) {
             group.sync();
             if (rank == 3) {
                 signal(epoch);
-                wse::urma_wait_notify(args, notice, 0, epoch);
+                wse::urma_wait_notify(args, notice, epoch);
                 check_page(pool + EchoPage * Words, first_word(epoch, Pages[echo]));
             }
-            // No producer reuses a page until the remote ACK.
             group.sync();
         } else {
             if (rank == 3) {
-                wse::urma_wait_notify(args, notice, 0, epoch);
+                wse::urma_wait_notify(args, notice, epoch);
                 const auto first = pull(0);
-                complete(args, pull(1));
-                complete(args, first);
-                complete(args, pull(2));
+                urma_test::complete(args, pull(1));
+                urma_test::complete(args, first);
+                urma_test::complete(args, pull(2));
             }
             group.sync();
             if (rank < 3) check_page(pool + rank * Words, first_word(epoch, Pages[rank]));
             group.sync();
             if (rank == 3) {
-                // The same GM window serves as Pull destination and Write source.
-                complete(
+                urma_test::complete(
                     args,
-                    wse::urma_submit(args, {local, remote, echo * PageBytes, EchoPage * PageBytes, 1, PageBytes, 0, 0})
+                    wse::urma_write(args, local + echo * PageBytes, peer_rank, remote + EchoPage * PageBytes, PageBytes)
                 );
                 signal(epoch);
             }

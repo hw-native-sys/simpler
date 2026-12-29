@@ -34,12 +34,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from simpler_setup.tools.strace_timing import expand_log_source, parse_spans
-
-# The stage the segments subdivide. A span one level below it is a segment; one
-# two levels below (`chip.run.bind.host_orch.<op>`) is an orchestrator operation
-# from the per-event artifact, which is not a segment of the stage.
-BIND_SPAN = "chip.run.bind"
+from simpler_setup.tools.strace_timing import bind_segment_name, expand_log_source, parse_spans
 
 # The recipe's first log line, recording the command and the commit the run used.
 # Two runs are comparable only if it matches, so it is echoed above the table.
@@ -90,17 +85,13 @@ def parse_binds(paths: Sequence[Path]) -> list[dict]:
     Historical image copies and current host staging cannot share one report,
     even if independent logs reuse the same `(pid, inv)`.
     """
-    prefix = f"{BIND_SPAN}."
     binds: dict[tuple, dict] = {}
     image_scopes: set[str] = set()
     for path in paths:
         with open(path, encoding="utf-8", errors="replace") as handle:
             for span in parse_spans(handle):
-                if span.is_device or not span.name.startswith(prefix):
-                    continue
-                phase = span.name[len(prefix) :]
-                if "." in phase:
-                    # An orchestrator operation inside host_orch, not a segment.
+                phase = bind_segment_name(span)
+                if phase is None:
                     continue
                 if phase in ("arena_h2d", "image_stage"):
                     image_scopes.add(phase)

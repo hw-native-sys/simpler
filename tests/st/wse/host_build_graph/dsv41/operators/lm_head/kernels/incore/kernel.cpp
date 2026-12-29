@@ -11,6 +11,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#include "../orchestration/vocabulary.h"
 #include "../../../../common/exchange/broadcast.h"
 #include "../../../../common/linx_core_context.h"
 using BF = __bf16;
@@ -46,12 +47,12 @@ project_panel(const Input &input, unsigned k, BF *weight, unsigned pe, unsigned 
 }
 template <unsigned Group>
 __attribute__((always_inline)) static inline void store_sum(BF *dst, unsigned width, Sums &sums) {
-    pto::CubeTileM32<BF, 16, 8> rounded;
-    if constexpr (Group < 9) pto::TCVT(rounded, sums.u[Group]);
-    else pto::TCVT(rounded, sums.m[Group - 9]);
     pto::GlobalTensor<BF, pto::Shape<1, 1, 1, 16, 8>, pto::Stride<1, 1, 1, 1, pto::DYNAMIC>, pto::Layout::DN> output(
         dst, {}, {static_cast<int>(width)}
     );
+    pto::CubeTileM32<BF, 16, 8> rounded;
+    if constexpr (Group < 9) pto::TCVT(rounded, sums.u[Group]);
+    else pto::TCVT(rounded, sums.m[Group - 9]);
     pto::TSTORE(output, rounded);
 }
 template <unsigned Group = 0>
@@ -67,19 +68,25 @@ static T *pointer(int64_t value) {
     return reinterpret_cast<T *>(tensor.buffer.addr + tensor.start_offset);
 }
 extern "C" void vocab_project(int64_t *args) {
-    const unsigned pe = get_pe_id(), rank = args[4], device = args[5];
+    const unsigned pe = get_pe_id();
+#ifdef DSV41_LOCAL_HEAD
+    const unsigned rank = args[3];
+    auto *local = pointer<uint8_t>(args[0]);
+    const uint64_t base = reinterpret_cast<uint64_t>(local);
+    peer::Group group{local, 8 * 5120 * 2, 0, 1, &base};
+#else
+    const unsigned rank = args[4], device = args[5];
     auto group =
         peer::mixed_group(pointer<uint8_t>(args[0]), 8 * 5120 * 2, 0, 1, pointer<peer::Endpoint>(args[3]), device);
+#endif
     Input input(group, pointer<BF>(args[0]));
     auto *weights = pointer<BF>(args[2]);
-    auto *partial = pointer<BF>(args[1]);
-    constexpr unsigned tiles = 129280 / 16;
-    const unsigned width = 16 * (((rank + 1) * tiles / 120) - (rank * tiles / 120));
+    const unsigned width = dsv41::vocab::boundary(rank + 1) - dsv41::vocab::boundary(rank);
     Sums sums;
     project_panel<true>(input, 0, weights, pe, width, sums);
     for (unsigned k = 64; k < 5120; k += 64)
         project_panel<false>(input, k, weights + k, pe, width, sums);
-    publish(partial, pe, width, sums);
+    publish(pointer<BF>(args[1]), pe, width, sums);
 }
 extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {

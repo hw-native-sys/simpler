@@ -13,9 +13,9 @@
 #include "wse/urma.h"
 #include "../../../../common/allreduce/inplace.h"
 #include "../../../../common/exchange/rows.h"
-#include "../../../../common/mx_quant.h"
 #include "../../../../common/linx_core_context.h"
-#include "select_six.h"
+#include "select_topk.h"
+#include "gate_math.h"
 
 // Gate operator: DeepSeek V4.1 MoE routing.
 //
@@ -72,65 +72,7 @@ int choice(const Selection &s, unsigned expert) {
     return -1;
 }
 
-// Eight independent MX32 rows fit one M16 compute tile. A PE handles 40
-// consecutive groups, so every iteration has eight complete rows.
-constexpr unsigned QuantGroups = 8;
-template <bool RoundUp = false>
-[[gnu::always_inline]] inline void quantize_mx32(const __bf16 *source, uint8_t *codes, uint8_t *scales) {
-    VecTileM16<__bf16, QuantGroups, 32> input;
-    VecTileM16<__fp8_e4m3, QuantGroups, 32> packed;
-    global_tensor<__bf16, RowMajor<QuantGroups, 32>> src(source);
-    global_tensor<__fp8_e4m3, RowMajor<QuantGroups, 32>> dst(reinterpret_cast<__fp8_e4m3 *>(codes));
-    TLOAD(input, src);
-    if constexpr (RoundUp) {
-        using Values = VecTileM16<float, QuantGroups, 32>;
-        using Scale = VecTileM16<float, QuantGroups, 1>;
-        Values values, magnitude, normalized;
-        VecTileM16<float, QuantGroups, 32, QuantGroups, 1> maximum;
-        Scale peak, bounded, raw_scale, factor;
-        VecTileM16<__fp8_e8m0, QuantGroups, 1> encoded;
-        TCVT(values, input);
-        TABS(magnitude, values);
-        TROWMAX(maximum, magnitude);
-        TROWEXPAND(peak, maximum);
-        TMAXS(bounded, peak, 1e-4f);
-        TMULS(raw_scale, bounded, 1.f / 448.f);
-        TCVT<LINX_RUP>(encoded, raw_scale);
-        TCVT(factor, encoded);
-        TROWEXPANDDIV(normalized, values, factor);
-        TCVT<LINX_RNE>(packed, normalized);
-        global_tensor<__fp8_e8m0, RowMajor<QuantGroups, 1>> dst_scale(reinterpret_cast<__fp8_e8m0 *>(scales));
-        TSTORE(dst_scale, encoded);
-    } else {
-        VecTileM16<uint8_t, QuantGroups, 1> scale;
-        global_tensor<uint8_t, RowMajor<QuantGroups, 1>> dst_scale(scales);
-        dsv41::quantize_ocp32_groups<QuantGroups>(input, packed, scale);
-        TSTORE(dst_scale, scale);
-    }
-    TSTORE(dst, packed);
-}
 }  // namespace
-
-// Stage 38, gate_partial: per-core GEMM partitioned along K (hidden=5120).
-// Each of 80 cores holds Xffn[8,64] (one K slice) and W[64,384].
-// Each of 4 PEs computes 96 of the 384 expert columns in 6 tiles with N=16.
-// Output: partial FP32 logits[8,384], reduced by gate_sum.
-void gate_partial(unsigned rank, unsigned pe, __bf16 *x_input, __bf16 *weight, float *scores) {
-    if (rank >= 80) return;
-    // Each PE owns 96 expert columns: [96*pe, 96*(pe+1)).
-    for (unsigned n = 96 * pe; n < 96 * (pe + 1); n += 16) {
-        CubeTileM32<__bf16, 8, 64> x;          // M=8 (batch), K=64 (hidden slice)
-        CubeTileN8<__bf16, 64, 16> w;          // K=64, N=16 (expert slice)
-        CubeAccumulatorM32<float, 8, 16> acc;  // FP32 accumulator
-        global_tensor<__bf16, RowMajor<8, 64>> src(x_input);
-        global_tensor<__bf16, RowMajor<64, 384>> wt(weight + n);
-        global_tensor<float, RowMajor<8, 384>> logits(scores + n);
-        TLOAD(x, src);
-        TLOAD(w, wt);
-        TMATMUL(acc, x, w);
-        TSTORE(logits, acc);
-    }
-}
 
 // Stage 39, gate_sum: reduces 80 K-slice partial sums into complete logits[8,384].
 void gate_sum(unsigned rank, unsigned pe, float *scores, const peer::Group &lane, allreduce::Phase phase) {
@@ -142,7 +84,7 @@ void gate_sum(unsigned rank, unsigned pe, float *scores, const peer::Group &lane
 // Stage 40, gate_select: each query root computes sqrtsoftplus + top-6.
 // Each of 8 query roots (ranks 0..7) selects 6 experts from 384 scores.
 //
-// Active implementation: bucket radix-select with 4 cooperating PEs (select_six_radix):
+// Active implementation: bucket radix-select with 4 cooperating PEs (select_radix):
 //   - Distributed sqrtsoftplus: each PE computes its 96-element slice and reuses tile registers.
 //   - 4 PEs cooperate on histogram + cumsum + compact; TMOV through shared tile registers rendezvous.
 //
@@ -156,7 +98,7 @@ void gate_select(
     auto &s = *selection;
     auto &rs = *scratch;
     // Bucket radix-select with 4 cooperating PEs (shared-tile relay, no block.sync).
-    gate_math::select_six_radix(scores, bias, s.ids, s.weights, rs, pe);
+    gate_math::select_radix<384, 6>(scores, bias, s.ids, s.weights, rs, pe);
 }
 
 // Stage 41, gate_route: assigns (rank,token) rows to expert slots.
@@ -217,19 +159,19 @@ inline void pack_routed_input(
     for (unsigned r = 0; r < *count; ++r) {
         auto tag = map[r];
         const unsigned row = tag.rank ? remote++ : 0;
-        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += QuantGroups) {
+        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += gate_math::QuantGroups) {
             auto *q = packed_q + 5120 * r + 32 * g;
             auto *s = packed_s + 160 * r + g;
             if (tag.rank) {
                 // Remote rows retain their exchanged FP8 codes and E8M0 scales.
-                exchange::copy_bytes(q, external_q + 5120 * row + 32 * g, 32 * QuantGroups);
-                exchange::copy_bytes(s, external_s + 160 * row + g, QuantGroups);
+                exchange::copy_bytes(q, external_q + 5120 * row + 32 * g, 32 * gate_math::QuantGroups);
+                exchange::copy_bytes(s, external_s + 160 * row + g, gate_math::QuantGroups);
             } else {
                 // Local rows quantize their BF16 input to FP8 E4M3 and E8M0.
                 // Recipes routing-v2 rounds the MX32 E8M0 scale up for local routed rows.
                 // The shared slot keeps OCP and cross-rank requests copy prequantized FP8
                 // codes and scales.
-                quantize_mx32<true>(x_full + 5120 * tag.token + 32 * g, q, s);
+                gate_math::quantize_mx32<true>(x_full + 5120 * tag.token + 32 * g, q, s);
             }
         }
     }
@@ -245,8 +187,8 @@ void pack_shared_input(
     if (slot_meta[0] != 4) return;
     for (unsigned r = 0; r < *count; ++r) {
         unsigned t = map[r].token;
-        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += QuantGroups)
-            quantize_mx32(x_full + 5120 * t + 32 * g, input_q + 5120 * r + 32 * g, input_s + 160 * r + g);
+        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += gate_math::QuantGroups)
+            gate_math::quantize_mx32(x_full + 5120 * t + 32 * g, input_q + 5120 * r + 32 * g, input_s + 160 * r + g);
     }
 }
 
@@ -261,13 +203,9 @@ struct Packet {
 static_assert(sizeof(Packet) == dsv41::gate::PacketBytes);
 
 void dispatch_ep2(
-    int64_t *args, unsigned pe, unsigned slot, unsigned layer, Packet *tx, Selection *selected, __bf16 *full,
-    uint8_t *q, uint8_t *s, Origin *map, Pair *pairs, uint64_t *count
+    int64_t *args, unsigned pe, unsigned slot, Packet *tx, Selection *selected, __bf16 *full, uint8_t *q, uint8_t *s,
+    Origin *map, Pair *pairs, uint64_t *count
 ) {
-    const unsigned device = args[3], remote = uint64_t(args[2]) >> 32, core = get_core_id();
-    const unsigned id = dsv41::gate::window_base(layer, slot);
-    // Both devices use the same physical placement for each slot root.
-    const wse::UrmaWindow src{device, core, id, 1}, dst{remote, core, id + 1, 1};
     auto block = wse::init_block_group(args);
     for (unsigned t = pe; t < 8; t += 4) {
         const auto &row = selected[t];
@@ -280,16 +218,20 @@ void dispatch_ep2(
     }
     // Same group striping and rounding as pack_routed_input; quantize only once.
     for (unsigned t = 0; t < 8; ++t)
-        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += QuantGroups)
-            quantize_mx32<true>(full + 5120 * t + 32 * g, tx->q + 5120 * t + 32 * g, tx->s + 160 * t + g);
+        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += gate_math::QuantGroups)
+            gate_math::quantize_mx32<true>(full + 5120 * t + 32 * g, tx->q + 5120 * t + 32 * g, tx->s + 160 * t + g);
     pipe_sync();
     block.sync();
     if (!pe) {
-        const wse::UrmaWindow notice{remote, core, id + 2, 1};
-        auto event = wse::urma_submit(args, {src, dst, 0, 0, 1, sizeof(Packet), 0, 0, notice, 0, 1});
+        const unsigned peer_rank = uint64_t(args[2]) >> 32;
+        const uint64_t local_tx = args[6], remote_tx = args[7];
+        auto event = wse::urma_write(
+            args, local_tx, peer_rank, remote_tx + sizeof(Packet), sizeof(Packet), remote_tx + dsv41::gate::ReadyOffset,
+            1
+        );
         wse::urma_wait(args, event);
         wse::urma_release(args, event);
-        wse::urma_wait_notify(args, {device, core, id + 2, 1}, 0, 1);
+        wse::urma_wait_notify(args, local_tx + dsv41::gate::ReadyOffset, 1);
     }
     block.sync();
     for (unsigned r = pe; r < 16; r += 4) {
@@ -299,7 +241,7 @@ void dispatch_ep2(
         if (r >= 8) pairs[r] = packet.routes[r - 8];
     }
     pipe_sync();
-    // Unlike Combine, this receive window is never overwritten within the invocation.
+    // Unlike Combine, this receive buffer is never overwritten within the invocation.
     if (!pe) *count = 16;
     block.sync();
 }
@@ -332,7 +274,9 @@ extern "C" void kernel_entry(int64_t *args) {
             pipe_sync();
             barrier.sync();
             auto *scores = reinterpret_cast<float *>(a + l.scores);
-            gate_partial(score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(a + l.weight), scores);
+            gate_math::gate_partial<384>(
+                score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(a + l.weight), scores
+            );
             pipe_sync();
             barrier.sync();
             gate_sum(score, pe, scores, lane, allreduce::Phase::Reduce);
@@ -378,7 +322,7 @@ extern "C" void kernel_entry(int64_t *args) {
             auto *pairs = reinterpret_cast<Pair *>(a + l.pair);
             if (layer_tag) {
                 auto *tx = reinterpret_cast<Packet *>(a + frame.nbytes() - dsv41::gate::ExchangeBytes);
-                dispatch_ep2(args, pe, meta[0] - 1, layer_tag - 1, tx, selected, full, q, s, map, pairs, count);
+                dispatch_ep2(args, pe, meta[0] - 1, tx, selected, full, q, s, map, pairs, count);
             } else {
                 if (!pe) gate_route(cap, meta, selected, map, pairs, reinterpret_cast<Origin *>(a + l.requests), count);
                 pipe_sync();

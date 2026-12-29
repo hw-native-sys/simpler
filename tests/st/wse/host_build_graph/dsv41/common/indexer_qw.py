@@ -195,6 +195,7 @@ class Prepared:
             tuple(
                 (name, 0, k, front["outputs"][name]["operands"][0][k])
                 for name in ("qr_input", "qr_scales")
+                if front["qkv"]["activations"]["qr_input"]
                 for k in front["qkv"]["query_cores"]
             ),
             tuple((c, k, front["hc"]["allocations"][c][k]) for c, row in enumerate(front["hc"]["cores"]) for k in row),
@@ -239,6 +240,7 @@ def prepare_rows(batch, inputs, *, device_ids, active, qr, norm, front, scan_pla
         fused_q=inputs.get("fused_q", False),
         device_ids=devices,
         qr=qr,
+        qr_cores=front["qkv"]["query_cores"] if front is not None else (),
         active=active,
         weights=w,
         post_group=group_ids[1] if front is None else None,

@@ -97,6 +97,15 @@ def staged_frame():
     return _Frame(_IDENTITY, _FRAME_STAGED, _VALIDATED_ONLY)
 
 
+@pytest.mark.parametrize("offset", _IDENTITY_OFFSETS)
+def test_entry_identity_checks_each_owner_field(staged_frame, offset):
+    owner = _read_run_entry_identity(staged_frame.buf)
+    assert owner.matches(staged_frame.buf)
+    previous = struct.unpack_from("=Q", staged_frame.buf, offset)[0]
+    struct.pack_into("=Q", staged_frame.buf, offset, previous + 1)
+    assert not owner.matches(staged_frame.buf)
+
+
 def test_the_frame_models_the_wire_layout(staged_frame):
     # A positive control for every case below: if the identity were written somewhere the reader
     # does not look, the identity guard would appear to hold for the wrong reason.

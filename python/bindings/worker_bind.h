@@ -355,6 +355,7 @@ inline MailboxLayout chip_mailbox_layout(const std::string &platform) {
 
 inline void bind_worker(nb::module_ &m) {
     m.def("_local_ipv4_addresses", &local_ipv4_addresses);
+    nb::exception<RunRetirementError>(m, "_RunRetirementError", PyExc_RuntimeError);
     nb::exception<ParentCancelCleanupFailed>(m, "_ParentCancelCleanupFailed", PyExc_RuntimeError);
     nb::exception<DeviceLeaseControlNotSent>(m, "_DeviceLeaseControlNotSent", PyExc_RuntimeError);
     nb::exception<DeviceLeaseReplyPending>(m, "_DeviceLeaseReplyPending", PyExc_RuntimeError);
@@ -732,6 +733,13 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("heap_fds")
         )
         .def("_shared_heap_fds", &Worker::shared_heap_fds)
+        .def(
+            "_set_program_input_pool",
+            [](Worker &self, int32_t worker_id, uint64_t address, size_t bytes, const CanonicalIdentity &identity) {
+                self.get_orchestrator().set_program_input_pool(worker_id, address, bytes, identity);
+            },
+            nb::arg("worker_id"), nb::arg("address"), nb::arg("bytes"), nb::arg("identity")
+        )
         .def(
             "_map_mailbox",
             [](Worker &self, int fd, size_t bytes) {
@@ -1270,6 +1278,7 @@ inline void bind_worker(nb::module_ &m) {
     entry_offsets["peer_cancel_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, peer_cancel_requested));
     entry_offsets["prepare_ordered"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, prepare_ordered));
     entry_offsets["enqueue_before_success"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, enqueue_before_success));
+    entry_offsets["input_pack_offset"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, input_pack_offset));
     m.attr("MAILBOX_RUN_ENTRY_OFFSETS") = entry_offsets;
     nb::dict frame_offsets;
     frame_offsets["entry_index"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_ENTRY_INDEX);

@@ -23,8 +23,10 @@ PHYSICAL_CORES = 144
 CORES_PER_WORD = 64 // PHYSICAL_CORE_BITS
 
 
-def window_tensor(window):
-    size = window.nbytes
+def window_tensor(window, *, reserve=0):
+    if not 0 <= reserve < window.nbytes:
+        raise MemoryError("invalid SRAM pool reservation")
+    size = window.nbytes - reserve
     if size <= 0xFFFFFFFF:
         shape = (size,)
     elif size % 4096 == 0 and size // 4096 <= 0xFFFFFFFF:
@@ -150,6 +152,19 @@ def bf16_bytes(values):
     rounded = (bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)) >> 16
     special = (bits & 0x7F800000) == 0x7F800000
     return np.where(special, bits >> 16, rounded).astype("<u2").tobytes()
+
+
+def read_bytes(worker, address, size):
+    host = worker.create_buffer(size)
+    try:
+        worker.copy_from(host, address, nbytes=size)
+        return bytes(host.host_view()[:size])
+    finally:
+        worker.release_buffer(host)
+
+
+def decode_bf16(packed):
+    return (np.frombuffer(packed, "<u2").astype("<u4") << 16).view("<f4")
 
 
 def encode_bf16(values):

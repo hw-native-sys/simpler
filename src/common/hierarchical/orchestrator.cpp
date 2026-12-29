@@ -25,7 +25,7 @@
 
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
-#include "../task_interface/program_input.h"
+#include "../utils/program_input_layout.h"
 #include "remote_wire.h"
 #include "scheduler.h"
 #include "worker_manager.h"
@@ -291,20 +291,65 @@ struct Orchestrator::Inputs {
     }
 };
 
+void Orchestrator::set_program_input_pool(
+    int32_t worker_id, uint64_t address, size_t bytes, const CanonicalIdentity &identity
+) {
+    if (!address || !bytes || bytes > INT32_MAX || address % RetainedTempBump::kAlignment ||
+        bytes > UINTPTR_MAX - address)
+        throw std::invalid_argument("Program input mapping must be nonempty and aligned");
+    BufferDescriptor descriptor{};
+    descriptor.magic = BUFFER_DESCRIPTOR_MAGIC;
+    descriptor.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    descriptor.access = static_cast<uint8_t>(AccessMode::READWRITE);
+    descriptor.identity = identity;
+    descriptor.nbytes = bytes;
+    descriptor.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
+    descriptor.body_len = sizeof(address);
+    std::memcpy(descriptor.body, &address, sizeof(address));
+    validate_buffer_descriptor(descriptor);
+    if (!input_pools_.emplace(worker_id, ProgramInputPool{descriptor, reinterpret_cast<uint8_t *>(address), {}}).second)
+        throw std::invalid_argument("Program input mapping already registered for worker");
+}
+
+// The builder is the only creator of leases. Reuse requires an explicit
+// release from the task owner, paired with the range's acquire read.
+ProgramInputLease Orchestrator::ProgramInputPool::reserve(size_t bytes) {
+    size_t start = 0;
+    auto it = active.begin();
+    while (it != active.end()) {
+        const auto &occupied = *it;
+        if (occupied->reusable()) {
+            it = active.erase(it);
+            continue;
+        }
+        if (bytes <= occupied->begin - start) break;
+        start = occupied->end;
+        ++it;
+    }
+    if (bytes > descriptor.nbytes - start) return {};
+    auto range = std::make_shared<ProgramInputRange>(start, start + bytes);
+    ProgramInputLease lease(range);
+    active.insert(it, std::move(range));
+    return lease;
+}
+
 struct Orchestrator::HostSnapshot {
     struct Copy {
         Tensor source;
         uint64_t origin;
-        uint64_t offset;
+        uint64_t heap_offset;
         size_t bytes;
     };
     struct Binding {
         size_t rank;
         int32_t index;
-        uint64_t offset;
+        size_t source;
+        const ProgramInputPool *pool;
+        size_t offset;
     };
     std::vector<Copy> copies;
     std::vector<Binding> bindings;
+    std::vector<ProgramInputLease> packs;
     uint64_t bytes{0};
 
     static TensorByteRange host_va_range(const Tensor &tensor) {
@@ -322,36 +367,49 @@ struct Orchestrator::HostSnapshot {
         const Inputs &inputs, Ring &ring, const AllocResult &allocation, std::vector<TaskArgs> &args,
         GroupTaskArgs *plan = nullptr
     ) const {
-        if (!bytes) return;
-        auto *destination = static_cast<uint8_t *>(allocation.heap_ptr);
-        const auto base = reinterpret_cast<uintptr_t>(ring.heap_base(allocation.ring_idx));
-        const auto start = reinterpret_cast<uintptr_t>(destination) - base;
-        auto heap = ring.shared_descriptor(
-            base, ring.heap_size(allocation.ring_idx), inputs.host.heap_identity(allocation.ring_idx)
-        );
-        for (const auto &copy : copies) {
-            if (!copy.bytes) continue;
+        auto store = [&](const Copy &copy, uint8_t *dst) {
             if (is_host_va_buffer(copy.source.buffer)) {
                 const auto source = host_va_range(copy.source);
-                std::memcpy(destination + copy.offset, reinterpret_cast<const void *>(source.begin), copy.bytes);
+                std::memcpy(dst, reinterpret_cast<const void *>(source.begin), copy.bytes);
             } else {
-                inputs.host.copy(copy.source, destination + copy.offset, copy.bytes);
+                inputs.host.copy(copy.source, dst, copy.bytes);
             }
+        };
+        BufferDescriptor heap{};
+        size_t start = 0;
+        if (bytes) {
+            auto *destination = static_cast<uint8_t *>(allocation.heap_ptr);
+            const auto base = reinterpret_cast<uintptr_t>(ring.heap_base(allocation.ring_idx));
+            start = reinterpret_cast<uintptr_t>(destination) - base;
+            heap = ring.shared_descriptor(
+                base, ring.heap_size(allocation.ring_idx), inputs.host.heap_identity(allocation.ring_idx)
+            );
+            for (const auto &copy : copies)
+                if (copy.heap_offset != SIZE_MAX) store(copy, destination + copy.heap_offset);
         }
 
-        // Keep a broadcast column shared. A sliced column can have a
-        // different producer on each rank, so only patch its ready members.
-        for (const auto &[rank, index, offset] : bindings) {
+        for (const auto &[rank, index, source, pool, offset] : bindings) {
+            const auto &copy = copies[source];
             Tensor scratch;
             auto target = inputs.tensor(rank, index, scratch);
-            target.buffer = heap;
-            target.byte_offset = start + offset;
+            if (pool) {
+                auto *dst = pool->base + offset;
+                store(copy, dst);
+                std::memset(dst + copy.bytes, 0, RetainedTempBump::align_up(copy.bytes) - copy.bytes);
+                target.buffer = pool->descriptor;
+                target.byte_offset = offset;
+            } else {
+                target.buffer = heap;
+                target.byte_offset = start + copy.heap_offset;
+            }
             if (!plan) {
                 // Discard any original MPI storage reference after dependency inference.
                 args[rank].set_tensor(index, target);
                 continue;
             }
             auto &column = plan->tensors[index];
+            // A broadcast still shares readiness, but each chip's DMA reads
+            // its own pack. Expand only columns with different rank offsets.
             if (column.offset_bytes || column.rank_stride_bytes) {
                 const auto &original = inputs.group_template->plan->tensors[index];
                 column.sources.resize(inputs.size());
@@ -359,13 +417,17 @@ struct Orchestrator::HostSnapshot {
                     column.sources[r] = original.view(r, inputs.size());
                 column.per_rank = true;
                 column.offset_bytes = column.rank_stride_bytes = 0;
+            } else if (pool && !column.per_rank) {
+                column.sources.resize(inputs.size(), column.sources.front());
+                column.per_rank = true;
             }
             column.sources[column.per_rank ? rank : 0] = target;
         }
     }
 };
 
-Orchestrator::HostSnapshot Orchestrator::plan_host_snapshot(const Inputs &inputs) const {
+Orchestrator::HostSnapshot
+Orchestrator::plan_host_snapshot(const Inputs &inputs, const std::vector<int32_t> *local_targets) {
     HostSnapshot result;
     if (!inputs.host.heap_identity) return result;
 
@@ -392,13 +454,23 @@ Orchestrator::HostSnapshot Orchestrator::plan_host_snapshot(const Inputs &inputs
     std::unordered_multimap<CanonicalIdentity, size_t, CanonicalIdentityHash> ranges;
     std::vector<int32_t> writers;
     for (size_t rank = 0; rank < inputs.size(); ++rank) {
+        auto it = local_targets ? input_pools_.find((*local_targets)[rank]) : input_pools_.end();
+        auto *pool = it == input_pools_.end() ? nullptr : &it->second;
+        ProgramInputLayout layout;
         writers.clear();
         for (int32_t i = 0; i < inputs.tensor_count(rank); ++i) {
+            if (!tag_writes(inputs.tag(rank, i))) continue;
             Tensor scratch;
-            if (tag_writes(inputs.tag(rank, i)) &&
-                inputs.tensor(rank, i, scratch).buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST))
-                writers.push_back(i);
+            const auto &view = inputs.tensor(rank, i, scratch);
+            if (view.buffer.address_space != static_cast<uint8_t>(AddressSpace::HOST)) continue;
+            writers.push_back(i);
+            if (pool && inputs.tag(rank, i) == TensorArgType::INOUT &&
+                inputs.host_transfer(rank, i) == TensorTransfer::H2D) {
+                validate_tensor(view);
+                layout.add(ArgDirection::INOUT, tensor_extent_bytes(view));
+            }
         }
+        const auto first_binding = result.bindings.size();
         for (int32_t i = 0; i < inputs.tensor_count(rank); ++i) {
             if (inputs.tag(rank, i) != TensorArgType::INPUT) continue;
             Tensor scratch;
@@ -410,7 +482,9 @@ Orchestrator::HostSnapshot Orchestrator::plan_host_snapshot(const Inputs &inputs
             if (transfer == TensorTransfer::MAP) continue;
             validate_tensor(view);
             const auto extent = tensor_extent_bytes(view);
-            if (transfer == TensorTransfer::H2D && extent > kProgramInputMaxTensorBytes) continue;
+            const auto offset = transfer == TensorTransfer::H2D ? layout.add(ArgDirection::IN, extent) : std::nullopt;
+            if (transfer == TensorTransfer::H2D && !offset) continue;
+            const bool upload = pool && offset.has_value();
             if (!host_access_permits(static_cast<AccessMode>(view.buffer.access), ArgDirection::IN))
                 throw std::invalid_argument("Program input requires a readable Host buffer");
             const auto original = inputs.group_template ? view : inputs.args[rank].storage_view(i);
@@ -438,26 +512,41 @@ Orchestrator::HostSnapshot Orchestrator::plan_host_snapshot(const Inputs &inputs
                 return copy.origin == original.byte_offset && copy.source.buffer == view.buffer &&
                        copy.source.byte_offset == view.byte_offset && tensor_extent_bytes(copy.source) == extent;
             });
-            uint64_t offset = result.bytes;
-            if (same != last) {
-                if (!result.copies[same->second].bytes) continue;
-                offset = result.copies[same->second].offset;
-            } else {
+            const auto source = same != last ? same->second : result.copies.size();
+            if (same == last) {
                 // Broadcast ranks share one readiness decision even if a
                 // producer completes during this pass.
-                ranges.emplace(original.buffer.identity, result.copies.size());
+                ranges.emplace(original.buffer.identity, source);
                 // orch.alloc returns a runtime-owned intermediate. Its existing
                 // producer edge already keeps the slab alive for every consumer.
-                if (allocator_->owns_heap(original.buffer) || pending(original)) {
-                    result.copies.push_back({view, original.byte_offset, 0, 0});
-                    continue;
-                }
-                if (result.bytes > SIZE_MAX - HEAP_ALIGN || extent > SIZE_MAX - HEAP_ALIGN - result.bytes)
-                    throw std::overflow_error("Host input snapshot exceeds addressable memory");
-                result.copies.push_back({view, original.byte_offset, offset, static_cast<size_t>(extent)});
-                result.bytes += align_up(extent, sizeof(uint64_t));
+                const bool deferred = allocator_->owns_heap(original.buffer) || pending(original);
+                result.copies.push_back(
+                    {view, original.byte_offset, SIZE_MAX, deferred ? 0 : static_cast<size_t>(extent)}
+                );
             }
-            result.bindings.push_back({rank, i, offset});
+            if (!result.copies[source].bytes) continue;
+            result.bindings.push_back({rank, i, source, upload ? pool : nullptr, offset.value_or(0)});
+        }
+
+        // A pending read reserves its offset even when L2 will fill the entire pack.
+        auto lease = pool && layout.count && layout.fits_shared() ? pool->reserve(layout.span()) : ProgramInputLease{};
+        for (size_t j = first_binding; j < result.bindings.size(); ++j) {
+            auto &binding = result.bindings[j];
+            if (binding.pool && lease) {
+                binding.offset += lease.begin();
+                continue;
+            }
+            binding.pool = nullptr;
+            auto &copy = result.copies[binding.source];
+            if (copy.heap_offset != SIZE_MAX) continue;
+            if (result.bytes > SIZE_MAX - HEAP_ALIGN || copy.bytes > SIZE_MAX - HEAP_ALIGN - result.bytes)
+                throw std::overflow_error("Host input snapshot exceeds addressable memory");
+            copy.heap_offset = result.bytes;
+            result.bytes += align_up(copy.bytes, sizeof(uint64_t));
+        }
+        if (lease) {
+            if (result.packs.empty()) result.packs.resize(inputs.size());
+            result.packs[rank] = std::move(lease);
         }
     }
     return result;
@@ -547,7 +636,7 @@ std::shared_ptr<RunState> Orchestrator::begin_root_task(
             // pipeline-slot lease here; `refresh_leases_locked` hands one out
             // when a run reaches a role that can use it.
             runs_cv_.wait(lk, [this] {
-                if (run_fifo_.size() < admission_depth_ || cancel_cleanup_failed_) return true;
+                if (run_fifo_.size() < admission_depth_ || cancel_cleanup_failed_ || retirement_error_) return true;
                 const auto &head = *runs_.at(run_fifo_.front());
                 if (!head.activation_held) return false;
                 std::lock_guard<std::mutex> run_lk(head.completion_mu);
@@ -558,6 +647,7 @@ std::shared_ptr<RunState> Orchestrator::begin_root_task(
             throw;
         }
         --begin_run_waiters_;
+        if (retirement_error_) std::rethrow_exception(retirement_error_);
         if (cancel_cleanup_failed_) throw ParentCancelCleanupFailed("parent cancellation cleanup failed; close worker");
         // The caller can run the predecessor's outer callback only outside
         // its submit lock. No run identity or lease exists until admission.
@@ -1507,11 +1597,12 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
     return true;
 }
 
+void Orchestrator::check_retirement_error() const {
+    std::lock_guard<std::mutex> lk(runs_mu_);
+    if (retirement_error_) std::rethrow_exception(retirement_error_);
+}
+
 void Orchestrator::compact_if_quiescent() {
-    if (off_scheduler())
-        return scheduler_->invoke([&] {
-            compact_if_quiescent();
-        });
     // `begin_run` takes only runs_mu_, and no slot is allocated without a
     // building run, so holding runs_mu_ across both the test and the reset is
     // what stops a run registered mid-compaction from losing its first slot.
@@ -1539,19 +1630,34 @@ void Orchestrator::release_run(RunId run_id) {
                 release_run(run_id);
             });
         }
-        if (!it->second->task_slots.empty()) {
-            // Terminal notification can precede the last fanout traversal's
-            // return. The Scheduler drops the nodes between traversals.
-            if (off_scheduler()) {
-                scheduler_->post([this, run = it->second] {
-                    allocator_->retire_consumed(*run);
+        const bool last = runs_.size() == 1 && building_run_id_ == INVALID_RUN_ID;
+        if (off_scheduler()) {
+            // A terminal notification can precede the end of fanout traversal.
+            // Transfer ownership before erasing the entry so a rejected post
+            // leaves the run registered. Even an empty last run can rewind
+            // slots retired by earlier commands.
+            if (last || !it->second->task_slots.empty()) {
+                if (test_hook_) test_hook_(OrchestratorTestPoint::BEFORE_RUN_RETIRE_POST);
+                scheduler_->post([this, run = it->second, last] {
+                    try {
+                        if (!run->task_slots.empty()) allocator_->retire_consumed(*run);
+                        if (last) compact_if_quiescent();
+                    } catch (...) {
+                        // The result is already terminal. Keep draining accepted
+                        // work and surface the first failure on admission and close.
+                        {
+                            std::lock_guard<std::mutex> guard(runs_mu_);
+                            if (!retirement_error_) retirement_error_ = std::current_exception();
+                        }
+                        runs_cv_.notify_all();
+                    }
                 });
-            } else {
-                allocator_->retire_consumed(*it->second);
             }
+        } else {
+            if (!it->second->task_slots.empty()) allocator_->retire_consumed(*it->second);
+            may_compact = last;
         }
         runs_.erase(it);
-        may_compact = quiescent_locked();
     }
     if (may_compact) compact_if_quiescent();
 #if SIMPLER_HOST_STRACE
@@ -2220,7 +2326,9 @@ SubmitResult Orchestrator::build_task_slot(
     if (completion) request_run_observation(*run);
     const Inputs inputs{args_list, group_template, host};
     const size_t count = inputs.size();
-    const auto snapshot = plan_host_snapshot(inputs);
+    const bool local_chip = worker_type == WorkerType::NEXT_LEVEL && callable.kind == CallableKind::CHIP_CALLABLE &&
+                            callable.target_namespace == TargetNamespace::LOCAL_CHIP && remote_sidecars.empty();
+    auto snapshot = plan_host_snapshot(inputs, local_chip ? &target_worker_ids : nullptr);
     if (!snapshot.bindings.empty() && !remote_sidecars.empty()) {
         // A local MPI FD names the caller's original mapping. Inline and
         // chunked staging both read the scheduler-owned copy instead.
@@ -2246,8 +2354,8 @@ SubmitResult Orchestrator::build_task_slot(
 #endif
         return staged;
     };
-    // Only templates referring to a new heap allocation need a slot before staging.
-    auto payload = group_template && !snapshot.bytes ? stage(*group_template->plan) : nullptr;
+    // Bind snapshots to their final offsets before publishing the template.
+    auto payload = group_template && snapshot.bindings.empty() ? stage(*group_template->plan) : nullptr;
     AllocResult ar = allocator_->alloc(snapshot.bytes, scope_->current_depth());
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator: allocator shutdown");
@@ -2268,7 +2376,7 @@ SubmitResult Orchestrator::build_task_slot(
     // fails before the registration reaches the Scheduler.
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
-        if (group_template && snapshot.bytes) {
+        if (group_template && !snapshot.bindings.empty()) {
             auto dispatch_plan = *group_template->plan;
             snapshot.bind(inputs, *allocator_, ar, args_list, &dispatch_plan);
             stage_bytes = group_wire_size(dispatch_plan, count);
@@ -2300,8 +2408,20 @@ SubmitResult Orchestrator::build_task_slot(
                 if (stage_start) {
                     const auto stats = group_pool_.stats();
                     std::ostringstream attrs;
+                    size_t packed = 0, bytes = 0;
+                    for (const auto &binding : snapshot.bindings) {
+                        if (!binding.pool) continue;
+                        ++packed;
+                        bytes += snapshot.copies[binding.source].bytes;
+                    }
+                    const auto packed_ranks =
+                        std::count_if(snapshot.packs.begin(), snapshot.packs.end(), [](const auto &pack) {
+                            return static_cast<bool>(pack);
+                        });
                     attrs << "task_slot=" << slot << " group_blocks=" << stats.blocks
-                          << " group_pool_bytes=" << stats.bytes << " group_created=" << stats.created;
+                          << " group_pool_bytes=" << stats.bytes << " group_created=" << stats.created
+                          << " input_pack_tensors=" << packed << " input_pack_bytes=" << bytes
+                          << " input_pack_ranks=" << packed_ranks;
                     emit(
                         host_span_name(HostSpan::GroupStage), run->id, trace_callable_hash, 0, stage_start, stage_ns,
                         attrs.str().c_str()
@@ -2357,7 +2477,7 @@ SubmitResult Orchestrator::build_task_slot(
     }
 #endif
 
-    if (!group_template && snapshot.bytes) snapshot.bind(inputs, *allocator_, ar, args_list);
+    if (!group_template && !snapshot.bindings.empty()) snapshot.bind(inputs, *allocator_, ar, args_list);
 
     // The slot owns either the explicit arguments or the shared template.
     std::vector<GroupMemberState> group_member_states;
@@ -2385,6 +2505,7 @@ SubmitResult Orchestrator::build_task_slot(
     }
     s.target_worker_ids = std::move(target_worker_ids);
     s.group_payload = std::move(payload);
+    s.input_packs = std::move(snapshot.packs);
     if (!off_scheduler()) {
         register_dependencies(run, slot, producers);
     } else {
@@ -3021,6 +3142,7 @@ bool Orchestrator::on_consumed(TaskSlot slot) {
     s.state.store(TaskState::CONSUMED, std::memory_order_release);
 
     s.group_payload.reset();
+    s.input_packs.clear();
     RunId run_id = s.run_id;
     mark_task_ended(slot);
     // A failed writer still supplies the error for later overlapping reads.

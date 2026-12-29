@@ -34,6 +34,7 @@
 #include "common/host_build_graph/hbg_graph_image_test_support.h"
 #include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
+#include "common/runtime_phase.h"
 #include "host_build_graph/shared_memory.h"
 #include "runtime_status/kernel_validation_log.h"
 #include "scheduler/wire_types.h"
@@ -51,11 +52,13 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace {
 
 thread_local bool g_is_non_leader_peer = false;
 thread_local std::function<uint64_t()> g_run_clock;
+uint64_t g_phase_base = 0;
 
 struct ClockHookState {
     std::function<uint64_t()> failed_init_clock;
@@ -103,7 +106,7 @@ uint64_t get_sys_cnt_aicpu() {
 }
 
 int32_t platform_aicpu_affinity_thread_idx() { return -1; }
-extern "C" uint64_t get_platform_phase_base() { return 0; }
+extern "C" uint64_t get_platform_phase_base() { return g_phase_base; }
 
 class AicoreLifecycleTestPeer {
 public:
@@ -270,73 +273,117 @@ TEST_F(CalendarFinalizer, AnUnprovedStopCannotPublishTheSuccessItsParticipantsCl
     EXPECT_EQ(header().load(), SIMPLER_ERROR_NONE) << "no write on a clean path";
 }
 
-// Ordinary eager execution has no private result region. Its cold calendar
-// sample still needs the terminal decision from all platform callbacks.
+struct CalendarSample {
+    simpler::percounter::CalendarSampleHeader header;
+    simpler::percounter::CalendarTiming timing;
+};
+
+// Eager Kernel calls without a private result region still need the terminal
+// decision from all platform callbacks.
 class CalendarEagerSample : public CalendarFinalizer {
 protected:
+    CalendarSample sample{};
+    simpler::percounter::CalendarHeader calendar{};
+
     void SetUp() override { begin_run(2, /*private_result=*/0); }
 
     void handoff_success(bool requested = true) {
-        if (requested) aicpu_arm_success_flag(&run_control.calendar_sample_complete);
+        calendar.sample_bytes = requested ? sizeof(sample) : 0;
+        run_control.packet_calendar = reinterpret_cast<uint64_t>(&calendar);
+        run_control.packet_calendar_bytes = sizeof(calendar);
+        run_control.calendar_sample_base = requested ? reinterpret_cast<uint64_t>(&sample) : 0;
+        ASSERT_TRUE(arm_calendar_sample(&run_control));
         executor.snapshot_run_terminal(&runtime, /*cores_retired=*/true);
         executor.handoff_run_terminal();
     }
 };
 
-TEST_F(CalendarEagerSample, LastSuccessfulCallbackConfirmsSampleWithoutPrivateResult) {
-    handoff_success();
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
-
-    EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
-    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_complete, 1u);
+TEST_F(CalendarEagerSample, ProgramSampleRequiresSuccessfulTerminalPublication) {
+    for (const int status : {0, -57}) {
+        begin_run(2, reinterpret_cast<uint64_t>(&result_storage));
+        handoff_success();
+        ASSERT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+        EXPECT_EQ(sample.header.complete, 0u);
+        ASSERT_EQ(aicpu_finish_native_invocation(1, status), status);
+        EXPECT_EQ(
+            device_run_result_terminal(region).state,
+            status ? DeviceRunTerminalState::Failed : DeviceRunTerminalState::Succeeded
+        );
+        EXPECT_EQ(sample.header.complete, status ? 0u : 1u);
+    }
 }
 
-TEST_F(CalendarEagerSample, ReplayedSampleCannotInheritPreviousSuccess) {
+TEST_F(CalendarEagerSample, InvalidSampleBindingCannotArmAnOldHeader) {
+    run_control.packet_calendar = reinterpret_cast<uint64_t>(&calendar);
+    run_control.packet_calendar_bytes = sizeof(calendar);
+    sample.header.complete = 1;
+    run_control.calendar_sample_base = reinterpret_cast<uint64_t>(&sample);
+    for (const uint32_t bytes : {0U, 64U, 191U, 193U}) {
+        calendar.sample_bytes = bytes;
+        EXPECT_FALSE(arm_calendar_sample(&run_control));
+    }
+    calendar.sample_bytes = sizeof(sample);
+    ++run_control.calendar_sample_base;
+    EXPECT_FALSE(arm_calendar_sample(&run_control));
+    run_control.calendar_sample_base = UINT64_MAX - 63;
+    EXPECT_FALSE(arm_calendar_sample(&run_control));
+    EXPECT_EQ(sample.header.complete, 1u);
+}
+
+TEST_F(CalendarEagerSample, LastSuccessfulCallbackConfirmsSampleWithoutPrivateResult) {
+    handoff_success();
+    EXPECT_EQ(sample.header.complete, 0u);
+
+    EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
+    EXPECT_EQ(sample.header.complete, 0u);
+    EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
+    EXPECT_EQ(sample.header.complete, 1u);
+}
+
+TEST_F(CalendarEagerSample, ReusedSampleCannotInheritPreviousSuccess) {
     handoff_success();
     ASSERT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     ASSERT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    ASSERT_EQ(run_control.calendar_sample_complete, 1u);
+    ASSERT_EQ(sample.header.complete, 1u);
 
     begin_run(2, /*private_result=*/0);
     handoff_success();
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, -57), -57);
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
 }
 
 TEST_F(CalendarEagerSample, LatePlatformErrorPreventsPublishingSuccessfulRuntimeSample) {
     handoff_success();
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
 
     constexpr int32_t platform_error = -57;
     EXPECT_EQ(aicpu_finish_native_invocation(1, platform_error), platform_error);
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
 }
 
 TEST_F(CalendarEagerSample, UnrequestedSampleHasNoCompletion) {
     handoff_success(false);
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
 }
 
 TEST_F(CalendarEagerSample, NextRunWithoutARequestCannotConfirmThePreviousSample) {
     handoff_success();
     ASSERT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     ASSERT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    ASSERT_EQ(run_control.calendar_sample_complete, 1u);
+    ASSERT_EQ(sample.header.complete, 1u);
 
     // The owner has consumed the first sample. A later invocation has no request.
-    run_control.calendar_sample_complete = 0;
+    sample.header.complete = 0;
     begin_run(2, /*private_result=*/0);
     handoff_success(false);
     EXPECT_EQ(aicpu_finish_native_invocation(0, 0), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, 0), 0);
-    EXPECT_EQ(run_control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
 }
 
 struct alignas(128) CalendarGraphMockImage {
@@ -877,8 +924,10 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
     CalendarGraphMockImage image{};
     uint32_t progress_word = 0;
     image.init(kWorkers, 1, &progress_word);
-    image.control.calendar_sample_armed = 1;
-    image.control.calendar_sample_complete = 1;  // Prior execution of the same image.
+    CalendarSample sample{};
+    sample.header.complete = 1;
+    image.control.calendar_sample_base = reinterpret_cast<uint64_t>(&sample);
+    image.calendar.sample_bytes = sizeof(sample);
 
     alignas(64) std::array<std::array<uint8_t, SIM_REG_TOTAL_SIZE>, kWorkers> core_regs{};
     std::array<uint64_t, PLATFORM_MAX_CORES> reg_ptrs{};
@@ -979,7 +1028,7 @@ TEST_F(CalendarFinalizer, DelayedNonLeaderPastEarlyBootstrapTimeoutExitsWithoutP
     leader.join();
     peer.join();
 
-    EXPECT_EQ(image.control.calendar_sample_complete, 0u);
+    EXPECT_EQ(sample.header.complete, 0u);
     EXPECT_EQ(leader_rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(peer_rc, -SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     EXPECT_EQ(header().load(), SIMPLER_ERROR_SCHEDULER_TIMEOUT);
@@ -1161,7 +1210,6 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
         CalendarSpanRecord span;
         uint32_t order;
         uint64_t wait;
-        CalendarTiming timing;
         CalendarPmuCell pmu;
     };
     struct Prefix {
@@ -1193,16 +1241,21 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
     launch.has_pmu = 1;
     auto &source = packet.source;
     source.header.source_bytes = source.header.execution_bytes = sizeof(Source);
-    source.header.has_samples = source.header.span_count = 1;
+    CalendarSample sample{};
+    sample.timing.start = 17;
+    sample.header.complete = 1;
+    source.header.sample_bytes = sizeof(sample);
+    source.header.span_count = 1;
     source.header.span_offset = offsetof(Source, span);
     source.span.row_count = 1;
-    source.span.sample_offset = offsetof(Source, timing);
+    source.span.sample_offset = offsetof(CalendarSample, timing);
     source.span.pmu_offset = offsetof(Source, pmu);
     source.header.worker_count = 1;
     source.header.graph_order_offset = offsetof(Source, order);
     source.wait = 37;
     source.pmu.kernel_id = 11;
     auto &seed = packet.seed.control;
+    seed.calendar_sample_base = reinterpret_cast<uint64_t>(&sample);
     seed.image_bytes = sizeof(workspace);
     seed.task_count = 3;
     seed.table_task_count = seed.graph_storage_count = 2;
@@ -1265,7 +1318,9 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
         EXPECT_EQ(workspace.state.invocation.entry_boundary, 0u);
         EXPECT_EQ(workspace.state.definition.task_count, untouched);
         EXPECT_EQ(workspace.output.wait, 37u);
-        EXPECT_EQ(workspace.output.timing.start, 0u);
+        EXPECT_EQ(control->calendar_sample_base, reinterpret_cast<uint64_t>(&sample));
+        EXPECT_EQ(sample.header.complete, 1u);
+        EXPECT_EQ(sample.timing.start, 17u);
         EXPECT_EQ(workspace.output.pmu.kernel_id, 11u);
         EXPECT_EQ(workspace.output.pmu.publication, CalendarPmuPublication::Empty);
         EXPECT_EQ(std::memcmp(&packet, original.data(), sizeof(packet)), 0);
@@ -1487,6 +1542,7 @@ protected:
 
     void TearDown() override {
         g_run_clock = {};
+        g_phase_base = 0;
         set_platform_regs(0);
     }
 
@@ -1966,6 +2022,55 @@ TEST_F(SupervisorDeferredProgress, NoRegistrationKeepsOriginalDeadline) {
     EXPECT_EQ(now, kBudget);
 }
 
+TEST_F(OneshotRun, SchedMeasuresEachMonitorUntilItsAckIndependentlyOfCoreWork) {
+    DevicePhaseBufferStorage<PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH> buffer{};
+    reset_device_phase_buffer(&buffer, PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH);
+    g_phase_base = reinterpret_cast<uint64_t>(&buffer);
+    ASSERT_NO_FATAL_FAILURE(start(2));
+    constexpr auto sched = static_cast<int>(device_phase::Sched);
+    ASSERT_EQ(buffer.phases[sched].start_cycle, kPhaseUnset);
+    ack_all();
+    for (int role = 0; role < 2; ++role) {
+        const uint64_t entry = 1000 + 100 * role;
+        g_run_clock = [&, first = true]() mutable {
+            if (runtime.get_teardown_gates()[role].post_close_release != 0) return entry + 90;
+            if (std::exchange(first, false)) return entry;
+            return entry + 40;
+        };
+        ASSERT_EQ(executor.run(&runtime), 0);
+        g_run_clock = {};
+        const auto &window = buffer.phases[role * NUM_AICPU_PHASES + sched];
+        EXPECT_EQ(window.start_cycle, entry);
+        EXPECT_EQ(window.end_cycle, entry + 40);
+    }
+    EXPECT_EQ(buffer.header.aicore_work.start_cycle, 100u);
+    EXPECT_EQ(buffer.header.aicore_work.end_cycle, 252u);
+    EXPECT_EQ(finish(0).state, DeviceRunTerminalState::Succeeded);
+}
+
+TEST_F(OneshotRun, SupervisorAndHelpersReportSchedBeforeRetirement) {
+    DevicePhaseBufferStorage<2> buffer{};
+    reset_device_phase_buffer(&buffer, 2);
+    g_phase_base = reinterpret_cast<uint64_t>(&buffer);
+    prepare(2);
+    executor.aicpu_thread_num_ = 2;
+    image.control.sink_count = 0;
+    uint64_t tick = 100;
+    g_run_clock = [&] {
+        return ++tick;
+    };
+    ASSERT_EQ(executor.supervise(&runtime, 1), 0);
+    constexpr auto sched = static_cast<int>(device_phase::Sched);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + sched].start_cycle, 101u);
+    EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + sched].end_cycle, tick);
+    executor.shutdown_ready_.store(true);
+    const auto helper_start = tick + 1;
+    executor.await_shutdown(&runtime, 0);
+    EXPECT_EQ(buffer.phases[sched].start_cycle, helper_start);
+    EXPECT_EQ(buffer.phases[sched].end_cycle, tick);
+    EXPECT_GT(tick, helper_start);
+}
+
 TEST_F(OneshotRun, OneshotNormalRunRetiresWithoutBroadcastingExit) {
     ASSERT_NO_FATAL_FAILURE(start(2));
     ack_all();
@@ -2065,6 +2170,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
         EXPECT_EQ(percounter_task_published(sink), done >= target);
     };
 
+    DevicePhaseBufferStorage<2> buffer{};
+    reset_device_phase_buffer(&buffer, 2);
+    g_phase_base = reinterpret_cast<uint64_t>(&buffer);
     uint32_t first_done = 99;
     ASSERT_NO_FATAL_FAILURE(submit(first, 2, 17, first_done, 1));
     first_done = 1;
@@ -2094,8 +2202,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
         ack(2);
     });
     auto peer = std::async(std::launch::async, [&] {
-        g_run_clock = [deadline] {
-            return deadline + 1;
+        g_run_clock = [&, first = true]() mutable {
+            if (release_word(1) == exit_word) return deadline + 2;
+            return std::exchange(first, false) ? deadline : deadline + 1;
         };
         const int rc = executor.run(&runtime);
         EXPECT_TRUE(executor.aicore_lifecycle_.cores_retired());
@@ -2109,6 +2218,9 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
     __atomic_store_n(first.arguments, 0, __ATOMIC_RELEASE);
     reader.get();
     EXPECT_EQ(peer.get(), owner_rc);
+    const auto &sched = buffer.phases[NUM_AICPU_PHASES + static_cast<int>(device_phase::Sched)];
+    EXPECT_EQ(sched.start_cycle, deadline);
+    EXPECT_EQ(sched.end_cycle, deadline + 1);
     EXPECT_EQ(device_run_result_terminal(region).state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(device_run_result_terminal(region).code, owner_rc);
 

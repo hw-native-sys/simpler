@@ -30,6 +30,50 @@ even with `SIMPLER_HOST_TRACE_LEVEL=2`. Use the same input and driver
 boundaries across levels to measure collection overhead. [L2 timing](l2-timing.md)
 describes the per-invocation metrics.
 
+## Collection principles and overhead checks
+
+Use L1 to locate trends, overlap and unexplained gaps. Use L2 to subdivide
+the work already visible in L1. Confirm performance changes with tracing
+off. Report overhead and variation for both the application and the
+affected interval. A stable application time can hide a large change
+to a stage overlapped by device work.
+
+Check the capture gate before reading trace-only clocks or constructing
+attributes. Collect bounded records with existing execution identities.
+Keep waits, timeouts, resource ownership and error handling independent of
+capture. Defer presentation to the exporter. Report dropped records and
+avoid counting nested intervals twice.
+
+### Validate the measurement
+
+Use the same inputs, warmup, devices and result boundaries. For the default
+onboard comparison leave `ASCEND_GLOBAL_LOG_LEVEL` unset. The
+[severity mapping](../logging.md#onboard-aicpu-severity-is-cann-owned)
+preserves warnings when enabling TIMING.
+
+| Host threshold | CANN threshold | Timing | Purpose |
+| -------------- | -------------- | ------ | ------- |
+| ERROR | ERROR | Off | Measure application performance |
+| WARN | WARN | Off | Control for the underlying logging level |
+| TIMING | WARN | L1 | Capture the timeline with warnings still visible |
+
+- TIMING minus WARN measures the combined cost of Host trace capture,
+  ordinary TIMING logs and any enabled device timing. Both runs use CANN
+  WARN by default. Even with device timing off, A5 HBG logs the Calendar
+  completion barrier count at TIMING and suppresses it at WARN.
+- To isolate Host capture, keep the Host threshold at TIMING and the
+  CANN threshold at WARN. Disable device timing in both runs and compare
+  otherwise identical builds with `SIMPLER_HOST_STRACE=0` and
+  `SIMPLER_HOST_STRACE=1`. Keep ordinary TIMING logs enabled in both.
+- Compare TIMING with ERROR to measure the total cost of changing the
+  configuration. WARN versus ERROR shows how much changes without tracing.
+- For an interval that the application cannot expose, keep identical
+  endpoint probes in all runs and label the comparison diagnostic.
+  Measure absolute application performance separately without probes.
+- Running ERROR, WARN, TIMING, TIMING, WARN, ERROR gives both comparisons
+  the same two TIMING runs. Report each control separately and retain
+  outliers. Record any explicit overrides.
+
 ## Where the records go
 
 The host logger writes to stderr until an output run enables file logging.
@@ -208,10 +252,12 @@ execution can overlap preparation of another invocation.
 | `chip.run` | Native preparation through final cleanup, including elapsed time between API calls. |
 | `chip.run.native_prepare` | Native preparation including binding, Image publication, input staging and preparation of launch data when required. |
 | `chip.run.bind` | Build current bindings. TMR can include `args` and `prebuilt`. HBG can add [bind phases](hbg-bind-phases.md). |
+| `chip.run.bind.orch` | HBG prepares the graph and execution image in separate timed intervals, excluding resource waits and H2D. |
 | `chip.run.launch` | Host work to launch the prepared execution. |
 | `chip.run.runner_run` | Elapsed runner lifetime from submission through drain. Its parent on the logical Host Call track is `chip.run`. |
 | `chip.run.runner_run.device_wall` | AICPU RunWall, measured in device time. |
 | `chip.run.runner_run.device_wall.entry` | First Simpler AICPU callback entry to the first call to `aicpu_execute`. |
+| `chip.run.runner_run.device_wall.execute` | First call to `aicpu_execute` through the last return. |
 | `chip.run.runner_run.device_wall.exit` | Last return from `aicpu_execute` to the last pre-return timestamp across all callbacks. |
 | `chip.run.runner_run.aicore_wall` | A5 HBG AICore work window measured in device time. |
 | `chip.run.retire_execution`, `chip.run.finalize` | Onboard retirement after successful completion observation and native result finalization. Paths vary with the caller. |
@@ -236,20 +282,19 @@ run uses a private snapshot, the upload and wait occur **after**
 
 Both runtimes support the optional `device_wall` span. Onboard it covers all
 Simpler AICPU callbacks, including those filtered out at entry. Its
-[entry and exit](device-phases.md#entry-and-exit) spans are available
-on hardware when device timing yields valid, positive intervals. The
-`.{preamble,so_load,graph_build,config_validate,sm_reset,post_orch,orch,sched}`
-children are TMR-only; HBG orchestration runs on the host and stamps none of
-those phases. All emitted device spans are tagged `clk=dev`.
-Onboard, the AICPU stamps raw sys-counter cycles into a host-allocated buffer
-(whose address rides on `KernelArgs::device_wall_data_base`), the host reads it
-back after stream-sync, converts cycles → ns, and emits the marker. `orch`/
-`sched` are the orchestrator/scheduler windows that formerly only appeared as
-device-log lines. A phase that was never stamped
-(0 ns) is skipped — e.g. `so_load` is ~0 on a cached-callable run. See
-[device-phases.md](device-phases.md) for the device-side mechanism.
+[entry, execute and exit](device-phases.md#entry-execute-and-exit) spans are available
+on hardware when device timing yields valid, positive intervals.
 
-With device timing enabled, A5 HBG also emits
+The Host emits `clk=dev` with a [phase declaration](device-phases.md#fixed-phases-implemented)
+on RunWall and each measured child. Both `--tree` and the Host timeline use
+the declared parent and label. The timeline projects each child's offset
+from its own RunWall onto its declared track. TMR can run Orch and Sched
+concurrently on separate tracks. Both runtimes report
+[Sched on the AICPU](device-phases.md#scheduler-window). HBG shows
+[Host Orch](hbg-bind-phases.md#host-orchestration-time) on the preparing
+thread. Each interval retains its own start and duration.
+
+With device timing enabled, A5/A6 HBG also emits
 `chip.run.runner_run.aicore_wall`, shown
 as `AICore` by `strace_timing --rounds-table`, independently of Chip Swimlane collection.
 Each core records its first actual business-kernel begin and its latest
@@ -453,9 +498,14 @@ python -m simpler_setup.tools.host_trace path/to/log -o host_swimlane_detail.jso
     --host-phase-records outputs/<case>/host_phase_records.jsonl
 ```
 
-`strace_timing` groups by `(pid, inv)`, rebuilds each invocation's tree from `depth`,
-buckets by `hid`, and prints each callable's mean `chip.run` plus per-stage
-means. Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
+`strace_timing` groups by `(pid, inv)` and buckets calls by `hid`. All three
+summaries count only groups with a `chip.run` root. Registration and proof
+records outside a call remain available in the raw log.
+The default table reports mean durations. The tree reports the median of
+each stage's recorded samples. It resolves dotted Host names across the
+callable so a missing Host ancestor in one call does not split the samples.
+Device parents (`dp`) must be present and valid in the same call.
+Use `host_trace` for the individual calls in [Perfetto](https://ui.perfetto.dev).
 The timeline keeps the recorded call and runner intervals visible alongside
 any detailed Host stages.
 
@@ -503,8 +553,9 @@ measured hardware execution. The same rules apply at every Worker level.
 | ----- | ---------------- | -------------- |
 | OS thread | A measured call, wait or instant on its real PID and TID | Nested intervals share the thread. A parent includes its children. Time also includes descheduling. |
 | Child dispatch, per worker | Start of parent `dispatch` to start of matching `complete` | Several tasks can be in flight. The interval includes queueing, child work and the return to the Scheduler. |
-| Host Call | Native `chip.run` lifetime with `chip.run.runner_run` nested inside | A later invocation can begin while another still holds a result. |
-| AICPU Stream | AICPU RunWall on each device | Compare the previous RunWall end to the next RunWall start. |
+| Host Call | Native `chip.run` lifetime with `chip.run.runner_run` nested inside on both hardware and simulation | The caller can wait for a result while execution is still in progress. |
+| AICPU Stream | AICPU RunWall on each device, with measured Entry, Execute and Exit inside it | Compare the previous RunWall end to the next RunWall start. |
+| Runtime tracks | AICPU Scheduler for TMR and HBG, plus AICPU Orchestrator for TMR | Compare overlapping role windows within the same Execute interval. |
 | AICore Stream | First recorded kernel start to last recorded output fence, including internal gaps | Compare successive AICore windows on the same device. Use Chip Swimlane for internal detail. |
 
 A thread has one lane. A crossing pair of thread scopes is a capture error.
@@ -555,8 +606,9 @@ alone do not create an arrow.
 L2 keeps the same L1 boundaries and adds nested detail on the thread
 performing each operation. It can separate `chip.check_arguments` from
 `chip.resolve_addresses` and split a busy Scheduler pass into phases.
-A5 HBG can also expose `chip.run.bind.calendar.*` stages for planning,
-layout and assembly. A phase absent from this execution path has no interval.
+On A5/A6 HBG, Scheduler State Build (`chip.run.bind.calendar`) contains
+Calendar Plan (`chip.run.bind.calendar.plan`) and the detailed stages for
+the selected execution path. A phase absent from that path has no interval.
 
 For additional HBG records set `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`
 and use a unique output prefix per rank and invocation. Keep TIMING
@@ -590,8 +642,13 @@ Missing, incomplete, invalid or contradictory samples leave a visibly
 uncalibrated placement at the earliest feasible Host bound. A complete
 envelope requires a Host call, runner, AICPU launch and RunWall with
 absolute cycles. The AICore interval additionally requires valid bounds
-at the same counter frequency. Unplaced device records remain in
-`unalignedDeviceSpans`. Same-card gaps come directly from cycle differences.
+at the same counter frequency. Select RunWall in Perfetto to see
+`unplaced_device_spans` when the capture contains child records that the
+timeline could not place. The field lists their marker names relative to
+`device_wall`. For example, Entry and Exit without phase declarations
+appear as `entry, exit` in the details. The exporter keeps the raw records
+in `unalignedDeviceSpans` and never guesses their tracks from their names.
+Same-card gaps come directly from cycle differences.
 For comparisons across cards include each card's placement error.
 
 #### Trace a result back to its caller
@@ -696,7 +753,12 @@ mixed sources of order within a worker.
 python -m simpler_setup.tools.strace_timing path/to/log --assert-native-overlap
 ```
 
-For each adjacent pair, `bind(N+1)` must overlap `runner_run(N)`.
+For each adjacent pair, at least one `bind(N+1)` interval must overlap
+`runner_run(N)`. The check groups attempts marked `retry=1` with the final
+call on the same dispatch and slot lease. Only actual Bind intervals can
+prove overlap. A wait between attempts or a refusal before Bind contributes
+no overlap. With `--require-hidden-prepare`, the last Bind must also finish
+by the end of the predecessor's device window.
 For a joined launch the check matches the two invocations, slots and dispatch
 IDs. The post-submission query must succeed (`observed=1 rc=0`). Only
 `unfired=1` proves that submission finished while the predecessor was still

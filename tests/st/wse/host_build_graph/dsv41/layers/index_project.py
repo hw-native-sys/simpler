@@ -76,12 +76,14 @@ def _front(batch, front, devices):
             raise ValueError("HC norm does not belong to the selected Device")
         norm.append(operand)
     targets, tables = front["delivery"]["qr"]
-    if len(targets) != 64 or len(tables) != 64:
+    if len(tables) != 64 or len(targets) != (64 if qkv["activations"]["qr_input"] else 0):
         raise ValueError("incomplete QR replica or peer table")
+    if not targets:
+        return tuple(norm), ()
     qr = []
     for r, k in enumerate(query):
         child = 0
-        base = qkv["allocations"][k]
+        base = qkv["activations"]["qr_input"][r].address
         target = targets[r]
         if (
             target.buffer != base.tensor((10560,), DataType.UINT8).buffer

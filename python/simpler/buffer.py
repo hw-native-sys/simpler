@@ -71,6 +71,7 @@ from .comm_endpoints import (
     buffer_adapter_candidates,
 )
 from .host_ddr import HostMappingRegistry
+from .wse_logical_address import l2_address, offset_global_address
 
 __all__ = [
     "AccessMode",
@@ -726,6 +727,7 @@ class FixedMemoryAddress:
 
     _window: Buffer = field(repr=False)
     _offset: int = 0
+    _global_base: int | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self._window.closed:
@@ -744,6 +746,19 @@ class FixedMemoryAddress:
         return self._window.base + self._relative_offset(0)
 
     @property
+    def global_addr(self) -> int:
+        """The 64-bit WSE inter-Device logical address, not a native pointer."""
+        offset = self._relative_offset(0)
+        if self._global_base is None:
+            raise NotImplementedError("this fixed memory window has no WSE global address")
+        return offset_global_address(self._global_base, offset, self._window.nbytes)
+
+    @property
+    def l2_addr(self) -> int:
+        """The owning Device's WSE logical address for URMA operands, not a native pointer."""
+        return l2_address(self.global_addr)
+
+    @property
     def nbytes(self) -> int:
         """Number of bytes from this address to the end of the window."""
         return self._window.nbytes - self._relative_offset(0)
@@ -757,7 +772,7 @@ class FixedMemoryAddress:
         return self._offset + offset
 
     def __add__(self, byte_offset: int) -> FixedMemoryAddress:
-        return FixedMemoryAddress(self._window, self._relative_offset(byte_offset))
+        return FixedMemoryAddress(self._window, self._relative_offset(byte_offset), self._global_base)
 
     def tensor(
         self,

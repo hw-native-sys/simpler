@@ -39,6 +39,7 @@ FIELDS = (
     "shared",
 )
 ROLES = {rank: (slot, lane) for slot, members in enumerate(EXPERT_UP) for lane, rank in enumerate(members)}
+PACKET_BYTES = 8 * (5120 + 160 + 8)
 
 
 def _score_blocks(owners, sources):
@@ -81,8 +82,9 @@ def _dispatch(plan, slot, lane, cap, routes, q, s, ep2_layer):
     plan.output("selected", 384)
     plan.output("pair", cap * 8)
     if ep2_layer is not None:
-        # These windows are layer-private: ready is sufficient, there is no reuse.
-        plan.sizes["ep2"] = 2 * 8 * (5120 + 160 + 8) + 4
+        # Layer-private TX, RX, then Ready. Initialize before either peer can send.
+        plan.sizes["ep2"] = 2 * PACKET_BYTES + 4
+        plan.initialize_range("ep2", 2 * PACKET_BYTES, bytes(4))
         return role | ((ep2_layer + 1) << 42)
     if rows:
         plan.put("requests", np.asarray(rows, "<u4").tobytes())
@@ -161,6 +163,8 @@ def prepare(batch, inputs, device_ids, placement, pending):
         if rank in ROLES:
             words[rank] |= _dispatch(plan, *ROLES[rank], cap, routes, q, s, layer)
     result, static = reserve(batch, devices, owners, plans)
+    if config is not None:
+        config.workspace["gate", config.layer] = tuple(plans[members[0]].endpoint("ep2") for members in EXPERT_UP[:3])
     _tables(plans, scores, sources)
     static.retain(result["cleanup"])
     result.update(

@@ -29,7 +29,8 @@
  *                   simpler_poll_run, simpler_wait_run,
  *                   simpler_finalize_run_with_detail, simpler_finalize_run,
  *                   simpler_run, simpler_launch_run_on_stream,
- *                   simpler_validate_caller_stream, simpler_validate_execution_context,
+ *                   simpler_validate_caller_stream, simpler_validate_kernel_operator,
+ *                   simpler_validate_execution_context,
  *                   simpler_unregister_callable,
  *                   get_aicpu_dlopen_count, get_host_dlopen_count,
  *                   get_run_stream_set_create_count
@@ -50,6 +51,7 @@
  * when a caller requests it:
  *   - registration: simpler_register_callable_v2
  *   - calendar:     simpler_a5_calendar_host_contract_version
+ *   - pinned input: simpler_register_program_input_pool (A5 Program)
  *
  * WSE also exports get_chip_args_size() for its fixed argument snapshot.
  *
@@ -85,6 +87,11 @@ extern "C" {
 typedef void *RuntimeHandle;
 /** Opaque simpler runner handle, not an ACL/RTS current-context handle. */
 typedef void *DeviceContextHandle;
+
+/** Attach the child's shared input mapping through runner teardown. An unpinned pool is never published. */
+int simpler_register_program_input_pool(
+    DeviceContextHandle ctx, int device, void *base, size_t bytes, unsigned *pinned
+);
 
 #ifdef __cplusplus
 /** Onboard pinned input lease. Only handle destruction may outlive the runner. */
@@ -258,6 +265,8 @@ typedef struct NativeRunDescriptor {
     NativeRunProvenance provenance;
     /** Size in bytes of the caller's argument object. Required on WSE, ignored on other platforms. */
     uint32_t chip_args_size;
+    /** Eager operator whose framework owns the asynchronous result. Never set for tickets or capture. */
+    uint32_t framework_operator;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;
     /**
@@ -528,6 +537,14 @@ DeviceContextHandle
 create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id);
 
 /**
+ * Optional canonical participant factory for platforms with exclusive communication
+ * resources for each Device. Plain group contexts only attach ordinary shared memory.
+ */
+DeviceContextHandle create_device_context_for_group_owner(
+    const char *directory, const int32_t *device_ids, size_t count, int32_t device_id
+);
+
+/**
  * Destroy a device context created by create_device_context().
  * The caller must finalize every prepared native run and check finalize_device()
  * before destruction. Onboard runtimes refuse destruction while caller storage
@@ -675,6 +692,22 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
+/**
+ * Optional logical address directory, independent of the native memory addresses.
+ * A null windows pointer and zero capacity queries the count; a second call copies
+ * the immutable records. An unsupported directory reports zero records.
+ * The platform enumerates its own region selectors and omits unavailable regions.
+ */
+typedef struct FixedLogicalWindow {
+    int32_t core;
+    uint64_t base;
+    uint64_t bytes;
+} FixedLogicalWindow;
+int get_fixed_logical_windows_ctx(
+    DeviceContextHandle ctx, FixedLogicalWindow *windows, uint32_t capacity, uint32_t *count
+);
+// Peer Batcher attachment, before group READY.
+int prepare_batcher_peers_ctx(DeviceContextHandle ctx);
 int get_domain_memory_window_ctx(
     DeviceContextHandle ctx, int32_t device_id, int32_t core_id, uint64_t *base, uint64_t *bytes
 );
@@ -1192,6 +1225,10 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  */
 int simpler_validate_caller_stream(DeviceContextHandle ctx, void *caller_stream);
 
+/** Require an eager Kernel caller with STOP_ON_FAILURE before handing submission
+ *  to a framework queue. Never change the borrowed Context's failure policy. */
+int simpler_validate_kernel_operator(DeviceContextHandle ctx, void *caller_stream);
+
 /**
  * Validate the current borrowed RTS context before changing host run state.
  * Owned/unclaimed contexts impose no current-context requirement. This call
@@ -1353,12 +1390,10 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  */
 int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
-// Internal same-build framework owner operations. Transfer requires independently
-// retired eager DEVICE/NONE work without requested diagnostics/model references.
-// Observation acknowledges a stored original pair only on a returned zero.
-// A prior error remains the return verdict even after all_observed becomes one.
+// Retire eager DEVICE/NONE work once physical completion and cleanup are proven.
+// The framework owns asynchronous error observation on its caller stream.
+// Diagnostics and model references require their own finalization paths.
 int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle runtime);
-int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_observed);
 
 /**
  * Committed GM heap base of one arena bank, or 0 when that bank has never been

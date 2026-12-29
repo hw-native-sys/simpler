@@ -16,7 +16,6 @@
 #include "wse/chip_arg_limits.h"
 #include "wse/collective_group.h"
 #include "wse/group_types.h"
-#include "wse/urma_types.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "kernel_mode.h"
 
@@ -36,6 +35,8 @@ struct WseLaunchSpec {
     uint32_t thread_num{1};
     // Exactly one entry per Block, indexed by block_id.
     std::vector<WseBlockPlacement> placement;
+    // Ordinary Blocks wait for DATA_DRIVEN inputs in their own argument list.
+    // Shared arguments and sync-start launches use a single set of waits.
     std::vector<const CoreTaskArgs *> block_args;
     std::vector<uint32_t> group_ids;
     // Expose only named remote SRAM windows. No synchronization slots are allocated.
@@ -68,7 +69,6 @@ struct WseOrchOps : OrchOps {
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
     const std::vector<wse::SramAllocation> *sram{};  // Borrowed for the Host orchestration call.
     void (*bind_sram)(OrchContext *, int32_t);
-    void (*register_urma_window)(OrchContext *, const wse::UrmaRegistration &);
     simpler::hbg::Tensor (*tensor)(OrchContext *, uint32_t, const TensorCreateInfo &, DepMode);
     TaskOutputTensors (*submit_comm)(OrchContext *, const CoreTaskArgs &, const WseCommSpec &);
 };

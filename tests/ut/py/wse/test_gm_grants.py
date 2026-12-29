@@ -27,7 +27,7 @@ namespace wse {{
 constexpr unsigned DEFAULT_CORES = 2, DEFAULT_PES = 4;
 constexpr uint32_t DEVICES_PER_GM_DOMAIN = {domain_width};
 constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = 4096, DEFAULT_CALENDAR_SYNC_BYTES = 4096;
-constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes};
+constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}, DEFAULT_BATCHER_GM_BYTES = 0;
 constexpr uint64_t DEFAULT_CAPACITIES[] = {{8192, 12288}}, DEFAULT_RESERVES[] = {{4096, 4096}};
 }}
 """)

@@ -211,6 +211,8 @@ bool write_fd(int fd, const char *record, size_t size) {
 
 bool write_stderr(const char *record, size_t size) { return write_fd(STDERR_FILENO, record, size); }
 
+int32_t atomic_load_i32(const int32_t *value) { return __atomic_load_n(value, __ATOMIC_ACQUIRE); }
+
 uint64_t atomic_load_u64(const uint64_t *value) { return __atomic_load_n(value, __ATOMIC_ACQUIRE); }
 
 void atomic_add_u64(uint64_t *value, uint64_t count) { __atomic_fetch_add(value, count, __ATOMIC_RELAXED); }
@@ -228,11 +230,32 @@ void count_drop(SimplerHostLogState *state, SimplerHostLogDropReason reason) {
     atomic_add_u64(&state->dropped_by_reason[reason], 1);
 }
 
-long host_trace_tid() {
+// Invocation scopes save and restore only the prefix. Per-thread logging
+// state survives nested scopes in every module bound to the same writer.
+struct TraceThread {
+    SimplerHostTraceState trace;
+    pid_t process;
+    long tid;
+};
+static_assert(std::is_trivial_v<TraceThread> && std::is_standard_layout_v<TraceThread>);
+
+TraceThread *thread_state(SimplerHostLogState *shared) {
+    const auto encoded = atomic_load_u64(&shared->trace_key_plus_one);
+    return encoded ? static_cast<TraceThread *>(pthread_getspecific(static_cast<pthread_key_t>(encoded - 1))) : nullptr;
+}
+
+long host_trace_tid(pid_t pid, SimplerHostLogState *shared) {
 #if defined(__linux__) && defined(SYS_gettid)
-    return static_cast<long>(syscall(SYS_gettid));
+    auto *thread = thread_state(shared);
+    if (thread == nullptr) return static_cast<long>(syscall(SYS_gettid));
+    if (thread->process != pid) {
+        thread->tid = static_cast<long>(syscall(SYS_gettid));
+        thread->process = pid;
+    }
+    return thread->tid;
 #else
-    return static_cast<long>(getpid());
+    (void)shared;
+    return static_cast<long>(pid);
 #endif
 }
 
@@ -243,11 +266,12 @@ void copy_span_field(char (&dst)[N], const char *src) {
     dst[length] = '\0';
 }
 
-CapturedSpan capture_span(const SimplerHostSpan &span, int64_t monotonic_ns) {
-    CapturedSpan captured;
+void capture_span(
+    CapturedSpan &captured, const SimplerHostSpan &span, int64_t monotonic_ns, pid_t pid, SimplerHostLogState *shared
+) {
     captured.monotonic_ns = monotonic_ns;
     captured.thread = static_cast<unsigned long>(reinterpret_cast<uintptr_t>(pthread_self()));
-    captured.tid = host_trace_tid();
+    captured.tid = host_trace_tid(pid, shared);
     captured.invocation_id = span.invocation_id;
     captured.callable_hash = span.callable_hash;
     captured.depth = span.depth;
@@ -255,7 +279,6 @@ CapturedSpan capture_span(const SimplerHostSpan &span, int64_t monotonic_ns) {
     captured.duration_ns = span.duration_ns;
     copy_span_field(captured.name, span.name);
     copy_span_field(captured.attributes, span.attributes ? span.attributes : "");
-    return captured;
 }
 
 void format_span_line(TextRecord &record, const CapturedSpan &span, const char *fmt, ...) {
@@ -375,6 +398,32 @@ struct UnmapQueue {
     }
 };
 
+// An inherited sink can outlive the mapping that holds its queue. A zero
+// marker in the child rejects it before the first access to a queue slot.
+class WriterProcess {
+public:
+    WriterProcess() {
+#if defined(MADV_WIPEONFORK)
+        void *page = mmap(nullptr, sizeof(pid_t), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (page == MAP_FAILED) return;
+        if (madvise(page, sizeof(pid_t), MADV_WIPEONFORK) != 0) {
+            (void)munmap(page, sizeof(pid_t));
+            return;
+        }
+        owner_ = ::new (page) pid_t(getpid());
+#endif
+    }
+    ~WriterProcess() {
+        if (owner_) (void)munmap(owner_, sizeof(pid_t));
+    }
+    WriterProcess(const WriterProcess &) = delete;
+    WriterProcess &operator=(const WriterProcess &) = delete;
+    bool matches(pid_t expected) const { return (owner_ ? *owner_ : getpid()) == expected; }
+
+private:
+    pid_t *owner_ = nullptr;
+};
+
 struct HostLogAsyncSink {
     explicit HostLogAsyncSink(SimplerHostLogState *shared_state) :
         state(shared_state),
@@ -449,6 +498,7 @@ struct HostLogAsyncSink {
 
     SimplerHostLogState *state;
     pid_t pid;
+    WriterProcess process;
 
     static int enqueue(void *context, SimplerHostLogState *state, const char *record, uint32_t size) {
         return submit(context, state, size, [&](QueuedRecord &out) {
@@ -462,7 +512,8 @@ struct HostLogAsyncSink {
     enqueue_span(void *context, SimplerHostLogState *state, const SimplerHostSpan *span, int64_t monotonic_ns) {
         return submit(context, state, sizeof(CapturedSpan), [&](QueuedRecord &out) {
             out.kind = QueuedRecord::Kind::Span;
-            out.span = capture_span(*span, monotonic_ns);
+            auto *captured = ::new (&out.span) CapturedSpan;
+            capture_span(*captured, *span, monotonic_ns, static_cast<HostLogAsyncSink *>(context)->pid, state);
         });
     }
 
@@ -475,7 +526,8 @@ private:
             count_drop(state, SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
             return 0;
         }
-        if (sink->state != state || sink->pid != getpid() || size > kRecordCapacity) {
+        if (sink->state != state || !sink->process.matches(sink->pid) ||
+            sink->pid != atomic_load_i32(&state->sink_process_pid) || size > kRecordCapacity) {
             sink->producer_done();
             count_drop(state, SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
             return 0;
@@ -515,8 +567,7 @@ private:
         fill(slot->record);
         atomic_add_u64(&state->pending_record_count, 1);
         slot->sequence.store(position + 1, std::memory_order_release);
-        sink->queue_size.fetch_add(1, std::memory_order_release);
-        (void)sem_post(sink->ready);
+        if (sink->published.fetch_add(1, std::memory_order_release) == 0) (void)sem_post(sink->ready);
         sink->producer_done();
         return 1;
     }
@@ -530,47 +581,36 @@ private:
     }
 
     bool pop(QueuedRecord *record) {
-        if (queue_size.load(std::memory_order_acquire) == 0) return false;
         QueueSlot &slot = (*queue)[dequeue_position % kQueueCapacity];
         if (slot.sequence.load(std::memory_order_acquire) != dequeue_position + 1) return false;
         *record = slot.record;
         slot.sequence.store(dequeue_position + kQueueCapacity, std::memory_order_release);
         ++dequeue_position;
-        queue_size.fetch_sub(1, std::memory_order_release);
         return true;
     }
 
     void run() {
-        size_t ready_tokens = 0;
+        size_t available = 0;
         for (;;) {
-            if (ready_tokens == 0) {
-                int result;
-                do {
-                    result = sem_wait(ready);
-                } while (result != 0 && errno == EINTR);
-                if (result != 0) return;
-                if (stopping.load(std::memory_order_acquire) && queue_size.load(std::memory_order_acquire) == 0) return;
-                ++ready_tokens;
-            }
-
             QueuedRecord record;
-            // Producers can publish adjacent MPSC positions out of order. A
-            // later token may wake us before the next position is visible, so
-            // retain every later token and sleep for the earlier producer's
-            // token instead of burning a CPU in an unbounded yield loop.
-            if (!pop(&record)) {
+            if (available == 0 || !pop(&record)) {
 #if defined(SIMPLER_HOST_LOG_TEST_HOOKS)
-                if (auto hook = g_before_gap_wait_hook.load(std::memory_order_acquire); hook != nullptr) hook();
+                if (available != 0) {
+                    if (auto hook = g_before_gap_wait_hook.load(std::memory_order_acquire); hook != nullptr) hook();
+                }
 #endif
+                // One semaphore token covers all publications until the exchange.
+                // A later slot can arrive first. Keep its credit and let the missing
+                // head start a fresh notification even while the queue is nonempty.
                 int result;
                 do {
                     result = sem_wait(ready);
                 } while (result != 0 && errno == EINTR);
-                if (result != 0) return;
-                ++ready_tokens;
+                if (result != 0 || stopping.load(std::memory_order_acquire)) return;
+                available += published.exchange(0, std::memory_order_acquire);
                 continue;
             }
-            --ready_tokens;
+            --available;
 
             try {
                 TextRecord rendered;
@@ -589,7 +629,7 @@ private:
     }
 
     std::unique_ptr<QueueSlots, UnmapQueue> queue;
-    std::atomic<size_t> queue_size{0};
+    std::atomic<size_t> published{0};
     std::atomic<size_t> enqueue_position{0};
     size_t dequeue_position = 0;
     sem_t *ready = SEM_FAILED;
@@ -629,8 +669,6 @@ void initialize_trace_key(SimplerHostLogState *state) {
     }
     __atomic_store_n(&state->trace_key_plus_one, static_cast<uint64_t>(owner.key) + 1, __ATOMIC_RELEASE);
 }
-
-int32_t atomic_load_i32(const int32_t *value) { return __atomic_load_n(value, __ATOMIC_ACQUIRE); }
 
 void atomic_store_i32(int32_t *value, int32_t desired) { __atomic_store_n(value, desired, __ATOMIC_RELEASE); }
 
@@ -715,9 +753,9 @@ SimplerHostTraceState *HostLogger::trace_state() {
     const uint64_t encoded = atomic_load_u64(&shared->trace_key_plus_one);
     if (encoded == 0) return nullptr;
     const auto key = static_cast<pthread_key_t>(encoded - 1);
-    auto *trace = static_cast<SimplerHostTraceState *>(pthread_getspecific(key));
-    if (trace != nullptr) return trace;
-    trace = static_cast<SimplerHostTraceState *>(std::calloc(1, sizeof(SimplerHostTraceState)));
+    auto *trace = static_cast<TraceThread *>(pthread_getspecific(key));
+    if (trace != nullptr) return &trace->trace;
+    trace = static_cast<TraceThread *>(std::calloc(1, sizeof(TraceThread)));
     if (trace == nullptr) {
         report_trace_failure(shared, "calloc", ENOMEM);
         return nullptr;
@@ -728,7 +766,7 @@ SimplerHostTraceState *HostLogger::trace_state() {
         report_trace_failure(shared, "pthread_setspecific", error);
         return nullptr;
     }
-    return trace;
+    return &trace->trace;
 }
 
 uint64_t HostLogger::allocate_trace_invocation() {
@@ -937,11 +975,14 @@ const char *HostLogger::level_name(LogLevel level) const {
 namespace {
 template <class Callback, class... Args>
 bool enqueue_record(SimplerHostLogState *shared, Callback *callback, Args... args) {
-    const int32_t pid = static_cast<int32_t>(getpid());
     if (!acquire_sink_producer(shared)) {
         count_drop(shared, SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
         return false;
     }
+    // Only the process-owned span callback can check the writer's fork
+    // marker. A caller-supplied text sink has no such contract.
+    const auto pid =
+        std::is_same_v<Callback, SimplerHostLogEnqueueSpanFn> ? atomic_load_i32(&shared->sink_process_pid) : getpid();
     if (atomic_load_i32(&shared->sink_owner_pid) != pid) {
         release_sink_producer(shared);
         count_drop(shared, SIMPLER_HOST_LOG_DROP_NOT_ADMITTED);
@@ -1038,7 +1079,9 @@ void HostLogger::log_host_span(const SimplerHostSpan *span) {
 
     // Initialization before the final fork and synchronous text-only sinks.
     TextRecord record;
-    render_span(record, capture_span(*span, now));
+    CapturedSpan captured;
+    capture_span(captured, *span, now, getpid(), shared);
+    render_span(record, captured);
     submit_text(shared, record);
 }
 

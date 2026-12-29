@@ -26,6 +26,7 @@ from .strace_timing import (
     host_record_spans,
     load_host_phase_records,
     read_log_spans,
+    unique_spans,
 )
 
 _LIFETIMES = {"chip.run", "chip.run.runner_run"}
@@ -203,7 +204,7 @@ def build_host_trace(
     buffer_detail=True,
 ) -> dict[str, Any]:
     """Compose recorded actors, native lifetimes, bounded chip timing and identity links."""
-    spans = list({(s.pid, s.tid, s.inv, s.name, s.ts, s.dur, s.attrs): s for s in spans}.values())
+    spans = unique_spans(spans)
     supply_records = list(supply_records)
     selected, parent_dispatches, parent_context = _select_invocations(spans, run_ids, native_pid)
     runs = _observed_runs(spans, selected, parent_dispatches)

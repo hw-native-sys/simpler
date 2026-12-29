@@ -224,19 +224,40 @@ Direct Program submission snapshots readable HOST/H2D tensors up to 4 MiB
 each, including INOUT initial values. The accepted descriptors retain their
 original addresses for overlap checks and D2H. Eligible inputs are packed once
 in IN then INOUT order, with gaps matching the aligned device slices. The
-512 KiB parallel copy threshold affects packing only. H2D remains
-synchronous. HBG copies inputs during bind and TMR copies them just after
-bind. Larger H2D tensors keep the existing transfer path.
+512 KiB parallel copy threshold affects packing only. Onboard Program preparation
+records H2D spans backed by retained pinned snapshots for upload at launch on the
+Run's AICPU stream. Borrowed sources and temporary packing buffers still copy
+synchronously during preparation: HBG during bind and TMR just after bind.
+A successful prepare does not establish that device inputs are ready; launch
+orders upload completion before either AICPU or AICore consumption. Larger H2D
+tensors keep the existing transfer path.
 
 The caller can refill a range after a successful submit only if all of its
 uses are snapshotted reads. This includes ready external inputs of local L3
-chip groups, whose shared values are saved before dispatch. Each task stores
-its ready reads in one shared heap allocation. Broadcast ranks share equal
-ranges. Child dispatch keeps its existing transfer path. Direct MPI sends
-saved bytes through inline or chunked staging and charges the usual staging
-budget. A producer's output remains dependency ordered.
-Keep the backing registered and alive
-through release even after refilling. To reuse unchanged data, upload once
+chip groups, whose shared values are saved before dispatch. Local A5 HBG
+Program workers register a separate 32 MiB shared input pool per chip at
+startup. The Worker owns this mapping independently of the request frames.
+The parent can snapshot ready H2D reads directly into that chip's aligned
+IN band. Each eligible rank gets one copy of each input, including broadcasts.
+L2 fills pending reads and INOUT values at preparation, retaining their
+original descriptors. Each rank receives the offset of its reservation,
+including when L2 must fill every slice after its producers finish.
+When every rank has finished, the scheduler releases successful ranks'
+ranges before waking the submitter. A mailbox acknowledgement alone cannot
+recycle a range. A failed member's range stays reserved until Worker shutdown
+because its completion report cannot confirm that DMA has stopped. Other
+ranges remain usable. The runner unregisters the pool after draining uploads.
+
+Other ready inputs use one shared heap allocation per task, with identical
+ranges shared across ranks. This includes Host controls and packs that cannot
+acquire a registered range or exceed the 16 MiB coalescing limit. Resource
+exhaustion and unavailable pinning allow fallback. Other registration
+errors fail Worker startup. A5 HBG
+mailbox fallback uploads these compact snapshots directly during bind.
+Direct MPI sends saved bytes through inline or chunked staging and charges
+the usual staging budget. A producer's output remains dependency ordered.
+Keep the backing registered and alive through release even after refilling.
+To reuse unchanged data, upload once
 and pass DEVICE/NONE as long as that device copy remains valid.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
 orchestration returns UNSUPPORTED for it. Invalid location/transfer pairs return
@@ -265,11 +286,13 @@ After H2D binding, the orchestration argument is DEVICE/NONE. Device tasks,
 Graph boundaries and dispatch predicates reject HOST arguments. HBG host access
 rejects DEVICE arguments regardless of producer readiness: it performs no hidden
 D2H/H2D, no device mapping, and no mid-call wait for a producer. If both sides need
-a control tensor, pass two entries as above. H2D copying precedes host orchestration,
-so a host-only write changes only the host backing; it does not update the separate
-device argument. To read a prior device result on the host, wait and explicitly
-copy it before submitting the next call. The caller retains host backing through
-completion; argument registration does not transfer its ownership.
+a control tensor, pass two entries as above. H2D input values are fixed before
+host orchestration, either in an accepted snapshot or by a synchronous copy.
+A host-only write therefore changes only the host backing; it does not update
+the separate device argument, even when a retained pinned snapshot uploads later
+at launch. To read a prior device result on the host, wait and explicitly copy it
+before submitting the next call. The caller retains host backing through completion;
+argument registration does not transfer its ownership.
 
 [Direct MPI](direct-mpi/protocol.md#remotetensordesc) carries the tag and
 transfer in each remote descriptor's flags. The encoder rejects requests the

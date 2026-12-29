@@ -908,6 +908,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 );
                 if (gate_rc != 0) return gate_rc;
             }
+            if (const int rc = queue_program_inputs(prepared, sink); rc != 0) return rc;
             if (prepared.join.predecessor_owner != nullptr) {
                 const int join_rc = queue_cross_run_wait(prepared, streams.aicpu, sink);
                 if (join_rc != 0) return join_rc;
@@ -989,8 +990,7 @@ int DeviceRunner::queue_cross_run_wait(
 ) {
     void *predecessor_boundary = nullptr;
     int rc = open_cross_run_wait(prepared, &predecessor_boundary);
-    // Nothing has been submitted yet, so a refusal here leaves the run
-    // rollback-able and the caller's launch reports it as never started.
+    // A refusal submits no wait. Any earlier input upload still requires a drain.
     if (rc != 0) return rc;
 
     const aclError wait_rc = aclrtStreamWaitEvent(static_cast<aclrtStream>(waiter_stream), predecessor_boundary);

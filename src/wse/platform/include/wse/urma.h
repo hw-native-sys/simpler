@@ -30,9 +30,30 @@ inline UrmaBinding urma_binding(const int64_t *args) {
 }  // namespace detail
 
 // Write is issued by the source Core; Read by the destination Core.
+// All addresses are owning-Device L2 PA (local simulated byte addresses).
 inline UrmaEvent urma_submit(const int64_t *args, const UrmaTransfer &transfer) {
     const auto [port, worker] = detail::urma_binding(args);
     return port.submit(port.engine, worker, transfer);
+}
+
+inline UrmaEvent urma_write(
+    const int64_t *args, uint64_t src_addr, uint32_t dst_rank, uint64_t dst_addr, uint64_t bytes,
+    uint64_t notify_addr = 0, uint32_t notify_value = 0
+) {
+    return urma_submit(
+        args, {src_addr, dst_addr, dst_rank, bytes ? 1u : 0u, bytes, bytes, bytes, notify_addr, notify_value,
+               UrmaOperation::Write}
+    );
+}
+
+inline UrmaEvent urma_read(
+    const int64_t *args, uint32_t src_rank, uint64_t src_addr, uint64_t dst_addr, uint64_t bytes,
+    uint64_t notify_addr = 0, uint32_t notify_value = 0
+) {
+    return urma_submit(
+        args, {src_addr, dst_addr, src_rank, bytes ? 1u : 0u, bytes, bytes, bytes, notify_addr, notify_value,
+               UrmaOperation::Read}
+    );
 }
 
 inline bool urma_test(const int64_t *args, UrmaEvent event) {
@@ -53,10 +74,9 @@ inline void urma_release(const int64_t *args, UrmaEvent event) {
     port.release(port.engine, worker, event);
 }
 
-// The receiver waits for the exact epoch in its local notification window.
-inline void
-urma_wait_notify(const int64_t *args, UrmaWindow window, uint64_t offset, uint32_t value, uint32_t timeout_ms = 30000) {
+// The receiver waits for the exact epoch at a local application SRAM L2 logical address.
+inline void urma_wait_notify(const int64_t *args, uint64_t address, uint32_t value, uint32_t timeout_ms = 30000) {
     const auto [port, worker] = detail::urma_binding(args);
-    port.wait_notify(port.engine, worker, window, offset, value, timeout_ms);
+    port.wait_notify(port.engine, worker, address, value, timeout_ms);
 }
 }  // namespace wse

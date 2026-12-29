@@ -121,7 +121,7 @@ int DeviceRunner::capture_owned_context(int device_id) {
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     owned_context_ = context;
-    return 0;
+    return scheduler_notifications_.reopen();
 }
 
 int DeviceRunner::bind_current_thread(int device_id) {
@@ -587,9 +587,8 @@ int DeviceRunner::prepare_execution(
                     }
                     sole_owner = res.owner;
                 }
-                const auto &obs = *native_run_observations_.begin();
-                idle_sole_owner = reservations_ok && sole_owner != nullptr && !obs.caller_owned &&
-                                  obs.kind == NativeRunObservation::Kind::RunOwner && obs.owner == sole_owner;
+                const auto &[owner, caller_owned] = *native_run_observations_.begin();
+                idle_sole_owner = reservations_ok && sole_owner != nullptr && !caller_owned && owner == sole_owner;
             }
         }
         if (idle_sole_owner) {
@@ -750,6 +749,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
 
             if (!prepared.caller_owns_submission) prepared.device_progress.publish(RunProgressState::Enqueuing);
 
+            if (const int rc = queue_program_inputs(prepared, sink); rc != 0) return rc;
             // The successor's CPU stream may differ from its predecessor's.
             if (prepared.join.predecessor_owner != nullptr) {
                 const int join_rc = queue_cross_run_wait(prepared, streams.aicpu, sink);
@@ -1296,8 +1296,7 @@ int DeviceRunner::queue_cross_run_wait(
 ) {
     void *predecessor_boundary = nullptr;
     const int rc = open_cross_run_wait(prepared, &predecessor_boundary);
-    // Nothing has been submitted yet, so a refusal here leaves the run
-    // rollback-able and the caller's launch reports it as never started. It is
+    // A refusal submits no wait. Any earlier input upload still requires a drain. It is
     // not a licence to retry: the lane reaches an ordinary launch only through
     // the explicit decline the runtime and the claim already express.
     if (rc != 0) return rc;

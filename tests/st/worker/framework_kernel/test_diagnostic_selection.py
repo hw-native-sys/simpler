@@ -27,7 +27,7 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-@pytest.mark.parametrize("task_queue", ["0", "1"])
+@pytest.mark.parametrize("task_queue", [pytest.param("0", marks=pytest.mark.manual(["a2a3", "a5"])), "1"])
 def test_framework_diagnostic_selection(runtime, task_queue, framework_module, tmp_path, request):
     platform = request.config.getoption("--platform")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]

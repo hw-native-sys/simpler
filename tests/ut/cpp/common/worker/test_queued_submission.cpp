@@ -112,6 +112,7 @@ TEST(QueuedSubmissionTest, ClaimedPublicationIsIncompleteUntilTheOriginalActionR
     });
     entered.get_future().wait();
     // The action holds neither the token mutex nor a publication proof.
+    EXPECT_FALSE(submission.framework_submit_error());
     EXPECT_FALSE(submission.with_framework_run(false, [](FakeRun &) {
         return true;
     }));
@@ -119,9 +120,23 @@ TEST(QueuedSubmissionTest, ClaimedPublicationIsIncompleteUntilTheOriginalActionR
     EXPECT_THROW(submission.claim_framework(), std::logic_error);
     release.set_value();
     callback.get();
+    EXPECT_FALSE(submission.framework_submit_error());
     EXPECT_TRUE(submission.with_framework_run(true, [](FakeRun &run) {
         return run.done();
     }));
+}
+
+TEST(QueuedSubmissionTest, OnlyAFrameworkActionFailureCanRequireFrameworkOwnerRecovery) {
+    for (bool framework : {false, true}) {
+        Submission submission([]() -> FakeRun {
+            throw std::runtime_error("no native run returned");
+        });
+        if (framework) submission.claim_framework();
+        EXPECT_THROW(submission.submit(), std::runtime_error);
+        EXPECT_EQ(submission.framework_submit_error() != nullptr, framework);
+        submission.retire();
+        EXPECT_FALSE(submission.framework_submit_error());
+    }
 }
 
 TEST(QueuedSubmissionTest, ConcurrentClaimAndSubmitHaveOneImmutableOwnershipChoice) {

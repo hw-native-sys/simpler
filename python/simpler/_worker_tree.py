@@ -27,10 +27,10 @@ LaunchMode = Literal["local", "mpi", "default_mpi"]
 
 def _snapshot_settings(settings: Mapping[str, object]) -> Mapping[str, object]:
     from ._runtime_env import RuntimeEnvFields  # noqa: PLC0415
-    from .startup_preparation import NodeStartupHook, normalize_startup_artifacts  # noqa: PLC0415
+    from .startup_artifacts import normalize_startup_artifacts  # noqa: PLC0415
 
     def freeze(value: object) -> object:
-        if value is None or type(value) in (bool, int, float, str, bytes, NodeStartupHook, RuntimeEnvFields):
+        if value is None or type(value) in (bool, int, float, str, bytes, RuntimeEnvFields):
             return value
         if isinstance(value, Mapping):
             return MappingProxyType({key: freeze(item) for key, item in value.items()})
@@ -108,18 +108,18 @@ def _select_launch_mode(plan: WorkerPlan, transport: str, platform_declared: boo
     root, settings = plan.topology, plan.settings
     if transport not in ("auto", "mpi", "mailbox"):
         raise ValueError("transport must be 'auto', 'mpi' or 'mailbox'")
-    preparation = bool(settings.get("startup_hook") or settings.get("startup_artifacts"))
+    artifacts = settings.get("startup_artifacts")
     interpreter = settings.get("mpi_python_executable") is not None
     if root.level == 2:
-        if transport != "auto" or preparation or interpreter:
+        if transport != "auto" or artifacts or interpreter:
             raise ValueError("a standalone L2 has no child transport and requires transport='auto'")
         return "local"
-    if preparation and not any(child.level >= 3 for child in root.workers):
-        raise ValueError("startup_hook and startup_artifacts require a non-root Direct MPI scheduler")
+    if artifacts and not any(child.level >= 3 for child in root.workers):
+        raise ValueError("startup_artifacts require a non-root Direct MPI scheduler")
     remote = any(child.host != root.host for child in _descendants(root))
-    if remote or preparation or interpreter:
+    if remote or artifacts or interpreter:
         if transport == "mailbox":
-            raise ValueError("cross-host placement, startup preparation and mpi_python_executable require MPI")
+            raise ValueError("cross-host placement, startup_artifacts and mpi_python_executable require MPI")
         return "mpi"
     if transport == "auto":
         # Only standalone L3s use the platform default. A CPU pool opts in
@@ -145,7 +145,6 @@ def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[Worke
     from simpler_setup.platform_info import parse_platform  # noqa: PLC0415
 
     from .mpi_direct_topology import direct_mpi_comm_profile, supports_direct_mpi  # noqa: PLC0415
-    from .startup_preparation import NodeStartupHook  # noqa: PLC0415
 
     conflicts = config.keys() & {
         "name",
@@ -168,6 +167,7 @@ def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[Worke
         "num_sub_workers",
         "subworkers",
         "remote_session_timeout_s",
+        "startup_hook",
     }
     if conflicts:
         raise TypeError(f"unexpected Worker arguments with WorkerSpec: {sorted(conflicts)}")
@@ -184,8 +184,6 @@ def resolve_launch_plan(spec: WorkerSpec, config: dict[str, Any]) -> tuple[Worke
         config["collect_across_runs"] = False
     if not isinstance(config["collect_across_runs"], bool):
         raise TypeError("collect_across_runs must be a bool")
-    if config.get("startup_hook") is not None and not isinstance(config["startup_hook"], NodeStartupHook):
-        raise TypeError("startup_hook must be a NodeStartupHook")
     config.setdefault("startup_timeout_s", 120.0)
     config.setdefault("session_timeout_s", 30.0)
     for name in (

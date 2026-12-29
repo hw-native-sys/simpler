@@ -20,6 +20,7 @@ struct Counters {
     int abandoned{0};
     bool fail_release{false};
     size_t allocated{0};
+    size_t mapped{0};
     size_t capacity_limit{SIZE_MAX};
 };
 class FakePool final : public SchedulerNotificationStorage {
@@ -30,40 +31,65 @@ public:
         purpose_(purpose) {
         ++counts_.created;
     }
-    size_t capacity() const override { return capacity_; }
+    size_t capacity() const override { return addresses_.size(); }
     SchedulerDoneNotifications prepare(size_t count) override {
         ++counts_.prepared;
-        if (count > capacity_) {
-            const auto growth = std::min(count - capacity_, counts_.capacity_limit - counts_.allocated);
-            capacity_ += growth;
-            counts_.allocated += growth;
-        }
-        if (count > capacity_ && scheduler_notification_is_required(purpose_))
+        grow(count);
+        if (count > capacity() && scheduler_notification_is_required(purpose_))
             throw SchedulerNotificationQuotaExceeded("CntNotify exhausted");
-        SchedulerDoneNotifications result{std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
-        std::fill_n(result.addresses.begin(), std::min(capacity_, count), 32);
-        if (scheduler_notification_uses_counter(purpose_))
-            std::fill_n(result.add_addresses.begin(), std::min(capacity_, count), 40);
-        return result;
+        return table(count);
+    }
+    SchedulerDoneNotifications prepare_ordered(size_t minimum, size_t) override {
+        if (counts_.capacity_limit == SIZE_MAX) throw std::logic_error("test requires a finite notification grant");
+        ++counts_.prepared;
+        const auto available = capacity() + counts_.capacity_limit - counts_.allocated;
+        if (available < minimum) throw SchedulerNotificationQuotaExceeded("CntNotify exhausted");
+        grow(available);
+        return table(capacity());
     }
     int release() override {
         ++counts_.released;
         if (counts_.fail_release) return -7;
-        counts_.allocated -= capacity_;
-        capacity_ = 0;
+        counts_.allocated -= capacity();
+        addresses_.clear();
         return 0;
     }
-    void abandon() noexcept override { ++counts_.abandoned; }
+    void abandon() noexcept override {
+        ++counts_.abandoned;
+        counts_.allocated -= capacity();
+        addresses_.clear();
+    }
 
 private:
+    void grow(size_t count) {
+        while (capacity() < count && counts_.allocated < counts_.capacity_limit) {
+            addresses_.push_back(static_cast<uint64_t>(++counts_.mapped) * 32);
+            ++counts_.allocated;
+        }
+    }
+    SchedulerDoneNotifications table(size_t count) const {
+        std::vector<uint64_t> addresses(count, 0);
+        std::copy_n(addresses_.begin(), std::min(capacity(), count), addresses.begin());
+        return {std::move(addresses), {}};
+    }
     Counters &counts_;
     const SchedulerNotificationPurpose purpose_;
-    size_t capacity_{0};
+    std::vector<uint64_t> addresses_;
 };
-struct Fixture {
-    SchedulerNotificationCache cache;
+template <class Cache>
+struct CacheFixture {
+    Cache cache;
     Counters counts;
     int context{};
+    int acquire_ordered(SchedulerDoneNotifications &out, size_t count) {
+        return cache.acquire_ordered(
+            &context, count, 2,
+            [&](void *ctx, SchedulerNotificationPurpose purpose) {
+                return std::make_shared<FakePool>(ctx, purpose, counts);
+            },
+            &out
+        );
+    }
     int acquire(
         SchedulerDoneNotifications &out, size_t size = 8,
         SchedulerNotificationPurpose purpose = SchedulerNotificationPurpose::TASK_STATE, uint32_t slot = 0,
@@ -78,5 +104,7 @@ struct Fixture {
         );
     }
 };
+
+using Fixture = CacheFixture<SchedulerNotificationCache>;
 
 }  // namespace scheduler_notification_test

@@ -15,7 +15,7 @@ import time
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler._scoped_registration import Registration
-from simpler.startup_preparation import NodeStartupHook
+from simpler.startup_artifacts import StartupArtifactSpec
 
 from ._harness import TEST_WALL_BUDGET_S, hard_timeout, requires_sim_binaries
 
@@ -261,7 +261,7 @@ def test_sim_device_starts_alone_and_nested(level):
         ({"subworker_ids": [7]}, "WorkerSpec"),
         ({"global_device_ranks": [1]}, "global_device_ranks"),
         ({"enable_sdma": True}, "enable_sdma"),
-        ({"startup_hook": lambda: None}, "NodeStartupHook"),
+        ({"startup_artifacts": ["invalid"]}, "StartupArtifactSpec"),
         ({"collect_across_runs": 1}, "collect_across_runs"),
         ({"heap_ring_size": True}, "heap_ring_size"),
         ({"heap_ring_size": -1}, "heap_ring_size"),
@@ -271,7 +271,10 @@ def test_sim_device_starts_alone_and_nested(level):
         ({"transport": "mpi", "platform": "a2a3sim", "comm_profile": "a3-fabric-v1"}, "comm_profile"),
         ({"transport": "mailbox", "platform": "a5sim", "comm_profile": "a5-fabric-v1"}, "comm_profile"),
         ({"transport": "mailbox", "mpi_python_executable": sys.executable}, "require MPI"),
-        ({"transport": "mailbox", "startup_hook": NodeStartupHook("test:setup")}, "require MPI"),
+        (
+            {"transport": "mailbox", "startup_artifacts": [StartupArtifactSpec("app.tar.gz", "0" * 64, "app")]},
+            "require MPI",
+        ),
         ({"startup_timeout_s": float("nan")}, "startup_timeout_s"),
         ({"py_control_timeout_s": float("nan")}, "py_control_timeout_s"),
         ({"py_control_timeout_s": float("inf")}, "py_control_timeout_s"),
@@ -303,7 +306,8 @@ def test_transport_requires_an_eligible_target():
     with pytest.raises(ValueError, match="standalone L2"):
         Worker(WorkerSpec(2, device_id=0), transport="mailbox")
     with pytest.raises(ValueError, match="non-root Direct MPI scheduler"):
-        Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), startup_hook=NodeStartupHook("test:setup"))
+        artifact = StartupArtifactSpec("app.tar.gz", "0" * 64, "app")
+        Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), startup_artifacts=[artifact])
 
 
 @pytest.mark.parametrize(

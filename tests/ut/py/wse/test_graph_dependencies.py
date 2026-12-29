@@ -14,7 +14,10 @@ import json
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts import capture_counts, single_dispatch
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import assert_front_branch_independence
+from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import (
+    assert_front_branch_independence,
+    assert_index_dependencies,
+)
 
 
 @pytest.fixture
@@ -130,6 +133,47 @@ def test_rejects_cross_branch_ancestors(captured_graph, pred, succ, source):
 def test_query_delivery_can_join_cache(captured_graph):
     path, _ = captured_graph(extra_edges=(("cache", "query", "explicit"),))
     assert_front_branch_independence(path)
+
+
+def test_window_rejects_explicit_query_wait(captured_graph):
+    path, _ = captured_graph(extra_edges=(("query", "window", "explicit"),))
+    with pytest.raises(AssertionError, match="K221"):
+        assert_front_branch_independence(path)
+
+
+def test_window_allows_tensor_dependency(captured_graph):
+    path, _ = captured_graph(extra_edges=(("query", "window", "tensormap"),))
+    assert_front_branch_independence(path)
+
+
+@pytest.fixture
+def index_graph():
+    ids = {k: f"task-{k}" for k in (229, 18, 20, 60, 131, 132, 226, 216, "qb", "post")}
+    edges = [
+        dict(pred=ids[a], succ=ids[b], source="explicit")
+        for a, b in ((131, 216), ("qb", 216), (216, "post"), (131, "post"), ("qb", "post"), (60, 132))
+    ]
+    return ids, edges
+
+
+@pytest.mark.parametrize("producer", [131, "qb"])
+def test_index_post_requires_direct_producers(index_graph, producer):
+    ids, edges = index_graph
+    assert_index_dependencies(ids, edges)
+    for edge in edges:
+        if (edge["pred"], edge["succ"]) == (ids[producer], ids["post"]):
+            edge["source"] = "tensormap"
+    with pytest.raises(AssertionError, match="Post"):
+        assert_index_dependencies(ids, edges)
+
+
+@pytest.mark.parametrize("source,target", [(132, 131), (18, "qb"), (131, 20), (60, 18), (229, 226)])
+@pytest.mark.parametrize("kind", ["explicit", "tensormap"])
+def test_rejects_serialized_index_branches(index_graph, source, target, kind):
+    ids, edges = index_graph
+    edges.append(dict(pred=ids[source], succ=ids[target], source=kind))
+    with pytest.raises(AssertionError, match="Key blocks|unexpected ancestor path"):
+        assert_index_dependencies(ids, edges)
 
 
 def test_rejects_absent_edge_task_id(captured_graph):

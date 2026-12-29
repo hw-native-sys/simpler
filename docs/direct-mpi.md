@@ -120,35 +120,32 @@ publish registrations -------------------------> install on selected targets
 init() returns <-------------------------------- acknowledge
 ```
 
-If a scheduler needs Python modules or process-local resources before
-joining MPI, set `startup_artifacts` or `startup_hook` on the root Worker.
-The supervisor reads each archive once. Each non-root scheduler installs
-the same artifacts and runs the hook once before reporting ready.
-The root, L2 ranks and SubWorkers skip this step. For example, define
-`my_app.prepare` in a module importable by both L3s.
+To distribute Python source to non-root schedulers, set `startup_artifacts`
+on the root Worker. The supervisor reads each archive once. Before joining
+MPI, each non-root scheduler verifies and installs the same archives.
+The root, L2 ranks and SubWorkers skip installation. Installation makes
+the modules importable without executing their source.
+
+For example, package `entry.py` with a `dispatch(orch, args, cfg)` function
+at the root of a USTAR archive. Supply the expected SHA-256 digest as
+`expected_sha256`. The prefix `my_app` makes the module available as
+`my_app.entry` on each L3.
 
 ```python
-# my_app.py
-def prepare(context):
-    stage = context.inner_worker.topology
-    print(context.parameters["job"], stage.name, context.rank)
-```
+from simpler.startup_artifacts import StartupArtifactSpec
 
-```python
-from simpler.startup_preparation import NodeStartupHook
-
-hook = NodeStartupHook("my_app:prepare", {"job": "demo"})
-with Worker(pod, platform="a2a3sim", startup_hook=hook) as worker:
-    dispatch = worker.register("my_app:dispatch", kind="orch", level=3)
+archive = StartupArtifactSpec("tasks.tar.gz", expected_sha256, "my_app")
+with Worker(pod, platform="a2a3sim", startup_artifacts=[archive]) as worker:
+    dispatch = worker.register("my_app.entry:dispatch", kind="orch", level=3)
     worker.init()
 ```
 
-Here `context.rank` is the scheduler's logical ID under its parent.
-`context.artifact_roots` maps each archive digest to its installed path.
-A hook may return a resource owner with `close()`. The rank releases it
-only after confirming that its Worker has drained. Declare programs in
-the application with `register()`. Initial and live registrations use
-the same [MPI controls](direct-mpi/protocol.md#control-payload).
+The [application root](callable-identity-registration.md#registration-on-a-worker-tree)
+registers programs and starts runs. Initial and live registrations use
+the same [MPI controls](direct-mpi/protocol.md#control-payload). To prepare
+local resources, dispatch an orchestration to the target scheduler.
+For example, an L3 can create a retained [communication domain](comm-domain.md)
+on its first call and look it up by name on later calls.
 
 On one host, Direct MPI can share exportable Host buffers by file descriptor.
 For a writable private file mapping on Linux, the owner stages the requested

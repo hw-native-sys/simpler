@@ -28,6 +28,7 @@ import threading
 import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import Any, Optional, cast
@@ -59,6 +60,7 @@ from simpler.task_interface import (
     TensorArgType,
     WorkerType,
     _Worker,
+    mailbox_run_entry_count,
 )
 from simpler.worker import (
     _CONTROL_REQUEST,
@@ -950,17 +952,17 @@ class _FakeChipRun:
 
 
 class _FakeNativeRunImpl:
-    def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
+    def __init__(self, *, granted_sets: int, supports_concurrent_native_prepare: bool = False) -> None:
         self.supports_concurrent_native_prepare = supports_concurrent_native_prepare
         # Reached only when the control loop could not establish resource ownership.
         self.admission_stopped = False
         self.events: list[tuple] = []
-        self.completed = [threading.Event(), threading.Event()]
-        self.prepared = [threading.Event(), threading.Event()]
-        self.launched = [threading.Event(), threading.Event()]
+        self.completed = [threading.Event() for _ in range(granted_sets)]
+        self.prepared = [threading.Event() for _ in range(granted_sets)]
+        self.launched = [threading.Event() for _ in range(granted_sets)]
         self._non_head_progress_cv = threading.Condition()
-        self._non_head_progress_counts = [0, 0]
-        self.finalized = [threading.Event(), threading.Event()]
+        self._non_head_progress_counts = [0] * granted_sets
+        self.finalized = [threading.Event() for _ in range(granted_sets)]
         self.launch_errors: dict[tuple[int, int], BaseException] = {}
         self.prepare_errors: dict[tuple[int, int], BaseException] = {}
         self.poll_errors: dict[tuple[int, int], BaseException] = {}
@@ -1194,8 +1196,10 @@ class _FakeNativeRunImpl:
         task_slot=0,
         group_index=0,
         group_size=0,
+        input_pack_offset=-1,
     ):
         submission = SimpleNamespace(
+            input_pack_offset=input_pack_offset,
             cid=cid,
             args=args,
             config=config,
@@ -1214,6 +1218,7 @@ class _FakeNativeRunImpl:
             group_index=int(group_index),
             group_size=int(group_size),
         )
+        self.events.append(("submit", submission.dispatch_id))
         run = _FakeChipRun(self, submission)
         run.activated = bool(activated)
         self._runs.append(run)
@@ -1241,8 +1246,10 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
     the two-frame native-run surface the loop drives.
     """
 
-    def __init__(self, *, supports_concurrent_native_prepare: bool = False) -> None:
-        super().__init__(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
+    def __init__(self, *, granted_sets: int, supports_concurrent_native_prepare: bool = False) -> None:
+        super().__init__(
+            granted_sets=granted_sets, supports_concurrent_native_prepare=supports_concurrent_native_prepare
+        )
         self.malloc_called = threading.Event()
         self.unregister_calls: list[int] = []
         self.unregister_called = threading.Event()
@@ -1273,11 +1280,13 @@ class _TwoFrameLoopHarness:
         *,
         supports_concurrent_native_prepare: bool = False,
         reports_admissible_sets: bool = False,
+        on_task_done_success=None,
         chip_runtime: str = "",
         chip_platform: str = "a2a3",
         owner_instance_id: Optional[bytes] = None,
+        granted_sets: int = 2,
     ) -> None:
-        self.shm = SharedMemory(create=True, size=worker_mod.mailbox_size(2))
+        self.shm = SharedMemory(create=True, size=worker_mod.mailbox_size(granted_sets))
         self.buf = cast(memoryview, self.shm.buf)
         assert self.buf is not None
         self.mailbox_addr = _mailbox_addr(self.shm)
@@ -1297,7 +1306,9 @@ class _TwoFrameLoopHarness:
         self.digest = bytes([0x42]) * worker_mod.CALLABLE_HASH_DIGEST_BYTES
         self._frame_generation = 0
         self._entry_generations: dict[int, int] = {}
-        self.cw = _FakeTwoFrameChipWorker(supports_concurrent_native_prepare=supports_concurrent_native_prepare)
+        self.cw = _FakeTwoFrameChipWorker(
+            granted_sets=granted_sets, supports_concurrent_native_prepare=supports_concurrent_native_prepare
+        )
         self.registry = {7: ChipCallable.build(signature=[], func_name="entry", binary=b"host", children=[])}
         self.identity_table = {self.digest: 7}
         self.identity_refs = {self.digest: 1}
@@ -1322,7 +1333,8 @@ class _TwoFrameLoopHarness:
                 "chip_count": 1 if chip_platform == "a5" else 0,
                 "prepared": self.prepared,
                 "reports_admissible_sets": reports_admissible_sets,
-                "granted_sets": 2,
+                "on_task_done_success": on_task_done_success,
+                "granted_sets": granted_sets,
                 "provider_region_store": _chip_loop_provider_region_store(chip_platform=chip_platform),
             },
         )
@@ -1386,6 +1398,7 @@ class _TwoFrameLoopHarness:
         entry_off = self._entry_offset(index)
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
+            worker_mod._write_entry_error(entry, 0)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
@@ -1518,12 +1531,47 @@ def _publish_template(harness, index, name, size, *, block=0, step=None):
     _mailbox_store_i32(harness.frame_state_addr(0), worker_mod._TASK_READY)
 
 
+def test_chip_feedback_skips_disabled_trace_scopes(monkeypatch):
+    from unittest.mock import Mock
+
+    names = []
+    scope = worker_mod._worker_scope
+    clock = Mock(wraps=time)
+    emit = Mock()
+
+    def track(name, *args, **kwargs):
+        names.append(name)
+        return scope(name, *args, **kwargs)
+
+    monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: False)
+    monkeypatch.setattr(worker_mod, "_worker_scope", track)
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+        harness.publish(0, 1, task_slot=17)
+        assert harness.cw.launched[0].wait(5)
+        monkeypatch.setattr(worker_mod, "time", clock)
+        monkeypatch.setattr(worker_mod, "_emit_host_span", emit)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+    clock.monotonic_ns.assert_not_called()
+    emit.assert_not_called()
+    assert not {"chip.publish_execution_end", "chip.deliver_result", "chip.observe_result"}.intersection(names)
+
+
 @pytest.mark.parametrize("detail", [False, True])
-def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monkeypatch, detail):
+@pytest.mark.parametrize("physical_end", [False, True])
+def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monkeypatch, detail, physical_end):
     records = []
     monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
     monkeypatch.setattr(worker_mod, "_host_trace_detail", lambda: detail)
     monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: records.append(args))
+    if physical_end:
+        monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
     harness = _TwoFrameLoopHarness()
     try:
         harness.start()
@@ -1550,12 +1598,43 @@ def test_chip_trace_covers_arguments_and_result_without_tracing_empty_polls(monk
         assert start <= child_start <= child_start + child_duration <= start + duration
 
     contains("chip.submit_request", "chip.prepare_arguments")
+    assert ("chip.publish_execution_end" in events) == physical_end
+    if physical_end:
+        assert events["chip.publish_execution_end"][4] <= events["chip.deliver_result"][4]
     contains("chip.deliver_result", "chip.observe_result")
     contains("chip.deliver_result", "chip.publish_result")
     for name in ("chip.check_arguments", "chip.resolve_addresses"):
         assert (name in events) == detail
         if detail:
             contains("chip.prepare_arguments", name)
+
+
+def test_chip_feedback_keeps_current_dispatch_when_entry_is_reused_after_success(monkeypatch):
+    records = []
+    monkeypatch.setattr(worker_mod, "_host_spans_active", lambda: True)
+    monkeypatch.setattr(worker_mod, "_emit_host_span", lambda *args: records.append(args))
+    monkeypatch.setattr(_FakeChipRun, "execution_ended", property(lambda run: run.terminal))
+    harness = _TwoFrameLoopHarness()
+    try:
+        harness.start()
+        harness.publish(0, 1, task_slot=17)
+        assert harness.cw.launched[0].wait(5)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        harness.cw.finalize_errors[(0, 12)] = RuntimeError("failed at retirement")
+        harness.publish(0, 2, run_id=6, generation=12, task_slot=18)
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+    finally:
+        harness.close()
+
+    for name in ("chip.publish_execution_end", "chip.observe_result", "chip.deliver_result"):
+        spans = [(r[1], r[6]) for r in records if r[0] == name]
+        assert spans == [(5, "run_id=5 dispatch_id=1"), (6, "run_id=6 dispatch_id=2")]
+    parent = worker_mod.os.getppid()
+    assert [r[6] for r in records if r[0] == "chip.publish_result"] == [
+        f"hk=i ho=c{parent:x}.5.11.0.1 run_id=5 dispatch_id=1 outcome=0",
+        f"hk=i ho=c{parent:x}.6.12.0.2 run_id=6 dispatch_id=2 outcome=1",
+    ]
 
 
 def test_chip_trace_links_refused_submission_to_its_dispatch(monkeypatch):
@@ -1880,6 +1959,43 @@ def test_two_frame_success_survives_successor_poison_during_recursive_progress(m
         harness.close()
 
 
+def test_mailbox_preserves_input_pool_offset_through_staging(monkeypatch):
+    from unittest.mock import Mock
+
+    harness = _TwoFrameLoopHarness(chip_runtime="host_build_graph", chip_platform="a5")
+    submit = Mock(wraps=harness.cw._submit_chip_run_materialized)
+    monkeypatch.setattr(harness.cw, "_submit_chip_run_materialized", submit)
+    try:
+        harness.cw.completed[0].set()
+        harness.publish(0, 1)
+        _mailbox_store_i32(
+            harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_INPUT_PACK_OFFSET, 2048
+        )
+        harness.start()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        assert submit.call_args.kwargs["input_pack_offset"] == 2048
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(("code", "message"), [(0, ""), (0, "note"), (7, ""), (7, "rejected")])
+def test_two_frame_success_uses_parent_defaults_unless_hook_provides_a_result(code, message):
+    harness = _TwoFrameLoopHarness(on_task_done_success=lambda: (code, message))
+    try:
+        harness.cw.completed[0].set()
+        harness.publish(0, 1)
+        with patch.object(worker_mod, "_write_entry_error", wraps=worker_mod._write_entry_error) as write:
+            harness.start()
+            harness.wait_state(0, worker_mod._TASK_FAILED if code else worker_mod._TASK_DONE)
+            assert write.call_count == int(bool(code or message))
+        offset = harness._entry_offset(0)
+        assert struct.unpack_from("=i", harness.buf, offset + worker_mod._OFF_ENTRY_ERROR)[0] == code
+        text = offset + worker_mod._OFF_ENTRY_ERROR_TEXT
+        assert bytes(harness.buf[text : text + len(message) + 1]) == message.encode() + b"\x00"
+    finally:
+        harness.close()
+
+
 def test_two_frame_publishes_launch_before_polling_immediate_completion():
     harness = _TwoFrameLoopHarness()
     try:
@@ -2042,6 +2158,60 @@ def test_two_frame_hbg_prepares_and_launches_reverse_ready_frames_by_dispatch_id
         assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
         harness.wait_state(0, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize("publish_at", ["empty-read", "frame-return"])
+def test_two_frame_hbg_preserves_dispatch_order_during_scan(publish_at):
+    harness = _TwoFrameLoopHarness(
+        supports_concurrent_native_prepare=True, chip_runtime="host_build_graph", granted_sets=3
+    )
+    load = worker_mod._mailbox_load_i32
+    release = worker_mod._return_request_frame
+    published = False
+
+    def publish_successors():
+        nonlocal published
+        published = True
+        harness.publish(1, 14, run_id=14, frame_index=0, state=worker_mod._PREPARE_READY)
+        harness.publish(2, 15, run_id=15, frame_index=1, state=worker_mod._PREPARE_READY)
+
+    def read_state(addr):
+        state = load(addr)
+        if not published and addr == harness.frame_state_addr(0) and state == worker_mod._IDLE:
+            publish_successors()
+        return state
+
+    def return_frame(frame_addr, entry_addr, generation):
+        release(frame_addr, entry_addr, generation)
+        if not published:
+            publish_successors()
+
+    try:
+        harness.publish(0, 13, run_id=13)
+        if publish_at == "empty-read":
+            hook = patch.object(worker_mod, "_mailbox_load_i32", read_state)
+        else:
+            hook = patch.object(worker_mod, "_return_request_frame", return_frame)
+        with hook:
+            harness.start()
+            harness.wait_state(1, worker_mod._FRAME_STAGED)
+            harness.wait_state(2, worker_mod._FRAME_STAGED)
+
+        assert [event[1] for event in harness.cw.events if event[0] == "submit"] == [13, 14, 15]
+        assert harness.cw.launched[0].is_set()
+        assert not harness.cw.finalized[0].is_set()
+        assert harness.preparation_disposition(1) == worker_mod._NATIVE_PREPARED
+        assert not harness.cw.prepared[2].is_set()
+
+        for index in (1, 2):
+            _mailbox_store_i32(harness.state_addr(index), worker_mod._ACTIVATE)
+            harness.cw.completed[index - 1].set()
+            assert harness.cw.launched[index].wait(5.0)
+        harness.cw.completed[2].set()
+        harness.wait_state(2, worker_mod._TASK_DONE)
+        assert [row[3] for row in harness.cw.prepare_identities] == [13, 14, 15]
     finally:
         harness.close()
 
@@ -2216,6 +2386,78 @@ def test_two_frame_hbg_prepares_already_staged_successor_after_active_claim():
         assert harness.cw.launched[1].wait(5.0)
         harness.cw.completed[1].set()
         harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    "ended, requested, full, expected_reads, expected_delivery",
+    [
+        pytest.param(0, False, False, [], [], id="no-end"),
+        pytest.param(1, True, False, [], [0], id="requested-while-next-runs"),
+        pytest.param(1, False, False, [0, 1, 2], [], id="first-free"),
+        pytest.param(2, False, False, [0, 1, 2, 3], [], id="share-free-check"),
+        pytest.param(2, False, True, [0, 1, 2, 3, 4], [0, 1], id="share-full-check"),
+    ],
+)
+def test_two_frame_result_delivery_capacity_reads(
+    monkeypatch, ended, requested, full, expected_reads, expected_delivery
+):
+    # One live execution keeps the idle fallback out of this pass.
+    count = max(2, ended + 1)
+    harness = _TwoFrameLoopHarness(granted_sets=count, chip_runtime="host_build_graph")
+    entries = [harness.mailbox_addr + harness._entry_offset(i) for i in range(mailbox_run_entry_count(count))]
+    generations = [addr + worker_mod._OFF_ENTRY_GENERATION for addr in entries]
+    events = []
+    measuring = False
+    sampled = threading.Event()
+    states = []
+
+    def load(address):
+        if measuring and address in generations:
+            events.append(("read", generations.index(address)))
+        return _mailbox_load_u64(address)
+
+    def progress(requests):
+        nonlocal measuring
+        # Bound the sample by two native progress calls. Frame admission and
+        # shutdown check generations for ownership outside this interval.
+        if measuring:
+            measuring = False
+            states.extend(_mailbox_load_i32(harness.state_addr(i)) for i in range(count))
+            sampled.set()
+        if not sampled.is_set() and len(requests) == count and all(published for _, _, published in requests):
+            measuring = True
+            for run, _, _ in requests[:ended]:
+                harness.cw._finish(run)
+        return [(True, True, measuring and i < ended, False) for i in range(len(requests))]
+
+    observe = _FakeChipRun._raise_if_failed
+
+    def deliver(run):
+        if measuring:
+            events.append(("deliver", run.submission.slot_id))
+        observe(run)
+
+    monkeypatch.setattr(worker_mod, "_mailbox_load_u64", load)
+    monkeypatch.setattr(_FakeChipRun, "_progress_mailbox", staticmethod(progress))
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", deliver)
+    try:
+        if full:
+            for address in generations[count:]:
+                _mailbox_store_u64(address, 1)
+        harness.publish(0, 1)
+        harness.publish(1, 2)
+        if requested:
+            _mailbox_store_i32(entries[0] + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED, 1)
+        harness.start()
+        if count == 3:
+            harness.wait_state(0, worker_mod._TASK_LAUNCHED)
+            harness.publish(2, 3)
+        assert sampled.wait(5.0)
+        assert events == [("read", i) for i in expected_reads] + [("deliver", i) for i in expected_delivery]
+        end_state = worker_mod._TASK_DONE if expected_delivery else worker_mod._TASK_ENDED
+        assert states == [end_state] * ended + [worker_mod._TASK_LAUNCHED] * (count - ended)
     finally:
         harness.close()
 
@@ -3579,6 +3821,34 @@ class TestLifecycle:
         hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]))
         hw.init()
         hw.close()
+
+    def test_close_reaps_children_before_reporting_run_retirement_error(self, monkeypatch):
+        hw = Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)]), transport="mailbox")
+        failure = worker_mod._RunRetirementError("run retirement failed")
+        native_close = _Worker.close
+
+        def close_and_report(native):
+            native_close(native)
+            raise failure
+
+        hw.init()
+        try:
+            pids = tuple(hw._sub_pids)
+            assert len(pids) == 2
+            with monkeypatch.context() as scoped:
+                scoped.setattr(_Worker, "close", close_and_report)
+                with pytest.raises(worker_mod._RunRetirementError) as caught:
+                    hw.close()
+
+            assert caught.value is failure
+            assert hw._worker is None and hw._orch is None
+            for pid in pids:
+                with pytest.raises(ChildProcessError):
+                    worker_mod.os.waitpid(pid, worker_mod.os.WNOHANG)
+            assert hw._close_framework() is failure
+        finally:
+            if hw._worker is not None:
+                hw.close()
 
     def test_context_manager(self):
         with Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])) as hw:
@@ -5511,6 +5781,65 @@ class TestRunHandle:
 
         assert hw._finalize_run_handle(handle, 1, None) is interrupt
         assert not hw._accepted_run_handles
+
+    def test_empty_run_drains_worker_remote_debt_once(self, monkeypatch):
+        worker = Worker(WorkerSpec(3))
+        released = []
+        worker._orch = cast(Any, SimpleNamespace(_wait_run=lambda task: None, _release_run=released.append))
+        handle = RunHandle(worker, 1, (), completion=1)
+        worker._accepted_run_handles.add(handle)
+        debt = worker_mod.RemoteBufferHandle._from_remote_allocation(
+            worker_id=0, buffer_id=7, generation=1, address_space=worker_mod.RemoteAddressSpace.REMOTE_DEVICE, nbytes=4
+        )
+        worker._pending_remote_buffer_frees.append(debt)
+        freed = []
+        monkeypatch.setattr(worker, "_send_remote_free", freed.append)
+        steps = []
+        monkeypatch.setattr(
+            worker, "_finalize_run_handle", partial(worker._finalize_run_handle, _after_step=steps.append)
+        )
+
+        handle.result()
+        handle.result()
+
+        assert "remote_slot_refs" not in steps and "worker_chip_host_buffers" not in steps
+        assert steps.count("remote_frees") == 1
+        assert freed == [debt] and not worker._pending_remote_buffer_frees
+        assert handle._resources.retired and handle._cleanup_published
+        assert released == [1] and handle not in worker._accepted_run_handles
+
+    def test_retirement_drains_domain_released_after_cleanup_selection(self, monkeypatch):
+        worker = Worker(WorkerSpec(3))
+        worker._worker = cast(Any, object())
+        worker._orch = cast(Any, _StubOrch())
+        handle = RunHandle(worker, 1, ())
+        worker._accepted_run_handles.add(handle)
+        resources = handle._resources
+        domain = worker_mod.CommDomainHandle(
+            name="late",
+            workers=(),
+            contexts={},
+            allocation_id=1,
+            _release_fn=lambda released: worker._release_domain_handle(released, resources),
+        )
+        freed = []
+        monkeypatch.setattr(worker, "_release_domain_now", freed.append)
+        steps = []
+
+        def release_at_retirement(owner):
+            assert owner is resources
+            pool.submit(domain.release).result(timeout=5.0)
+            assert resources.pending_release_domains == [domain] and not freed
+            Worker._retire_run_domains(worker, resources)
+
+        monkeypatch.setattr(worker, "_retire_run_domains", release_at_retirement)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert worker._finalize_run_handle(handle, 1, None, _after_step=steps.append) is None
+
+        assert {"pending_global_domains", "live_global_domains", "pending_domains", "live_domains"}.isdisjoint(steps)
+        assert steps.index("remote_frees") < steps.index("retire_domains") < steps.index("native_run")
+        assert resources.retired and not resources.pending_release_domains
+        assert domain.freed and freed == [domain]
 
     def test_finalize_drains_after_a_post_step_interrupt_and_close_completes(self):
         interrupt = KeyboardInterrupt("post-step")

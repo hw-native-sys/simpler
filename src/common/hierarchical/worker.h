@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -54,6 +55,12 @@
 #include "tensormap.h"
 #include "types.h"
 #include "worker_manager.h"
+
+// Only reported after native shutdown succeeds. Child reaping can continue.
+class RunRetirementError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
 
 class Worker {
 public:
@@ -270,6 +277,8 @@ public:
     }
 
 private:
+    void shutdown();
+
     int32_t level_;
     bool initialized_{false};
 

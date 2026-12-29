@@ -24,23 +24,23 @@ void gate_calendar_completion_read(int entered, int release) {
     atomic_store(&entered_fd, entered);
 }
 
-// This isolated probe has one 4-byte D2H transfer for the cold sample's completion flag.
-int rtMemcpy(void *dst, size_t capacity, const void *src, size_t bytes, int kind) {
+// The sample contains one 64-byte header followed by 128-byte timing rows.
+int rtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t bytes, int kind, void *stream) {
     int fd = -1;
     char token = 0;
-    if (kind == 2 && bytes == sizeof(uint32_t) && capacity == bytes) {
+    if (kind == 2 && bytes > 64 && (bytes - 64) % 128 == 0 && capacity == bytes) {
         fd = atomic_exchange(&entered_fd, -1);
         if (fd >= 0) {
             struct pollfd gate = {release_fd, POLLIN, 0};
             if (write(fd, "E", 1) != 1 || poll(&gate, 1, 60000) != 1 || read(release_fd, &token, 1) != 1) return -1;
         }
     }
-    typedef int (*copy_fn)(void *, size_t, const void *, size_t, int);
+    typedef int (*copy_fn)(void *, size_t, const void *, size_t, int, void *);
     void *provider = dlopen("libruntime.so", RTLD_LAZY | RTLD_NOLOAD);
     if (!provider) abort();
-    copy_fn copy = (copy_fn)dlsym(provider, "rtMemcpy");
+    copy_fn copy = (copy_fn)dlsym(provider, "rtMemcpyAsync");
     if (!copy) abort();
-    int rc = token == 'F' ? -7778 : copy(dst, capacity, src, bytes, kind);
+    int rc = token == 'F' ? -7778 : copy(dst, capacity, src, bytes, kind, stream);
     if (fd >= 0 && write(fd, &rc, sizeof(rc)) != sizeof(rc)) abort();
     dlclose(provider);
     return rc;

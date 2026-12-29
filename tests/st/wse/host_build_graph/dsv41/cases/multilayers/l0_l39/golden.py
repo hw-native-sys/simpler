@@ -23,7 +23,7 @@ from ...layers.l25_c1_reuse.golden import evaluate as evaluate_reuse
 from ..l20_l24_l25.golden import remote_expert_outputs, with_boundary, x_shards
 
 
-def make_inputs(step, root):
+def make_inputs(step, root, *, wo_exponent=123):
     """Keep the source visibility convention and generate distinct per-layer matrices."""
     i = step.layer
     if step.family == "swa":
@@ -52,8 +52,8 @@ def make_inputs(step, root):
         generated_inputs._weights(rng, root / name, (n // 32, k, 32), (k // 64, n, 2), 123)
         inp.options[name] = str(root / name)
     generated_inputs._rope(root / "wo/D96", inverse=True)
-    generated_inputs._weights(rng, root / "wo/D99", (8, 32, 4096, 32), (8, 64, 1024, 2), 123)
-    generated_inputs._weights(rng, root / "wo/D102", (160, 8192, 32), (128, 5120, 2), 123)
+    generated_inputs._weights(rng, root / "wo/D99", (8, 32, 4096, 32), (8, 64, 1024, 2), wo_exponent)
+    generated_inputs._weights(rng, root / "wo/D102", (160, 8192, 32), (128, 5120, 2), wo_exponent)
     inp.options.update(cache_capture=str(root / "window"), capture_root=str(root / "wo"))
     return inp
 

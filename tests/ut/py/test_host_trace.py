@@ -10,11 +10,12 @@
 
 import copy
 import json
+from io import StringIO
 
 import pytest
 
 from simpler_setup.tools.host_trace import build_host_trace, main
-from simpler_setup.tools.strace_timing import Span
+from simpler_setup.tools.strace_timing import Span, bucket_by_hid, group_invocations, print_rounds_table, print_tree
 
 
 def captured_spans():
@@ -46,7 +47,8 @@ def captured_spans():
             "chip.run.runner_run.device_wall",
             0,
             2000000,
-            f"clk=dev dev_id=0 dev_start_cycle={cycle} dev_end_cycle={cycle + 2000} dev_cnt_hz=1000000",
+            "clk=dev di=wall dt=AICPU_Stream dl=AICPU_RunWall "
+            f"dev_id=0 dev_start_cycle={cycle} dev_end_cycle={cycle + 2000} dev_cnt_hz=1000000",
         )
     return spans
 
@@ -132,13 +134,131 @@ def test_elapsed_stack_keeps_host_bounds_and_chip_flow_endpoints():
     assert not trace["metadata"]["host_flows"]["omitted_edges"]
 
 
+def _phase(marker, start, dur, attrs=None, *, inv=7, hid="0"):
+    if attrs is None:
+        attrs = {
+            "entry": "di=entry dp=wall dt=AICPU_Stream dl=AICPU_Entry",
+            "execute": "di=execute dp=wall dt=AICPU_Stream dl=AICPU_Execute",
+            "exit": "di=exit dp=wall dt=AICPU_Stream dl=AICPU_Exit",
+            "sched": "di=sched dp=execute dt=AICPU_Scheduler dl=AICPU_Sched",
+        }[marker]
+    return Span(200, 200, inv, hid, 3, f"chip.run.runner_run.device_wall.{marker}", start, dur, f"clk=dev {attrs}")
+
+
+def test_declared_device_phases_share_parentage_across_tracks_and_tree():
+    spans = captured_spans() + [
+        _phase("foo", 250_000, 200_000, "di=007 dp=7 dt=First_Track dl=Foo_Loop"),
+        _phase("bar", 300_000, 650_000, "di=b dp=body dt=Second_Track dl=Bar"),
+        _phase("alpha", 200_000, 500_000, "di=7 dp=body dt=First_Track dl=Alpha"),
+        _phase("body", 100_000, 1_800_000, "di=body dp=wall dt=AICPU_Stream dl=Body"),
+    ]
+    trace = build_host_trace(spans)
+    phases = {e["name"]: e for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"}
+    assert set(phases) == {"run7 Body", "run7 Alpha", "run7 Foo Loop", "run7 Bar"}
+    body, alpha, foo, bar = (phases[f"run7 {name}"] for name in ("Body", "Alpha", "Foo Loop", "Bar"))
+    assert len({body["tid"], alpha["tid"], bar["tid"]}) == 3
+    assert alpha["args"]["thread_role"] == "First Track / device 0"
+    assert alpha["args"]["dp"] == bar["args"]["dp"] == body["args"]["di"]
+    assert "hp" not in alpha["args"] and "hp" not in bar["args"]
+    assert foo["args"]["di"] == "007" and foo["args"]["dp"] == "7"
+    assert foo["tid"] == alpha["tid"] and foo["args"]["hp"] == alpha["args"]["hi"]
+    assert (foo["ts"] - body["ts"], foo["dur"]) == (150, 200)
+    assert not trace["unalignedDeviceSpans"]
+
+    # Invocation 8 omits every child and still contributes to the RunWall median.
+    next(s for s in spans if s.inv == 8 and s.is_device).dur = 1_000_000
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations([s for s in spans if s.pid == 200])), stream=output)
+    lines = [line.split("[dev]")[0].rstrip() for line in output.getvalue().splitlines() if "[dev]" in line]
+    assert lines == [
+        "    AICPU RunWall",
+        "      Body",
+        "        Alpha",
+        "          Foo Loop",
+        "        Bar",
+    ]
+    assert "200.0 us" in output.getvalue() and "1500.0 us" in output.getvalue()
+
+
+def test_repeated_log_records_show_one_copy_of_each_phase_in_both_views():
+    spans = [s for s in captured_spans() if s.pid == 200 and s.inv == 7]
+    spans += [_phase("execute", 100_000, 1_800_000), _phase("sched", 200_000, 1_500_000)]
+    repeated = spans + copy.deepcopy(spans)
+    trace = build_host_trace(repeated)
+    assert [e["name"] for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"] == [
+        "run7 AICPU Execute",
+        "run7 AICPU Sched",
+    ]
+    assert not trace["unalignedDeviceSpans"]
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations(repeated)), stream=output)
+    for label in ("AICPU RunWall", "AICPU Execute", "AICPU Sched"):
+        assert output.getvalue().count(label) == 1
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [_phase("a", 0, 10, "di=a dp=wall dt=Lane")],
+        [
+            _phase("a", 0, 10, "di=a dp=wall dt=Lane dl=Lost", hid="1"),
+            _phase("a", 0, 10, "di=a dp=wall dt=Lane dl=Lost"),
+        ],
+        [_phase("a", 0, 10, "di=a dp=missing dp=wall dt=Lane dl=Lost")],
+        [_phase("a", 0, 10, "di=a dt=Lane dl=Lost")],
+        [_phase("a", 0, 10, "di=a dp=absent dt=Lane dl=Lost")],
+        [_phase("a", 0, 10, "di=a dp=b dt=Lane dl=Lost"), _phase("b", 0, 10, "di=b dp=a dt=Lane dl=Lost")],
+        [_phase("a", 0, 10, "di=a dp=wall dt=Lane dl=Lost"), _phase("b", 10, 10, "di=a dp=wall dt=Lane dl=Lost")],
+        [_phase("a", 0, 10, "di=a dp=wall dt=Lane dl=Lost"), _phase("a", 10, 10, "di=b dp=wall dt=Lane dl=Lost")],
+    ],
+)
+def test_broken_phase_chains_remain_unplaced_without_affecting_an_independent_phase(bad):
+    phases = [*bad, _phase("child", 1, 8, "di=c dp=a dt=Other dl=Lost")]
+    spans = captured_spans() + phases + [_phase("entry", 0, 1000)]
+    trace = build_host_trace(spans, run_ids=[7])
+    assert [e["name"] for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"] == ["run7 AICPU Entry"]
+    assert [s["name"] for s in trace["unalignedDeviceSpans"]] == [s.name for s in phases]
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations([s for s in spans if s.pid == 200])), stream=output)
+    assert "Lost" not in output.getvalue() and "AICPU Entry" in output.getvalue()
+
+
+def test_return_to_an_ancestor_track_keeps_the_declared_cross_track_parent():
+    spans = captured_spans() + [
+        _phase("middle", 10, 1500, "di=m dp=wall dt=Other dl=Middle"),
+        _phase("child", 15, 200, "di=c dp=m dt=AICPU_Stream dl=Child"),
+    ]
+    trace = build_host_trace(spans, run_ids=[7])
+    by_id = {e["args"]["di"]: e for e in trace["traceEvents"] if "di" in e.get("args", {})}
+    child = by_id["c"]
+    assert child["args"]["dp"] == "m"
+    assert child["args"]["hp"] == by_id["wall"]["args"]["hi"]
+    assert child["tid"] == by_id["wall"]["tid"] != by_id["m"]["tid"]
+    assert "missing_parent" not in child["args"]
+
+
+def test_relative_only_device_phases_keep_the_tree_without_inventing_host_placement():
+    spans = [s for s in captured_spans() if s.inv == 7]
+    wall = next(s for s in spans if s.is_device)
+    wall.attrs = "clk=dev di=wall dt=AICPU_Stream dl=AICPU_RunWall"
+    spans.append(_phase("sched", 100_000, 400_000, "di=sched dp=wall dt=AICPU_Scheduler dl=AICPU_Sched"))
+    trace = build_host_trace(spans)
+    assert not any(e.get("cat") in {"host_device_execution", "host_device_phase"} for e in trace["traceEvents"])
+    assert [s["ts_ns"] for s in trace["unalignedDeviceSpans"]] == [0, 100_000]
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations([s for s in spans if s.pid == 200])), stream=output)
+    lines = [line.split("[dev]")[0].rstrip() for line in output.getvalue().splitlines() if "[dev]" in line]
+    assert lines == ["    AICPU RunWall", "      AICPU Sched"]
+    assert "400.0 us" in output.getvalue()
+
+
 def test_run_wall_boundaries_nest_on_the_device_stream_without_changing_the_gap():
     spans = captured_spans()
     wall = "chip.run.runner_run.device_wall"
     spans += [
-        Span(200, 200, 7, "0", 3, wall + ".exit", 1992500, 7500, "clk=dev"),
-        Span(200, 200, 7, "0", 3, wall + ".entry", 0, 12345, "clk=dev"),
-        Span(200, 200, 7, "0", 3, wall + ".sched", 50000, 100000, "clk=dev"),
+        _phase("exit", 1992500, 7500),
+        _phase("entry", 0, 12345),
+        _phase("sched", 50000, 100000),
     ]
     trace = build_host_trace(spans, step_records=submit_records())
     first, entry, exit_, second = [
@@ -153,12 +273,163 @@ def test_run_wall_boundaries_nest_on_the_device_stream_without_changing_the_gap(
     assert [s["name"] for s in trace["unalignedDeviceSpans"]] == [wall + ".sched"]
 
 
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_run_wall_shows_entry_execute_and_exit_with_schedule_inside_execute(runtime):
+    spans = captured_spans() + [
+        _phase("exit", 1_900_000, 100_000),
+        _phase("sched", 200_000, 1_500_000),
+        _phase("entry", 0, 100_000),
+        _phase("execute", 100_000, 1_800_000),
+    ]
+    if runtime == "host_build_graph":
+        spans += [
+            Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2020000, 30000, "part=graph"),
+            Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2090000, 10000, "part=image"),
+        ]
+    else:
+        spans.append(_phase("orch", 150_000, 1_600_000, "di=orch dp=execute dt=AICPU_Orchestrator dl=AICPU_Orch"))
+    trace = build_host_trace(spans, runtime=runtime)
+    first, second = [e for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"]
+    phases = {e["args"]["di"]: e for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"}
+    entry, execute, sched, exit_ = (phases[key] for key in ("entry", "execute", "sched", "exit"))
+    assert [event["name"] for event in (entry, execute, sched, exit_)] == [
+        "run7 AICPU Entry",
+        "run7 AICPU Execute",
+        "run7 AICPU Sched",
+        "run7 AICPU Exit",
+    ]
+    assert {event["tid"] for event in (first, entry, execute, exit_, second)} == {first["tid"]}
+    assert sched["tid"] != first["tid"]
+    if runtime == "host_build_graph":
+        assert "orch" not in phases
+        orch = [e for e in trace["traceEvents"] if e["name"] == "run7 Host Orch"]
+        assert [(e["args"]["part"], e["dur"]) for e in orch] == [("graph", 30), ("image", 10)]
+        assert orch[1]["ts"] - orch[0]["ts"] == 70
+        assert all(e["tid"] not in {first["tid"], sched["tid"]} for e in orch)
+    else:
+        role = phases["orch"]
+        assert role["args"]["dp"] == "execute"
+        assert role["tid"] not in {first["tid"], sched["tid"]} and "hp" not in role["args"]
+    assert entry["args"]["hp"] == execute["args"]["hp"] == exit_["args"]["hp"] == first["args"]["hi"]
+    assert sched["args"]["dp"] == execute["args"]["di"] and "hp" not in sched["args"]
+    assert [(event["ts"] - first["ts"], event["dur"]) for event in (entry, execute, sched, exit_)] == [
+        (0, 100),
+        (100, 1_800),
+        (200, 1_500),
+        (1_900, 100),
+    ]
+    assert second["args"]["previous_device_gap_ns"] == 1_000_000
+    assert not trace["unalignedDeviceSpans"]
+
+
+def test_direct_host_orch_uses_the_same_invocation_label_as_run_wall():
+    spans = [s for s in captured_spans() if s.pid == 200 and s.inv == 7]
+    spans[0].attrs = spans[0].attrs.replace("run_id=7 dispatch_id=70", "run_id=0 dispatch_id=0")
+    spans.append(Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2020000, 30000, "part=graph"))
+    names = {e["name"] for e in build_host_trace(spans)["traceEvents"]}
+    assert {"inv7 Host Orch", "inv7 AICPU RunWall"} <= names
+
+
+def test_calendar_plan_is_one_part_of_scheduler_state_build():
+    spans = [s for s in captured_spans() if s.pid == 200 and s.inv == 7]
+    spans += [
+        Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2_020_000, 30_000, "part=graph"),
+        Span(200, 200, 7, "0", 2, "chip.run.bind.orch", 2_060_000, 40_000, "part=image"),
+        Span(200, 200, 7, "0", 3, "chip.run.bind.calendar", 2_061_000, 35_000, ""),
+        Span(200, 200, 7, "0", 4, "chip.run.bind.calendar.plan", 2_062_000, 15_000, ""),
+    ]
+    trace = build_host_trace(spans, runtime="host_build_graph")
+    events = {e["name"]: e for e in trace["traceEvents"]}
+    build = events["run7 Scheduler State Build"]
+    plan = events["run7 Calendar Plan"]
+    assert build["tid"] == plan["tid"]
+    assert (build["dur"], plan["dur"]) == (35, 15)
+
+    output = StringIO()
+    print_tree(bucket_by_hid(group_invocations(spans)), stream=output)
+    lines = [line.rsplit(None, 2) for line in output.getvalue().splitlines() if line.endswith(" us")]
+    assert lines[2:5] == [
+        ["    Host Orch", "70.0", "us"],
+        ["      Scheduler State Build", "35.0", "us"],
+        ["        Calendar Plan", "15.0", "us"],
+    ]
+
+
+def test_run_wall_identifies_unplaced_records_without_guessing_undeclared_phases():
+    spans = captured_spans()
+    wall = next(s for s in spans if s.inv == 7 and s.is_device)
+    wall.attrs = wall.attrs.replace("di=wall dt=AICPU_Stream dl=AICPU_RunWall ", "")
+    spans += [_phase("entry", 0, 1000, ""), _phase("exit", 1_999_000, 1000, "")]
+    trace = build_host_trace(spans)
+    walls = {e["args"]["run_id"]: e for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"}
+    assert walls[7]["args"]["unplaced_device_spans"] == "entry, exit"
+    assert "unplaced_device_spans" not in walls[8]["args"]
+    assert not any(e.get("cat") == "host_device_phase" for e in trace["traceEvents"])
+    assert [s["name"] for s in trace["unalignedDeviceSpans"]] == [wall.name + ".entry", wall.name + ".exit"]
+
+
+def test_invalid_schedule_and_entry_leave_other_run_wall_phases_visible():
+    wall = "chip.run.runner_run.device_wall"
+    spans = captured_spans() + [
+        _phase("entry", 0, 2_000_001),
+        _phase("execute", 100_000, 1_800_000),
+        _phase("sched", 0, 20_000),
+        _phase("exit", 1_900_000, 100_000),
+    ]
+    trace = build_host_trace(spans, run_ids=[7])
+    phases = [event["name"] for event in trace["traceEvents"] if event.get("cat") == "host_device_phase"]
+    assert phases == ["run7 AICPU Execute", "run7 AICPU Exit"]
+    [event] = [e for e in trace["traceEvents"] if e.get("cat") == "host_device_execution"]
+    assert event["args"]["unplaced_device_spans"] == "entry, sched"
+    assert [span["name"] for span in trace["unalignedDeviceSpans"]] == [wall + ".entry", wall + ".sched"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        [_phase("sched", 0, 20_000)],
+        [_phase("sched", 200_000, 20_000, "di=sched dp=missing dt=Scheduler dl=Sched")],
+        [_phase("sched", 200_000, 20_000), _phase("sched", 300_000, 20_000)],
+    ],
+    ids=["outside-execute", "missing-parent", "duplicate-declaration"],
+)
+def test_rounds_and_swimlane_reject_the_same_invalid_scheduler_window(invalid):
+    orch = _phase("orch", 200_000, 300_000, "di=orch dp=execute dt=Orchestrator dl=Orch")
+    spans = [s for s in captured_spans() if s.inv == 7 and s.pid == 200]
+    spans += [_phase("execute", 100_000, 1_800_000), orch, copy.deepcopy(orch), *invalid]
+    trace = build_host_trace(spans)
+    assert [e["args"]["di"] for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"] == [
+        "execute",
+        "orch",
+    ]
+    assert [s["name"] for s in trace["unalignedDeviceSpans"]] == [s.name for s in invalid]
+
+    output = StringIO()
+    print_rounds_table(bucket_by_hid(group_invocations(spans)), stream=output)
+    rendered = output.getvalue()
+    assert "Avg Orch: 300.0 us" in rendered
+    assert "Sched" not in rendered
+    assert "Effective" not in rendered
+
+
+def test_execute_can_cover_run_wall_with_no_entry_or_exit_records():
+    spans = captured_spans() + [_phase("execute", 0, 2_000_000)]
+    trace = build_host_trace(spans, run_ids=[7])
+    first, execute = [
+        event for event in trace["traceEvents"] if event.get("cat") in {"host_device_execution", "host_device_phase"}
+    ]
+    assert execute["name"] == "run7 AICPU Execute"
+    assert execute["args"]["hp"] == first["args"]["hi"]
+    assert (execute["ts"], execute["dur"]) == (first["ts"], first["dur"])
+    assert not trace["unalignedDeviceSpans"]
+
+
 def test_partial_run_wall_boundaries_stay_with_their_own_record():
     wall = "chip.run.runner_run.device_wall"
     spans = captured_spans() + [
-        Span(200, 200, 7, "0", 3, wall + ".entry", 0, 1000, "clk=dev"),
-        Span(200, 200, 7, "0", 3, wall + ".exit", 1999001, 1000, "clk=dev"),
-        Span(200, 200, 8, "1", 3, wall + ".entry", 0, 1000, "clk=dev"),
+        _phase("entry", 0, 1000),
+        _phase("exit", 1999001, 1000),
+        _phase("entry", 0, 1000, inv=8, hid="1"),
     ]
     trace = build_host_trace(spans)
     [entry] = [e for e in trace["traceEvents"] if e.get("cat") == "host_device_phase"]
@@ -167,12 +438,11 @@ def test_partial_run_wall_boundaries_stay_with_their_own_record():
 
 
 def test_overlapping_edges_do_not_replace_the_measured_run_wall():
-    wall = "chip.run.runner_run.device_wall"
     trace = build_host_trace(
         captured_spans()
         + [
-            Span(200, 200, 7, "0", 3, wall + ".entry", 0, 2000, "clk=dev"),
-            Span(200, 200, 7, "0", 3, wall + ".exit", 1000, 1999000, "clk=dev"),
+            _phase("entry", 0, 2000),
+            _phase("exit", 1000, 1999000),
         ],
         run_ids=[7],
     )

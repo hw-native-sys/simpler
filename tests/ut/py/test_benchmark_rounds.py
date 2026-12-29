@@ -32,22 +32,30 @@ def _fake_python_env(tmp_path: Path) -> tuple[dict[str, str], Path]:
             #!/usr/bin/env bash
             set -euo pipefail
             if [[ "${1:-}" == "-m" ]]; then
-                cat <<'EOF'
+                columns=$(cat "$3")
+                if [[ -n "${FAKE_TRACE_WARNING:-}" ]]; then echo "$FAKE_TRACE_WARNING" >&2; fi
+                cat <<EOF
               Round      Host (us)   Device (us)
               ----------------------------------
               0              100.0          20.0
-              Avg Host: 100.0 us  |  Avg Device: 20.0 us [1/1]  (1 rounds)
+              Avg Host: 100.0 us  |  Avg Device: 20.0 us [1/1] $columns (1 rounds)
             EOF
                 exit 0
             fi
             [[ "${SIMPLER_DEVICE_STRACE_ENABLE:-}" == 1 ]]
             printf '%s\\n' "$*" >> "$FAKE_BENCH_INVOCATIONS"
+            if [[ "${SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE:-}" == 1 ]]; then
+                echo "${FAKE_SERIAL_COLUMNS:-}"
+            else
+                echo "${FAKE_PHASE_COLUMNS:-}"
+            fi
             """
         )
     )
     python3.chmod(0o755)
 
     env = os.environ.copy()
+    env.pop("SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE", None)
     env["FAKE_BENCH_INVOCATIONS"] = str(invocations)
     env["PATH"] = f"{bin_dir}:{env['PATH']}"
     return env, invocations
@@ -82,6 +90,39 @@ def _invoked_cases(invocations: Path) -> list[tuple[str, str, str]]:
         assert "--skip-golden" in args
         assert args[case_idx + 2 : case_idx + 4] == ["--manual", "include"]
     return result
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_hbg_summary_preserves_measured_phase_columns(tmp_path, monkeypatch, platform):
+    monkeypatch.setenv("FAKE_PHASE_COLUMNS", "| Avg Orch: 21.7 us | Avg Sched: 8.5 us | Avg AICore: 5.5 us")
+    result, _ = _run_harness(tmp_path, "--runtime", "host_build_graph", "--platform", platform, "--rounds", "1")
+    assert result.returncode == 0, result.stderr
+    summary = result.stdout.split("Performance Summary (host_build_graph)")[-1]
+    header = next(line for line in summary.splitlines() if "Example" in line)
+    assert " ".join(header.split()) == "Example Mode Host (us) Device (us) Orch (us) Sched (us) AICore (us)"
+    row = next(line for line in summary.splitlines() if "alternating_matmul_add" in line)
+    assert row.split()[-5:] == ["100.0", "20.0", "21.7", "8.5", "5.5"]
+
+
+def test_benchmark_preserves_trace_warnings(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_TRACE_WARNING", "warning: incomplete Host Orch")
+    result, _ = _run_harness(tmp_path, "--rounds", "1")
+    assert result.returncode == 0
+    assert "warning: incomplete Host Orch" in result.stderr
+
+
+def test_serial_comparison_uses_only_captured_metrics(tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_PHASE_COLUMNS", "| Avg Orch: 7.0 us | Avg Sched: 8.5 us")
+    monkeypatch.setenv("FAKE_SERIAL_COLUMNS", "| Avg Sched: 10.5 us | Avg AICore: 4.2 us")
+    result, _ = _run_harness(tmp_path, "--serial-orch-sched", "--rounds", "1")
+    assert result.returncode == 0, result.stderr
+    summary, comparison = result.stdout.split("Serial vs Parallel Delta (tensormap_and_ringbuffer)")
+    summary = summary.split("Performance Summary (tensormap_and_ringbuffer)")[-1]
+    cases = [line.split() for line in summary.splitlines() if "alternating_matmul_add" in line]
+    assert [row[-3:] for row in cases] == [["7.0", "8.5", "-"], ["-", "10.5", "4.2"]]
+    rows = [line.split() for line in comparison.splitlines() if "alternating_matmul_add" in line]
+    assert [row[2] for row in rows] == ["Host", "Device", "Sched"]
+    assert rows[-1][3:6] == ["8.5", "10.5", "+2.0"]
 
 
 @pytest.mark.parametrize(
@@ -181,10 +222,9 @@ def test_arch_runtime_quadrants_route_to_independent_corpora(
     assert f"Performance Summary ({runtime})" in result.stdout
     assert "Host (us)" in result.stdout
     assert "Device (us)" in result.stdout
-    if runtime == "host_build_graph":
-        assert "Effective (us)" not in result.stdout
-        assert "Orch (us)" not in result.stdout
-        assert "Sched (us)" not in result.stdout
+    assert "Orch (us)" not in result.stdout
+    assert "Sched (us)" not in result.stdout
+    assert "AICore (us)" not in result.stdout
     assert f"Benchmark complete ({runtime}): {len(expected)} passed, 0 failed" in result.stdout
 
 
@@ -318,14 +358,15 @@ def test_missing_workload_is_an_error_not_a_skip(tmp_path: Path) -> None:
     assert not invocations.exists()
 
 
-def test_help_lists_both_runtime_metric_shapes(tmp_path: Path) -> None:
+def test_help_lists_shared_runtime_metrics(tmp_path: Path) -> None:
     result, invocations = _run_harness(tmp_path, "--help")
 
     assert result.returncode == 0
     assert "tensormap_and_ringbuffer (default)" in result.stdout
     assert "host_build_graph" in result.stdout
-    assert "TMR: Host, Device, Effective, Orch, Sched." in result.stdout
-    assert "HBG: Host, Device." in result.stdout
+    assert "Host, Device, Orch, Sched, AICore" in result.stdout
+    assert "Effective" not in result.stdout
+    assert "Calendar" not in result.stdout
     assert not invocations.exists()
 
 

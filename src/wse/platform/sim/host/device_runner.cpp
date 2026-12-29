@@ -9,9 +9,9 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "device_runner.h"
-#include "descriptor_access.h"
 #include "dma_trace.h"
 #include "urma_engine.h"
+#include "ordinary_boundary_access.h"
 #include "hardware_defaults.h"
 #include "sim_counter_bindings.h"
 #include "barrier_trace.h"
@@ -50,12 +50,15 @@ wse::SramRegion calendar_region(wse::SramRegion sync, uint32_t cores) {
 // its descriptor until drain finishes, including when another slot is bound.
 bool write_calendar(
     const std::filesystem::path &directory, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns,
-    const WseSyncWord *words, uint64_t word_count
+    const WseSyncWord *words, uint64_t word_count, const std::vector<uint32_t> &ready_checks
 ) {
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
     const auto *indices = reinterpret_cast<const uint32_t *>(base + descriptor.calendar_indices_offset);
     const auto *rows = reinterpret_cast<const wse::CalendarRow *>(base + descriptor.calendar_rows_offset);
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
+    std::vector<uint32_t> local_source(descriptor.graph.task_count);
+    for (size_t task = 0; task < local_source.size(); ++task)
+        local_source[task] = descriptor.serial_source_core(nodes[task]);
     std::vector<const WseSyncWord *> completions(descriptor.graph.task_count);
     for (uint64_t i = 0; i < word_count; ++i) {
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
@@ -67,7 +70,6 @@ bool write_calendar(
     );
     const auto *notifications = reinterpret_cast<const WseTensorNotify *>(base + descriptor.notify_offset);
     const auto *tensor_waits = reinterpret_cast<const WseTensorWait *>(base + descriptor.tensor_waits_offset);
-    const auto *tensor_end = tensor_waits + descriptor.tensor_wait_count;
     auto write_waits = [&](uint64_t task) {
         const auto &node = nodes[task];
         const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
@@ -76,7 +78,8 @@ bool write_calendar(
             out << (i ? "," : "") << waits[i];
         out << "]";
     };
-    out << "{\"pe_start_ns\":" << pe_start_ns << ",\"cores\":[";
+    out << "{\"pe_start_ns\":" << pe_start_ns
+        << ",\"tensor_wait_bytes\":" << descriptor.tensor_wait_count * sizeof(WseTensorWait) << ",\"cores\":[";
     for (uint32_t core = 0; core < descriptor.calendar_core_count; ++core) {
         out << (core ? ",[" : "[");
         for (uint32_t i = indices[core]; i < indices[core + 1]; ++i) {
@@ -90,11 +93,14 @@ bool write_calendar(
                 out << (rank ? "," : "") << block.thread_pes[rank];
             out << "],\"waits\":";
             write_waits(row.task);
+            out << ",\"ready_checks\":" << ready_checks[i];
             out << ",\"sync_waits\":[";
             const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
             bool first_sync = true;
             for (uint32_t j = 0; j < node.wait_count; ++j) {
-                if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY) continue;
+                if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY ||
+                    local_source[waits[j]] == core)
+                    continue;
                 if (!completions[waits[j]]) return false;
                 if (!first_sync) out << ',';
                 first_sync = false;
@@ -112,17 +118,15 @@ bool write_calendar(
                     << ",\"counter\":" << counters.address(producer.counter()) << ",\"target\":" << producer.target
                     << ",\"bytes\":" << producer.transfer.rows * producer.transfer.row_bytes << "}";
             }
-            const auto *first =
-                std::lower_bound(tensor_waits, tensor_end, row.task, [](const WseTensorWait &wait, uint32_t task) {
-                    return wait.consumer < task;
-                });
-            for (auto *wait = first; wait != tensor_end && wait->consumer == row.task; ++wait) {
-                const auto &n = notifications[wait->notify_index];
-                out << (wait == first ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
+            bool first_tensor = true;
+            WseTensorWait::for_row(tensor_waits, descriptor.tensor_wait_count, row, [&](uint32_t index) {
+                const auto &n = notifications[index];
+                out << (first_tensor ? "],\"tensor_waits\":[" : ",") << "{\"task\":" << n.producer
                     << ",\"block\":" << n.block << ",\"slot\":" << n.slot << ",\"core\":" << n.counter.core
                     << ",\"counter_id\":" << n.counter.id << ",\"counter\":" << counters.address(n.counter)
-                    << ",\"target\":" << n.bytes << "}";
-            }
+                    << ",\"target\":" << notifications[n.leader].target << ",\"bytes\":" << n.bytes << "}";
+                first_tensor = false;
+            });
             out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
         }
         out << "]";
@@ -131,6 +135,46 @@ bool write_calendar(
     for (uint64_t task = 0; task < descriptor.graph.task_count; ++task) {
         if (task) out << ",";
         write_waits(task);
+    }
+    if (descriptor.release_count) {
+        const auto *uses = reinterpret_cast<const WseReleaseUse *>(base + descriptor.releases_offset);
+        uint64_t next_word = 0;
+        out << "],\"releases\":[";
+        for (uint64_t i = 0; i < descriptor.release_count;) {
+            const auto storage = uses[i].storage_id;
+            const auto task = uses[i].task;
+            auto end = i;
+            while (end < descriptor.release_count && uses[end].storage_id == storage && !uses[end].wait)
+                ++end;
+            if (task >= descriptor.graph.task_count || end == i) return false;
+            const auto &transfer = descriptor.communication(nodes[task]);
+            out << (i ? "," : "") << "{\"storage_id\":" << storage << ",\"word\":";
+            if (end - i == 1 && transfer.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+                out << "{\"role\":\"arrival\",\"task\":" << task << ",\"core\":" << transfer.dst_core
+                    << ",\"counter_id\":" << transfer.counter_id
+                    << ",\"counter\":" << counters.address(transfer.counter()) << ",\"target\":" << transfer.target
+                    << "}";
+            } else {
+                const auto *word =
+                    wse_release_covers_task(uses + i, end - i, nodes[task]) ? completions[task] : nullptr;
+                if (!word) {
+                    while (next_word < word_count && words[next_word].role != WseSyncRole::RELEASE)
+                        ++next_word;
+                    if (next_word == word_count) return false;
+                    word = &words[next_word++];
+                }
+                wse::write_sync_word(out, *word);
+            }
+            for (const auto wait : {false, true}) {
+                out << (wait ? ",\"waiters\":[" : ",\"contributors\":[");
+                const auto first = i;
+                for (; i < descriptor.release_count && uses[i].storage_id == storage && uses[i].wait == wait; ++i)
+                    out << (i == first ? "" : ",") << "{\"task\":" << uses[i].task << ",\"block\":" << uses[i].block
+                        << "}";
+                out << "]";
+            }
+            out << "}";
+        }
     }
     if (descriptor.pool_count) {
         out << "],\"bindings\":[";
@@ -284,6 +328,7 @@ static void record_dispatch(const WseGraphDescriptor &graph, uint64_t start) {
 
 struct DeviceRunner::ActiveRun {
     std::vector<WseSyncWord> words;
+    std::vector<uint32_t> ready_checks;
     wse::DmaTrace dma_trace;
     SimThreadStartGate startup;
     WseRun *state{nullptr};
@@ -293,8 +338,27 @@ struct DeviceRunner::ActiveRun {
     std::vector<std::thread> pe_threads, core_threads;
     std::unique_ptr<wse::BarrierTrace> trace;
     std::unique_ptr<wse::GroupRun> groups;
+    wse::BatcherDmaEngine *batcher_dma{};
     std::unique_ptr<wse::UrmaEngine> urma;
-    std::atomic<uint32_t> pe_workers_left{0};
+    std::atomic<uint32_t> workers_left{0};
+    ~ActiveRun() { shutdown_urma(); }
+    void shutdown_urma() noexcept {
+        // Detach the wake observer before destroying its engine. Engine
+        // destruction drains accepted DMA and peer accesses before unbinding.
+        if (batcher_dma) batcher_dma->clear_observer();
+        urma.reset();
+        if (batcher_dma) {
+            batcher_dma->unbind();
+            batcher_dma = nullptr;
+        }
+    }
+    int finish_worker(int rc) noexcept {
+        if (urma) {
+            if (rc) urma->cancel();
+            if (--workers_left == 0 && !urma->finish()) rc = PTO_RUNTIME_ERR_INTERNAL;
+        }
+        return rc;
+    }
     void join() noexcept {
         for (auto *threads : {&pe_threads, &core_threads})
             for (auto &thread : *threads)
@@ -333,6 +397,17 @@ void DeviceRunner::initialize_fixed_memory() {
             dma_engines_.push_back(
                 std::make_unique<wse::DmaEngine>(core, windows, home_gm, wse::DEVICES_PER_GM_DOMAIN)
             );
+        const auto batcher = sram_.batcher_window();
+        const auto group = sram_.device_group();
+        if (batcher.bytes && group && group->devices.size() > 1) {
+            std::vector<wse::MemoryWindow> destinations;
+            for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(cores); ++core) {
+                const auto window = sram_.window(core);
+                if (window.bytes) destinations.push_back(window);
+            }
+            batcher_dma_ = std::make_unique<wse::BatcherDmaEngine>(batcher, std::move(destinations));
+            urma_service_ = std::make_unique<wse::UrmaService>();
+        }
         const auto backing = sram_.global_memory_backing();
         wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
@@ -363,6 +438,8 @@ void DeviceRunner::initialize_fixed_memory() {
     }
 }
 void DeviceRunner::clear_fixed_memory() {
+    urma_service_.reset();
+    batcher_dma_.reset();
     dma_engines_.clear();
     if (!sram_.committed_bytes()) return;
     for (const auto &window : sram_.global_memory_windows())
@@ -512,7 +589,12 @@ int DeviceRunner::prepare_execution(
     ports.reserve(dma_engines_.size());
     for (const auto &engine : dma_engines_)
         ports.push_back(engine->port());
-    const auto binding = layout.binding();
+    auto binding = layout.binding();
+    binding.defer_leaves = !config.output_prefix[0] && !config.enable_chip_swimlane;
+    if (config.output_prefix[0]) {
+        run->ready_checks.resize(descriptor->calendar_row_count);
+        binding.ready_checks = run->ready_checks.data();
+    }
     wse::BarrierTracePort trace_port{};
     const char *sync_capture = std::getenv("SIMPLER_WSE_CAPTURE_SYNC");
     if (sync_capture && std::string_view(sync_capture) == "1" && std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID")) {
@@ -523,30 +605,57 @@ int DeviceRunner::prepare_execution(
     try {
         run->groups =
             group_service_->prepare(*descriptor, native, config.output_prefix, &trace_port, std::move(admission));
-        if (descriptor->urma_count) {
+        // Backing and logical mappings are initialized once with the Worker.
+        // A grouped run owns only its command namespace and ordinary bindings.
+        if (native.provenance.group_size > 1 && urma_service_) {
             const auto group = sram_.device_group();
             uint64_t owner = 0;
             static_assert(sizeof(owner) == sizeof(native.provenance.owner_instance_id));
             std::memcpy(&owner, native.provenance.owner_instance_id, sizeof(owner));
-            if (!group || !run->groups || !owner || native.provenance.group_size < 2)
+            if (!group || !run->groups || !owner)
                 throw std::invalid_argument("WSE URMA requires a grouped Worker submission");
-            const auto *regions = wse::descriptor_table<wse::UrmaRegistration>(
-                *descriptor, descriptor->urma_offset, descriptor->urma_count
-            );
+            std::vector<wse::UrmaRegion> local_regions;
+            for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
+                const auto native_window = sram_.window(core);
+                const auto logical = sram_.logical_window(core);
+                if (native_window.bytes != logical.bytes)
+                    throw std::logic_error("WSE URMA native and logical memory extents differ");
+                if (logical.bytes) local_regions.push_back({core, logical.base, native_window.base, logical.bytes});
+            }
             const auto path = group->directory + "/urma-" + std::to_string(owner) + "-" +
                               std::to_string(native.run_id) + "-" + std::to_string(native.provenance.task_slot);
+            auto *dma = batcher_dma_.get();
             run->urma = std::make_unique<wse::UrmaEngine>(
-                path, group->devices, device_id_, wse::DEVICES_PER_GM_DOMAIN, allocations, regions,
-                descriptor->urma_count,
-                [this](uint32_t device, int32_t core, uint64_t offset, uint64_t bytes) {
-                    return sram_.map_transfer_source(device, core, offset, bytes);
+                *urma_service_, path, group->devices, device_id_, sram_.core_count(), local_regions,
+                sram_.batcher_window(),
+                [this](uint32_t device) {
+                    return sram_.peer_batcher_window(device);
                 },
-                sram_.window(wse::GLOBAL_MEMORY)
+                wse::UrmaDmaPort{
+                    [dma](const wse::DmaTransfer &transfer) {
+                        return dma->submit(transfer);
+                    },
+                    [dma](wse::DmaEvent event) {
+                        return dma->test(event);
+                    },
+                    [dma](wse::DmaEvent event) {
+                        dma->release(event);
+                    },
+                    [dma] {
+                        dma->drain();
+                    }
+                },
+                wse::ordinary_access(*descriptor)
             );
+            dma->bind([engine = run->urma.get()] {
+                engine->wake();
+            });
+            run->batcher_dma = dma;
             urma_port = run->urma->port();
-            run->pe_workers_left = prepared->num_aicore;
+            run->workers_left = prepared->num_aicore + sram_.core_count();
         }
     } catch (const std::exception &error) {
+        if (run->groups) run->groups->abort(error.what());
         LOG_ERROR("WSE group admission rejected: %s", error.what());
         if (config.output_prefix[0]) {
             std::filesystem::create_directories(config.output_prefix);
@@ -563,6 +672,7 @@ int DeviceRunner::prepare_execution(
         run->urma ? &urma_port : nullptr
     );
     if (!run->state) {
+        if (run->groups) run->groups->abort(error);
         if (config.output_prefix[0]) {
             std::filesystem::create_directories(config.output_prefix);
             std::ofstream(std::filesystem::path(config.output_prefix) / "wse_prepare_error.txt") << error << "\n";
@@ -571,6 +681,8 @@ int DeviceRunner::prepare_execution(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     auto rollback = RAIIScopeGuard([&] {
+        if (run->groups) run->groups->abort("WSE local preparation rolled back");
+        run->shutdown_urma();
         for (auto &engine : dma_engines_)
             engine->unbind();
         destroy_run_(run->state);
@@ -630,6 +742,7 @@ int DeviceRunner::prepare_execution(
 WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &prepared, WseLaunchPermit permit) {
     auto *run = active_run_.get();
     auto rollback = RAIIScopeGuard([&] {
+        if (run->groups) run->groups->abort("WSE launch rolled back");
         if (run->urma) run->urma->cancel();
         run->startup.cancel();
         run->join();
@@ -652,12 +765,7 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
                 run->pe_threads.push_back(create_thread(
                     [this, run, worker] {
                         if (!run->startup.wait()) return;
-                        int rc = execute_pe_(run->state, worker);
-                        if (run->urma) {
-                            if (rc) run->urma->cancel();
-                            if (--run->pe_workers_left == 0 && !run->urma->finish()) rc = PTO_RUNTIME_ERR_INTERNAL;
-                        }
-                        completion_.task_finished(rc);
+                        completion_.task_finished(run->finish_worker(execute_pe_(run->state, worker)));
                     },
                     "wse-" + std::to_string(worker / WSE_PE_PER_CORE) + "-" + std::to_string(worker % WSE_PE_PER_CORE)
                 ));
@@ -666,7 +774,7 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
                 run->core_threads.push_back(create_thread(
                     [this, run, core] {
                         if (!run->startup.wait()) return;
-                        completion_.task_finished(execute_core_(run->state, core));
+                        completion_.task_finished(run->finish_worker(execute_core_(run->state, core)));
                     },
                     "wse-core-" + std::to_string(core)
                 ));
@@ -676,6 +784,7 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
                 run->urma->start([&] {
                     run->groups->prepared();
                     run->groups->await_ready(prepared.peer_cancel_request);
+                    run->urma->set_participants(run->groups->participants());
                 });
             }
         } catch (const std::exception &error) {
@@ -736,7 +845,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         }
         const auto sync_word_count = active_run_->words.size();
         const auto *sync_words = active_run_->words.data();
-        if (!write_calendar(config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count))
+        if (!write_calendar(
+                config.output_prefix, *descriptor, pe_start_ns, sync_words, sync_word_count, active_run_->ready_checks
+            ))
             return DrainOutcome::device_complete(PTO_RUNTIME_ERR_INTERNAL);
         std::ofstream trace(std::filesystem::path(config.output_prefix) / "wse_events.jsonl");
         const auto &identity = active.prepared->identity;
@@ -835,7 +946,10 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
             memory << (i ? "," : "") << "{\"storage_id\":" << v.id << ",\"core\":" << v.core
                    << ",\"address\":" << v.address << ",\"offset\":" << v.offset << ",\"bytes\":" << v.bytes
                    << ",\"reserved\":" << v.reserved << ",\"peak\":" << v.peak << ",\"first_task\":" << v.first_task
-                   << ",\"last_task\":" << v.last_task << ",\"version\":" << v.version << ",\"reused_from\":[";
+                   << ",\"last_task\":" << v.last_task << ",\"version\":" << v.version
+                   << ",\"landing\":" << (v.landing ? "true" : "false");
+            if (v.ring_slot != UINT32_MAX) memory << ",\"output_ring_slot\":" << v.ring_slot;
+            memory << ",\"reused_from\":[";
             bool first_alias = true;
             for (uint64_t j = 0; j < descriptor->storage_count; ++j) {
                 const auto &other = storage[j];
@@ -907,6 +1021,9 @@ void DeviceRunner::cleanup_run() noexcept {
     active_run_->join();
     for (auto &engine : dma_engines_)
         engine->unbind();
+    // An aborted prelaunch can leave the service attached without any PE
+    // completing it. Cancel/join before releasing the graph or its buffers.
+    active_run_->shutdown_urma();
     destroy_run_(active_run_->state);
     active_run_.reset();
     sram_.reset_runtime_used();

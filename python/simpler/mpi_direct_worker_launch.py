@@ -301,8 +301,8 @@ class _WorkerMpiLaunch:
             control.close()
             if self._failure is not None:
                 self._failure.close()
-            # Scheduler hooks can own resources even before MPI admits the devices.
-            if (self._admission_started or self._deployment.get("scheduler_startup")) and proc.poll() is None:
+            # Artifact installation can fail before MPI admission. Let the supervisor drain the other ranks.
+            if (self._admission_started or self._deployment.get("startup_artifacts")) and proc.poll() is None:
                 if not self._admission_started or self.topology.has_a2a3_devices:
                     # Disconnect can itself trigger the drain.
                     deadline = time.monotonic() + self._failure_timeout_s + SUPERVISOR_EXIT_GRACE_S

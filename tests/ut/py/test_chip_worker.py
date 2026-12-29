@@ -1360,6 +1360,35 @@ class TestChipWorkerKernelSymbols:
 
 
 class TestWorkerNativeChip:
+    @pytest.mark.parametrize(
+        "live, pending, generations, deliver, reads",
+        [
+            pytest.param(False, False, (1, 2, 3), True, [], id="idle"),
+            pytest.param(False, True, (1, 3, 5), False, [], id="awaiting-activation"),
+            pytest.param(True, True, (1, 3, 5), False, [], id="live-awaiting-activation"),
+            pytest.param(True, False, (1, 2, 3), False, [0, 1], id="first-free-entry"),
+            pytest.param(True, False, (1, 3, 5), True, [0, 1, 2], id="full-mailbox"),
+        ],
+    )
+    def test_result_delivery_reads_only_needed_generations(
+        self, monkeypatch, live, pending, generations, deliver, reads
+    ):
+        from simpler import worker as worker_module  # noqa: PLC0415
+
+        words = (ctypes.c_uint64 * len(generations))(*generations)
+        addresses = [ctypes.addressof(words) + i * ctypes.sizeof(ctypes.c_uint64) for i in range(len(words))]
+        entry_addrs = [address - worker_module._OFF_ENTRY_GENERATION for address in addresses]
+        load = worker_module._mailbox_load_u64
+        observed = []
+
+        def read_generation(address):
+            observed.append(addresses.index(address))
+            return load(address)
+
+        monkeypatch.setattr(worker_module, "_mailbox_load_u64", read_generation)
+        assert worker_module._can_deliver_unrequested(live, pending, entry_addrs) is deliver
+        assert observed == reads
+
     def test_ready_frame_is_consumed_before_blocking_observation(self, l3_progress_owner):
         import simpler.worker as worker_module  # noqa: PLC0415
         from simpler.task_interface import (  # noqa: PLC0415
@@ -1578,7 +1607,9 @@ class TestWorkerNativeChip:
 
     @pytest.mark.parametrize("mapped", [False, True])
     @pytest.mark.parametrize("recovery_required", [False, True], ids=["safe-terminal", "unproven-terminal"])
-    def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(self, mapped, recovery_required):
+    def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(
+        self, monkeypatch, mapped, recovery_required
+    ):
         import ast  # noqa: PLC0415
         import inspect  # noqa: PLC0415
 
@@ -1623,7 +1654,6 @@ class TestWorkerNativeChip:
             index=0,
             identity=worker_module._RunEntryIdentity(1, 0, 1, 1, 0, 0, 1),
             entry_addr=100,
-            entry_buf=b"a",
             activated=True,
             native_activated=True,
             prepare_ordered=False,
@@ -1635,7 +1665,6 @@ class TestWorkerNativeChip:
             index=1,
             identity=worker_module._RunEntryIdentity(2, 1, 1, 2, 1, 0, 1),
             entry_addr=200,
-            entry_buf=b"b",
             activated=False,
             native_activated=False,
             enqueued_held=False,
@@ -1646,6 +1675,9 @@ class TestWorkerNativeChip:
             ended_published=False,
             observation_requested=False,
         )
+        # A still owns its entry. B's published dispatch no longer matches.
+        a.entry_buf = bytes(worker_module._OFF_ENTRY_RUN_ID) + struct.pack("=7Q", *a.identity)
+        b.entry_buf = bytes(worker_module._OFF_ENTRY_RUN_ID) + struct.pack("=7Q", *b.identity._replace(dispatch_id=3))
         staged_runs = {0: a, 1: b}
         host_uses = {b.identity} if mapped else set()
 
@@ -1683,6 +1715,10 @@ class TestWorkerNativeChip:
             host_uses.remove(identity)
             events.append("release-host-b")
 
+        def reject_generation_read(address):
+            pytest.fail(f"requested result must not scan mailbox generations at {address}")
+
+        monkeypatch.setattr(worker_module, "_mailbox_load_u64", reject_generation_read)
         context = {
             "_StagedRun": SimpleNamespace,
             "import_registry": SimpleNamespace(
@@ -1694,10 +1730,12 @@ class TestWorkerNativeChip:
             "device_id": 0,
             "live_execution": False,
             "pending_activation": True,
-            "pressure": False,
-            "frame_addrs": [],
+            "entry_addrs": [a.entry_addr, b.entry_addr],
+            "_can_deliver_unrequested": worker_module._can_deliver_unrequested,
+            "state_addr0": 0,
+            "state_addr1": 4,
+            "ready_states": set(),
             "_mailbox_load_i32": load,
-            "_read_run_entry_identity": lambda buf: a.identity if buf == b"a" else (),
             "fail_run": fail,
             "publish_completed_run": publish,
             **{

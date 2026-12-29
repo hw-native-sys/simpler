@@ -8,40 +8,72 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-
 #pragma once
 
+#include "wse/dma_types.h"
 #include "wse/urma_types.h"
-#include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace wse {
-// Only the service holds these mappings. Offsets are relative to home GM or the source Core's application SRAM.
-using UrmaSourceMapper =
-    std::function<std::shared_ptr<const std::byte>(uint32_t device, int32_t core, uint64_t offset, uint64_t bytes)>;
+// Only ordinary local application SRAM and home GM are addressable here.
+struct UrmaRegion {
+    int32_t core;
+    uint64_t logical_base, native_base, bytes;
+};
+using UrmaBatcherMapper = std::function<MemoryWindow(uint32_t peer_device)>;
+using UrmaAccessCheck = std::function<void(
+    uint64_t native_addr, uint64_t rows, uint64_t row_bytes, uint64_t stride, bool write, bool notify, bool local_source
+)>;
+struct UrmaDmaPort {
+    std::function<std::optional<DmaEvent>(const DmaTransfer &)> submit;
+    std::function<bool(DmaEvent)> test;
+    std::function<void(DmaEvent)> release;
+    std::function<void()> drain{};
+};
 
-// One instance per participating Device and grouped invocation.
+// One Device service thread, blocked when no run owns its progress loop.
+class UrmaService {
+public:
+    UrmaService();
+    ~UrmaService();
+    UrmaService(const UrmaService &) = delete;
+    UrmaService &operator=(const UrmaService &) = delete;
+
+private:
+    friend class UrmaEngine;
+    void start(void *context, void (*progress)(void *) noexcept);
+    void wait(void *context) noexcept;
+    struct State;
+    std::unique_ptr<State> state_;
+};
+
+// One communication context per participating Device and grouped run.
+// The Device owns the backing, mappings and service thread; the run owns
+// all transport, allocation and request state until communication drains.
 class UrmaEngine {
 public:
     UrmaEngine(
-        const std::string &path, const std::vector<int32_t> &devices, uint32_t device, uint32_t domain_width,
-        const std::vector<SramAllocation> &allocations, const UrmaRegistration *windows, size_t count,
-        UrmaSourceMapper map_source, MemoryWindow home_gm = {}
+        UrmaService &service, const std::string &path, const std::vector<int32_t> &devices, uint32_t device,
+        uint32_t cores, const std::vector<UrmaRegion> &local_regions, MemoryWindow local_batcher,
+        UrmaBatcherMapper map_batcher, UrmaDmaPort dma, UrmaAccessCheck check_access
     );
     ~UrmaEngine();
     UrmaEngine(const UrmaEngine &) = delete;
     UrmaEngine &operator=(const UrmaEngine &) = delete;
     UrmaPort port();
-    // The service stays parked until group admission succeeds and Notify words are initialized.
+    void set_participants(const std::vector<int32_t> &ids);
     void start(const std::function<void()> &await_group = {});
     void cancel() noexcept;
     bool finish() noexcept;
+    void wake() noexcept;
 
 private:
     struct State;
+    UrmaService &service_;
     std::unique_ptr<State> state_;
 };
 }  // namespace wse

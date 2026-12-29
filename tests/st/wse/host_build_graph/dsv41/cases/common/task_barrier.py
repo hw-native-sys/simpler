@@ -20,7 +20,7 @@ from simpler_setup.tools.wse.memory_capture import dispatch_files
 
 from ...common.topology import CORES, interleaved_owner, physical_core_id
 from ...operators.retrieval.kernels.orchestration import layout as scan_layout
-from .graph_dependencies import assert_front_branch_independence, resident_layer_graphs
+from .graph_dependencies import assert_front_branch_independence, assert_index_dependencies, resident_layer_graphs
 
 
 def _members(devices, cores):
@@ -201,7 +201,7 @@ def _layer_groups(binding, orders):
     attention = stages["attention"]
     for token in range(8):
         flags = scan.frames[token, 0].flags
-        rounds = 2 * bool(flags & scan_layout.GATHER) + 2 * bool(flags & scan_layout.RETURN)
+        rounds = 2 + 2 * bool(flags & scan_layout.GATHER) + 2 * bool(flags & scan_layout.RETURN)
         add(138, 8 + token, rounds, orders[138][15 * token : 15 * (token + 1)])
         roles = attention["plans"].roles[token // 2]
         paired = [orders[134][token * 10 + lane] for lane in range(10) if roles & (1 << (10 * (token % 2) + lane))]
@@ -275,6 +275,7 @@ def _paged_graph(layer, folder, expected, doc=None):
         assert len(projected) == 2
         (ids["qb"],) = (t for t in projected if (t, ids[216]) in edges)
         (ids["post"],) = (t for t in projected if (ids[216], t) in edges)
+        assert_index_dependencies(ids, doc["edges"])
         required.extend([(201, 131), (226, "qb"), (131, 216), ("qb", 216), ("post", 138), (138, 134)])
     if layer == 20:
         required.extend([(201, 60)])

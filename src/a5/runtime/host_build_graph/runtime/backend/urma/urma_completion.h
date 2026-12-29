@@ -226,7 +226,9 @@ __attribute__((noinline, cold)) __aicore__ CompletionPollResult UrmaPollCache::p
     return poll_urma_row(locked.sq, locked.cq, owner, target_bb, target_cqe, this, row_busy);
 }
 
-// Callers requesting exclusive polling supply both the probe cache and the arm result.
+// ArmOnly leaves a nonexclusive row for normal registration. The caller
+// supplies both the probe cache and the arm result for exclusive polling.
+template <bool ArmOnly = false>
 inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma(
     const CompletionToken &token, const __gm__ UrmaRunBinding &domain, uint64_t sender_plus_one,
     UrmaPollCache *cache = nullptr, bool *arm_exclusive = nullptr
@@ -248,12 +250,15 @@ inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma
                 cq->bufAddr, cq->tailAddr, cq->dbAddr, cq->cqeShiftSize, cq->depth, sq->tailAddr, sq->depth
             ))
             return invalid;
+        // The CQ tail commits the SQ prefix. The independent reads do not form a snapshot.
         const uint32_t tail = CoreCqAccess::load(cq->tailAddr);
-        const uint32_t span = bb - CoreCqAccess::load(sq->tailAddr);
+        const uint32_t sq_tail = CoreCqAccess::load(sq->tailAddr);
+        const uint64_t row_owner = percounter_gm_read(owner->value);
+        const uint32_t span = bb - sq_tail;
         // The sealed token carries the producer's CQE sequence. submittedWqeCount
         // can still be in the issuing AIV's cache. Every later post advances the
         // published SQ head by at least one BB within the live ring.
-        if (cqe - tail == 1 && span != 0 && span <= sq->depth && percounter_gm_read(owner->value) == 0 &&
+        if (cqe - tail == 1 && span != 0 && span <= sq->depth && row_owner == 0 &&
             CoreCqAccess::load(sq->headAddr) == bb) {
             // This is an intent, not proof of a ready CQE. Shutdown must recheck the entry.
             percounter_gm_store(owner->exclusive_targets, (uint64_t{cqe} << 32) | bb);
@@ -272,6 +277,7 @@ inline __attribute__((noinline, cold)) __aicore__ CompletionPollResult poll_urma
             return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
         }
     }
+    if constexpr (ArmOnly) return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
     return poll_urma_row(sq, cq, owner, bb, cqe, cache);
 }
 

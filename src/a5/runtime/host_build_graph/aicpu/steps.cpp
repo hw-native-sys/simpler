@@ -12,6 +12,8 @@
 #include <cstdint>
 
 #include "aicpu/chip_swimlane_collector_aicpu.h"
+#include "aicpu/device_phase_aicpu.h"
+#include "common/runtime_phase.h"
 #include "common/core_swimlane_profiling.h"
 #include "aicpu_executor.h"
 #include "supervisor.h"
@@ -173,13 +175,17 @@ void AicpuExecutor::publish_partition(Runtime *runtime, int32_t tidx, int32_t) {
 }
 
 int32_t AicpuExecutor::supervise(Runtime *runtime, int32_t thread_idx) {
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx);
+    sched_timer.start();
     CoreSwimlaneCheckpointTimer core_swimlane_timer;
-    return simpler::percounter::percounter_supervise(
+    const int32_t rc = simpler::percounter::percounter_supervise(
         runtime, scheduler_timeout_cycles(), aicpu_thread_num_, thread_idx, [this, thread_idx, &core_swimlane_timer] {
             if (core_swimlane_timer.due()) aicore_lifecycle_.checkpoint_core_swimlane_partition(thread_idx);
             return service_args_dump(thread_idx);
         }
     );
+    sched_timer.finish();
+    return rc;
 }
 
 bool AicpuExecutor::can_retire_without_supervisor(Runtime *runtime) const {
@@ -193,6 +199,8 @@ bool AicpuExecutor::can_retire_without_supervisor(Runtime *runtime) const {
 void AicpuExecutor::run_oneshot_partition(
     Runtime *runtime, int32_t thread_idx, bool parallel_urma, int32_t *run_rc, int32_t *shutdown_rc
 ) {
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx);
+    sched_timer.start();
     auto *control = simpler::percounter::percounter_control(runtime);
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const auto *calendar = simpler::percounter::calendar_header_at(control);
@@ -221,8 +229,11 @@ void AicpuExecutor::run_oneshot_partition(
         monitor.finish_prepare();
     }
 
-    *shutdown_rc =
-        aicore_lifecycle_.finish_shutdown_partition(thread_idx, runtime, &OneshotMonitor::poll_callback, &monitor);
+    uint64_t poll_end = 0;
+    *shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(
+        thread_idx, runtime, &OneshotMonitor::poll_callback, &monitor, sched_timer.enabled() ? &poll_end : nullptr
+    );
+    sched_timer.finish(poll_end);
     (void)monitor.abort_if_failed();
     if (parallel_urma) {
         // Other partitions may still be executing after the last local ACK.
@@ -238,6 +249,8 @@ void AicpuExecutor::run_oneshot_partition(
 
 // Materialize pending Graphs in parallel with AICore execution, then service diagnostics until shutdown.
 void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
+    AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx);
+    sched_timer.start();
     CoreSwimlaneCheckpointTimer core_swimlane_timer;
     auto *control = simpler::percounter::percounter_control(runtime);
     auto *timing = simpler::percounter::percounter_aicpu_timing(control, thread_idx);
@@ -276,6 +289,7 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
         }
         SPIN_WAIT_HINT();
     }
+    sched_timer.finish();
     if (timing != nullptr) {
         timing->shutdown_end_cycles = get_sys_cnt_aicpu();
         cache_flush_range(timing, sizeof(*timing));

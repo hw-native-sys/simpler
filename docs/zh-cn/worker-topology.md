@@ -59,7 +59,13 @@ assert standalone["cpu"].level == standalone["chip"].level == 2
 
 在 Linux 上，L3 Worker 通过 fork 启动多个本地 A5 `host_build_graph` 芯片子进程时，会在启动前统一规划 CPU 亲和性。规划范围限于启动线程允许使用的 CPU。同一物理核的硬件线程分在一起，每个 rank 的核来自同一 NUMA 节点。规划先让核数最少的 rank 也能分到尽可能多的物理核。在此前提下，先为所有 rank 保留设备所在节点的可用名额，再把未能留在本地的 rank 分到距离最近且有容量的节点。最后，按本地 L2 槽位顺序为没有设备位置提示的 rank 分配剩余名额。每个节点的物理核由分到该节点的 rank 均分，余数按顺序分配。
 
-为了让编排与录图线程共享 L3 缓存，规划器随后只对初始分组中已分配给 rank 的 CPU 读取并校验 Linux sysfs 中的统一 L3 共享列表。只有每个 rank 的初始分组内都能找到一组完整的共享 L3 核心时，才会收窄掩码。各组保留的物理核数必须相同，至少为 3 核，且超过各自初始物理核数的一半。例如，某个 rank 的 12 核包含一组完整的 8 核和另一组中的 4 核，可以收窄到前一组 8 核。任一 rank 不满足这些条件，或缓存拓扑缺失、互相矛盾时，所有 rank 都保留初始分组。
+规划器只读取已分配 CPU 的统一 L3 缓存共享列表。每个本地 L3 Worker 只为自己通过 fork 启动的芯片子进程规划绑核。例如，EP64 作业在 8 台机器上各启动一个独立的本地 L3 Worker，每个 Worker 通过 fork 启动 8 个芯片子进程，就各自按 8 个 rank 规划。同一台机器上若有两个 L3 Worker 各自通过 fork 启动 4 个芯片子进程，则分别按 4 个 rank 规划，两组 CPU 掩码可能重叠。
+
+一棵跨主机的 Worker 树使用 Direct MPI，L2 执行进程作为 MPI rank 启动，跳过这个绑核规划器。
+
+当每个 rank 的初始分区都包含完整的 L3 组时，规划器选取所有 rank 都能获得的最大相同组宽，每组至少 3 个物理核。多个组符合条件时，优先选 CPU 编号最小的组。例如，48 核分区包含 6 个独立的 8 核 L3 组，编排和录制线程可以在其中一个 8 核组内运行。
+
+当初始分区切开缓存组，且 L3 拓扑完整、组宽一致时，规划器可以在同一 NUMA 节点内重新分配物理核。优先让各 rank 独占不同的 L3 组，组数不足时在组内划分互不重叠的物理核。如果每个 rank 将分不到 3 个核，则先在各组内分配完整的 3 核组合，再用同节点剩余核组成其余分区。例如单机 4 个 48 核节点、每 8 核共享一个 L3，64 个本地 rank 各分 3 核，其中 48 个 rank 能在单个 L3 内运行。缓存拓扑缺失或互相矛盾时，保留初始 NUMA 分区。
 
 仅查询设备文件时，规划器才按 `ASCEND_RT_VISIBLE_DEVICES` 转换逻辑编号。子进程仍使用原逻辑编号初始化设备。映射无效、索引越界或存在 `ASCEND_VISIBLE_DEVICES` 容器映射时，规划器放弃对应的位置提示。
 
@@ -132,7 +138,7 @@ with Worker(pod, platform="a2a3sim", transport="mailbox") as worker:
 | 独立 L2 | 在当前进程运行，只接受 `transport="auto"`。 |
 | 单机 L3 至 L6 | `"mailbox"` 使用本地子进程。支持的平台也可以用 `"mpi"` 选择 [Direct MPI](direct-mpi.md)。 |
 | 单机 `"auto"` | 在 Linux 上，带设备的 A2/A3 L3 在两种受支持的运行时均默认使用 MPI。纯 CPU 的 L3 仅在显式指定 A2/A3 平台时采用该默认值。其他本地树使用 Mailbox。 |
-| 跨机、MPI 启动准备或指定 `mpi_python_executable` | 整棵树必须使用 Direct MPI，`"auto"` 会选择它。 |
+| 跨机、非空 `startup_artifacts`或指定 `mpi_python_executable` | 整棵树必须使用 Direct MPI，`"auto"` 会选择它。 |
 
 根节点统一配置，默认值为 `platform="a2a3"`、`runtime="tensormap_and_ringbuffer"`、`transport="auto"`、`startup_timeout_s=120` 和 `session_timeout_s=30`。超时以秒为单位，会话超时适用于 MPI。Direct MPI 使用平台默认的 `comm_profile`。各级调度节点继承根节点的 `heap_ring_size` 和 `py_control_timeout_s`。芯片启动时继承 `collect_across_runs`、适用于 A5 host_build_graph 的 `disable_pgo` 和传给 `init()` 的 `runtime_env`。在 A2/A3 和 A5 真机上，每个自主管理上下文的设备节点都会准备 [SDMA 工作区](../comm-domain.md#sdma-workspace-and-peer-access)。
 
@@ -144,7 +150,7 @@ Direct MPI 用 `health_timeout_s` 限制等待对端心跳的时间，默认沿�
 
 `py_control_timeout_s` 限制等待 Mailbox 或 MPI SubWorker 控制回复的时间，单位为秒，默认为 30，必须是有限正数。启动时，Mailbox 注册取该值和剩余启动时间中的较小值。调度器向 MPI SubWorker 发出注册请求后，仍按 `py_control_timeout_s` 等待回复，因为等待超时会关闭回滚所需的共享 MPI 通道。
 
-使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列，`startup_hook` 接收 `simpler.startup_preparation` 中的 `NodeStartupHook`。每个非根调度节点先安装归档，再执行一次准备函数。根节点、芯片和 SubWorker 跳过准备。准备函数可返回带 `close()` 方法的对象，用于释放资源。
+使用 Direct MPI 时，`startup_artifacts` 接收 `simpler.startup_artifacts` 中的 `StartupArtifactSpec` 对象序列。只有非根调度节点会安装这些[源码归档](direct-mpi.md)，树中必须至少有一个这样的节点。
 
 使用 Direct MPI 时，`worker.init()` 启动内部 Supervisor，由它拉起所有非根 rank 并协调启动和清理。应用进程持有根 Worker，在合并后的通信域中担任 rank 0。根进程一次性确定逻辑 ID、主机、全局设备序号、配置和路由。每个非根调度节点、芯片和 SubWorker 各占一个 rank，按根下发的子树在本次会话中准备本地资源。
 
@@ -161,7 +167,7 @@ entry_l3 = l3.register(l3_orch, kind="orch")
 cpu = worker.register(postprocess, kind="sub", level=2)
 ```
 
-L4 编排通过 `TaskArgs.add_handle()` 依次传入 `chip` 和 `cpu`，将 `entry_l3` 派发到选定的 L3。L3 执行可导入的 `l3_orch`，用 `args.handle(0)` 和 `args.handle(1)` 取出句柄，分别向直属 L2 和 SubWorker 派发任务。启动钩子负责准备本地资源，可通过 `task_scope` 将资源提供给收到的编排，退出时通过 `close()` 释放。通信域仍由编排调用 `orch.allocate_domain()` 创建，可跨次运行复用。
+L4 编排通过 `TaskArgs.add_handle()` 依次传入 `chip` 和 `cpu`，将 `entry_l3` 派发到选定的 L3。L3 执行可导入的 `l3_orch`，用 `args.handle(0)` 和 `args.handle(1)` 取出句柄，分别向直属 L2 和 SubWorker 派发任务。L3 可通过 `orch.allocate_domain(..., retain_after_run=True)` 建域，在后续 Run 中通过 `orch.get_domain(name)` 复用，最后调用 `orch.release_domain(domain)` 释放。根负责安排共享缓冲区上冲突读写的执行顺序。
 
 ## 向同一个 L3 连续提交两次
 

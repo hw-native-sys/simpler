@@ -16,11 +16,13 @@ namespace l0_bindings = paged_bindings;
 #include "../../../l0_swa/kernels/orchestration/deploy.h"
 
 namespace dsv41::paged_layer {
-inline orchestration::Tasks
-tail(orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &ready) {
+inline orchestration::Tasks tail(
+    orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &ready,
+    const std::vector<Tensor> &query
+) {
     namespace b = paged_bindings;
     const auto attention = b::attention(root);
-    const auto attended = graph.call(attention->value, sparse_attn::deploy<true>, ready);
+    const auto attended = graph.call(attention->value, sparse_attn::deploy_with_query, ready, query);
     return l0_swa::deploy_output_ffn(graph, root, attended);
 }
 
@@ -28,8 +30,8 @@ inline orchestration::Tasks deploy(
     orchestration::Composition &graph, const ChipTaskArgs &root, const orchestration::Tasks &incoming = {},
     const orchestration::Tasks &attention_inputs = {}, bool use_engram = true
 ) {
-    const auto front = l0_swa::deploy_input_window(graph, root, incoming, use_engram);
-    return tail(graph, root, orchestration::joined(front, attention_inputs));
+    const auto [front, query] = l0_swa::deploy_input_window(graph, root, incoming, use_engram);
+    return tail(graph, root, orchestration::joined(front, attention_inputs), query);
 }
 
 inline void deploy(const ChipTaskArgs &root) {

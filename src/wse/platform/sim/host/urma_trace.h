@@ -21,11 +21,8 @@
 #include <unistd.h>
 
 namespace wse {
-// Set SIMPLER_WSE_URMA_TRACE to a local JSON Lines file. One append per
-// record, shared across processes. Order by monotonic_ns, not file position.
 // Join submit to ipc_ready by (engine,ticket), sender to receiver by
-// (run,op,src,dst,seq), and consume to notify by
-// (run,dst,dst_core,notify,notify_generation,offset,epoch).
+// (run,op,src,dst,seq), and consume to notify by (run,dst,dst_core,notify,epoch).
 class UrmaTrace {
     using Clock = UrmaTransport::Clock;
     int fd_ = -1;
@@ -50,9 +47,8 @@ class UrmaTrace {
         }
     }
 
-    static void notification(std::ostream &out, UrmaWindow key, uint64_t offset, uint32_t epoch) {
-        out << ",\"notify\":" << key.id << ",\"notify_generation\":" << key.generation << ",\"offset\":" << offset
-            << ",\"epoch\":" << epoch;
+    static void notification(std::ostream &out, uint64_t address, uint32_t epoch) {
+        out << ",\"notify\":" << address << ",\"epoch\":" << epoch;
     }
 
 public:
@@ -78,57 +74,46 @@ public:
     ~UrmaTrace() {
         if (fd_ >= 0) ::close(fd_);
     }
-
     Clock::time_point now() const noexcept { return fd_ < 0 ? Clock::time_point{} : Clock::now(); }
 
     void transfer(
-        const char *event, const UrmaTransfer &t, uint64_t ticket, uint64_t sequence, Clock::time_point time = {}
+        const char *event, const UrmaWireTransfer &t, uint64_t ticket, uint64_t sequence, Clock::time_point time = {}
     ) const noexcept {
         if (fd_ < 0) return;
         emit(event, time == Clock::time_point{} ? now() : time, [&](std::ostream &out) {
-            out << ",\"src\":" << t.src.device << ",\"src_core\":" << t.src.core << ",\"src_window\":" << t.src.id
-                << ",\"src_generation\":" << t.src.generation << ",\"dst\":" << t.dst.device
-                << ",\"dst_core\":" << t.dst.core << ",\"dst_window\":" << t.dst.id
-                << ",\"dst_generation\":" << t.dst.generation << ",\"bytes\":" << t.rows * t.row_bytes
-                << ",\"src_offset\":" << t.src_offset << ",\"dst_offset\":" << t.dst_offset << ",\"rows\":" << t.rows
-                << ",\"row_bytes\":" << t.row_bytes << ",\"src_stride_bytes\":" << t.src_stride_bytes
-                << ",\"dst_stride_bytes\":" << t.dst_stride_bytes
-                << ",\"op\":" << std::quoted(t.operation == UrmaOperation::Read ? "read" : "write")
-                << ",\"src_memory\":" << std::quoted(t.src.memory == UrmaMemory::Global ? "gm" : "sram")
-                << ",\"dst_memory\":" << std::quoted(t.dst.memory == UrmaMemory::Global ? "gm" : "sram");
+            out << ",\"src\":" << global_device(t.src_addr) << ",\"src_core\":" << t.src_core
+                << ",\"src_addr\":" << t.src_addr << ",\"dst\":" << global_device(t.dst_addr)
+                << ",\"dst_core\":" << t.dst_core << ",\"dst_addr\":" << t.dst_addr
+                << ",\"bytes\":" << t.rows * t.row_bytes << ",\"rows\":" << t.rows << ",\"row_bytes\":" << t.row_bytes
+                << ",\"src_stride_bytes\":" << t.src_stride_bytes << ",\"dst_stride_bytes\":" << t.dst_stride_bytes
+                << ",\"op\":" << std::quoted(t.operation == UrmaOperation::Read ? "read" : "write");
             if (ticket) out << ",\"ticket\":" << ticket;
             if (sequence) out << ",\"seq\":" << sequence;
-            if (t.notify.id) notification(out, t.notify, t.notify_offset, t.notify_value);
+            if (t.notify_addr) notification(out, t.notify_addr, t.notify_value);
         });
     }
-
     void timeout(uint32_t worker, UrmaEvent event) const noexcept {
         emit("timeout", now(), [&](std::ostream &out) {
             out << ",\"worker\":" << worker << ",\"ticket\":" << event.id;
         });
     }
-
     void
-    timeout(uint32_t worker, UrmaWindow key, uint64_t offset, uint32_t expected, uint32_t observed) const noexcept {
+    timeout(uint32_t worker, uint64_t address, uint32_t core, uint32_t expected, uint32_t observed) const noexcept {
         emit("timeout", now(), [&](std::ostream &out) {
-            out << ",\"worker\":" << worker << ",\"dst\":" << key.device << ",\"dst_core\":" << key.core
+            out << ",\"worker\":" << worker << ",\"dst\":" << global_device(address) << ",\"dst_core\":" << core
                 << ",\"expected\":" << expected << ",\"observed\":" << observed;
-            notification(out, key, offset, expected);
+            notification(out, address, expected);
         });
     }
-
     void cancel(uint32_t device) const noexcept {
         emit("cancel", now(), [&](std::ostream &out) {
             out << ",\"device\":" << device;
         });
     }
-
-    // The observable consumer event is a successful PE acquire, not an
-    // assertion that the algorithm has finished reading the payload.
-    void consume(UrmaWindow key, uint64_t offset, uint32_t epoch, uint32_t worker) const noexcept {
+    void consume(uint64_t address, uint32_t core, uint32_t epoch, uint32_t worker) const noexcept {
         emit("consume", now(), [&](std::ostream &out) {
-            out << ",\"dst\":" << key.device << ",\"dst_core\":" << key.core << ",\"worker\":" << worker;
-            notification(out, key, offset, epoch);
+            out << ",\"dst\":" << global_device(address) << ",\"dst_core\":" << core << ",\"worker\":" << worker;
+            notification(out, address, epoch);
         });
     }
 };

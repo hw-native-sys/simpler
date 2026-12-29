@@ -59,8 +59,10 @@ public:
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
     bool uses_lifecycle_broadcast() const { return lifecycle_notify_ != nullptr; }
     void signal_shutdown_partition(int32_t thread_idx);
+    // A one-shot monitor stops polling at the final ACK or timeout, before any late-reader retry.
     int32_t finish_shutdown_partition(
-        int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn = nullptr, void *poll_context = nullptr
+        int32_t thread_idx, Runtime *runtime, RetirePollCallback poll_fn = nullptr, void *poll_context = nullptr,
+        uint64_t *poll_end_cycle = nullptr
     );
     int32_t retired_core_count() const { return retired_core_count_.load(std::memory_order_acquire); }
     uint64_t oneshot_teardown_deadline() const { return oneshot_teardown_deadline_.load(std::memory_order_acquire); }

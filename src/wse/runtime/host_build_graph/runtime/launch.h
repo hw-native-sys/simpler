@@ -11,6 +11,7 @@
 #pragma once
 #include "wse/barrier_trace.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstddef>
 #include <type_traits>
@@ -20,6 +21,7 @@
 #include "wse/urma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
+#include "task_interface/data_type.h"
 
 inline constexpr uint32_t WSE_PE_PER_CORE = wse::PE_PER_CORE;
 
@@ -28,9 +30,13 @@ struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
     uint32_t tensor_count, scalar_count;
-    uint32_t group_count, output_mask;
+    uint16_t group_count;
+    uint16_t guard_dma;  // Old slot user, even when its release signal is redundant.
+    uint32_t output_mask;
     uint64_t tensors_offset, scalars_offset;
 };
+
+static_assert(std::is_trivially_copyable_v<WseBlockPlan> && std::is_standard_layout_v<WseBlockPlan>);
 
 enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
 
@@ -46,6 +52,7 @@ struct WseCommPlan {
     wse::DmaTransfer transfer;
     uint32_t target, generation, previous;
     uint32_t counter_id{UINT32_MAX};
+    uint32_t reclaim_before{UINT32_MAX};  // Next local writer of a circular output slot.
 
     WseCounterRef counter() const { return {dst_core, counter_id}; }
 };
@@ -72,6 +79,7 @@ static_assert(std::is_trivially_copyable_v<WseNodePlan> && std::is_standard_layo
 
 namespace wse {
 inline bool valid_block_placement(const WseBlockPlan &block, WseKernelMode mode) {
+    if (block.guard_dma > 1) return false;
     if (mode == WseKernelMode::SINGLE_THREAD) {
         if (block.thread_num || block.group_count) return false;
         for (uint32_t pe : block.thread_pes)
@@ -115,24 +123,74 @@ struct WseStoragePlan {
     uint64_t address, bytes, offset, reserved, peak;
     uint32_t first_task, last_task;
     int32_t version;
+    uint32_t landing;
+    uint32_t ring_slot{UINT32_MAX};
 };
 static_assert(std::is_trivially_copyable_v<WseStoragePlan> && std::is_standard_layout_v<WseStoragePlan>);
 
-// One counter per declared output. Task/Block/slot identifies the exact producer argument.
+// Task/Block/slot identifies one output. Outputs with the same consumers
+// can share the arrival of their leader at the combined byte target.
 struct WseTensorNotify {
     uint32_t producer, block, slot;
     WseCounterRef counter;
     uint32_t bytes;
+    uint32_t leader{}, target{};
 };
+static_assert(std::is_trivially_copyable_v<WseTensorNotify> && std::is_standard_layout_v<WseTensorNotify>);
+
+// A consumer has either shared waits or a list ordered by Block, never both.
 struct WseTensorWait {
-    uint32_t consumer, notify_index;
+    static constexpr uint32_t ALL_BLOCKS = UINT32_MAX;
+    uint32_t consumer, block, notify_index;
+    uint32_t count{1};  // Consecutive producer IDs in the original input order.
+    bool within(uint64_t limit) const { return count && uint64_t{notify_index} + count <= limit; }
+
+    // Admission and diagnostics expand the same ordered ranges.
+    template <typename Visit>
+    static void for_row(const WseTensorWait *waits, uint64_t size, const wse::CalendarRow &row, Visit visit) {
+        if (!size) return;
+        const auto *end = waits + size;
+        auto *it = std::lower_bound(waits, end, row, [](const auto &wait, const auto &key) {
+            return wait.consumer != key.task ? wait.consumer < key.task : wait.block < key.block;
+        });
+        for (; it != end && it->consumer == row.task && (it->block == row.block || it->block == ALL_BLOCKS); ++it)
+            for (uint32_t j = 0; j < it->count; ++j)
+                visit(it->notify_index + j);
+    }
 };
+static_assert(std::is_trivially_copyable_v<WseTensorWait> && std::is_standard_layout_v<WseTensorWait>);
+
+// Each storage handoff lists unique retiring Blocks followed by the writers
+// that must wait before overwriting the same physical slot.
+struct WseReleaseUse {
+    uint32_t storage_id, task, block;
+    uint32_t wait;
+};
+static_assert(std::is_trivially_copyable_v<WseReleaseUse> && std::is_standard_layout_v<WseReleaseUse>);
+
+// Contributors are ordered, unique (Task, Block) pairs. Substituting a
+// completion word for a subset could block a sibling on its own successor.
+inline bool wse_release_covers_task(const WseReleaseUse *contributors, uint64_t count, const WseNodePlan &source) {
+    return count && source.entry && count == source.blocks && contributors[0].task == contributors[count - 1].task;
+}
+
+// Compact, ordinary callable-boundary metadata. A dense inner run is repeated
+// over the remaining physical axes (largest stride first); holes are not owned.
+inline constexpr uint32_t WseBoundaryRead = 1, WseBoundaryWrite = 2;
+struct WseBoundaryView {
+    uint64_t base, bytes, dense_bytes;
+    uint64_t strides[MAX_TENSOR_DIMS];
+    uint32_t shapes[MAX_TENSOR_DIMS];
+    uint32_t dims, access;
+};
+static_assert(std::is_trivially_copyable_v<WseBoundaryView> && std::is_standard_layout_v<WseBoundaryView>);
 
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
     uint64_t storage_offset, storage_count, pool_offset, pool_count;
     uint64_t comm_offset, comm_count;
     uint64_t notify_offset, notify_count, tensor_waits_offset, tensor_wait_count;
+    uint64_t releases_offset, release_count;
     uint64_t collective_peers_offset, collective_peer_count;
     uint64_t nodes_address;
     uint64_t expected_tasks;
@@ -142,8 +200,20 @@ struct WseGraphDescriptor {
     uint64_t calendar_indices_offset, calendar_rows_offset;
     uint32_t group_count;
     uint64_t groups_offset;
-    // Descriptor-relative table of local wse::UrmaRegistration entries.
-    uint64_t urma_offset, urma_count;
+    // Descriptor-relative table of the ordinary callable boundary views.
+    uint64_t boundary_offset, boundary_count;
+
+    // A later row on this Core observes the whole producer's retirement.
+    // A remote push can outlive its row and must retain its arrival wait.
+    uint32_t serial_source_core(const WseNodePlan &node) const {
+        if (!node.block_plan_count || communication(node).kind == WseCommKind::WRITE_WITH_NOTIFY) return UINT32_MAX;
+        const auto *base = reinterpret_cast<const std::byte *>(this);
+        const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
+        const auto core = blocks->core_id;
+        for (uint32_t i = 1; i < node.block_plan_count; ++i)
+            if (blocks[i].core_id != core) return UINT32_MAX;
+        return core;
+    }
 
     // Admission checks table bounds and the dense indices before this lookup.
     const WseCommPlan &communication(const WseNodePlan &node) const {

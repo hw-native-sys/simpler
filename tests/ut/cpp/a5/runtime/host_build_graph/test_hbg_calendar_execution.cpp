@@ -426,7 +426,8 @@ struct CalendarUrmaPollTest : CalendarDeferTest {
         follower.bind_ssbuf(&cluster);
     }
 
-    void register_urma(uint32_t row, bool with_counter = false, bool barrier_only = false) {
+    void
+    register_urma(uint32_t row, bool with_counter = false, bool barrier_only = false, UrmaPollCache *idle = nullptr) {
         auto &entry = conditions[0];
         entry.addr = (uint64_t{row} << 32) | 1U;
         entry.expected_value = 1;
@@ -436,8 +437,14 @@ struct CalendarUrmaPollTest : CalendarDeferTest {
         conditions[1] = entries[0];
         scratch.count = with_counter ? 2 : 1;
         bool deferred = false;
-        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, &sample, 0, barrier_only, &deferred));
+        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, &sample, 0, barrier_only, &deferred, idle));
         ASSERT_TRUE(deferred);
+    }
+
+    bool service_idle(const UrmaPollCache &idle) {
+        return percounter_calendar_service_idle(
+            producer, idle, &extra, &sample, 0, percounter_soc_sram_add_address(counter.completion_notify_address)
+        );
     }
 
     CompletionPollState step() { return poll.step(follower, wait.read_cmd, wait.target, 1); }
@@ -774,6 +781,270 @@ TEST_F(CalendarUrmaPollTest, BarrierOnlyWaitRetiresAnEligibleRowThroughTheLocked
     EXPECT_EQ(done, 0U);
 }
 
+struct CalendarIdleLaneTest : CalendarUrmaPollTest {
+    struct Program {
+        CalendarHeader header;
+        CalendarExecutionRow rows[2];
+        CalendarDispatch dispatches[2];
+        CalendarExecutionExtra extra[2];
+        CalendarWait exit;
+    } program{};
+    DispatchPayload args{};
+    alignas(32) uint32_t computed{0};
+    PercounterCounter counters[2]{};
+
+    CalendarIdleLaneTest() {
+        producer.cluster_lane = 1;
+        producer.bind_ssbuf(&cluster);
+        producer.task_count = 2;
+        counters[0] = counter;
+        producer.counters = counters;
+        follower.counters = counters;
+        queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+        program.extra[0].may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+        args.args[0] = reinterpret_cast<int64_t>(this);
+        const PercounterKernelFunc send = [](int64_t *args) {
+            auto &test = *reinterpret_cast<CalendarIdleLaneTest *>(args[0]);
+            test.conditions[0] = {(uint64_t{4} << 32) | 1,
+                                  test.queues.addr(),
+                                  1,
+                                  COMPLETION_ENGINE_URMA,
+                                  COMPLETION_TYPE_URMA_EVENT_HANDLE,
+                                  0};
+            test.scratch.count = 1;
+            percounter_ssbuf_store_field(&test.producer.lane_context->async_touched, uint32_t{1});
+        };
+        const PercounterKernelFunc compute = [](int64_t *args) {
+            auto &test = *reinterpret_cast<CalendarIdleLaneTest *>(args[0]);
+            EXPECT_EQ(test.image.control.async_registered, 1U);
+            EXPECT_EQ(test.image.control.async_settled, 0U);
+            EXPECT_EQ(test.owners[4].exclusive_span, 0U);
+            EXPECT_EQ(test.done, defer_bit);
+            EXPECT_EQ(test.scratch.count, 0U);
+            test.queues.set_cqe(4, 0, true);
+        };
+        for (uint32_t i = 0; i < 2; ++i) {
+            program.rows[i].block_count = 1;
+            program.rows[i].dispatch_and_barriers = offsetof(Program, dispatches) + i * sizeof(CalendarDispatch);
+            auto &dispatch = program.dispatches[i];
+            dispatch.kernel_entry = reinterpret_cast<uint64_t>(i ? compute : send);
+            dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+            dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(i ? &computed : &done));
+            dispatch.extra_offset = offsetof(Program, extra) + i * sizeof(CalendarExecutionExtra);
+            dispatch.profile_task_id = program.extra[i].task_id = i;
+        }
+    }
+
+    bool execute(uint32_t count, bool exit_wait = false) {
+        CalendarLane lane{};
+        lane.rows_offset = offsetof(Program, rows);
+        lane.row_count = lane.business_end = count;
+        if (exit_wait) {
+            program.exit = wait;
+            lane.exit_wait_offset = offsetof(Program, exit);
+            lane.exit_wait_count = 1;
+        }
+        CalendarSyncState boundaries{};
+        return percounter_calendar_execute_lane<true, false>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane, boundaries
+        );
+    }
+};
+
+TEST_F(CalendarIdleLaneTest, FollowingComputationRunsBeforeTheTransferCanFinish) {
+    ASSERT_TRUE(execute(2));
+    ASSERT_EQ(computed, 1U);
+    ASSERT_EQ(done, defer_bit);
+    EXPECT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+
+TEST_F(CalendarIdleLaneTest, FinalRowSettlesLocallyWithoutDiagnostics) {
+    counters[0].calendar_slot_base = registrations.size();
+    image.control.async_slot_rows = 1;
+    queues.set_cqe(4, 0, true);
+    ASSERT_TRUE(execute(1));
+    EXPECT_EQ(counters[0].calendar_defer_head, 0U);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+}
+
+TEST_F(CalendarIdleLaneTest, PartialDumpOfAnotherTaskKeepsLocalCompletion) {
+    struct DumpRun {
+        RunImage run;
+        SchedulerArgsDumpHeader dump;
+        uint32_t indices[2];
+        SchedulerArgsDumpTask selected;
+    } view{};
+    view.run.binding = image.binding;
+    view.run.control.urma = image.control.urma;
+    view.run.control.image_bytes = sizeof(view);
+    view.run.control.args_dump_offset = offsetof(DumpRun, dump);
+    view.dump.task_count = 2;
+    view.dump.selected_count = 1;
+    view.dump.task_indices_offset = offsetof(DumpRun, indices) - offsetof(DumpRun, dump);
+    view.dump.tasks_offset = offsetof(DumpRun, selected) - offsetof(DumpRun, dump);
+    view.indices[0] = UINT32_MAX;
+    view.selected.task_ref = 1;
+    producer.control = &view.run.control;
+    producer.args_dump_enabled = true;
+    queues.set_cqe(4, 0, true);
+
+    CalendarLane lane{};
+    lane.rows_offset = offsetof(Program, rows);
+    lane.row_count = lane.business_end = 1;
+    ASSERT_TRUE(execute_profiled_lane(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), lane));
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(view.run.control.async_registered, 1U);
+    EXPECT_EQ(view.run.control.async_settled, 1U);
+    EXPECT_EQ(view.selected.returned_participants, 0U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+}
+
+TEST_F(CalendarIdleLaneTest, PhaseExitStillObservesItsOwnDeferredRecord) {
+    queues.set_cqe(4, 0, true);
+    ASSERT_TRUE(execute(1, true));
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+
+TEST_F(CalendarIdleLaneTest, GraphRetirementLeavesPendingWorkVisible) {
+    image.control.graph_invocation_count = 1;
+    queues.set_cqe(4, 0, true);
+    ASSERT_TRUE(execute(1));
+    ASSERT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(image.control.async_settled, 1U);
+}
+
+TEST_F(CalendarUrmaPollTest, IdleIssuerCompletesWithoutSharedRegistration) {
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+    UrmaPollCache idle;
+    register_urma(4, false, false, &idle);
+    ASSERT_TRUE(idle.valid());
+    EXPECT_EQ(scratch.count, 0U);
+    EXPECT_EQ(counter.calendar_defer_head, 0U);
+    EXPECT_EQ(owners[4].exclusive_span, 1U);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+    queues.set_cqe(4, 0, true);
+    uint64_t cursor = 0;
+    ASSERT_TRUE(percounter_calendar_service_defer(follower, 0, &cursor));
+    EXPECT_EQ(done, 0U);
+    ASSERT_TRUE(service_idle(idle));
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(sample.end, 110U);
+    EXPECT_GE(sample.defer_register, sample.end);
+    EXPECT_GE(sample.defer_completion, sample.defer_register);
+    EXPECT_EQ(owners[4].exclusive_span, 0U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(queues.sq_tail[4], 1U);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+    cursor = 0;
+    ASSERT_TRUE(percounter_calendar_service_defer(follower, 0, &cursor));
+    EXPECT_EQ(done, 1U);
+}
+
+TEST_F(CalendarUrmaPollTest, IdleProgressDoesNotPublishAnEmptyListRecord) {
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+    UrmaPollCache idle;
+    register_urma(4, false, false, &idle);
+    ASSERT_TRUE(idle.valid());
+    // Without fixed slots the shared count also allocates list indices.
+    producer.urma_sender_plus_one = 2;
+    queues.sq_head[6] = queues.sq[6].submittedWqeCount = 1;
+    register_urma(6);
+    ASSERT_EQ(image.control.async_registered, 2U);
+    EXPECT_EQ(counter.calendar_defer_head, 2U);
+    EXPECT_EQ(registrations[1].next, 0U);
+    EXPECT_EQ(registrations[0].pending_mask, 0U);
+    queues.set_cqe(6, 0, true);
+    ASSERT_TRUE(percounter_calendar_wait_list(follower, &wait, 1));
+    EXPECT_EQ(image.control.async_settled, 1U);
+    EXPECT_EQ(done, defer_bit | 1U);
+    producer.urma_sender_plus_one = 1;
+    queues.set_cqe(4, 0, true);
+    ASSERT_TRUE(service_idle(idle));
+    EXPECT_EQ(image.control.async_settled, 2U);
+    EXPECT_EQ(done, defer_bit | 2U);
+}
+
+TEST_F(CalendarUrmaPollTest, IdleIssuerDoesNotConsumeMultipleOutstandingEntriesAtSeal) {
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 2;
+    queues.set_cqe(4, 0, true);
+    UrmaPollCache idle;
+    register_urma(4, false, false, &idle);
+    EXPECT_FALSE(idle.valid());
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(owners[4].exclusive_span, 0U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    uint64_t cursor = 0;
+    ASSERT_TRUE(percounter_calendar_service_defer(follower, 0, &cursor));
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(done, defer_bit | 1U);
+}
+
+TEST_F(CalendarUrmaPollTest, IdleFailurePreservesRecoveryAndDoesNotCredit) {
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+    UrmaPollCache idle;
+    register_urma(4, false, false, &idle);
+    ASSERT_TRUE(idle.valid());
+    queues.set_cqe(4, 0, true, 1);
+    EXPECT_FALSE(service_idle(idle));
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(queues.sq_tail[4], 0U);
+    EXPECT_EQ(owners[4].exclusive_span, 1U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+    EXPECT_EQ(sample.defer_completion, 0U);
+    EXPECT_EQ(done, 0U);
+    EXPECT_EQ(image.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID));
+}
+
+TEST_F(CalendarUrmaPollTest, IdleObserverLeavesSharedAndMultipleConditionsForFollowers) {
+    UrmaPollCache idle;
+    extra.may_defer = CALENDAR_MAY_DEFER;
+    register_urma(4, false, false, &idle);
+    EXPECT_FALSE(idle.valid());
+    EXPECT_EQ(registrations[0].calendar_defer_owner, 0U);
+    extra.may_defer |= CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    register_urma(5, true, false, &idle);
+    EXPECT_FALSE(idle.valid());
+    EXPECT_EQ(registrations[1].calendar_defer_owner, 0U);
+}
+
+TEST_F(CalendarUrmaPollTest, IdleIssuerRetiresWrappedTargetsExactlyOnce) {
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.cq_tail[4] = queues.sq_tail[4] = UINT32_MAX;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 0;
+    queues.set_cqe(4, UINT32_MAX, true);
+    conditions[0] = {uint64_t{4} << 32, queues.addr(), 0, COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, 0};
+    scratch.count = 1;
+    bool deferred = false;
+    UrmaPollCache idle;
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, &sample, 0, false, &deferred, &idle));
+    ASSERT_TRUE(deferred);
+    ASSERT_TRUE(idle.valid());
+    EXPECT_EQ(owners[4].exclusive_span, 1U);
+    ASSERT_TRUE(service_idle(idle));
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(queues.sq_tail[4], 0U);
+    EXPECT_EQ(queues.cq_doorbell[4], 0U);
+    EXPECT_EQ(owners[4].exclusive_span, 0U);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(scratch.count, 0U);
+}
+
 TEST_F(CalendarUrmaPollTest, FollowerSettlesSingleUseExclusiveRowAndRechecksDoneImmediately) {
     extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
     queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
@@ -1017,6 +1288,64 @@ struct CalendarUrmaWaitTest : CalendarUrmaPollTest {
 
     uint32_t retries{0};
 };
+
+TEST_F(CalendarUrmaWaitTest, IdleIssuerRetiresLateCompletionWithoutPublishingARecord) {
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+    UrmaPollCache idle;
+    register_urma(4, false, false, &idle);
+    ASSERT_TRUE(idle.valid());
+    on_calendar_yield = [&] {
+        if (++retries == CALENDAR_EXIT_POLL_INTERVAL + 1) {
+            EXPECT_EQ(scratch.count, 0U);
+            EXPECT_EQ(done, 0U);
+            EXPECT_EQ(owners[4].exclusive_span, 1U);
+            EXPECT_EQ(image.control.async_registered, 1U);
+            EXPECT_EQ(image.control.async_settled, 0U);
+            queues.set_cqe(4, 0, true);
+        }
+    };
+    ASSERT_TRUE(service_idle(idle));
+    EXPECT_EQ(retries, CALENDAR_EXIT_POLL_INTERVAL + 1);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(counter.calendar_defer_head, 0U);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(image.control.async_settled, 1U);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(queues.sq_tail[4], 1U);
+    EXPECT_EQ(owners[4].exclusive_span, 0U);
+}
+
+TEST_F(CalendarUrmaWaitTest, IdleIssuerLeavesPendingRowForShutdownOnExit) {
+    image.control.urma.flags = URMA_RUN_BINDING_EXCLUSIVE_ROWS;
+    extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;
+    queues.sq_head[4] = queues.sq[4].submittedWqeCount = 1;
+    UrmaPollCache idle;
+    register_urma(4, false, false, &idle);
+    ASSERT_TRUE(idle.valid());
+    on_calendar_yield = [&] {
+        lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    };
+    ASSERT_FALSE(service_idle(idle));
+    EXPECT_EQ(scratch.count, 0U);
+    EXPECT_EQ(done, 0U);
+    EXPECT_EQ(image.control.lane_error, 0U);
+    EXPECT_EQ(image.control.async_registered, 1U);
+    EXPECT_EQ(image.control.async_settled, 0U);
+    EXPECT_EQ(owners[4].exclusive_span, 0U);
+    EXPECT_EQ(queues.cq_tail[4], 0U);
+    EXPECT_EQ(queues.sq_tail[4], 0U);
+    EXPECT_EQ(queues.cq_doorbell[4], 0U);
+    queues.set_cqe(4, 0, true);
+    const auto report = inspect_shutdown_urma(image.control, true, DrainMemory{}, [] {
+        return false;
+    });
+    EXPECT_EQ(report.state, UrmaDrainState::READY);
+    EXPECT_EQ(queues.cq_tail[4], 1U);
+    EXPECT_EQ(queues.sq_tail[4], 1U);
+    EXPECT_EQ(owners[4].verified_targets, (uint64_t{1} << 32) | 1);
+    EXPECT_EQ(done, 0U);
+}
 
 TEST_F(CalendarUrmaWaitTest, DirectWaitDisarmsPendingProbeOnPeerError) { fail_other_row(false); }
 
@@ -1305,6 +1634,7 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTask) {
     EXPECT_EQ(lifecycle, 0U);
     EXPECT_EQ(done, defer_bit);
     EXPECT_EQ(control.async_registered, 1U);
+    EXPECT_EQ(groups[0].calendar_sample, reinterpret_cast<uint64_t>(&sample));
     EXPECT_NE(sample.defer_register, 0U);
     EXPECT_EQ(sample.defer_completion, 0U);
 
@@ -1380,8 +1710,11 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
         CalendarLane lanes[PLATFORM_CORES_PER_BLOCKDIM];
         uint32_t graph_order;
         uint64_t arrivals;
-        CalendarTiming timing;
     } packet{};
+    struct Sample {
+        CalendarSampleHeader header;
+        CalendarTiming timing;
+    } feedback{};
     struct Execution {
         Source prefix;
         CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
@@ -1411,20 +1744,21 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
     header.progress_notify = reinterpret_cast<uint64_t>(&done);
     header.boundary_count = 1;
     header.boundary_arrivals_offset = offsetof(Source, arrivals);
-    header.has_samples = 1;
+    header.sample_bytes = sizeof(feedback);
+    state.calendar_sample_base = reinterpret_cast<uint64_t>(&feedback);
     packet.lanes[0] = {offsetof(Execution, rows),   2, 2, offsetof(Execution, diagnostics), 0, 0, 0,
                        sizeof(CalendarDispatchLine)};
     std::array<uint8_t, sizeof(packet)> original{};
     std::memcpy(original.data(), &packet, sizeof(packet));
 
-    // Only the arrival count and timing slot in this prefix are live in GM.
+    // Only the arrival count in this prefix is live in GM.
     std::array<uint8_t, offsetof(Source, arrivals)> poison{};
     poison.fill(0xa5);
     std::memcpy(static_cast<void *>(&image.prefix), poison.data(), poison.size());
     image.prefix.arrivals = header.worker_count - 1;
     image.rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
     image.rows[1] = {offsetof(Execution, replicas), 0, 0, 1, 0, 0};
-    image.diagnostics[1].sample_offset = offsetof(Source, timing);
+    image.diagnostics[1].sample_offset = offsetof(Sample, timing);
     DispatchPayload args{};
     const PercounterKernelFunc increment = [](int64_t *words) {
         ++words[0];
@@ -1450,11 +1784,46 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
     EXPECT_EQ(args.args[0], 1);
     EXPECT_EQ(done, 1U);
     EXPECT_EQ(image.prefix.arrivals, header.worker_count);
-    EXPECT_GT(image.prefix.timing.start, 0U);
-    EXPECT_EQ(image.prefix.timing.start, producer.work_window.start_cycle);
-    EXPECT_EQ(image.prefix.timing.end, producer.work_window.end_cycle);
     EXPECT_EQ(std::memcmp(&image.prefix, poison.data(), poison.size()), 0);
     EXPECT_EQ(std::memcmp(&packet, original.data(), sizeof(packet)), 0);
+    std::memset(static_cast<void *>(&workspace), 0xa5, sizeof(workspace));
+    EXPECT_GT(feedback.timing.start, 0U);
+    EXPECT_EQ(feedback.timing.start, producer.work_window.start_cycle);
+    EXPECT_EQ(feedback.timing.end, producer.work_window.end_cycle);
+    EXPECT_EQ(feedback.timing.defer_register, 0U);
+    EXPECT_EQ(feedback.timing.defer_completion, 0U);
+}
+
+TEST(PercounterCalendar, GraphAssemblyBoundsSamplesByTheIndependentRegion) {
+    struct Source {
+        CalendarHeader header;
+        CalendarSpanRecord span;
+        CalendarLaneSlice slice;
+        CalendarExecutionRow rows[2];
+    } packet{};
+    packet.header.worker_count = packet.header.span_count = 1;
+    packet.header.span_offset = offsetof(Source, span);
+    packet.header.source_bytes = sizeof(packet);
+    packet.header.sample_bytes = sizeof(CalendarSampleHeader) + 3 * sizeof(CalendarTiming);
+    packet.span.rows_offset = offsetof(Source, rows);
+    packet.span.row_count = 2;
+    packet.span.slices_offset = offsetof(Source, slice);
+    packet.slice = {1, 1};
+    CalendarLaneRange range{};
+    const auto resolve = [&](uint32_t offset) {
+        packet.span.sample_offset = offset;
+        return calendar_lane_range(reinterpret_cast<const uint8_t *>(&packet), packet.header, 0, 0, range);
+    };
+    ASSERT_TRUE(resolve(192));
+    EXPECT_EQ(range.sample_offset, 320u);
+    EXPECT_FALSE(resolve(8));
+    EXPECT_FALSE(resolve(128));
+    EXPECT_FALSE(resolve(320));
+    EXPECT_FALSE(resolve(UINT32_MAX));
+    packet.header.sample_bytes = 0;
+    EXPECT_FALSE(resolve(64));
+    ASSERT_TRUE(resolve(0));
+    EXPECT_EQ(range.sample_offset, 0u);
 }
 
 TEST_F(CalendarDeferTest, ControlRowConsumesPreissuedBoundaryWithoutAnotherCredit) {
@@ -2133,6 +2502,54 @@ SchedulerDispatchPredicate make_gt_zero_predicate(int32_t &value) {
     pred.elem_size = sizeof(int32_t);
     pred.op = 3;  // GT
     return pred;
+}
+
+TEST_F(CalendarDeferTest, SkippedRowUsesItsLeasedSampleAndRejectsMisplacedOffsets) {
+    struct Program {
+        PercounterControl control;
+        CalendarHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+        CalendarRowDiagnostics diagnostics;
+    } program{};
+    struct Sample {
+        CalendarSampleHeader header;
+        CalendarTiming timings[2];
+    } feedback{};
+    constexpr auto start = offsetof(Program, header);
+    const auto *base = reinterpret_cast<const uint8_t *>(&program.header);
+    alignas(32) int32_t gate = 0;
+    auto predicate = make_gt_zero_predicate(gate);
+    program.control.calendar_offset = start;
+    program.control.image_bytes = sizeof(program);
+    program.control.calendar_sample_base = reinterpret_cast<uint64_t>(&feedback);
+    program.header.sample_bytes = sizeof(feedback);
+    program.row = {offsetof(Program, dispatch) - start, 0, 0, 1, 0, CALENDAR_EXEC_PREDICATE};
+    program.dispatch.extra_offset = offsetof(Program, extra) - start;
+    program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    const CalendarLane lane{offsetof(Program, row) - start, 1, 1, offsetof(Program, diagnostics) - start};
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    producer.control = &program.control;
+    const auto run = [&](uint32_t offset) {
+        program.diagnostics.sample_offset = offset;
+        return execute_profiled_lane(producer, base, sizeof(program) - start, lane);
+    };
+    ASSERT_TRUE(run(offsetof(Sample, timings) + sizeof(CalendarTiming)));
+    EXPECT_EQ(feedback.timings[0].start, 0u);
+    EXPECT_GT(feedback.timings[1].start, 0u);
+    EXPECT_EQ(feedback.timings[1].end, feedback.timings[1].start);
+    EXPECT_EQ(feedback.timings[1].defer_register, 0u);
+    EXPECT_EQ(feedback.timings[1].defer_completion, 0u);
+
+    for (const uint32_t offset : {4U, 65U, 128U, 320U, UINT32_MAX}) {
+        program.control.lane_error_claim = program.control.lane_error = 0;
+        EXPECT_FALSE(run(offset));
+        EXPECT_EQ(program.control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    }
+    EXPECT_EQ(feedback.header.complete, 0u);
+    EXPECT_EQ(feedback.timings[0].start, 0u);
 }
 
 TEST_F(CalendarDeferTest, PacketReplayResolvesCompactArgumentsAndPredicateFromOneBase) {

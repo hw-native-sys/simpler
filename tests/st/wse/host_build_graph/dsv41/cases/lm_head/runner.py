@@ -13,7 +13,7 @@ from collections import defaultdict
 
 import numpy as np
 from simpler import Worker, WorkerSpec
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, TensorArgType, TensorTransfer
 
 from ..common.native_validation import read
 from . import application
@@ -33,6 +33,23 @@ def compare(actual, expected, *, atol=0, rtol=0, max_nrms=None):
             assert distance <= max_nrms * norm, (distance, norm)
 
 
+def check_operands(binding):
+    args = binding.root_args
+    roles = [TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.INPUT, TensorArgType.INPUT] * 120
+    assert (args.tensor_count(), args.scalar_count()) == (len(roles), 15)
+    for index, expected in enumerate(roles):
+        assert args.tag(index) == expected and args.transfer(index) == TensorTransfer.NONE
+        assert not args.no_dep(index)
+    for rank in range(120):
+        first, end = (16 * (8080 * i // 120) for i in (rank, rank + 1))
+        assert binding.widths[rank] == end - first
+        source, output, directory = (binding.fields[rank, name] for name in ("source", "partial", "directory"))
+        assert output.nbytes == 16 * (end - first)
+        assert output.address.base == source.address.base + source.nbytes
+        assert directory.address.base == output.address.base + output.nbytes
+        assert output.core == source.core == directory.core == binding.placement[rank][1]
+
+
 def run_case(case, tmp_path, st_platform, st_device_ids, *, program, placement=None):
     device = st_device_ids[0]
     with Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph") as worker:
@@ -41,6 +58,7 @@ def run_case(case, tmp_path, st_platform, st_device_ids, *, program, placement=N
 
         def run(inputs):
             binding = program.prepare(worker, inputs, placement=placement)
+            check_operands(binding)
             entry = program.build(build_dir=work).register_device(binding, work)
             config = CallConfig()
             config.enable_dep_gen = True

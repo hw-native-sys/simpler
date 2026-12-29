@@ -632,6 +632,7 @@ class TestDirectMPIHostLifetime:
         )
         _enable_mpi_l3(w)
         o = Orchestrator(MagicMock(), w)
+        o._o._begin_run.return_value.id = 1
         w._orch = o
         host = w.create_buffer(64)
 

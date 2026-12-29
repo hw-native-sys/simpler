@@ -38,7 +38,6 @@
 #include <type_traits>
 #include <vector>
 
-#include "common/device_phase.h"
 #include "host/device_phase_request.h"
 #include "common/module_thread_value.h"
 #include "common/strace.h"
@@ -714,67 +713,14 @@ int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, cons
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
 }
 
-// Emit device-domain phase markers (RunWall + its 4 AICPU subdivisions),
-// mirroring the onboard c_api. Phases never stamped (0 ns) are skipped.
-// STRACE_DEV_SPAN_AT self-compiles to nothing when profiling is off.
-static void emit_device_phase_markers(WseHostRunner *runner) {
+static void emit_device_wall(const WseHostRunner *runner) {
     if (!device_phase_requested(false)) return;
-    const uint64_t run_wall_ns = runner->last_device_phase_ns(AicpuPhase::RunWall);
+    const uint64_t run_wall_ns = runner->last_device_wall_ns();
     if (run_wall_ns != 0) {
-        STRACE_DEV_SPAN_AT("chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2);
-    }
-    struct PhaseName {
-        AicpuPhase phase;
-        const char *name;
-    };
-    static const PhaseName kPhases[] = {
-        {AicpuPhase::Preamble, "chip.run.runner_run.device_wall.preamble"},
-        {AicpuPhase::SoLoad, "chip.run.runner_run.device_wall.so_load"},
-        {AicpuPhase::GraphBuild, "chip.run.runner_run.device_wall.graph_build"},
-        {AicpuPhase::ConfigValidate, "chip.run.runner_run.device_wall.config_validate"},
-        {AicpuPhase::SmReset, "chip.run.runner_run.device_wall.sm_reset"},
-        {AicpuPhase::PostOrch, "chip.run.runner_run.device_wall.post_orch"},
-        {AicpuPhase::OrchWindow, "chip.run.runner_run.device_wall.orch"},
-        {AicpuPhase::SchedWindow, "chip.run.runner_run.device_wall.sched"},
-    };
-    // RunWall is emitted above. Only onboard callbacks record Executor.
-    static_assert(
-        sizeof(kPhases) / sizeof(kPhases[0]) == NUM_AICPU_PHASES - 2,
-        "kPhases[] must list every AicpuPhase except RunWall and Executor"
-    );
-    for (const auto &p : kPhases) {
-        const uint64_t ns = runner->last_device_phase_ns(p.phase);
-        if (ns != 0) {
-            STRACE_DEV_SPAN_AT(
-                p.name, static_cast<long long>(runner->last_device_phase_start_ns(p.phase)), static_cast<long long>(ns),
-                3
-            );
-        }
-    }
-
-    // Selective task-timing slots: one span per complete slot, start = dispatch
-    // and duration = finish - dispatch, both on the phase timeline so cross-slot
-    // intervals (e.g. finish(slot_1) - dispatch(slot_0)) stay recoverable.
-    // Untagged / incomplete slots read back 0/0 and are skipped.
-    static const char *const kTaskSlotNames[NUM_TASK_TIMING_SLOTS] = {
-        "chip.run.runner_run.device_wall.task_slot_0",  "chip.run.runner_run.device_wall.task_slot_1",
-        "chip.run.runner_run.device_wall.task_slot_2",  "chip.run.runner_run.device_wall.task_slot_3",
-        "chip.run.runner_run.device_wall.task_slot_4",  "chip.run.runner_run.device_wall.task_slot_5",
-        "chip.run.runner_run.device_wall.task_slot_6",  "chip.run.runner_run.device_wall.task_slot_7",
-        "chip.run.runner_run.device_wall.task_slot_8",  "chip.run.runner_run.device_wall.task_slot_9",
-        "chip.run.runner_run.device_wall.task_slot_10", "chip.run.runner_run.device_wall.task_slot_11",
-        "chip.run.runner_run.device_wall.task_slot_12", "chip.run.runner_run.device_wall.task_slot_13",
-        "chip.run.runner_run.device_wall.task_slot_14", "chip.run.runner_run.device_wall.task_slot_15",
-    };
-    for (int s = 0; s < NUM_TASK_TIMING_SLOTS; ++s) {
-        const uint64_t dispatch_ns = runner->last_task_slot_dispatch_ns(s);
-        const uint64_t finish_ns = runner->last_task_slot_finish_ns(s);
-        if (finish_ns > dispatch_ns) {
-            STRACE_DEV_SPAN_AT(
-                kTaskSlotNames[s], static_cast<long long>(dispatch_ns), static_cast<long long>(finish_ns - dispatch_ns),
-                3
-            );
-        }
+        STRACE_DEV_SPAN_AT_A(
+            "chip.run.runner_run.device_wall", 0, static_cast<long long>(run_wall_ns), 2,
+            "clk=dev di=wall dt=WSE_Stream dl=WSE_RunWall"
+        );
     }
 }
 
@@ -857,6 +803,7 @@ int simpler_prepare_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (descriptor->framework_operator) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (args == nullptr || descriptor->chip_args_size != sizeof(wse::ChipArgs)) {
         LOG_ERROR(
             "simpler_prepare_run: WSE requires a %zu-byte chip argument snapshot, got %u bytes", sizeof(wse::ChipArgs),
@@ -933,7 +880,10 @@ int simpler_prepare_run(
 
         {
             STRACE("chip.run.bind");
-            rc = runner->bind_callable_to_runtime(*state->runtime, callable_id, &state->host_api, args);
+            rc = runner->bind_callable_to_runtime(
+                *state->runtime, callable_id, &state->host_api, args,
+                descriptor->provenance.group_size > 1 && runner->supports_group_urma()
+            );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
         // The bind prepared this run's device image into staging the slot owns;
@@ -1108,7 +1058,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         }
         STRACE_CONTEXT(state->trace_inv, state->trace_hid, 1);
         emit_native_run_runner_wall(state);
-        emit_device_phase_markers(state->runner);
+        emit_device_wall(state->runner);
         const bool pending_outputs = state->runtime != nullptr && state->runtime->has_pending_outputs();
         if (pending_outputs) {
             size_t bytes = 0;
@@ -1248,7 +1198,7 @@ int simpler_finalize_run_with_detail(
                     state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
                 if (validation_rc == 0) validation_rc = release_rc;
             }
-            if (launched && execution_rc == 0 && !state->execution_retired) emit_device_phase_markers(state->runner);
+            if (launched && execution_rc == 0 && !state->execution_retired) emit_device_wall(state->runner);
         } else {
             validation_rc = attach_rc;
         }

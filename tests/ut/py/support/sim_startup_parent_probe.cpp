@@ -13,6 +13,7 @@
 #include <semaphore.h>
 #include <cerrno>
 #include <cstdio>
+#include <unistd.h>
 sem_t go, done;
 pthread_key_t key;
 int background_rc = -1;
@@ -30,7 +31,7 @@ void *trigger(void *) {
     pthread_setspecific(key, reinterpret_cast<void *>(1));
     return nullptr;
 }
-int main() {
+int main(int argc, char **argv) {
     sem_init(&go, 0, 0);
     sem_init(&done, 0, 0);
     pthread_key_create(&key, nullptr);
@@ -40,9 +41,12 @@ int main() {
     pthread_join(first, nullptr);
     sem_post(&go);
     sem_wait(&done);
+    // Model a peer's cancelled launch: the binding has armed a failure, but
+    // the failed run drains before its parent attempts another creation.
+    if (argc == 2 && unlink(argv[1])) return 4;
     int rc = pthread_create(&peer, nullptr, noop, nullptr);
     if (rc == 0) pthread_join(peer, nullptr);
     pthread_join(bg, nullptr);
     std::printf("background=%d target=%d\n", background_rc, rc);
-    return background_rc == 0 && rc == EAGAIN ? 0 : 1;
+    return background_rc == 0 && rc == (argc == 2 ? 0 : EAGAIN) ? 0 : 1;
 }

@@ -113,9 +113,10 @@ def _args(worker, source, control, output, host_control, mode, offset=0.0):
     return args
 
 
-@pytest.mark.platforms(["a2a3sim", "a5sim"])
+@pytest.mark.platforms(["a2a3sim", "a5sim", "a2a3", "a5"])
 @pytest.mark.device_count(2)
 @pytest.mark.runtime(_RUNTIME)
+@pytest.mark.precompile(prepare=_build_callable)
 @pytest.mark.parametrize("template", [False, True], ids=["explicit", "template"])
 def test_mailbox_group_preserves_control_direction(st_platform, st_device_ids, template):
     spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids])

@@ -8,17 +8,26 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "wse/urma.h"
+#include "urma_test_utils.h"
 
 extern "C" void kernel_entry(int64_t *args) {
-    const uint32_t device = args[4], peer = args[5];
-    if (device > peer) {
-        wse::urma_wait_notify(args, {device, 2, 2, 1}, 0, 1);
+    const uint32_t device = args[4], peer = args[5], mode = args[6], peer_rank = args[7];
+    const uint64_t remote = args[8], peer_notice = args[9];
+    const uint64_t local_src = args[10], local_dst = args[mode == 2 ? 10 : 11];
+    const uint64_t local_notice = args[12];
+    const bool pull = mode == 2 || mode == 6 || mode == 10;
+    if (pull && device < peer) return;
+    if (!pull && device > peer) {
+        if (mode == 0 || mode == 7 || mode == 9) wse::urma_wait_notify(args, local_notice, 1);
         return;
     }
-    const wse::UrmaWindow src{device, 2, 1, 1, wse::UrmaMemory::Global};
-    const wse::UrmaWindow dst{peer, 2, 1, 1, wse::UrmaMemory::Global};
-    const auto event = wse::urma_submit(args, {src, dst, 0, 0, 1, 32, 0, 0, {peer, 2, 2, 1}, 0, 1});
-    wse::urma_wait(args, event);
-    wse::urma_release(args, event);
+    const auto event = wse::urma_submit(
+        args, {pull ? remote : local_src, pull ? local_dst : remote, peer_rank, mode == 7 ? 2u : 1u,
+               mode == 7 ? 16u :
+               mode == 5 ? 36u :
+                           32u,
+               mode == 7 ? 24u : 0u, mode == 7 ? 16u : 0u, pull ? local_notice : peer_notice, 1,
+               pull ? wse::UrmaOperation::Read : wse::UrmaOperation::Write}
+    );
+    urma_test::complete(args, event);
 }

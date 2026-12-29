@@ -2546,6 +2546,10 @@ class ChipWorker:
         """Return (device address, size in bytes) for local SRAM or global memory (-1)."""
         return self._impl.get_fixed_memory_window(core_id, device_id)
 
+    def fixed_logical_windows(self):
+        """Return the WSE local logical regions (Core, base, bytes)."""
+        return self._impl.fixed_logical_windows()
+
     def malloc(self, size):
         """Allocate memory. Returns a pointer (uint64)."""
         return int(self._impl.malloc(int(size)))

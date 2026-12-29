@@ -16,8 +16,8 @@ compile-time ``SIMPLER_HOST_STRACE`` macro (on by default) and emitted at
 are emitted by the host after readback as ``clk=dev`` spans nested under
 ``chip.run.runner_run.device_wall``.
 
-Runtimes emit only the device spans they implement. Both current runtimes emit
-``device_wall``; the finer orch/sched phase subdivision is TMR-specific.
+Device phases declare an invocation-local ID (``di``), parent ID (``dp``),
+track (``dt``) and display label (``dl``). Timestamps are RunWall offsets.
 
 Marker grammar (matched anywhere on the line, so the CANN/host log prefix is
 ignored)::
@@ -31,8 +31,8 @@ Grouping:
     * ``hid`` is the callable's content hash (stable across slot reuse / runs).
       The most-frequently-seen hid bucket is the decode callable (one
       invocation per token); a once-seen hid is prefill.
-    * ``depth`` rebuilds the call tree per invocation (no timestamp-containment
-      guessing): a span at depth d is a child of the most recent span at d-1.
+    * Device phase parents are explicit. Other spans use the dotted name
+      hierarchy, independent of physical write order and clock domain.
 
 Print a per-callable TPOT table, per-round measurements or a timing tree.
 Use simpler_setup.tools.host_trace to export a Host Swimlane.
@@ -45,7 +45,7 @@ import json
 import pathlib
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from urllib.parse import unquote
 
@@ -130,7 +130,12 @@ class Span:
 
     @property
     def is_device(self) -> bool:
-        return "clk=dev" in self.attrs
+        return "clk=dev" in self.attrs and "clk=dev" in self.attrs.split()
+
+
+def unique_spans(spans):
+    """Collapse exact records from overlapping logs, preserving conflicting evidence."""
+    return list({(s.pid, s.tid, s.inv, s.hid, s.depth, s.name, s.ts, s.dur, s.attrs): s for s in spans}.values())
 
 
 class NativeOverlapError(ValueError):
@@ -160,7 +165,7 @@ class NativeOverlapCheck:
 
 @dataclass
 class Invocation:
-    """All spans emitted by one simpler_run call (one (pid, inv) group)."""
+    """A call's spans, including any matched work from previous prepare attempts."""
 
     pid: int
     inv: int
@@ -170,6 +175,26 @@ class Invocation:
     def root(self):
         """Find the logical Host Call regardless of physical scope depth or write order."""
         return next((s for s in self.spans if s.name == "chip.run"), None)
+
+    def host_intervals(self, name):
+        return unique_spans(s for s in self.spans if s.name == name and not s.is_device)
+
+    def duration_ns(self, span) -> int | None:
+        """Sum disjoint Host work. Incomplete orchestration has no duration sample."""
+        if span.is_device or span.name not in _PREPARE_WORK:
+            return span.dur
+        parts = self.host_intervals(span.name)
+        if span.name == _HOST_ORCH_SPAN:
+            graph = any(_parsed_attrs(s).get("part") == "graph" for s in parts)
+            image = any(s.inv == self.inv and _parsed_attrs(s).get("part") == "image" for s in parts)
+            if not graph or not image:
+                missing = "graph" if not graph else "final image"
+                print(
+                    f"warning: incomplete Host Orch for pid={self.pid} inv={self.inv} (missing {missing})",
+                    file=sys.stderr,
+                )
+                return None
+        return sum(s.dur for s in parts)
 
     def by_name(self):
         m = {}
@@ -393,6 +418,18 @@ def bucket_by_hid(invocations):
 
 # Ordinary and joined submissions share the same per-invocation host spans.
 _PREPARE_SPAN = "chip.run.bind"
+_HOST_ORCH_SPAN = "chip.run.bind.orch"
+# The optional bind breakdown names its segments independently of the
+# lightweight intervals. Both views use the same labels for their shared work.
+HOST_ORCH_LABELS = {
+    _HOST_ORCH_SPAN: "Host Orch",
+    "chip.run.bind.host_orch": "Graph Build",
+    "chip.run.bind.graph_pack": "Graph Pack",
+    "chip.run.bind.orch.heap_plan": "Heap Plan",
+    "chip.run.bind.calendar": "Scheduler State Build",
+    "chip.run.bind.calendar.plan": "Calendar Plan",
+}
+_PREPARE_WORK = {_PREPARE_SPAN, *HOST_ORCH_LABELS}
 _DEVICE_SPAN = "chip.run.runner_run"
 _RELEASE_SPAN = "chip.run.claim_release"
 _JOIN_SPAN = "chip.run.joined_launch"
@@ -401,8 +438,29 @@ _NATIVE_REQUIRED_SPANS = (_PREPARE_SPAN, _DEVICE_SPAN, _RELEASE_SPAN)
 _PIPELINE_IDENTITY_FIELDS = ("run_id", "dispatch_id", "slot_id", "generation")
 
 
+def _run_invocations(invocations, *, require_complete=False):
+    """Attach actual work from retryable prepares to the final call on the same lease."""
+    pending = defaultdict(list)
+    for inv in invocations:
+        root = inv.root()
+        if root is None:
+            continue
+        attrs = _parsed_attrs(root)
+        key = (inv.pid, inv.hid, attrs.get("ctx"), *(attrs.get(k) for k in _PIPELINE_IDENTITY_FIELDS))
+        if attrs.get("retry") == 1:
+            if None not in key:
+                pending[key].extend(s for s in inv.spans if not s.is_device and s.name in _PREPARE_WORK)
+            elif require_complete:
+                raise NativeOverlapError(f"incomplete retry identity for pid={inv.pid} inv={inv.inv}")
+            continue
+        work = pending.pop(key, [])
+        yield Invocation(inv.pid, inv.inv, inv.hid, work + inv.spans) if work else inv
+    if require_complete and pending:
+        raise NativeOverlapError(f"missing final invocation for retry: {next(iter(pending))}")
+
+
 def _native_dispatches(spans):
-    """Map each native run's identity to its ``{span name: span}``.
+    """Map each native run's identity to its invocation and all prepare intervals.
 
     The identity rides on the root ``chip.run`` span, and every sub-span of
     that run shares its ``(pid, inv)`` — so grouping by invocation is what joins
@@ -417,10 +475,10 @@ def _native_dispatches(spans):
 
     fields = (*_PIPELINE_IDENTITY_FIELDS, "ctx")
     dispatches = {}
-    for invocation in group_invocations(invocation_spans(spans)):
+    groups = group_invocations(invocation_spans(spans))
+    for invocation in _run_invocations(groups, require_complete=True):
         root = invocation.root()
-        if root is None or root.name != "chip.run":
-            continue
+        assert root is not None
         attrs = _parsed_attrs(root)
         if not any(field in attrs for field in fields):
             continue
@@ -444,14 +502,15 @@ def _native_dispatches(spans):
             raise NativeOverlapError(f"invalid native execution lane: {identity}")
         if not identity.dispatch_id:
             submits = direct[root.pid, attrs["ctx"], identity.slot_id, identity.generation]
-            if identity.run_id or len(submits) != 1 or submits[0] > root.ts:
+            first_bind = min((s.ts for s in invocation.host_intervals(_PREPARE_SPAN)), default=root.ts)
+            if identity.run_id or len(submits) != 1 or submits[0] > min(first_bind, root.ts):
                 raise NativeOverlapError(f"missing or ambiguous direct submission for {identity}")
         if identity in dispatches:
             raise NativeOverlapError(f"duplicate identity for pid={identity.pid} sequence={identity.sequence}")
         for name in ("chip.run", _JOIN_SPAN, _DEVICE_WALL_SPAN):
             if sum(span.name == name for span in invocation.spans) > 1:
                 raise NativeOverlapError(f"duplicate {name} for pid={root.pid} inv={root.inv}")
-        dispatches[identity] = invocation.by_name()
+        dispatches[identity] = invocation
     return dispatches
 
 
@@ -530,11 +589,12 @@ def assert_native_overlap(spans, *, require_hidden=False):
     """
     dispatches = _native_dispatches(list(spans))
     by_worker = defaultdict(list)
-    for identity, by_name in dispatches.items():
-        missing = [name for name in _NATIVE_REQUIRED_SPANS if name not in by_name]
+    for identity, invocation in dispatches.items():
+        final = {s.name for s in invocation.spans if s.inv == invocation.inv and not s.is_device}
+        missing = [name for name in _NATIVE_REQUIRED_SPANS if name not in final]
         if missing:
             raise NativeOverlapError(f"sequence={identity.sequence} is missing span(s): {', '.join(missing)}")
-        by_worker[identity.pid, identity.ctx].append((identity, by_name))
+        by_worker[identity.pid, identity.ctx].append((identity, invocation.by_name()))
 
     checks = []
     for lane in by_worker.values():
@@ -548,16 +608,16 @@ def assert_native_overlap(spans, *, require_hidden=False):
                 )
             pred_device = pred_spans[_DEVICE_SPAN]
             pred_release = pred_spans[_RELEASE_SPAN]
-            succ_prepare = succ_spans[_PREPARE_SPAN]
+            binds = dispatches[successor].host_intervals(_PREPARE_SPAN)
             succ_device = succ_spans[_DEVICE_SPAN]
             pred_device_end = pred_device.ts + pred_device.dur
-            succ_prepare_end = succ_prepare.ts + succ_prepare.dur
-            if succ_prepare.ts >= pred_device_end or succ_prepare_end <= pred_device.ts:
+            if not any(max(s.ts, pred_device.ts) < min(s.ts + s.dur, pred_device_end) for s in binds):
                 raise NativeOverlapError(
-                    f"preparation did not overlap: sequence={successor.sequence} prepare="
-                    f"[{succ_prepare.ts},{succ_prepare_end}] predecessor_device="
+                    f"preparation did not overlap: sequence={successor.sequence} "
+                    f"binds={[(s.ts, s.ts + s.dur) for s in binds]} predecessor_device="
                     f"[{pred_device.ts},{pred_device_end}]"
                 )
+            succ_prepare_end = max(s.ts + s.dur for s in binds)
             if require_hidden and succ_prepare_end > pred_device_end:
                 raise NativeOverlapError(
                     f"preparation was not fully hidden: sequence={successor.sequence} prepare_end="
@@ -596,8 +656,23 @@ def _median(values):
     return s[mid] if n % 2 else (s[mid - 1] + s[mid]) / 2.0
 
 
+def _run_buckets(buckets):
+    """Exclude registration and proof records before counting or ranking callables.
+
+    These groups can share hid=0 with HBG. Other consumers still have access
+    to the raw groups when they need out-of-run events.
+    """
+    runs = {}
+    for hid, group in buckets.items():
+        calls = list(_run_invocations(group))
+        if calls:
+            runs[hid] = calls
+    return runs
+
+
 def print_tpot_table(buckets, label_for_hid=None, stream=sys.stdout):
     """Print a per-callable TPOT table. The most-invoked bucket is decode."""
+    buckets = _run_buckets(buckets)
     if not buckets:
         print("No [STRACE] markers found.", file=stream)
         return
@@ -611,13 +686,11 @@ def print_tpot_table(buckets, label_for_hid=None, stream=sys.stdout):
         header += f" — {len(invs)} invocation(s)"
         print(header, file=stream)
 
-        roots = [i.root() for i in invs if i.root() is not None]
-        durs = [r.dur for r in roots]
-        if durs:
-            print(
-                f"  chip.run: mean={_fmt_us(int(_mean(durs)))}us min={_fmt_us(min(durs))}us max={_fmt_us(max(durs))}us",
-                file=stream,
-            )
+        durs = [inv.root().dur for inv in invs]
+        print(
+            f"  chip.run: mean={_fmt_us(int(_mean(durs)))}us min={_fmt_us(min(durs))}us max={_fmt_us(max(durs))}us",
+            file=stream,
+        )
 
         # Mean of each sub-stage across invocations (by span name).
         stage_durs: dict = defaultdict(list)
@@ -625,7 +698,9 @@ def print_tpot_table(buckets, label_for_hid=None, stream=sys.stdout):
             for name, span in inv.by_name().items():
                 if name == "chip.run":
                     continue
-                stage_durs[name].append(span.dur)
+                duration = inv.duration_ns(span)
+                if duration is not None:
+                    stage_durs[name].append(duration)
         for name in sorted(stage_durs, key=lambda n: (-len(stage_durs[n]), n)):
             ds = stage_durs[name]
             indent = "  " + "  " * name.count(".")
@@ -633,75 +708,52 @@ def print_tpot_table(buckets, label_for_hid=None, stream=sys.stdout):
         print(file=stream)
 
 
-_ROUNDS_TABLE_NAMES = {
-    "run": "chip.run",
-    "device": "chip.run.runner_run.device_wall",
-    "aicore": "chip.run.runner_run.aicore_wall",
-    "orch": "chip.run.runner_run.device_wall.orch",
-    "sched": "chip.run.runner_run.device_wall.sched",
-}
-
-# Per-round table columns, in print order. "Effective" is the orch∪sched merged
-# window (the old device-log "Total"), recomputed here purely from the orch/sched
-# markers' device-domain ts+dur — no device log needed. label is the column
-# header / "Avg <label>".
-_ROUNDS_TABLE_COLUMNS = ("Host", "Device", "Effective", "Orch", "Sched", "AICore")
+_ROUNDS_TABLE_COLUMNS = ("Host", "Device", "Orch", "Sched", "AICore")
 
 
 def _round_metrics(inv):
-    """Return one round's Host/Device/Effective/Orch/Sched/AICore times in µs.
-
-    Host/Device/Orch/Sched are span durations; Effective =
-    ``max(orch_end, sched_end) - min(orch_start, sched_start)`` from the orch/sched
-    spans' device-domain ``ts``/``dur`` (0 when neither is present). All values in
-    µs. Column order matches ``_ROUNDS_TABLE_COLUMNS``.
-    """
+    """Report each role on its own clock in microseconds."""
     names = inv.by_name()
+    phases = device_phases(unique_spans(inv.spans))
 
-    def _dur(key):
-        span = names.get(_ROUNDS_TABLE_NAMES[key])
-        return span.dur / 1000.0 if span is not None else 0.0
+    def duration(span):
+        return (inv.duration_ns(span) or 0) / 1000.0 if span is not None else 0.0
 
-    orch = names.get(_ROUNDS_TABLE_NAMES["orch"])
-    sched = names.get(_ROUNDS_TABLE_NAMES["sched"])
-    windows = [s for s in (orch, sched) if s is not None]
-    if windows:
-        start = min(s.ts for s in windows)
-        end = max(s.ts + s.dur for s in windows)
-        effective = (end - start) / 1000.0
-    else:
-        effective = 0.0
+    def phase_span(marker):
+        phase = phases.get(f"{_DEVICE_WALL_SPAN}.{marker}")
+        return phase.span if phase is not None else None
 
-    return (_dur("run"), _dur("device"), effective, _dur("orch"), _dur("sched"), _dur("aicore"))
+    host_orch = names.get(_HOST_ORCH_SPAN)
+    return (
+        duration(names.get("chip.run")),
+        duration(names.get(_DEVICE_WALL_SPAN)),
+        duration(host_orch if host_orch and not host_orch.is_device else phase_span("orch")),
+        duration(phase_span("sched")),
+        duration(names.get("chip.run.runner_run.aicore_wall")),
+    )
 
 
 def print_rounds_table(buckets, stream=sys.stdout):
-    """Print per-round Host/Device/Effective/Orch/Sched/AICore times for the busiest hid.
+    """Print per-round Host/Device/Orch/Sched/AICore times for the busiest hid.
 
     This renders the per-round benchmark table that ``scene_test`` used to print
     inline. The most-invoked hid bucket is treated as the rounds (one row per
     invocation, ordered by ``inv``); each row's metrics come from
-    :func:`_round_metrics`. A column is hidden when every row read 0 (e.g.
-    device/orch/sched/effective are 0 when their marker is absent; for example,
-    HBG emits device wall but has no device-side orch/sched windows).
+    :func:`_round_metrics`. Columns without any measured durations are hidden.
 
     The output format is consumed by ``tools/benchmark_rounds.sh``'s
     framework-table parser (header ``Round  Host (us) …``, ``Avg Host:``
     terminator).
     """
+    buckets = _run_buckets(buckets)
     if not buckets:
         print("No [STRACE] markers found.", file=stream)
         return
 
     # Busiest hid = the rounds (decode emits one invocation per token; a static
     # L2 example emits one per --rounds repetition).
-    _, invs = max(buckets.items(), key=lambda kv: len(kv[1]))
-    invs = sorted(invs, key=lambda i: i.inv)
-    rows = [_round_metrics(inv) for inv in invs]
-
-    if not rows:
-        print("No [STRACE] markers found.", file=stream)
-        return
+    invs = max(buckets.values(), key=len)
+    rows = [_round_metrics(inv) for inv in sorted(invs, key=lambda i: i.inv)]
 
     n = len(rows)
     # Host (col 0) is always captured → averaged over all rounds. Every other
@@ -727,14 +779,14 @@ def print_rounds_table(buckets, stream=sys.stdout):
     for i, r in enumerate(rows):
         line = f"  {i:<6d}"
         for idx in shown:
-            line += f"  {r[idx]:>12.1f}"
+            line += f"  {r[idx]:>12.1f}" if idx == 0 or r[idx] > 0 else f"  {'-':>12}"
         print(line, file=stream)
 
     summary = f"  Avg Host: {host_avg:.1f} us"
     for idx in shown[1:]:
         summary += f"  |  Avg {_ROUNDS_TABLE_COLUMNS[idx]}: {_avg(idx):.1f} us"
-        if idx == 1:  # device gets a capture-count annotation
-            summary += f" [{len(nz[1])}/{n}]"
+        if idx == 1 or len(nz[idx]) < n:
+            summary += f" [{len(nz[idx])}/{n}]"
     summary += f"  ({n} rounds)"
     print(summary, file=stream)
 
@@ -762,19 +814,108 @@ def _bucket_label(buckets, hid):
     return hid[:8]
 
 
+_PHASE_FIELDS = {"di", "dp", "dt", "dl"}
+_OPAQUE_FIELDS = _PHASE_FIELDS | {"hi", "hp", "hf", "ho", "ht", "hn", "hz"}
+
+
 def _parsed_attrs(span):
     attrs = {}
     for attribute in span.attrs.split():
         key, separator, value = attribute.partition("=")
         if not separator:
             continue
+        # Ambiguous declarations cannot prove parentage or track placement.
+        if key in _PHASE_FIELDS and key in attrs:
+            attrs[key] = None
+            continue
         # User-selected track names and flow IDs are opaque, including leading zeros.
-        if key not in {"hi", "hp", "hf", "ho", "ht", "hn", "hz"} and re.fullmatch(r"-?\d+", value):
+        if key not in _OPAQUE_FIELDS and re.fullmatch(r"-?\d+", value):
             attrs[key] = int(value)
         else:
             field_value = decode_field(value)
             attrs[key] = unquote(field_value) if external_producer(span.name) else field_value
     return attrs
+
+
+@dataclass(frozen=True)
+class DevicePhase:
+    """A measured interval with its declared parent, independent of layout."""
+
+    span: Span
+    id: str
+    track: str
+    label: str
+    parent: DevicePhase | None
+
+    @property
+    def end(self):
+        return self.span.ts + self.span.dur
+
+    @property
+    def track_parent(self):
+        """The nearest ancestor on this serial track can enclose this slice."""
+        ancestor = self.parent
+        while ancestor and ancestor.track != self.track:
+            ancestor = ancestor.parent
+        return ancestor
+
+
+def _phase_conflicts(phases):
+    """A serial track cannot represent overlapping siblings. Reject both sides."""
+    siblings = defaultdict(list)
+    for phase in phases:
+        enclosing = phase.track_parent
+        siblings[phase.track, enclosing.id if enclosing else None].append(phase)
+    conflicts = set()
+    for group in siblings.values():
+        latest = None
+        for phase in sorted(group, key=lambda p: p.span.ts):
+            if latest and phase.span.ts < latest.end:
+                conflicts.update((phase.id, latest.id))
+            if not latest or phase.end > latest.end:
+                latest = phase
+    return conflicts
+
+
+def device_phases(spans) -> dict[str, DevicePhase]:
+    """Resolve one invocation's declared phases by marker name, parents first.
+
+    Only a unique chain back to the RunWall can place a phase. No absolute
+    counter is needed here, so relative-only captures retain their tree.
+    """
+    records = [(s, _parsed_attrs(s)) for s in spans if s.is_device]
+    names = Counter(s.name for s, _ in records)
+    ids = Counter(attrs.get("di") for _, attrs in records)
+    children = defaultdict(list)
+    pending = deque()
+    for span, attrs in records:
+        if not all(attrs.get(field) for field in ("di", "dt", "dl")):
+            continue
+        if names[span.name] != 1 or ids[attrs["di"]] != 1 or span.dur <= 0:
+            continue
+        if span.name == _DEVICE_WALL_SPAN:
+            if span.ts == 0 and "dp" not in attrs:
+                pending.append((span, attrs, None))
+        elif attrs.get("dp"):
+            children[attrs["dp"]].append((span, attrs))
+
+    ordered = []
+    while pending:
+        span, attrs, parent = pending.popleft()
+        phase = DevicePhase(span, attrs["di"], attrs["dt"], attrs["dl"], parent)
+        ordered.append(phase)
+        for child, fields in children[phase.id]:
+            if (child.tid, child.hid) != (span.tid, span.hid):
+                continue
+            if span.ts <= child.ts and child.ts + child.dur <= phase.end:
+                pending.append((child, fields, phase))
+
+    conflicts = _phase_conflicts(ordered)
+    accepted = {}
+    for phase in ordered:
+        if phase.id not in conflicts and (phase.parent is None or phase.parent.span.name in accepted):
+            accepted[phase.span.name] = phase
+    return accepted
 
 
 def load_host_phase_records(paths):
@@ -820,6 +961,18 @@ _BIND_PHASE_NAMES = frozenset(
         "host_view_close",
     }
 )
+
+
+_NON_SEGMENT_BIND_SPANS = {"orch", "calendar", "compatibility", "overlap", "prebuilt"}
+
+
+def bind_segment_name(span):
+    """Keep unknown direct segments visible to the counter reports."""
+    parent, _, phase = span.name.rpartition(".")
+    if not span.is_device and parent == _PREPARE_SPAN and phase and phase not in _NON_SEGMENT_BIND_SPANS:
+        return phase
+    return None
+
 
 # Phases a recorder worker emits, so a record carrying a tid of its own belongs
 # on the recorder lane rather than the main one. Current names only: the record
@@ -913,85 +1066,63 @@ def host_record_spans(spans, passes):
 
 
 def _print_agg_tree(invs, stream=sys.stdout):
-    """Print a callable's spans as a nested tree built from the dotted span
-    names (so e.g. ``chip.run.bind.args`` nests under ``chip.run.bind``),
-    NOT from depth+ts — host (steady_clock) and device (``clk=dev``) spans live
-    on different clocks, so timestamp containment across domains is meaningless;
-    the dotted name is the unambiguous parent link. Device spans are tagged
-    ``[dev]``; durations are µs.
+    """Aggregate median durations using a single Host hierarchy per callable.
 
-    Each node's duration is the **median across every invocation** of this
-    callable, not one invocation's value. A single-invocation tree would mislead
-    on a callable whose invocations differ in cost — e.g. qwen3 decode, where the
-    pypto-serving profile warmup dispatches a tiny-KV decode step (seq_len≈257)
-    before the real steps: its Effective (~28 ms) is far below the steady-state
-    (~40 ms at 3.5k context). The median is robust to that warmup outlier."""
-    # Per-span-name median duration across all invocations. by_name() rebuilds
-    # its dict per call, so materialize each invocation's map once and reuse it
-    # for both the medians here and the per-inv Effective loop below.
-    by_names = [inv.by_name() for inv in invs]
-    dur_samples: dict = defaultdict(list)
-    for bn in by_names:
-        for name, span in bn.items():
-            dur_samples[name].append(span.dur)
-    med = {name: _median(ds) for name, ds in dur_samples.items()}
+    Ordinary dotted parents can be absent in individual calls. Resolve their
+    names across all calls, but require a valid device chain in each call.
+    """
+    host_nodes = {s.name: s for inv in invs for s in inv.spans if not s.is_device}
+    samples = defaultdict(list)
+    children = defaultdict(dict)
+    for inv in invs:
+        named = inv.by_name()
+        phases = device_phases(unique_spans(inv.spans))
+        for span in named.values():
+            if span.is_device and span.name != _DEVICE_WALL_SPAN and span.name not in phases:
+                if _PHASE_FIELDS.intersection(_parsed_attrs(span)):
+                    continue  # An invalid declaration must not acquire a guessed parent.
+            path = []
+            node = span
+            while node:
+                phase = phases.get(node.name) if node.is_device else None
+                label = phase.label.replace("_", " ") if phase else node.name.rsplit(".", 1)[-1]
+                if not node.is_device:
+                    label = HOST_ORCH_LABELS.get(node.name, label)
+                path.append((node.name, label, node.is_device))
+                if phase and phase.parent:
+                    node = phase.parent.span
+                elif (
+                    not node.is_device
+                    and node.name in HOST_ORCH_LABELS
+                    and node.name.rpartition(".")[0] == _PREPARE_SPAN
+                    and node.name != _HOST_ORCH_SPAN
+                    and _HOST_ORCH_SPAN in named
+                ):
+                    node = named[_HOST_ORCH_SPAN]
+                else:
+                    parent = node.name.rpartition(".")[0]
+                    # Only a local device record can enclose an unlabelled task slot.
+                    node = host_nodes.get(parent) or (named.get(parent) if node.is_device and not phase else None)
+            key = tuple(reversed(path))
+            duration = inv.duration_ns(span)
+            if duration is not None:
+                samples[key].append(duration)
+            children[key[:-1]][key] = span.ts
 
-    # Structure + ts ordering from the LAST invocation — for qwen decode the
-    # warmup step is inv 0, so the last is a steady-state one; either way the
-    # dotted-name tree shape is identical across invocations.
-    ref = invs[-1]
-    by_name = {s.name: s for s in ref.spans}
-    children = {}
-    roots = []
-    for s in ref.spans:
-        parent = s.name.rsplit(".", 1)[0] if "." in s.name else None
-        if parent is not None and parent in by_name:
-            children.setdefault(parent, []).append(s)
-        else:
-            roots.append(s)
+    def emit(path):
+        for child, _ in sorted(children[path].items(), key=lambda item: item[1]):
+            _, label, device = child[-1]
+            tag = " [dev]" if device else ""
+            duration = f"{_median(samples[child]) / 1000.0:.1f} us" if samples[child] else "-"
+            stream.write(f"{'  ' * len(path)}{label:<22}{tag:>6}  {duration:>15}\n")
+            emit(child)
 
-    def emit(s, indent):
-        tag = " [dev]" if s.is_device else ""
-        leaf = s.name.rsplit(".", 1)[-1] if "." in s.name else s.name
-        stream.write(f"{'  ' * indent}{leaf:<22}{tag:>6}  {med[s.name] / 1000.0:>12.1f} us\n")
-        kids = sorted(children.get(s.name, []), key=lambda x: x.ts)
-        # orch and sched run concurrently (see docs/dfx/device-phases.md): render
-        # them on ONE line, left = orch, right = sched, under their merged window
-        # `Effective = orch ∪ sched`, instead of as two sequential-looking rows.
-        has_sched = any(k.name.rsplit(".", 1)[-1] == "sched" for k in kids)
-        has_orch = any(k.name.rsplit(".", 1)[-1] == "orch" for k in kids)
-        for c in kids:
-            cleaf = c.name.rsplit(".", 1)[-1]
-            if cleaf == "orch" and has_sched:
-                sched = next(k for k in kids if k.name.rsplit(".", 1)[-1] == "sched")
-                # Effective is per-invocation (orch ∪ sched depends on both
-                # markers' overlap in that inv), so take the median of the
-                # per-inv Effective values rather than combining the two medians.
-                effs = []
-                for bn in by_names:
-                    o, sc = bn.get(c.name), bn.get(sched.name)
-                    if o is not None and sc is not None:
-                        effs.append(max(o.ts + o.dur, sc.ts + sc.dur) - min(o.ts, sc.ts))
-                eff = _median(effs) / 1000.0
-                base = "  " * (indent + 1)
-                # Effective = the merged orch ∪ sched window, with the two
-                # concurrent children shown side by side on the indented line
-                # below it (see docs/dfx/device-phases.md).
-                stream.write(f"{base}{'Effective':<22} [dev]  {eff:>12.1f} us\n")
-                stream.write(
-                    f"{base}  orch {med[c.name] / 1000.0:.1f}  ∥  sched {med[sched.name] / 1000.0:.1f}   (concurrent)\n"
-                )
-            elif cleaf == "sched" and has_orch:
-                continue  # shown beside orch on the Effective line above
-            else:
-                emit(c, indent + 1)
-
-    for r in sorted(roots, key=lambda x: x.ts):
-        emit(r, 0)
+    emit(())
 
 
 def print_tree(buckets, stream=sys.stdout):
-    """Per-callable, per-invocation indented tree of spans (the nested view)."""
+    """Print an indented tree of median span durations for each callable."""
+    buckets = _run_buckets(buckets)
     if not buckets:
         print("No [STRACE] markers found.", file=stream)
         return
@@ -1017,7 +1148,7 @@ def main(argv=None):
     ap.add_argument(
         "--rounds-table",
         action="store_true",
-        help="print a per-round Host/Device/Orch/Sched table (the format tools/benchmark_rounds.sh "
+        help="print a per-round Host/Device/Orch/Sched/AICore table (the format tools/benchmark_rounds.sh "
         "parses) instead of the per-callable TPOT table",
     )
     ap.add_argument(

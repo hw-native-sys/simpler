@@ -39,10 +39,10 @@ FIELDS = ("gate_w", "gate_s", "up_w", "up_s", "hidden") + tuple(
 )
 
 
-def _weights(payload):
+def weight_matrices(payload, *, slots=range(4)):
     cursor = 0
     matrices = []
-    for slot in range(4):
+    for slot in slots:
         pack = 1 if slot == 3 else 2
         fields = []
         for rows, cols in ((5120, 2304), (5120, 2304), (2304, 5120)):
@@ -114,7 +114,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
     ep2 = keep and gate is not None and gate.get("ep2_config") is not None
     if ep2 and capacity < 2 * LOCAL_TOKENS:
         raise ValueError("EP2 requires room for both origins")
-    matrices = _weights(payload)
+    matrices = weight_matrices(payload)
     plans = tuple(Frame(FIELDS) for _ in owners)
     sources = [{} for _ in owners]
     words = list(owners)
@@ -291,7 +291,7 @@ def _ep_inputs(batch, remote, devices):
 
 
 def _combine_workspace(batch, config, sites, device):
-    """Own the windows in the graph batch, independently of any layer's result frame."""
+    """Keep exchange buffers alive across layers in the graph batch."""
     state = config.workspace
     if config.layer == 0:
         if "combine" in state:
@@ -327,7 +327,7 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
         peer, layer = remote.peer, remote.layer
         if peer == devices[0]:
             raise ValueError("invalid Combine EP2 peer")
-        control |= ((layer + 1) << 3) | (peer << 9)
+        control |= ((layer + 1) << 3) | (remote.peer_rank << 9)
     sources = _combine_sources(experts, routes, mixed, devices, sites, ep2)
     ep_inputs = () if ep2 else _ep_inputs(batch, remote, devices)
     frame_bytes = COMBINE_FRAME_BYTES

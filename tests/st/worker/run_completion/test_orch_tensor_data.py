@@ -66,9 +66,10 @@ def _produce_and_add(orch, args, cfg):
     assert orch.get_tensor_data(result, (0,)) == 2 * count
 
 
-@pytest.mark.platforms(["a2a3sim", "a5sim", "a2a3"])
+@pytest.mark.platforms(["a2a3sim", "a5sim", "a2a3", "a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
+@pytest.mark.precompile(prepare=_vector_add)
 @pytest.mark.parametrize("transport", ["mailbox", pytest.param("mpi", marks=pytest.mark.direct_mpi)])
 def test_output_becomes_child_input(st_platform, st_device_ids, require_mpi, transport):
     if transport == "mpi":

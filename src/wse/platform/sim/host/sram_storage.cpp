@@ -9,11 +9,14 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "sram_storage.h"
+#include "batcher_storage.h"
 #include "hardware_defaults.h"
+#include "wse/global_address.h"
 #include "host/raii_scope_guard.h"
 #include <fcntl.h>
 #include <sys/file.h>
 #include <map>
+#include <cstring>
 #include <tuple>
 #include <type_traits>
 #include <sys/mman.h>
@@ -26,17 +29,7 @@
 
 namespace wse {
 namespace {
-struct Address {
-    uint64_t base, bytes, layout;
-};
-static_assert(std::is_standard_layout_v<Address> && std::is_trivially_copyable_v<Address>);
-static_assert(sizeof(Address) == 24 && offsetof(Address, layout) == 16);
-struct BackingId {
-    uint64_t device, inode, bytes;
-};
-static_assert(std::is_trivially_copyable_v<BackingId> && sizeof(BackingId) == 24);
-
-void track_read_only_alias(const std::shared_ptr<std::byte> &mapping = {}, size_t bytes = 0) {
+void track_process_alias(const std::shared_ptr<std::byte> &mapping = {}, size_t bytes = 0) {
     static std::mutex mutex;
     static pid_t process = getpid();
     static std::vector<std::pair<std::weak_ptr<std::byte>, size_t>> aliases;
@@ -59,26 +52,17 @@ void track_read_only_alias(const std::shared_ptr<std::byte> &mapping = {}, size_
     if (mapping) aliases.emplace_back(mapping, bytes);
 }
 
-std::shared_ptr<std::byte>
-map_read_only(const std::string &path, const BackingId &expected, uint64_t file_offset, size_t bytes) {
-    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open WSE source backing");
-    const auto close_fd = RAIIScopeGuard([fd] {
-        close(fd);
-    });
-    struct stat info{};
-    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || uint64_t(info.st_size) != expected.bytes ||
-        uint64_t(info.st_dev) != expected.device || uint64_t(info.st_ino) != expected.inode ||
-        file_offset > expected.bytes || bytes > expected.bytes - file_offset)
-        throw std::invalid_argument("WSE source backing differs from Worker topology or session identity");
-    void *address = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, file_offset);
-    if (address == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map bounded WSE source");
-    std::shared_ptr<std::byte> mapping(static_cast<std::byte *>(address), [process = getpid(), bytes](std::byte *base) {
-        if (process == getpid()) munmap(base, bytes);
-    });
-    track_read_only_alias(mapping, bytes);
-    return mapping;
+constexpr uint64_t L2_LOGICAL_EXTENT = L2AddressMask + uint64_t{1};
+uint64_t logical_add(uint64_t base, uint64_t bytes) {
+    if (base > L2_LOGICAL_EXTENT || bytes > L2_LOGICAL_EXTENT - base)
+        throw std::length_error("WSE L2 logical address extent overflow");
+    return base + bytes;
 }
+uint64_t logical_align(uint64_t value, uint64_t alignment) {
+    const auto remainder = value % alignment;
+    return remainder ? logical_add(value, alignment - remainder) : value;
+}
+
 }  // namespace
 void SramStorage::Unmap::operator()(std::byte *p) const noexcept { munmap(p, bytes); }
 
@@ -96,6 +80,11 @@ SramStorage::Mapping SramStorage::map_shared(
     uint64_t session_bytes, uint64_t session_offset, uint64_t backing_slot,
     const std::vector<MemoryWindow> &private_ranges
 ) {
+    struct Address {
+        uint64_t base, bytes, layout;
+    };
+    static_assert(std::is_standard_layout_v<Address> && std::is_trivially_copyable_v<Address>);
+    static_assert(sizeof(Address) == 24 && offsetof(Address, layout) == 16);
     struct Space {
         Mapping mapping;
         pid_t pid;
@@ -122,6 +111,10 @@ SramStorage::Mapping SramStorage::map_shared(
         throw std::invalid_argument("incompatible WSE domain backing extent");
     // One file identity for GM, then one SRAM and one sync file per domain.
     // The session lock protects both first publication and subsequent attachment.
+    struct BackingId {
+        uint64_t device, inode, bytes;
+    };
+    static_assert(std::is_trivially_copyable_v<BackingId> && sizeof(BackingId) == 24);
     Address address{};
     if (metadata.st_size && ((metadata.st_size < static_cast<off_t>(sizeof(address)) ||
                               (metadata.st_size - sizeof(address)) % sizeof(BackingId)) ||
@@ -138,8 +131,7 @@ SramStorage::Mapping SramStorage::map_shared(
         throw std::invalid_argument("WSE session backing was replaced or truncated");
     if (!backing.st_size && ftruncate(fd, file_bytes))
         throw std::system_error(errno, std::generic_category(), "size WSE session backing");
-    agreement_identity_ = {metadata.st_dev, metadata.st_ino};
-    auto &entry = registry[agreement_identity_];
+    auto &entry = registry[{metadata.st_dev, metadata.st_ino}];
     auto space = entry.lock();
     if (space) {
         if (reinterpret_cast<uint64_t>(space->mapping.get()) != address.base)
@@ -210,6 +202,26 @@ SramStorage::SramStorage() :
         DEFAULT_CALENDAR_SYNC_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES ||
         DEFAULT_GLOBAL_MEMORY_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES - DEFAULT_CALENDAR_SYNC_BYTES)
         throw std::invalid_argument("invalid WSE chip memory capacities");
+    if (DEVICES_PER_GM_DOMAIN == 1) {
+        const auto page = sysconf(_SC_PAGESIZE);
+        if (page <= 0) throw std::runtime_error("cannot determine WSE logical page size");
+        gm_logical_base_ = page;
+        sram_logical_base_ = logical_add(gm_logical_base_, logical_align(DEFAULT_GLOBAL_MEMORY_BYTES, page));
+        const auto sync_base = logical_add(sram_logical_base_, total_bytes_);
+        const auto old_end =
+            logical_add(logical_add(sync_base, DEFAULT_KERNEL_SYNC_BYTES), DEFAULT_CALENDAR_SYNC_BYTES);
+        if (DEFAULT_BATCHER_GM_BYTES) {
+            if (DEFAULT_BATCHER_GM_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES -
+                                               DEFAULT_CALENDAR_SYNC_BYTES - DEFAULT_GLOBAL_MEMORY_BYTES)
+                throw std::length_error("WSE Batcher capacity accounting overflow");
+            batcher_logical_base_ = logical_align(old_end, std::max<uint64_t>(page, SRAM_ALIGNMENT));
+            logical_add(batcher_logical_base_, DEFAULT_BATCHER_GM_BYTES);
+            const auto mapping_bytes = logical_align(DEFAULT_BATCHER_GM_BYTES, page);
+            if (mapping_bytes > SIZE_MAX || mapping_bytes > uint64_t(std::numeric_limits<off_t>::max()))
+                throw std::length_error("WSE Batcher backing extent overflow");
+            batcher_mapping_bytes_ = mapping_bytes;
+        }
+    }
 }
 SramStorage::GlobalMemoryBacking SramStorage::global_memory_backing() const {
     std::scoped_lock lock(mutex_);
@@ -230,6 +242,8 @@ SramStorage::SramStorage(DeviceGroup group) :
     SramStorage() {
     group_ = std::move(group);
 }
+
+SramStorage::~SramStorage() = default;
 
 void SramStorage::bind_group_memory(int32_t device_id) {
     std::scoped_lock lock(mutex_);
@@ -361,13 +375,12 @@ void SramStorage::bind_group_memory(int32_t device_id) {
         domain_sync_bytes, sync_fd, sync_path, session_layout, domain_sync_bytes, 0, session_bytes,
         domain_offset + stride + domain_sram_bytes, 2 + 2 * home_ordinal, private_sync
     );
-    domains_ = std::move(domains);
     global_backing_ = GlobalMemoryBacking{domain_id, uint64_t(info.st_dev), uint64_t(info.st_ino), charge_capacity};
 }
 
 void SramStorage::initialize(uint32_t device_id) {
     std::scoped_lock lock(mutex_);
-    track_read_only_alias();
+    track_process_alias();
     if (group_ && (!global_backing_ || device_id != static_cast<uint32_t>(group_->device_id)))
         throw std::logic_error("WSE device group memory must be bound before initialization");
     if (local_) return;
@@ -410,9 +423,59 @@ void SramStorage::initialize(uint32_t device_id) {
         global_ = std::move(mapping);
         global_backing_ = GlobalMemoryBacking{domain, 0, 0, true};
     }
+    initialize_batcher_locked();
     sync_ = std::move(sync);
     local_ = std::move(local);
 }
+bool SramStorage::has_logical_addressing_locked() const noexcept {
+    // Group members have been sorted and validated by bind_group_memory.
+    return DEVICES_PER_GM_DOMAIN == 1 && device_id_ <= UINT16_MAX &&
+           (!group_ || uint32_t(group_->devices.back()) <= UINT16_MAX);
+}
+
+void SramStorage::initialize_batcher_locked() {
+    if (!batcher_mapping_bytes_ || batcher_ || !has_logical_addressing_locked() ||
+        (group_ && group_->role != DeviceGroup::Role::Owner))
+        return;
+    auto batcher = std::make_unique<BatcherStorage>(batcher_mapping_bytes_, batcher_logical_base_, track_process_alias);
+    if (group_) batcher->initialize_group(group_->directory, group_->devices, device_id_);
+    else batcher->initialize_private();
+    batcher_ = std::move(batcher);
+}
+
+void SramStorage::prepare_peer_batchers() {
+    std::scoped_lock lock(mutex_);
+    if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
+    if (batcher_ && group_) batcher_->prepare_peers(group_->directory, group_->devices, device_id_);
+}
+
+MemoryWindow SramStorage::logical_window(int32_t core) const {
+    std::scoped_lock lock(mutex_);
+    if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
+    if (core != GLOBAL_MEMORY && (core < 0 || static_cast<size_t>(core) >= capacities_.size()))
+        throw std::invalid_argument("invalid SRAM Core");
+    if (!has_logical_addressing_locked()) return {};
+    if (core == GLOBAL_MEMORY)
+        return DEFAULT_GLOBAL_MEMORY_BYTES ? MemoryWindow{gm_logical_base_, DEFAULT_GLOBAL_MEMORY_BYTES} :
+                                             MemoryWindow{};
+    return {sram_logical_base_ + starts_[core], capacities_[core] - reserves_[core]};
+}
+MemoryWindow SramStorage::batcher_logical_window() const {
+    std::scoped_lock lock(mutex_);
+    if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
+    return batcher_ ? MemoryWindow{batcher_logical_base_, DEFAULT_BATCHER_GM_BYTES} : MemoryWindow{};
+}
+MemoryWindow SramStorage::batcher_window() const {
+    std::scoped_lock lock(mutex_);
+    if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
+    return batcher_ ? batcher_->window() : MemoryWindow{};
+}
+MemoryWindow SramStorage::peer_batcher_window(uint32_t device) const {
+    std::scoped_lock lock(mutex_);
+    if (!local_ || !batcher_) throw std::logic_error("WSE Batcher GM is not initialized");
+    return batcher_->peer_window(device);
+}
+
 MemoryWindow SramStorage::local_window_locked(uint32_t core) const {
     return {reinterpret_cast<uint64_t>(local_.get()) + starts_[core], capacities_[core] - reserves_[core]};
 }
@@ -530,8 +593,7 @@ void SramStorage::check_application(uint64_t address, uint64_t bytes, bool write
 }
 MemoryWindow SramStorage::import_gm(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes) {
     std::scoped_lock lock(mutex_);
-    if (!local_ || !group_ || !global_backing_)
-        throw std::logic_error("GM import requires an initialized Worker session");
+    if (!local_ || !group_) throw std::logic_error("GM import requires an initialized Worker session");
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) throw std::runtime_error("cannot determine GM import page size");
     const auto page = uint64_t(page_size);
@@ -546,13 +608,32 @@ MemoryWindow SramStorage::import_gm(uint64_t token, uint32_t source_device, uint
             throw std::invalid_argument("conflicting GM import token");
         return old.window.window;
     }
+    std::vector<uint32_t> domains;
+    for (const auto physical : group_->devices) {
+        const auto domain = uint32_t(physical) / DEVICES_PER_GM_DOMAIN;
+        if (domains.empty() || domains.back() != domain) domains.push_back(domain);
+    }
     const auto domain = source_device / DEVICES_PER_GM_DOMAIN;
-    const auto ordinal = std::lower_bound(domains_.begin(), domains_.end(), domain) - domains_.begin();
+    const auto ordinal = std::distance(domains.begin(), std::find(domains.begin(), domains.end(), domain));
     const uint64_t stride = (DEFAULT_GLOBAL_MEMORY_BYTES + page - 1) / page * page;
     const uint64_t file_offset = uint64_t(ordinal) * stride + offset;
-    const BackingId gm{global_backing_->file_device, global_backing_->file_inode, domains_.size() * stride};
-    auto mapping = map_read_only(group_->directory + "/gm", gm, file_offset, bytes);
-    const MemoryWindow window{reinterpret_cast<uint64_t>(mapping.get()), bytes};
+    const int fd = open((group_->directory + "/gm").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open source GM for import");
+    const auto close_fd = RAIIScopeGuard([fd] {
+        close(fd);
+    });
+    struct stat info{};
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || uint64_t(info.st_size) != domains.size() * stride ||
+        !global_backing_ || uint64_t(info.st_dev) != global_backing_->file_device ||
+        uint64_t(info.st_ino) != global_backing_->file_inode)
+        throw std::invalid_argument("source GM backing differs from Worker topology or session identity");
+    void *address = mmap(nullptr, bytes, PROT_READ, MAP_SHARED, fd, file_offset);
+    if (address == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "map bounded source GM");
+    Mapping mapping(static_cast<std::byte *>(address), [process = getpid(), bytes](std::byte *base) {
+        if (process == getpid()) munmap(base, bytes);
+    });
+    track_process_alias(mapping, bytes);
+    const MemoryWindow window{reinterpret_cast<uint64_t>(address), bytes};
     imported_gm_.emplace(
         token, ImportedGm{std::move(mapping), {domain, window, file_offset, 1, token, offset}, source_device}
     );
@@ -561,55 +642,6 @@ MemoryWindow SramStorage::import_gm(uint64_t token, uint32_t source_device, uint
 void SramStorage::unmap_gm(uint64_t token) {
     std::scoped_lock lock(mutex_);
     imported_gm_.erase(token);
-}
-
-std::shared_ptr<const std::byte>
-SramStorage::map_transfer_source(uint32_t device, int32_t core, uint64_t offset, uint64_t bytes) const {
-    std::scoped_lock lock(mutex_);
-    if (!local_ || !group_ || !global_backing_)
-        throw std::logic_error("WSE transfer requires an initialized Worker session");
-    const auto domain = device / DEVICES_PER_GM_DOMAIN;
-    if (device > INT32_MAX || domain == device_id_ / DEVICES_PER_GM_DOMAIN ||
-        !std::binary_search(group_->devices.begin(), group_->devices.end(), int32_t(device)))
-        throw std::invalid_argument("WSE transfer source must be a remote Worker member");
-    const bool gm = core == GLOBAL_MEMORY;
-    if (!gm && (core < 0 || static_cast<size_t>(core) >= capacities_.size()))
-        throw std::invalid_argument("invalid WSE transfer source Core");
-    const auto capacity = gm ? DEFAULT_GLOBAL_MEMORY_BYTES : capacities_[core] - reserves_[core];
-    if (!bytes || offset > capacity || bytes > capacity - offset)
-        throw std::out_of_range("WSE transfer source outside application memory");
-
-    const long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0) throw std::runtime_error("cannot determine WSE transfer page size");
-    const auto page = uint64_t(page_size);
-    const uint64_t ordinal = std::lower_bound(domains_.begin(), domains_.end(), domain) - domains_.begin();
-    const auto prefix = offset % page;
-    const auto aligned = offset - prefix;
-    std::shared_ptr<std::byte> mapping;
-    if (gm) {
-        const uint64_t stride = (DEFAULT_GLOBAL_MEMORY_BYTES + page - 1) / page * page;
-        const BackingId expected{global_backing_->file_device, global_backing_->file_inode, domains_.size() * stride};
-        mapping = map_read_only(group_->directory + "/gm", expected, ordinal * stride + aligned, prefix + bytes);
-    } else {
-        // Registration follows publication of the remote SRAM file identity in the session agreement.
-        const int meta = open((group_->directory + "/address-space").c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-        if (meta < 0) throw std::system_error(errno, std::generic_category(), "open WSE transfer agreement");
-        const auto close_meta = RAIIScopeGuard([meta] {
-            close(meta);
-        });
-        struct stat info{};
-        BackingId expected{};
-        const off_t slot = sizeof(Address) + (1 + 2 * ordinal) * sizeof(BackingId);
-        if (fstat(meta, &info) || !S_ISREG(info.st_mode) || uint64_t(info.st_dev) != agreement_identity_.first ||
-            uint64_t(info.st_ino) != agreement_identity_.second ||
-            pread(meta, &expected, sizeof(expected), slot) != sizeof(expected) ||
-            expected.bytes != DEVICES_PER_GM_DOMAIN * domain_stride_)
-            throw std::invalid_argument("invalid WSE transfer backing agreement");
-        const auto path = group_->directory + "/sram-" + std::to_string(domain);
-        const auto origin = (device % DEVICES_PER_GM_DOMAIN) * domain_stride_ + starts_[core];
-        mapping = map_read_only(path, expected, origin + aligned, prefix + bytes);
-    }
-    return {mapping, mapping.get() + prefix};
 }
 
 std::vector<SramAllocation> SramStorage::allocations() const {
@@ -662,7 +694,7 @@ size_t SramStorage::committed_bytes() const {
     std::scoped_lock lock(mutex_);
     if (!local_ || !global_backing_) return 0;
     return total_bytes_ + (global_backing_->charge_capacity ? DEFAULT_GLOBAL_MEMORY_BYTES : 0) +
-           DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES;
+           DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES + (batcher_ ? DEFAULT_BATCHER_GM_BYTES : 0);
 }
 void SramStorage::clear() {
     std::scoped_lock lock(mutex_);
@@ -670,6 +702,7 @@ void SramStorage::clear() {
     sync_.reset();
     // The L3 group directory may already be unlinked when this context is reinitialized.
     if (!group_) {
+        batcher_.reset();
         global_.reset();
         domain_sram_.reset();
         domain_sync_.reset();

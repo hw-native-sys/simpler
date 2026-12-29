@@ -339,7 +339,9 @@ def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
             assert sync["calendar_offset"] + sync["calendar_bytes"] == sync["dma_offset"]
             assert sync["dma_offset"] + len(report["cores"]) * sync["dma_bytes_per_core"] == sync["bytes"]
             assert owners["local_task"] == owners["block_queue"] == {2, 3, active}
-            assert owners["dependencies"] == {2, 3, active}
+            # The producing Core is already ordered. The peer and join
+            # still wait for completion on their own Cores.
+            assert owners["dependencies"] == {2, 3}
             for core in range(len(report["cores"])):
                 if core not in {2, 3, active}:
                     assert {s["name"] for s in report["sections"] if s["owner"] == core} == {

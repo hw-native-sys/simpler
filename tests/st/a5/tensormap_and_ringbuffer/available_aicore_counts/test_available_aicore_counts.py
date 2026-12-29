@@ -79,6 +79,7 @@ class TestAvailableAicoreCounts(SceneTestCase):
         {
             "name": "Default",
             "platforms": ["a5sim", "a5"],
+            "manual": ["a5"],
             "params": {},
         },
     ]

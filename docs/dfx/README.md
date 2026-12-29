@@ -69,7 +69,7 @@ supported collectors, see the [native capture contract](../design/native-capture
 
 | Document | What it covers |
 | -------- | -------------- |
-| [L2 Timing](l2-timing.md) | `host_wall` / `device_wall` / Effective / Orch / Sched breakdown from `[STRACE]` |
+| [L2 Timing](l2-timing.md) | Host / Device / Orch / Sched / AICore breakdown from `[STRACE]` |
 | [Host runtime trace markers](host-trace.md) | The `[STRACE]` marker set emitted by the host runtime, and `simpler.trace` for emitting your own |
 | [The host_build_graph bind phases](hbg-bind-phases.md) | What the bind segments are, the switches that expose them, and how to compare two branches on the qwen and dsv4 decode cases |
 | [Device-side phase timing](device-phases.md) | Fixed AICPU phases and the variable-phase plan |

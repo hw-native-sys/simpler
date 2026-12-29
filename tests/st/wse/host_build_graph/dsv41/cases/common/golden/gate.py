@@ -20,10 +20,11 @@ from .numerics import bf16
 
 
 def select_from_logits(logits, bias, *, upstream=False):
+    top_k = {128: 3, 384: 6}[logits.shape[-1]]
     # CANN uses log(1 + exp(x)); WSE preserves small probabilities with log1p.
     softplus = np.log(1 + np.exp(logits)) if upstream else np.logaddexp(np.float32(0), logits)
     scores = np.sqrt(softplus)
-    ids = np.argsort(-(scores + bias), axis=-1, kind="stable")[:, :6].astype("<i4")
+    ids = np.argsort(-(scores + bias), axis=-1, kind="stable")[:, :top_k].astype("<i4")
     weights = np.take_along_axis(scores, ids, axis=-1)
     weights /= weights.sum(axis=-1, keepdims=True) + np.float32(1e-20)
     weights *= np.float32(1.5)

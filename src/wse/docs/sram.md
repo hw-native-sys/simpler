@@ -244,8 +244,12 @@ dispatch separately. Missing expected observations fail coverage.
 
 An unrolled repeat into the same destination slice may set
 `WseCommSpec::previous_round` to the previous transfer's `task_id()`.
-This continues the counter and waits for prior readers. All other remote
-transfers receive separate counters. Use an ordinary tracked view for each
+This continues the counter and waits for prior readers. Independent remote
+transfers use separate counters and disjoint destination runs. The Host
+checks the actual rows of pitched copies, including fixed application
+destinations. Even a one-byte intersection requires a different layout.
+To write another round into a slot, keep the original slice and geometry
+and name its previous transfer. Use an ordinary tracked view for each
 managed endpoint. Private DMA uses separate counters. A kernel must release its DMA
 tickets before managed DMA uses the same PE and finish producing its data
 before the kernel returns. A kernel's first DMA submission or
@@ -304,10 +308,15 @@ Counters are released with the submission's pool.
 ### Data-driven kernel outputs
 
 Use `DepMode::DATA_DRIVEN` for a managed SRAM Tensor written through DMA
-by one or more InCore kernels. The Host binds one destination Core
-counter ID to each producing output view. Before dispatch,
-the runtime waits for every output view that intersects the bytes read.
-Reading a subset of a single output still waits for that entire output.
+by one or more InCore kernels. Before dispatch, the runtime waits for
+every output view that intersects the bytes read. A partial read of one
+view still waits for that entire view.
+
+After all readers are known, the Host assigns IDs in submission order.
+Output views can share a counter when they land on the same Core, have
+the same nonempty set of consuming Task and Block pairs, and their total
+fits in 32 bits. Each managed transfer keeps its own counter across
+its explicit rounds. Sharing a counter leaves the payload slots disjoint.
 
 ```cpp
 // Host. Bind the pools once before submitting tasks.
@@ -345,26 +354,146 @@ The usual DMA endpoint and per-PE ticket limits apply.
 Different tasks can write disjoint contiguous views of the same Tensor.
 For example, two writers can each produce 512 bytes of `x` using
 `add_output(left)` and `add_output(right)`. A task with `add_input(x)`
-waits for both 512-byte counters. A task with `add_input(right)` waits
-only for the right counter. The Host rejects overlapping outputs and
+can wait on one 1024-byte threshold. Adding a second reader with
+`add_input(right)` splits the counters. The second reader can then start
+as soon as the right 512 bytes arrive. The Host rejects overlapping outputs and
 reads with uncovered bytes. It never substitutes writer completion for
 a missing notification.
+
+With `WseLaunchSpec::block_args`, each ordinary Block waits only for
+deliveries intersecting its own inputs. Blocks on different Cores can
+start independently. Blocks on one Core check their own inputs and run in
+calendar order, even when they use different PEs. If Block 0
+reads the right half above and Block 1 reads all of `x`, the right write
+alone can release Block 0. Repeated uses of one delivery count once per
+Block. A shared argument list or `set_require_sync_start(true)` gives
+all Blocks the same set of input waits. An explicit task dependency or
+an ordinary input still gates the entire task.
+
+For a launch with explicit Groups, the Host orders the required writer rows
+before the first Block of the launch. A Group round can span several Tasks.
+When the graph has Tensor waits or storage releases, the Host matches the
+nth placement of each local member and schedules external prerequisites
+ahead of the participants.
+A Task waiting for a member's completion is scheduled after all local
+participants in that round so it cannot block a peer at the head of a
+Core queue. A Tensor reader can still consume data published before the
+barrier. These calendar constraints add no runtime completion waits and
+do not require a synchronized start.
 
 Each output view has one producing Block. Its final writes must cover
 each byte of the view exactly once. Use the helper for every such write
 and exclude intermediate operations. A total byte count
-alone cannot detect a repeated range hiding a hole. WSEsim rejects an
-incorrect count when the writer retires. Use a separate logical Tensor
+alone cannot detect a repeated range hiding a hole. For shared counters,
+WSEsim checks the submitted bytes per output argument across all PEs.
+It rejects excess bytes before issue and checks for missing bytes and
+outstanding DMA tickets at Block exit. Use a separate logical Tensor
 for another round. Each submission initializes its own counters.
 
 With the default `DepMode::AUTO`, the same helper submits an ordinary DMA
 and readers wait for writer completion. In either mode explicit controls
 and other ordinary dependencies still apply. The Calendar orders the
 writer before readers. A blocked Core cannot skip to a later row. An early
-arrival permits reads only. Buffer and Group reuse still require completion.
+arrival permits reads of the delivered range. The writer may still be
+using other operands. Group reuse still requires completion.
 
-The Block rows under `cores` in `calendar.json` report `tensor_waits` separately from task
-completion waits and managed communication arrivals. The
+#### Landing slots and reusable storage
+
+Each Core reserves disjoint landing slots for the lifetime of this graph.
+The Host pins the entire root of each `DATA_DRIVEN` Tensor, each managed
+cross-Core push destination and each `AUTO` Tensor written by a kernel on
+another Core. Several disjoint output views may share their own root.
+Neither another root nor a temporary can occupy its bytes. For example,
+two 512 B landing slots on one Core start at offsets 0 and 1024. With
+two 4 B counters the pool needs 1544 B. A 640 B pool fails preparation
+even if a Task dependency orders the two writers.
+
+The Host first packs ordinary storage using Task completion dependencies.
+It can then reserve a per-Core output ring for local single-Block kernel
+outputs that each feed exactly one managed cross-Core send and have no
+other users. The Host assigns aligned slot offsets in submission order.
+No allocation runs on the Device. The ring has enough slots to cover all
+simultaneously live outputs and uses two slots for overlap when the budget
+permits. Ring space cannot increase the original peak or exceed the pool.
+If multiple Tasks bind the same Group declaration, each Core whose Task
+layout fits keeps that layout. A wrap could otherwise make a barrier
+member wait for a send that depends on its peer leaving the barrier.
+When a ring is needed to fit the pool, its handoffs participate in Group
+ordering even if the graph has no Tensor waits.
+
+The source PE issues the transfer and can run the next computation in
+a different slot. Before the next writer wraps to a busy slot it waits
+for delivery and the Core reclaims that send's outstanding source tickets.
+The receiver can consume its own landing slot independently. Kernels
+that issue their own DMA still consume their tickets. In `wse_sram.json`,
+`output_ring_slot` identifies an output position on its Core.
+
+In a graph with Tensor input waits, a Core that still exceeds its pool
+budget gets a second plan. The Host visits
+allocations in order of first use and reuses the smallest available
+whole slot that fits. The previous allocation's last Task must precede the
+new allocation's first Task in submission order. Both plans preserve landing
+slots. If neither fits, preparation fails before kernel execution.
+
+Ready counts incoming bytes for one or more output views. Release protects a working
+slot until every Block using its old allocation has finished its accesses.
+For example, a Block can publish B before it finishes reading A. Waiting
+for B permits reading B. Overwriting A also requires A's Release.
+
+The Host removes requirements covered by existing dependencies. Task
+completion covers every Block of the predecessor. Once the calendar is
+fixed, each Core retires its rows in sequence. A Ready wait carries the
+completed prefix before its exact producer Block, including through
+multiple relays. It never proves that the producer itself has exited.
+Ticks on different Cores do not establish execution order. An asynchronous
+push can outlive its issuing row.
+
+For a replacement writer with no outstanding users the executor adds no
+wait. Remaining writers share the union of the outstanding requirements.
+
+1. If only one managed push remains, use its existing destination arrival
+   as credit. Its latch requires both Block exit and delivery. Kernel
+   `write_with_notify` can publish earlier and cannot supply that credit.
+2. If the remaining Blocks cover exactly one compute Task, use its
+   completion word when present. For a distributed Task or a Task with
+   a completion successor, the handoff can allocate that word even if
+   row order covers all existing waits. A subset cannot use this path.
+3. Otherwise allocate one 32-bit word in chip calendar sync SRAM. Each
+   remaining Block contributes once across all its views. Shared arguments
+   still represent distinct executing Blocks.
+
+DMA retirement checks remain active even when all extra signals are
+eliminated. A kernel must consume its DMA tickets before returning. A
+compute-only Block can retire with an unrelated managed transfer pending on
+its PE. Outside the output ring a managed transfer using an old slot
+waits for its own DMA before retirement. Kernel DMA submission and
+collective preflight still require
+exclusive ownership of the PE's tickets.
+
+The Host orders the contributing rows before the writers through a join
+that occupies no Core row. Group and synchronized launches retain their
+admission constraints. A cycle prevents launch. No extra Task completion
+edge or operator-side release call is required. Release waits can reduce
+overlap under memory pressure. A kernel must not hold a reused buffer while
+waiting privately for the next writer of the same slot.
+
+The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sram_lifetime.py)
+cover shared views, gated readers, repeated reuse, DMA completion and a
+fitting Task layout. For each remaining handoff, `calendar.json` reports
+the old `storage_id`, `contributors`, `waiters` and the word in `releases`.
+The `arrival` role identifies the transfer, destination counter and byte
+target. Match `completion` and `release` word offsets against `calendar_sync`
+operations in the swimlane. Fully covered handoffs have no entry.
+In `wse_sram.json`, each intermediate reports `landing` and `reused_from`.
+A landing slot always has an empty reuse list.
+
+The descriptor stores consecutive output indices as ranges. Blocks of a
+Task with identical ordered input lists share one list. In `calendar.json`,
+`tensor_wait_bytes` reports the packed table size. Each row's `tensor_waits`
+retains the original order, per-view `bytes` and physical counter `target`.
+Only the first use of each counter per Core checks its arrival. The
+`ready_checks` field counts these conditions, excluding retries, completion
+and storage waits. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and
 a producer with both ordinary and data-driven outputs.
@@ -630,182 +759,178 @@ of the same page. After `dma_wait_source`, it loads the staged page from local S
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
-## Cross-domain URMA reads and writes
+## Cross-Device URMA reads and writes
 
-Use `submit_next_level_group` within one Worker. The Host registers disjoint
-local application SRAM or home GM windows during orchestration, outside Graph
-recording. A GM registration must use the Device's home GM mapping, excluding
-imported foreign GM views. Only Devices with registrations start a service
-thread. The shared control queue carries descriptors and acknowledgements.
-A readable registration publishes its offset within its Core's application
-SRAM or home GM. No process address is exchanged.
+With one Device per Die, the local L3 Worker establishes the global address
+directory and attaches each Device's independent Batcher GM to the
+communication backend at initialization (default 100 MiB per Device).
+Ordinary business memory is not registered per Task. The canonical grouped
+Device owns one resident URMA progress thread and its Batcher DMA worker;
+run-local request state and bindings retire independently. An auxiliary
+context can still attach ordinary GM/SRAM without becoming a Batcher owner.
+Unencodable Device IDs disable this optional capability, not ordinary L2
+memory or DMA. Both Write and Read
+stage into the destination Batcher GM, then use the destination URMA
+service's internal DMA to commit to the final application SRAM or GM.
+Staging allocation, release and internal control are invisible to operators. The receive DMA is a separate simulated
+worker with eight internal outstanding slots; it does not use the public
+per-Core DMA worker or model shared hardware bandwidth. The operator owns the source and final destination
+business buffers; the destination URMA service owns the temporary range.
+Initialization maps/registers communication backing, not individual
+application buffers. Logical address lookup does not replace ordinary
+Tensor bindings or reference lifetime.
 
-For both Write and Read the destination service copies each row directly
-from a read-only view of the source backing into its local registered
-destination. The service maps each source window on first use and retains
-the view for this invocation. The OS mapping covers whole pages, but every
-transfer is checked against the exact registered byte range. These internal
-views do not enter the application's SRAM, GM import or DMA window tables.
-DMA and hardware Group membership remain local to each GM domain.
-Only PE workers in a `MULTI_THREAD` Block can issue URMA operations. A PE
-must release every ticket before returning control to its Core.
+Use the ordinary GM fixed-address model, SRAM allocation ledger and
+Tensor interfaces. `urma_alloc("global", offset=..., shape=..., dtype=...)`
+selects and validates an ordinary home-GM view at an explicit byte offset
+(including zero); the existing GM backing and root identity are unchanged.
+It does not allocate, reserve, or cap a new region, and the caller plans GM
+placements and lifetime. `urma_alloc("local", coreid=..., shape=..., dtype=...)`
+delegates to the original `alloc_local([coreid], ...)`. `urma_free` delegates
+SRAM to `free_local`; for a live home-GM view it performs a known-use check
+and is a no-op, not a fence. The caller must drain all related uses before
+reusing a GM range. Existing native Tensor, DMA, GM grant/import and SRAM
+allocation behavior are unchanged.
 
-Each endpoint uses a physical Device and Core ID, a nonzero window ID unique
-within that Core, a nonzero generation, and the memory space. The default
-space is `UrmaMemory::Sram`. For `UrmaMemory::Global` the Core identifies
-the service/submission endpoint; GM is shared by the domain's Devices.
-Both source and destination may independently be SRAM or GM. A notification
-uses application SRAM belonging to the destination endpoint Core, including
-when the payload lands in GM. The caller must coordinate access to aliased
-GM ranges registered through different Devices.
+Public URMA addressing is **peer rank + owning-Device L2 PA for both
+endpoints and Notify**. L2 PA is the local WSE simulated byte address;
+L3 VA is the flattened WSE global address. A fixed-memory address exposes
+the original `base` (native mapping for ordinary Tensor/DMA use),
+`l2_addr` (L2 PA), and separate `global_addr` (L3 VA). The internal protocol
+encodes the physical Device ID in the high 16 bits and the L2 PA in the
+low 48 bits. Two Devices may use the same L2 PA; the Device prefix
+distinguishes their L3 VAs. A group rank selects the remote Device, not
+its physical ID. The owning L2 resolves PA to its native mapping only
+inside the simulator; the operator does not compute L3 VA or use native
+pointers as URMA operands. Public DMA and ordinary Tensor compute retain
+their original address semantics. `get_l2_addr` can query an L2 PA
+region base without importing remote data or taking a run fence. Obtain
+actual allocated/sliced addresses from their owner rather than assuming
+equal offsets on all Devices.
+`urma_alloc` checks the owning GM/SRAM region's logical address before
+selecting a GM view or allocating SRAM. If the directory or region is
+unavailable (e.g. legacy shared-GM topology or an unencodable standalone
+Device ID), it raises ValueError without creating any native window mapping
+or SRAM allocation. This directory lookup is independent of Batcher
+capacity and requires neither mailbox access nor a run fence. A valid
+logical directory with Batcher disabled still allows these business
+memory operations; actual communication requires URMA capability.
+Ordinary native memory interfaces remain available.
 
-In a managed SRAM graph, a registered window must stay outside private
-graph pools. A window in an explicit SRAM or GM argument must fit within
-one occupied byte range of that view. The service can read sources before
-the first task and clears notification words at startup. Use `IN` or
-`INOUT` for `Read`, `OUT` or `INOUT` for `Write` and `Notify`, and `INOUT`
-for `ReadWrite`. Independent home GM ranges retain their mapping checks.
-
-Use `UrmaAccess::Read` for a source, `Write` for a destination, or
-`ReadWrite` for a data window that serves both roles. These are distinct
-modes. A `ReadWrite` window does not grant notification access or order
-conflicting operations. Keep notification words in a disjoint `Notify`
-window. Source rows may overlap. A source stride of zero reads the same
-row repeatedly. Destination rows must be disjoint.
-
-For a write from Device 3 Core 2 to Device 7 Core 8 in two four-Device
-domains, bind the Tensors and register their byte ranges.
-
-```cpp
-// Host orchestration, using orchestration_api.h
-if (rt_wse_device_id() == 3) {
-    rt_wse_register_urma_window({2, 1, 1, wse::UrmaAccess::Read, src_addr, 4096});
-}
-if (rt_wse_device_id() == 7) {
-    rt_wse_register_urma_window({8, 2, 1, wse::UrmaAccess::Write, dst_addr, 4096});
-    rt_wse_register_urma_window({8, 3, 1, wse::UrmaAccess::Notify, ready_addr, 4});
-}
+```python
+# Suppose the group is submitted in Worker slots [0, 1] order.
+source_memory = worker.device_memory(worker_id=0)
+destination_memory = worker.device_memory(worker_id=1)
+local = source_memory.urma_alloc("global", offset=0x2000, shape=(4096,), dtype=DataType.UINT8)
+destination = destination_memory.urma_alloc("local", coreid=8, shape=(4096,), dtype=DataType.UINT8)
+ready = destination_memory.urma_alloc("local", coreid=8, shape=(1,), dtype=DataType.UINT32)
+peer_rank = 1  # group_index, not physical Device ID
+src_l2, dst_l2, ready_l2 = local.l2_addr, destination.l2_addr, ready.l2_addr
+# Initialize ready, bind ordinary tensors on both owning Devices and run the group.
+# Pass peer_rank and both endpoints' actual L2 logical addresses as scalars.
+# After the group and all references have drained:
+source_memory.urma_free(local)  # checked no-op for GM
+destination_memory.urma_free(destination)
+destination_memory.urma_free(ready)
 ```
 
-In a kernel including `wse/urma.h`:
+Use `submit_next_level_group` within one Worker. Rank is the order of actual
+participants in that submission, including reordered or sparse subgroups.
+Both endpoints must belong to the admitted group. Read source bindings
+must be entry-readable (IN/INOUT). A PE issuing Write may also use a
+locally produced OUT buffer as the source, provided normal producer
+ordering guarantees it is ready. Independent home-GM operands and actual
+Graph invocation boundaries contribute their ordinary roles in task order:
+a later local consumer of an output-only range does not make it readable
+on entry to the run. Replayed Graphs use the invocation's real GM address,
+not the recording template's original address. The ordinary binding must permit
+destination/Notify writes (OUT/INOUT), including actual occupied bytes of
+strided views. A single ordinary view must cover each whole transfer
+endpoint: adjacent independent bindings are not implicitly combined.
+Private graph pools are not URMA targets. Keep application
+notification words disjoint from all in-flight data ranges, aligned to four
+bytes and explicitly initialized. Only PE workers in a MULTI_THREAD Block
+can issue URMA. Each endpoint may independently be application SRAM or
+home GM. SRAM's Core is inferred from its address, and the issuing
+endpoint's SRAM must be on the issuing Core.
+
+Write on the sending PE (Device 3 Core 2 to Device 7 Core 8):
 
 ```cpp
-const wse::UrmaWindow src{3, 2, 1, 1}, dst{7, 8, 2, 1}, ready{7, 8, 3, 1};
-// Sending PE on D3:C2
-auto event = wse::urma_submit(args, {src, dst, 0, 0, 1, 4096, 0, 0, ready, 0, 1});
+// src_l2 and dst_l2 are the actual owning Devices' L2 logical byte addresses.
+auto event = wse::urma_write(args, src_l2, peer_rank, dst_l2, 4096,
+                             remote_ready_l2, 1);
 wse::urma_wait(args, event);
 wse::urma_release(args, event);
 ```
 
-```cpp
-// Receiving PE on D7:C8
-wse::urma_wait_notify(args, {7, 8, 3, 1}, 0, 1);
-// All 4096 bytes are visible to this PE.
-```
+The receiver uses `wse::urma_wait_notify(args, local_ready_l2, 1)` to
+observe application Notify after final destination DMA, with its own
+L2 logical Notify address.
 
-For a pull from remote GM to local GM, register the source and destination
-using `UrmaAccess::Read` and `UrmaAccess::Write` with
-`UrmaMemory::Global` in both registrations. The destination PE issues the
-same transfer descriptor with the Read operation:
+Read on the destination PE uses the same source/destination data direction.
+The source URMA service handles the request and sends the source data to
+the requester's Batcher GM; no matching source PE submission is required.
 
 ```cpp
-const wse::UrmaWindow src{3, 2, 1, 1, wse::UrmaMemory::Global};
-const wse::UrmaWindow dst{7, 8, 2, 1, wse::UrmaMemory::Global};
-// Issuing PE on D7:C8. No source PE needs to submit a corresponding write.
-auto event = wse::urma_submit(args, {src, dst, 0, 0, 1, 4096, 0, 0,
-                                    {}, 0, 0, wse::UrmaOperation::Read});
+auto event = wse::urma_read(args, peer_rank, src_l2, dst_l2, 4096);
 wse::urma_wait(args, event);
 wse::urma_release(args, event);
 ```
 
-For a Write the destination acknowledges the request after it copies the
-data and publishes any requested notification. For a Read the source service
-validates the request in sequence and grants access. The requester completes
-the Event only after the local copy and optional notification. It holds later
-requests to the same peer until the copy finishes, so a following Write cannot
-overwrite the source during the Read. Other peers can continue independently.
+For pitched rows, use `urma_submit(args, UrmaTransfer{...})` with field
+order: src_addr, dst_addr, peer_rank, rows, row_bytes, src_stride_bytes,
+dst_stride_bytes, notify_addr, notify_value, operation. For both Write and Read, source, destination and optional Notify are
+L2 logical addresses on their respective owning Devices. Notify is always
+on the destination Device. No native pointers or L3 encoded addresses
+are required as URMA operands.
 
 | Operation | Contract |
 | --------- | -------- |
-| `urma_submit` | Two outstanding tickets per PE. Write is issued by the source Core; Read by the destination Core. Specify source and destination offsets, rows, bytes per row and both byte strides. Keep the source stable until completion, and the destination reserved until its consumer finishes. |
-| `urma_test` / `urma_wait` | A successful result means all rows reached destination memory and the optional notification was published. Errors raise exceptions. Both waits default to 30 seconds. |
-| `urma_release` | The issuing PE releases each completed ticket exactly once before kernel return. |
-| `urma_wait_notify` | The destination PE acquires the exact nonzero epoch from an aligned 32-bit SRAM word. Each word starts at zero per invocation. Use increasing epochs and keep the data and epoch stable until consumed. |
+| `urma_submit` | Two outstanding tickets per PE. Write is issued by the source Core; Read by the destination Core. Supply peer rank, local and remote L2 business addresses, rows, row bytes and byte strides. |
+| `urma_write` / `urma_read` | Contiguous payload convenience wrappers around the same asynchronous submission. |
+| `urma_test` / `urma_wait` | Success includes final destination completion and optional application Notify, not just Batcher arrival. Wait defaults to 30 seconds. |
+| `urma_release` | The issuing PE releases each completed ticket once before kernel return. Batcher space is reclaimed after final DMA or rollback, independently of PE ticket release. |
+| `urma_wait_notify` | The destination PE acquires the exact nonzero epoch from a local aligned 32-bit SRAM word addressed by L2 PA. The application initializes the word and coordinates reuse. Default timeout is 30 seconds. |
 
-The application is responsible for publishing source readiness before issuing
-a Read and preventing source reuse until the requester's completion is
-known. URMA completion does not imply that a consumer has finished reading
-the destination. Omit the notification fields for a plain transfer. An
-empty batch requires zero rows, zero row bytes and a valid notification.
-A notification carries an epoch for a single transfer.
+The application publishes source readiness before a Read, protects source
+until completion and destination until the consumer finishes. Source rows
+may overlap (including zero stride); destination rows must be disjoint.
+Omit both Notify fields for no Notify. Notification-only transfers use zero
+rows and row bytes with a valid Notify. Events can complete out of order
+across peers: wait for and release each Event. Read acts as a barrier for
+later requests in the same initiating-Device-to-peer direction. Requests
+are limited to 256 KiB of payload. Run failure stops admissions and drains
+in-flight resources; a peer that retires before quiescing is still checked
+for liveness. Successful retirement requires explicit quiescence of every
+participant; a failed drain that cannot prove safe cessation prevents
+reuse and fails the affected Device process. Cancellation prevents uncommitted requests from publishing
+success; already committed requests are not rolled back. Batcher allocation
+uses per-peer FIFO queues, round-robin selection and bounded bypass to
+prevent starvation of the oldest large request.
 
-Events can complete out of order across peers. Always wait for and
-release each Event, even for requests to one peer. The last Event or notification alone
-cannot establish completion of an entire batch.
-
-For example, the [KV page test](../../../tests/st/wse/host_build_graph/urma/kernels/kv_exchange.cpp)
-registers a `ReadWrite` GM pool and one separate SRAM notification word
-on each side. Each round reuses those windows.
-
-1. The producer domain fills its pages, synchronizes its local group and
-   sends a zero-byte Write with the ready epoch.
-2. The requester waits for that epoch, pulls three noncontiguous 40 KiB
-   pages by byte offset and completes each Event. Its group synchronizes
-   before other Devices inspect the local GM pool.
-3. After local validation the requester writes back one page from the same
-   pool, waits for completion and sends a zero-byte acknowledgement.
-   Only then may the producer observing the acknowledgement reuse the pages.
-
-Zero-byte operations still check the source and destination data windows.
-The two `ReadWrite` pools allow signalling in either direction. The
-acknowledgement is an application convention, separate from ticket release.
-
-The simulator supports up to 1024 windows and eight outgoing descriptor slots
-per participating Device, with up to 256 KiB of payload per request.
-An invalid request escaping the kernel, a leaked ticket, a blocking wait
-timeout or a failed peer aborts the invocation. Catching a timeout does
-not undo the cancellation. A false result from `urma_test` is nonfatal.
-
-Each Device keeps servicing requests after its local PEs finish, until all
-participating Devices have released their tickets and finished submitting.
-This drain observes run cancellation and peer liveness without imposing a
-separate limit on the difference between Device completion times.
-
-Rebuild the Host, PE executor, orchestration and kernels together after an
-ABI change. See
-[the cross-domain tests](../../../tests/st/wse/host_build_graph/urma/test_urma.py)
-for SRAM writes across two single-Device domains and all four SRAM/GM
-endpoint combinations in an eight-Device submission.
+The [KV page example](../../../tests/st/wse/host_build_graph/urma/kernels/kv_exchange.cpp)
+reuses ordinary Device GM pools over repeated ready, three pulls, validation
+and acknowledgement phases with no per-round registration.
 
 ### Optional URMA event log
 
 Set `SIMPLER_WSE_URMA_TRACE` to a local JSON Lines file before starting
-the Worker. Each participating Device appends to this file. The default
-is off. Sort by `monotonic_ns` across processes. These timestamps measure
-simulator wall time. No application payloads are logged.
-
-| Events | Correlation fields |
-| ------ | ------------------ |
-| `submit`, `ipc_ready`, `wait_done`, `release` | `run`, `engine`, `ticket` |
-| `ipc_ready`, optional `read_response`, `rx_write`, optional `notify`, `commit` | `run`, `op`, `src`, `dst`, `seq` |
-| `notify`, `consume` | `run`, `dst`, `dst_core`, `notify`, `notify_generation`, `offset`, `epoch` |
-
-Transfer records include `op` (read or write), `src_memory` and `dst_memory`
-(sram or gm), `src_offset`, `dst_offset`, `rows`, `row_bytes`,
-`src_stride_bytes` and `dst_stride_bytes`. Data offsets are relative to the
-registered windows. The separate `offset` refers to the notification word.
-A Read's `read_response` records the source service's grant. Its `commit`
-records the requester's completed copy and optional notification.
-A `timeout` identifies the waiting worker and either the ticket or the
-notification word with its `expected` and `observed` epochs.
-
-`consume` marks the successful PE acquire. The consumer may still be
-reading the payload. A failed run may end with a `cancel` event.
+the Worker. Participating Devices append events with `monotonic_ns`.
+Join ticket records by (run, engine, ticket) and transport records by
+(run, op, src, dst, seq). Transfer records contain the global `src_addr`
+and `dst_addr`, endpoint Device/Core IDs and row layout. Join Notify
+and consume by (run, dst, dst_core, notify, epoch). Events include
+submit, ipc_ready, grant, read_response, stage_ready, dma_submit,
+dma_complete, rx_write, notify, commit, wait_done and release.
+Timeout and cancel indicate failures. No payload content is logged.
+These are simulator wall-clock timestamps, not hardware cycle counts.
 
 ## Lifetime
 
-The Worker owns the fixed windows. `malloc` and `free` are unsupported on
-this platform. Window identity and the existing run-borrowing rules protect
+The Worker owns the fixed physical windows. The original `alloc_local` /
+`free_local` reserve and revoke application SRAM subranges; GM uses
+explicit fixed-window views, without a new allocator or physical release. Window identity and the existing run-borrowing rules protect
 in-flight device work. Closing the Worker invalidates its addresses after
 execution drains. Device contexts have independent windows and ownership
 registries. The kernel and calendar sync areas are zero on Worker initialization and
@@ -825,6 +950,14 @@ Tensor and scalar descriptors reside with the Core that executes it. When
 `block_args` is empty, the invocation arguments are relocated once per Task
 and Core and shared read-only by its Blocks. Explicit per-Block descriptors
 remain independent. Task records reference predecessor completion signals.
+
+The 72-byte Block row references its data-driven conditions in the Core's
+`dependencies` section. Within one Task and Core, Blocks with the same
+set of notifications, release waits and release contributions share a
+read-only condition array even when their input order or output views differ. Only the lookup key is sorted. The
+first Block determines the runtime check order, and each calendar row retains
+its original input order. Each distinct set costs 16 bytes per condition in
+64-bit WSEsim. These arrays count against the Runtime reserve.
 
 Core executors publish one contribution per retired Block to the task's
 completion word in the chip-shared runtime sync range when one is allocated.

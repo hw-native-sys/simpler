@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from typing import cast
@@ -101,6 +102,185 @@ def retained_state(monkeypatch, request):
         worker._worker = None
         worker._building_run_resources = None
         worker._live_domains.clear()
+
+
+def test_retained_only_cleanup_skips_sweeps_and_keeps_successor_uses(retained_state):
+    worker, shared, releases = retained_state
+    other = CommDomainHandle(
+        name="other", workers=(0, 1), allocation_id=8, retain_after_run=True, _release_fn=lambda _: None
+    )
+    worker._live_domains[other.name] = other
+    worker._orch = SimpleNamespace(_release_run=lambda _: None)
+    first, second = worker_mod._RunResources(), worker_mod._RunResources()
+    for resources in (first, second):
+        for domain in (shared, other):
+            worker._record_domain_use(domain, resources)
+
+    steps = []
+    handle = worker_mod.RunHandle(worker, 1, (), first)
+    assert worker._finalize_run_handle(handle, 1, None, _after_step=steps.append) is None
+    assert {"pending_global_domains", "live_global_domains", "pending_domains", "live_domains"}.isdisjoint(steps)
+    assert first.retired and not first.retained_domain_uses
+    for domain in (shared, other):
+        assert domain._run_uses == {id(second): second}
+        domain.release()
+    assert releases == []
+    worker._retire_run_domains(second)
+    assert len(releases) == 2 and shared.freed and other.freed
+
+
+@pytest.mark.parametrize("successor_holds_backing", [False, True])
+def test_release_after_sweep_selection_waits_for_last_use(retained_state, successor_holds_backing):
+    worker, domain, releases = retained_state
+    worker._orch = SimpleNamespace(_release_run=lambda _: None)
+    first, second = worker_mod._RunResources(), worker_mod._RunResources()
+    worker._record_domain_use(domain, first)
+    if successor_holds_backing:
+        worker._retain_native_domains(second)
+        assert not second.live_domains and second.retained_domain_uses
+
+    def release_after_selection(step):
+        if step == "remote_frees":
+            pool.submit(domain.release).result(timeout=5)
+            assert first.pending_release_domains == [domain] and not releases
+
+    handle = worker_mod.RunHandle(worker, 1, (), first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert worker._finalize_run_handle(handle, 1, None, _after_step=release_after_selection) is None
+    if successor_holds_backing:
+        assert domain.released and not domain.freed and not releases
+        worker._retire_run_domains(second)
+    assert releases == [domain] and domain.freed and not domain._run_uses
+
+
+def _run_with_two_domains(*, global_domains=False, retained=False):
+    worker = Worker(WorkerSpec(4 if global_domains else 3))
+    worker._worker = SimpleNamespace(check_control_payloads_retired=lambda: None, close=lambda: None)
+    worker._orch = SimpleNamespace(_wait_run=lambda _: None, _release_run=Mock(), _cancel_wait_any=lambda: None)
+    run = worker_mod.RunHandle(worker, 1, (object(),), completion=1)
+    worker._accepted_run_handles.add(run)
+    live = worker._live_global_domains if global_domains else worker._live_domains
+    for identifier, name in enumerate(("A", "B"), start=1):
+        domain = CommDomainHandle(
+            name=name,
+            allocation_id=identifier,
+            domain_id=identifier if global_domains else None,
+            retain_after_run=retained,
+            _release_fn=lambda _: None,
+        )
+        live[name] = domain
+        worker._record_domain_use(domain, run._resources)
+    return worker, run, live["A"], live["B"]
+
+
+@pytest.mark.parametrize("global_domains", [False, True], ids=["local", "global"])
+@pytest.mark.parametrize("interrupt", [False, True], ids=["both-fail", "interrupt-live"])
+def test_concurrent_pending_release_precedes_live_sweep(monkeypatch, global_domains, interrupt):
+    worker, run, first, second = _run_with_two_domains(global_domains=global_domains)
+    released = []
+    first_error = RuntimeError("pending")
+    second_error = KeyboardInterrupt("live") if interrupt else RuntimeError("live")
+
+    def release(domain):
+        released.append(domain)
+        if domain is second:
+            raise second_error
+        if not interrupt:
+            raise first_error
+
+    def enqueue(step):
+        if step == "remote_frees":
+            pool.submit(first.release).result(timeout=5)
+
+    monkeypatch.setattr(
+        worker, "_release_global_domain_claimed" if global_domains else "_release_domain_claimed", release
+    )
+    monkeypatch.setattr(worker, "_finalize_run_handle", partial(worker._finalize_run_handle, _after_step=enqueue))
+    expected = second_error if interrupt else first_error
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for _ in range(2):
+            with pytest.raises(type(expected)) as caught:
+                run.result()
+            assert caught.value is expected
+            assert released == [first, second]
+    if interrupt:
+        assert first.freed
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        worker.close()
+    assert released == [first, second]
+
+
+@pytest.mark.parametrize("at_retirement", [False, True], ids=["before-pending", "after-pending"])
+def test_late_marker_error_does_not_mask_interrupted_use_retirement(monkeypatch, at_retirement):
+    worker, run, first, second = _run_with_two_domains(retained=True)
+    cleanup_error = worker_mod._DomainReleaseMarkerCleanupError("marker")
+    callbacks = []
+    run._completion_callback = callbacks.append
+    lock = second._run_use_lock
+
+    class InterruptOnce:
+        def __enter__(self):
+            second._run_use_lock = lock
+            raise KeyboardInterrupt("interrupted use retirement")
+
+        def __exit__(self, *_):
+            pass
+
+    def release(domain):
+        if domain is first:
+            raise cleanup_error
+
+    def enqueue(step):
+        if step == "remote_frees":
+            pool.submit(first.release).result(timeout=5)
+
+    def retire(resources):
+        pool.submit(first.release).result(timeout=5)
+        Worker._retire_run_domains(worker, resources)
+
+    monkeypatch.setattr(worker, "_release_domain_claimed", release)
+    monkeypatch.setattr(second, "_run_use_lock", InterruptOnce())
+    if at_retirement:
+        monkeypatch.setattr(worker, "_retire_run_domains", retire)
+    else:
+        monkeypatch.setattr(worker, "_finalize_run_handle", partial(worker._finalize_run_handle, _after_step=enqueue))
+    with ThreadPoolExecutor(max_workers=1) as pool, pytest.raises(type(cleanup_error)) as caught:
+        run.result()
+    assert caught.value is cleanup_error
+    assert first.freed and not first._run_uses
+    assert id(run._resources) in second._run_uses
+    assert len(callbacks) == 1 and isinstance(callbacks[0], worker_mod.RunReclamationUnconfirmed)
+    assert callbacks[0].__cause__ is cleanup_error
+    assert run in worker._abandoned_run_handles and run._keepalive
+    worker._orch._release_run.assert_not_called()
+    worker.close()
+    assert not second._run_uses and not run._resources.retained_domain_uses
+    assert run._keepalive is None
+
+
+def test_interrupted_retirement_still_drops_other_retained_uses(retained_state, monkeypatch):
+    worker, first, releases = retained_state
+    second = CommDomainHandle(
+        name="second", workers=(0, 1), allocation_id=8, retain_after_run=True, _release_fn=lambda _: None
+    )
+    resources = worker_mod._RunResources()
+    for domain in (first, second):
+        worker._record_domain_use(domain, resources)
+
+    class InterruptedLock:
+        def __enter__(self):
+            raise KeyboardInterrupt("interrupted domain retirement")
+
+        def __exit__(self, *_):
+            pass
+
+    monkeypatch.setattr(first, "_run_use_lock", InterruptedLock())
+    with pytest.raises(KeyboardInterrupt, match="interrupted domain retirement"):
+        worker._retire_run_domains(resources)
+    assert id(resources) in first._run_uses
+    assert not second._run_uses
+    assert list(resources.retained_domain_uses.values()) == [first]
+    assert not releases
 
 
 def test_failed_retirement_still_frees_other_released_domain(retained_state, monkeypatch):

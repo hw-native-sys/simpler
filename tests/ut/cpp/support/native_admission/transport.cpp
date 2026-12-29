@@ -10,12 +10,13 @@
  */
 // CPU-only transport. Production runner, allocator, ledger, maker and C API own the policy.
 #include "transport.h"
+#include "rt_external_device.h"
 #include "ascend_hal.h"
 #include "runtime/rt.h"
 #include "acl/acl.h"
 #include "aicpu_loader/host/load_aicpu_op.h"
 #include "platform_comm/comm.h"
-#include "run_retention_probe.h"
+#include "runtime_status/error_codes.h"
 #include <utility>
 #include <cstdio>
 #include <cstdlib>
@@ -37,6 +38,7 @@ std::unordered_set<void *> streams;
 thread_local std::optional<void *> instance_stream;
 
 std::mutex downloads_mutex;
+std::mutex cnt_notify_mutex;
 
 // A download is visible at the first event behind it on its own stream.
 // Waiting on the stream itself also consumes prior copies.
@@ -59,6 +61,8 @@ void release_provider_state() {
     streams.clear();
     instance_stream.reset();
     control().registered_binaries.clear();
+    control().cnt_notify_slots.clear();
+    control().event_cnt_notify_streams.clear();
     control().bytes = 0;
 }
 }  // namespace native_admission_transport
@@ -215,6 +219,11 @@ int rtStreamDestroy(rtStream_t p) {
         return -4244;
     }
     streams.erase(p);
+    {
+        std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+        auto &c = native_admission_transport::control();
+        c.event_cnt_notify_destroyed += c.event_cnt_notify_streams.erase(p);
+    }
     std::free(p);
     return 0;
 }
@@ -238,11 +247,33 @@ int rtRegisterAllKernel(const rtDevBinary_t *, void **out) {
     *out = &c.registered_binaries.emplace_back();
     return 0;
 }
-int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *) {
-    return -1;
+int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t stream, rtTaskCfgInfo_t *) {
+    auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::AicoreLaunch, stream, nullptr});
+    return c.aicore_launch ? c.aicore_launch(stream) : -1;
 }
 const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
+int aclInit(const char *) { return 0; }
 int aclFinalize() { return 0; }
+int aclFinalizeReference(uint64_t *) { return 0; }
+int aclrtSetDevice(int32_t device) { return rtSetDevice(device); }
+int aclrtResetDevice(int32_t device) { return rtDeviceReset(device); }
+int aclrtResetDeviceForce(int32_t device) { return rtDeviceReset(device); }
+int aclrtSynchronizeDeviceWithTimeout(int32_t) { return 0; }
+int aclrtStreamAbort(aclrtStream) { return 0; }
+int aclrtGetStreamAttribute(aclrtStream, aclrtStreamAttr attr, aclrtStreamAttrValue *result) {
+    if (attr != ACL_STREAM_ATTR_FAILURE_MODE) return -1;
+    auto &c = native_admission_transport::control();
+    result->failureMode = c.failure_mode;
+    return c.failure_mode_rc;
+}
+int aclrtGetThreadLastTaskId(uint32_t *task) {
+    *task = 1;
+    return 0;
+}
+int rtCtxGetCurrent(rtContext_t *out) { return aclrtGetCurrentContext(out); }
+int rtCtxSetCurrent(rtContext_t context) { return aclrtSetCurrentContext(context); }
 static int default_context;
 static thread_local aclrtContext current_context = &default_context;
 int aclrtGetDevice(int32_t *out) {
@@ -317,6 +348,14 @@ int aclrtDestroyEvent(aclrtEvent p) {
 }
 int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
     auto &c = native_admission_transport::control();
+    if (c.cnt_notify_shared_with_stream_events) {
+        std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+        if (!c.event_cnt_notify_streams.count(stream)) {
+            if (c.cnt_notify_slots.size() + c.event_cnt_notify_streams.size() >= c.cnt_notify_capacity) return 207005;
+            c.event_cnt_notify_streams.insert(stream);
+            ++c.event_cnt_notify_created;
+        }
+    }
     std::lock_guard<std::mutex> lock(downloads_mutex);
     for (auto &copy : c.async_downloads) {
         if (copy.stream == stream && !copy.event && !copy.complete) copy.event = event;
@@ -366,6 +405,8 @@ int aclrtMemcpyAsync(
     if (kind != ACL_MEMCPY_HOST_TO_DEVICE) return -2;
     auto &c = native_admission_transport::control();
     c.private_upload_streams.push_back(stream);
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Upload, stream, dst});
     const int rc = rtMemcpyAsync(dst, capacity, src, bytes, RT_MEMCPY_HOST_TO_DEVICE, stream);
     return rc != 0 ? rc : c.private_upload_rc;
 }
@@ -446,6 +487,8 @@ int LoadAicpuOp::LaunchBuiltInOp(
         std::memcpy(copy.data(), args, bytes);
         args = copy.data();
     }
+    if (c.trace_stream_events && name == KernelNames::RunName)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::AicpuLaunch, stream, nullptr});
     if (c.aicpu_payload) return c.aicpu_payload(stream, args, bytes, name);
     if (name != KernelNames::RegisterCallableName) return c.loader_start_rc;
     if (!c.allow_registration || bytes != sizeof(RegisterCallableArgs)) return -1;
@@ -454,17 +497,6 @@ int LoadAicpuOp::LaunchBuiltInOp(
     return c.registration_launch_rc;
 }
 }  // namespace host
-
-// The late-read hardware probe needs real stream-pair ownership. This transport
-// cannot retire that ownership; native admission/close uses the real base runner.
-int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &, PreparedExecution &) {
-    return PTO_RUNTIME_ERR_UNSUPPORTED;
-}
-
-void RunRetentionProbePeer::adopt_drain_ownership(DeviceRunnerBase &, const PreparedExecution &) {
-    std::fputs("native admission CPU transport cannot adopt hardware drain ownership\n", stderr);
-    std::abort();
-}
 
 // The native-admission binary exports these for the real PMU lease's dlsym.
 extern "C" int prof_drv_start(unsigned int, unsigned int, void *) {
@@ -522,4 +554,85 @@ int halResMap(unsigned int, res_map_info *info, uint64_t *address, unsigned int 
     *bytes = 0x300000;
     return 0;
 }
+}
+
+extern "C" drvError_t halResourceInfoQuery(uint32_t, uint32_t, drvResourceType_t type, struct halResourceInfo *info) {
+    std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+    auto &c = native_admission_transport::control();
+    ++c.cnt_notify_query_calls;
+    if (c.cnt_notify_query_rc != 0) return c.cnt_notify_query_rc;
+    if (type != DRV_RESOURCE_CNT_NOTIFY_ID) return -1;
+    const auto snapshot = c.cnt_notify_resource_snapshot.value_or(
+        std::make_pair(
+            static_cast<uint32_t>(c.cnt_notify_capacity),
+            static_cast<uint32_t>(c.cnt_notify_slots.size() + c.event_cnt_notify_streams.size())
+        )
+    );
+    *info = {snapshot.first, snapshot.second, {}};
+    return 0;
+}
+
+extern "C" int aclrtCntNotifyCreate(aclrtCntNotify *out, uint64_t) {
+    std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+    auto &c = native_admission_transport::control();
+    *out = nullptr;
+    if (++c.cnt_notify_create_calls == c.fail_cnt_notify_create) return -9;
+    const size_t event_counters = c.cnt_notify_shared_with_stream_events ? c.event_cnt_notify_streams.size() : 0;
+    if (c.cnt_notify_slots.size() + event_counters >= c.cnt_notify_capacity) return ACL_ERROR_RT_NO_NOTIFY_RESOURCE;
+    auto &slot = c.cnt_notify_slots[static_cast<uint32_t>(++c.cnt_notify_created)];
+    *out = &slot;
+    return 0;
+}
+extern "C" int aclrtCntNotifyDestroy(aclrtCntNotify handle) {
+    std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+    auto &c = native_admission_transport::control();
+    for (auto it = c.cnt_notify_slots.begin(); it != c.cnt_notify_slots.end(); ++it) {
+        if (&it->second != handle) continue;
+        if (it->second.mapped) return -1;
+        c.cnt_notify_slots.erase(it);
+        ++c.cnt_notify_destroyed;
+        return 0;
+    }
+    return -1;
+}
+extern "C" int aclrtCntNotifyGetId(aclrtCntNotify handle, uint32_t *id) {
+    std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+    auto &c = native_admission_transport::control();
+    if (++c.cnt_notify_get_id_calls == c.fail_cnt_notify_get_id) return -9;
+    for (auto &[slot_id, slot] : c.cnt_notify_slots) {
+        if (&slot != handle) continue;
+        *id = slot_id;
+        return 0;
+    }
+    return -1;
+}
+extern "C" int rtGetDevResAddress(rtDevResInfo *mapping, rtDevResAddrInfo *out) {
+    std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+    auto &c = native_admission_transport::control();
+    if (++c.cnt_notify_map_calls == c.fail_cnt_notify_map) return -9;
+    const auto it = c.cnt_notify_slots.find(mapping->resId);
+    if (it == c.cnt_notify_slots.end() || it->second.mapped) return -1;
+    it->second.mapped = true;
+    *out->address = reinterpret_cast<uint64_t>(&it->second.value);
+    *out->bytes = sizeof(uint32_t);
+    return 0;
+}
+extern "C" int rtReleaseDevResAddress(rtDevResInfo *mapping) {
+    std::lock_guard<std::mutex> lock(cnt_notify_mutex);
+    auto &c = native_admission_transport::control();
+    ++c.cnt_notify_release_calls;
+    if (c.cnt_notify_release_rc != 0) return c.cnt_notify_release_rc;
+    const auto it = c.cnt_notify_slots.find(mapping->resId);
+    if (it == c.cnt_notify_slots.end() || !it->second.mapped) return -1;
+    it->second.mapped = false;
+    return 0;
+}
+
+extern "C" int rtMemset(void *dst, uint64_t maximum, uint32_t value, uint64_t bytes) {
+    return aclrtMemset(dst, maximum, value, bytes);
+}
+
+extern "C" int rtGetL2CacheOffset(uint32_t, uint64_t *offset) {
+    *offset = 0;
+    return 0;
 }

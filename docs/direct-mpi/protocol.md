@@ -120,8 +120,8 @@ across hosts.
 The application resolves the Worker tree and root settings before launch.
 Its supervisor starts the executor ranks through MPICH. Each executor
 uses its assigned rank, subtree and settings. Before sending `ready` to
-the supervisor, non-root schedulers install any startup artifacts and
-invoke the configured process-local hook. The application joins as
+the supervisor, non-root schedulers verify and install the source archives
+provided in `startup_artifacts`. The application joins as
 rank 0. The supervisor admits executors after the join.
 
 An executor sends `HELLO` on the lifecycle tag after local initialization
@@ -438,9 +438,8 @@ Rules:
 
 An L3 with staging-capable L2 children can negotiate up to two parent
 requests. Both L4 graphs must close with one ordinary call to the same
-child. A single slot, a startup hook returning a state object, direct control,
-diagnostics or a chunked parent transfer keeps the calls ordered through
-completion.
+child. A single slot, direct control, diagnostics or a chunked parent
+transfer keeps the calls ordered through completion.
 
 The L3 builds graphs serially. After submitting the first graph it sends
 `TASK_PROGRESS` and continues receiving staging commands while waiting for

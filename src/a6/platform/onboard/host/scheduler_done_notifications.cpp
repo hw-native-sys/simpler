@@ -26,7 +26,6 @@ struct Notification {
     aclrtCntNotify handle{nullptr};
     rtDevResInfo mapping{0, RT_PROCESS_CP1, RT_RES_TYPE_STARS_CNT_NOTIFY_RECORD, 0, 0};
     uint64_t address{0};
-    uint64_t add_address{0};
     bool mapped{false};
 };
 
@@ -40,7 +39,7 @@ public:
 
     SchedulerDoneNotifications prepare(size_t count) override {
         if (retiring) throw std::invalid_argument("invalid CntNotify pool acquire");
-        SchedulerDoneNotifications result{std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
+        std::vector<uint64_t> addresses(count, 0);
         notifications_.reserve(count);
         while (notifications_.size() < count) {
             notifications_.emplace_back();
@@ -59,25 +58,17 @@ public:
             map(notification.mapping, notification.address, notification.mapped);
             if (required_ && scheduler_soc_sram_add_address(notification.address) == 0)
                 throw std::runtime_error("scheduler requires an aligned SoC SRAM SET slot");
-            if (counter_) {
-                // The SDK handle leases one SoC SRAM word. The ADD alias
-                // shares the SET/read mapping and handle lifetime.
-                notification.add_address = scheduler_soc_sram_add_address(notification.address);
-            }
         }
         size_t unavailable_counters = 0;
         for (size_t index = 0; index < count && index < notifications_.size(); ++index) {
             auto &notification = notifications_[index];
             if (!notification.mapped) throw std::runtime_error("CntNotify pool has an incomplete mapping");
-            result.addresses[index] = notification.address;
-            if (counter_) {
-                result.add_addresses[index] = notification.add_address;
-                if (notification.add_address == 0) ++unavailable_counters;
-            }
+            addresses[index] = notification.address;
+            if (counter_ && scheduler_soc_sram_add_address(notification.address) == 0) ++unavailable_counters;
         }
         if (unavailable_counters != 0)
             LOG_WARN("A6 HBG: %zu optional SoC SRAM mappings have no aligned ADD alias", unavailable_counters);
-        return result;
+        return {std::move(addresses), {}};
     }
 
     int release() override {

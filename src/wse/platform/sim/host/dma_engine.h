@@ -13,6 +13,8 @@
 #include "wse/dma_types.h"
 #include <condition_variable>
 #include <functional>
+#include <array>
+#include <optional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -59,6 +61,41 @@ private:
     DmaDescriptor *slots_ = nullptr;
     DmaCompletionWord *words_ = nullptr;
     DmaObserver observer_;
+    std::thread worker_;
+};
+// Runtime-internal receive DMA. It uses a separate worker and bounded tickets
+// from the kernel-facing per-PE DMA engine, so progress cannot require a PE's
+// DMA slots or a free PE. The source is this Device's private Batcher GM.
+class BatcherDmaEngine {
+public:
+    BatcherDmaEngine(MemoryWindow batcher, std::vector<MemoryWindow> destinations);
+    ~BatcherDmaEngine();
+    void bind(std::function<void()> completion);
+    void clear_observer() noexcept;
+    std::optional<DmaEvent> submit(const DmaTransfer &transfer);
+    bool test(DmaEvent event);
+    void release(DmaEvent event);
+    void drain() noexcept;
+    void unbind() noexcept;
+
+private:
+    static constexpr uint32_t slots = 8;
+    struct Request {
+        DmaTransfer transfer{};
+        uint64_t id{};
+        bool complete{};
+    };
+    Request &request(DmaEvent event);
+    void run();
+    const MemoryWindow batcher_;
+    const std::vector<MemoryWindow> destinations_;
+    std::array<Request, slots> requests_{};
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::function<void()> completion_;
+    bool accepting_ = false, stopping_ = false;
+    uint32_t pending_ = 0, next_ = 0;
+    uint64_t last_id_ = 0;
     std::thread worker_;
 };
 }  // namespace wse

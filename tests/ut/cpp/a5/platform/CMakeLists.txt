@@ -42,7 +42,6 @@ a5_platform_case(test_aicore_retirement.cpp
     SOURCES
         ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp
         ${SIMPLER_SRC}/a5/platform/sim/aicpu/inner_platform_regs.cpp
-        ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
         ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
         ${HOST_LOG_TEST_SOURCES}
     INCLUDES ${SIMPLER_SRC}/common/platform/sim/aicpu)

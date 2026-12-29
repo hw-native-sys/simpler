@@ -18,11 +18,11 @@
  * `set_platform_phase_base()` (onboard: kernel.cpp from KernelArgs; sim: the
  * host dlsym's the setter), exactly like the dump / chip_swimlane / pmu bases.
  * Onboard RunWall uses the launch callback index, including filtered callbacks.
- * Sub-phases use the execution role in pthread-key TLS. Each (index, phase)
- * pair has one writer, and the host reduces each phase independently.
+ * Sub-phases use the execution role supplied by the runtime or its affinity TLS.
+ * Each (index, phase) pair has one writer. The host reduces phases independently.
  *
- * All helpers are no-ops when the base is unset (capture disabled) or the
- * thread slot is out of range, so call sites need no extra guards.
+ * Writes are skipped when the base is unset (capture disabled) or the
+ * thread slot is out of range.
  */
 
 #pragma once
@@ -74,37 +74,44 @@ inline int aicpu_time_executor(uint64_t base, int32_t role, Execute execute) {
     return rc;
 }
 
-/** This thread's phase records, resolved from the published base + affinity idx. */
-inline AicpuPhaseRecord *aicpu_phase_self_records() {
-    return aicpu_phase_records(get_platform_phase_base(), platform_aicpu_affinity_thread_idx());
-}
-
-/** Stamp the start cycle of `phase` for this thread. No-op if capture is off. */
-inline void aicpu_phase_start(AicpuPhase phase) {
-    AicpuPhaseRecord *records = aicpu_phase_self_records();
-    if (records == nullptr) return;
-    records[static_cast<int>(phase)].start_cycle = get_sys_cnt_aicpu();
-}
-
-/** Stamp the end cycle of `phase` for this thread. No-op if capture is off. */
-inline void aicpu_phase_end(AicpuPhase phase) {
-    AicpuPhaseRecord *records = aicpu_phase_self_records();
-    if (records == nullptr) return;
-    records[static_cast<int>(phase)].end_cycle = get_sys_cnt_aicpu();
-}
-
 /**
- * Store an already-captured {start, end} cycle window into `phase` for this
- * thread. Used for the orch/sched windows, whose timestamps are measured by the
- * orchestrator / scheduler themselves and just need to ride home to the host
- * buffer rather than be re-stamped here. No-op if capture is off.
+ * Measure one runtime phase. Supplying a tick reuses a counter read the
+ * producer already needs (e.g. a watchdog deadline). Without a device buffer,
+ * only an explicit profiling consumer pays for and receives the timestamps.
+ * The first finish wins if an error path rejoins the normal cleanup path.
  */
-inline void aicpu_phase_set_window(AicpuPhase phase, uint64_t start_cycle, uint64_t end_cycle) {
-    AicpuPhaseRecord *records = aicpu_phase_self_records();
-    if (records == nullptr) return;
-    records[static_cast<int>(phase)].start_cycle = start_cycle;
-    records[static_cast<int>(phase)].end_cycle = end_cycle;
-}
+class AicpuPhaseTimer {
+public:
+    AicpuPhaseTimer(AicpuPhase phase, int role, bool profiling = false) {
+        auto *records = aicpu_phase_records(get_platform_phase_base(), role);
+        slot_ = records == nullptr ? nullptr : &records[static_cast<int>(phase)];
+        enabled_ = slot_ != nullptr || profiling;
+    }
+
+    bool enabled() const { return enabled_; }
+
+    void start(uint64_t tick) {
+        if (enabled_) window_.start_cycle = tick;
+    }
+    void start() {
+        if (enabled_) window_.start_cycle = get_sys_cnt_aicpu();
+    }
+
+    AicpuPhaseRecord finish(uint64_t tick) {
+        if (enabled_) {
+            window_.end_cycle = tick;
+            if (slot_ != nullptr) *slot_ = window_;
+            enabled_ = false;
+        }
+        return window_;
+    }
+    AicpuPhaseRecord finish() { return enabled_ ? finish(get_sys_cnt_aicpu()) : window_; }
+
+private:
+    AicpuPhaseRecord *slot_;
+    bool enabled_;
+    AicpuPhaseRecord window_{kPhaseUnset, 0};
+};
 
 // One terminal writer, after all AICores retired. Reuses the ordinary device
 // timing readback, independently of chip-swimlane collection.
@@ -194,25 +201,28 @@ inline void aicpu_task_timing_finish(int slot, int thread_idx) {
  * path (including an early `return`) records the end:
  *
  *     {
- *         AicpuPhaseScope _g(AicpuPhase::SmReset);
+ *         DFX_SCOPE(GraphBuild);
  *         ...                              // end stamped at the closing }
  *     }
  *
- * Nested sub-phases such as GraphBuild and SmReset have separate slots.
+ * Nested sub-phases must have separate slots.
  * A second guard for the same phase on one role would overwrite its slot.
  * Onboard RunWall is recorded separately by callback index because the
  * execution role is released before the exit timestamp.
  */
 class AicpuPhaseScope {
 public:
-    explicit AicpuPhaseScope(AicpuPhase phase) :
-        phase_(phase) {
-        aicpu_phase_start(phase_);
+    explicit AicpuPhaseScope(AicpuPhase phase, int role = platform_aicpu_affinity_thread_idx()) :
+        timer_(phase, role) {
+        timer_.start();
     }
-    ~AicpuPhaseScope() { aicpu_phase_end(phase_); }
+    ~AicpuPhaseScope() { timer_.finish(); }
     AicpuPhaseScope(const AicpuPhaseScope &) = delete;
     AicpuPhaseScope &operator=(const AicpuPhaseScope &) = delete;
 
 private:
-    AicpuPhase phase_;
+    AicpuPhaseTimer timer_;
 };
+
+// Pass the role when already available to avoid a second affinity lookup.
+#define DFX_SCOPE(name, ...) AicpuPhaseScope dfx_scope_##name(device_phase::name, ##__VA_ARGS__)

@@ -36,7 +36,7 @@ Passing the declaration to `Worker` makes the resolved tree available as
 Worker(spec, *, platform="a2a3", runtime="tensormap_and_ringbuffer",
        transport="auto", startup_timeout_s=120, session_timeout_s=30,
        disable_pgo=False, bind_numa_memory=False, collect_across_runs=None,
-       comm_profile=None, startup_hook=None, startup_artifacts=(), **config)
+       comm_profile=None, startup_artifacts=(), **config)
 ```
 
 A `WorkerSpec` declares every child, device, logical ID and host. Pass only
@@ -202,9 +202,9 @@ Frameworks with a separate host emission queue must place the submission in
 that queue's callback; passing a stream integer alone does not order a Python
 call against framework work still waiting for host emission. The optional
 [framework Kernel reference](../../../examples/workers/l2/framework_kernel/README.md)
-uses the same public Worker for TMR and HBG, preserves frame/storage owners and
-uses the final framework completion boundary before runtime retirement. It
-demonstrates ordered device execution. HOST controls and diagnostic changes
+uses the same public Worker for TMR and HBG. Its eager operator keeps
+frame and storage owners alive while Torch queues dependent operations.
+HOST controls and diagnostic changes
 can still require waiting for a predecessor. It
 requires matching torch/torch_npu/CANN. Its graph consumer uses the same
 `Worker.prepare_submission` token and native queue bridge, retaining the original
@@ -748,11 +748,17 @@ write anywhere in the copied byte span, including gaps in a strided view,
 defers the read to dispatch. This applies even to writes with `no_dep=True`.
 Use `add_dep` or another producer edge to order those accesses.
 
-L3 stores a task's ready read-only inputs in one allocation from the
-Worker's shared heap. Ranks that broadcast the same range share its copy.
-Allow space for these inputs alongside any live outputs in each ring.
-Submission fails if the heap is disabled or the allocation exceeds
-`heap_ring_size`. Child dispatch still uses its existing transport.
+Local A5 HBG Program workers reserve 32 MiB of shared memory per chip for
+small H2D inputs. A worker registers that memory once at startup. With a
+ready external input and a free range, L3 packs those inputs once per
+destination chip. L2 completes the pack with any remaining inputs. A pack
+of up to 16 MiB including alignment gaps can use one asynchronous upload.
+
+L3 uses the Worker's shared heap for other ready reads, including Host
+controls and fallback when registration or pool space is unavailable.
+Ranks that broadcast the same range share its heap copy. Allow space for
+these inputs alongside any live outputs in each ring. Submission fails if
+the required heap allocation exceeds `heap_ring_size`.
 
 Wait for completion before changing larger H2D inputs, mapped storage,
 `OUT` or `INOUT` ranges, including aliases of those ranges. An `INOUT`
@@ -1002,6 +1008,40 @@ to read the records back.
 
 ## Native framework queue submission
 
+Use `Worker.enqueue_kernel(callable, args=None, config=None, *,
+caller_stream=address, enqueue=callback, keepalive=(...))` for an asynchronous
+operator on a direct L2 Worker initialized with a borrowed context. It returns
+`None`. The caller stream must report `ACL_STOP_ON_FAILURE` and be outside
+graph capture. Use DEVICE/NONE tensors and disable diagnostics.
+
+```python
+with torch.npu.stream(stream):
+    worker.enqueue_kernel(
+        handle, args,
+        caller_stream=stream.npu_stream,
+        enqueue=lambda capsule: bridge.enqueue_native(capsule, tensors),
+        keepalive=(stream, *buffers, *tensors),
+    )
+    result = tensors[-1] * 2
+```
+
+The callback must submit on the selected stream or retain the native
+reference in the framework queue. It can raise or return a nonzero integer
+to reject a call. Dropping the last unconsumed reference cancels the
+operator. Later enqueues poll a rotating batch of earlier calls. Registration,
+unregistration and buffer release check all pending calls. Close drains
+outstanding calls. These operations can surface deferred submission failures.
+No per-operator wait is required. A keepalive finalizer that calls `close()`
+on the thread already closing the worker receives a `RuntimeError`.
+
+The framework checks host queue failures and asynchronous device errors at
+its normal synchronization points. STOP applies across the shared context.
+An Event can still succeed when a queue callback failed before emitting
+device work, so an Event alone cannot replace framework error handling.
+For an explicit two-stream verdict use the ticket API below. Validate values
+separately when the operation requires finite results. See
+[eager Kernel operators](../../design/native-framework-submission.md#eager-kernel-operators).
+
 `Worker.prepare_submission(callable, args, config, caller_stream=address,
 keepalive=(...))` prepares a direct L2 invocation without launching it or waiting
 for lane capacity. It snapshots arguments/configuration, including readonly HOST/NONE control
@@ -1032,15 +1072,21 @@ existing chip lane admission and caller-stream entry/exit ordering. Retain,
 submit and release require no Python calls or GIL. Native submit errors must be
 reported through the adapter's error channel before consumers use outputs.
 
-Tokens are one-shot. If enqueue fails, `ticket.cancel()` retires a token that has
-not started native submission; it returns false once the token is consumed or
-already cancelled. A true result confirms cancellation, not successful cleanup:
-check `safe_to_release` before dropping owners. If cancellation raises, keep
-tracking the ticket; the exception does not prove that it remains unconsumed.
+Tokens are one-shot. If enqueue fails before submission, `ticket.cancel()` can
+cancel an ordinary pending token. It returns false for a consumed, previously
+cancelled or model-owned token. A true result confirms cancellation. Check
+`safe_to_release` before dropping owners. If cancellation raises, keep
+tracking the ticket.
+
+A registered graph retains its ticket until the adapter receives the model
+destroy notice and completes checked resource release. Until then,
+`ticket.done` stays false and `ticket.wait()` remains pending even for an
+unused token or a submission that failed before launch.
+
 A cancelled or consumed token rejects later submission. `ticket.wait()` or
-`Worker.close()` retires Python owners after completion. An unsubmitted,
-uncancelled token can make close time out; cancel it and retry close. Keep every
-pending ticket in the adapter's tracking collection: dropping its last accessible
+`Worker.close()` retires Python owners after completion. An ordinary pending
+token can make close time out. Cancel it and retry close. Keep every
+pending ticket in the adapter's tracking collection. Dropping its last accessible
 Python reference does not cancel it, and there is no public lookup API to recover
 that ticket for cancellation. If it is never consumed, close cannot drain it.
 Unknown completion errors conservatively retain owners.

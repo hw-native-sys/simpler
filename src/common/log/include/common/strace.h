@@ -241,5 +241,6 @@ inline void emit_host_span_at(const char *name, long long ts_ns, long long dur_n
 #define STRACE_HOST_SPAN_AT(name, ts_ns, dur_ns, depth) ((void)0)
 #define STRACE_HOST_SPAN_AT_A(name, ts_ns, dur_ns, depth, attrs) ((void)0)
 #define STRACE_DEV_SPAN_AT(name, ts_ns, dur_ns, depth) ((void)0)
+#define STRACE_DEV_SPAN_AT_A(name, ts_ns, dur_ns, depth, attrs) ((void)0)
 
 #endif  // SIMPLER_HOST_STRACE

@@ -501,7 +501,8 @@ inline int slice_and_copy_in_retained_temp_args(
 
     auto copy_input = [api](const StagedTempArg &arg) {
         const void *input = api->program_input(arg.arg_index);
-        return api->copy_to_device(arg.dev_ptr, input ? input : arg.host_ptr, arg.size);
+        if (input) return api->copy_program_input(arg.dev_ptr, input, arg.size);
+        return api->copy_to_device(arg.dev_ptr, arg.host_ptr, arg.size);
     };
 
     // Single-argument fast path avoids band vector heap allocations and staging.
@@ -533,10 +534,20 @@ inline int slice_and_copy_in_retained_temp_args(
     std::vector<size_t> out_band;
     std::vector<size_t> direct_band;
 
-    bool has_snapshot = false;
     size_t h2d_planned = 0;
     size_t h2d_payload_bytes = 0;
     size_t d2h_planned = 0;
+    // The Program snapshot already places INOUT directly after IN. Earlier
+    // OUTs must leave enough readback space to keep that H2D span intact.
+    size_t pending_inout = 0;
+    if (api->has_program_input_plan()) {
+        for (const auto &arg : args) {
+            if (arg.needs_copy_in && arg.needs_copy_back && arg.size && arg.size <= kCoalesceMaxTensorBytes &&
+                api->program_input(arg.arg_index)) {
+                pending_inout += RetainedTempBump::align_up(arg.size);
+            }
+        }
+    }
     for (size_t idx = 0; idx < args.size(); ++idx) {
         StagedTempArg &arg = args[idx];
         if (arg.size == 0) {
@@ -547,7 +558,6 @@ inline int slice_and_copy_in_retained_temp_args(
             direct_band.push_back(idx);
             continue;
         }
-        has_snapshot |= api->program_input(arg.arg_index) != nullptr;
         const size_t aligned = RetainedTempBump::align_up(arg.size);
         if (arg.needs_copy_in && !arg.needs_copy_back) {
             if (aligned <= kCoalesceMaxSpanBytes - h2d_planned) {
@@ -557,6 +567,7 @@ inline int slice_and_copy_in_retained_temp_args(
                 continue;
             }
         } else if (arg.needs_copy_in && arg.needs_copy_back) {
+            if (api->program_input(arg.arg_index)) pending_inout -= aligned;
             if (aligned <= kCoalesceMaxSpanBytes - h2d_planned && aligned <= kCoalesceMaxSpanBytes - d2h_planned) {
                 h2d_planned += aligned;
                 h2d_payload_bytes += arg.size;
@@ -565,7 +576,7 @@ inline int slice_and_copy_in_retained_temp_args(
                 continue;
             }
         } else if (!arg.needs_copy_in && arg.needs_copy_back) {
-            if (aligned <= kCoalesceMaxSpanBytes - d2h_planned) {
+            if (aligned + pending_inout <= kCoalesceMaxSpanBytes - d2h_planned) {
                 d2h_planned += aligned;
                 out_band.push_back(idx);
                 continue;
@@ -623,14 +634,14 @@ inline int slice_and_copy_in_retained_temp_args(
                 };
                 if (std::all_of(in_band.begin(), in_band.end(), matches) &&
                     std::all_of(inout_band.begin(), inout_band.end(), matches)) {
-                    const int rc = api->copy_to_device(reinterpret_cast<void *>(base_addr), first, span);
+                    const int rc = api->copy_program_input(reinterpret_cast<void *>(base_addr), first, span);
                     if (rc != 0) {
                         if (failed_arg_index != nullptr) *failed_arg_index = args[first_idx].arg_index;
                         return rc;
                     }
                     copied_h2d_coalesced = true;
                 }
-            } else if (!has_snapshot && span > 0) {
+            } else if (!api->has_program_input_plan() && span > 0) {
                 ScopedHostTransferStaging staging(api, span, alignof(std::max_align_t));
                 if (staging) {
                     uint8_t *dst = staging.data();

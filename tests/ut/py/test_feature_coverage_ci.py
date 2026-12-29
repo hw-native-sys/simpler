@@ -23,6 +23,7 @@ import yaml
 from test_feature_coverage_prototype import FRAMEWORK, SOURCE
 from test_test_environments import _run_pytest
 
+from simpler_setup.hardware import REQUIREMENTS
 from simpler_setup.tools.feature_coverage_report import report
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -99,15 +100,7 @@ def test_auxiliary_probe():
     assert "auxiliary/tensormap_and_ringbuffer" in summary["groups"]
 
 
-@pytest.mark.parametrize(
-    "path,environment,platform",
-    [
-        ("tests/st/worker/framework_kernel/test_native_submission.py", "torch_npu", "a2a3"),
-        ("tests/st/worker/framework_kernel/test_native_submission.py", "torch_npu", "a5"),
-        ("examples/a5/tensormap_and_ringbuffer/host_comm_domain/test_host_comm_domain.py", "default", "a5"),
-    ],
-)
-def test_native_consumers_have_collectable_feature_declarations(tmp_path, path, environment, platform):
+def _collect_feature_cases(tmp_path, path, environment, platform):
     inventory = tmp_path / "inventory.json"
     result, _, _ = _run_pytest(
         tmp_path,
@@ -128,10 +121,34 @@ def test_native_consumers_have_collectable_feature_declarations(tmp_path, path, 
     assert not content["classification_errors"]
     assert not content["duplicates"]
     assert content["cases"]
+    return content["cases"]
+
+
+def test_a5_mpi_device_domain_only_requires_fabric_for_device(tmp_path):
+    path = "tests/st/worker/comm_domain/test_a5_mpi_workspaces.py"
+    cases = _collect_feature_cases(tmp_path, path, "default", "a5")
+    skips = {case["nodeid"].split("::")[-1]: case["feature"]["allowed_skip"] for case in cases}
+    assert {name: skip for name, skip in skips.items() if name.startswith("test_mpi_device_domain[")} == {
+        "test_mpi_device_domain[device]": REQUIREMENTS["a5_fabric"].reason,
+        "test_mpi_device_domain[sdma]": None,
+        "test_mpi_device_domain[urma]": None,
+    }
+
+
+@pytest.mark.parametrize(
+    "path,environment,platform",
+    [
+        ("tests/st/worker/framework_kernel/test_native_submission.py", "torch_npu", "a2a3"),
+        ("tests/st/worker/framework_kernel/test_native_submission.py", "torch_npu", "a5"),
+        ("examples/a5/tensormap_and_ringbuffer/host_comm_domain/test_host_comm_domain.py", "default", "a5"),
+    ],
+)
+def test_native_consumers_have_collectable_feature_declarations(tmp_path, path, environment, platform):
+    cases = _collect_feature_cases(tmp_path, path, environment, platform)
     expected_product = "kernel" if environment == "torch_npu" else "program"
     expected_mode = "eager" if environment == "torch_npu" else None
-    assert {case["feature"]["mode"] for case in content["cases"]} == {expected_mode}
-    assert {case["feature"]["product"] for case in content["cases"]} == {expected_product}
+    assert {case["feature"]["mode"] for case in cases} == {expected_mode}
+    assert {case["feature"]["product"] for case in cases} == {expected_product}
 
 
 @pytest.mark.parametrize("phase", ["setup", "call", "teardown", "call_and_teardown"])

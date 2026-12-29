@@ -17,6 +17,7 @@
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 class SchedulerNotificationQuotaExceeded : public std::runtime_error {
@@ -31,15 +32,20 @@ public:
     virtual ~SchedulerNotificationStorage() = default;
     virtual size_t capacity() const = 0;
     virtual SchedulerDoneNotifications prepare(size_t count) = 0;
+    virtual SchedulerDoneNotifications prepare_ordered(size_t /*minimum*/, size_t /*stream_pairs*/) {
+        throw std::logic_error("ordered scheduler notifications are unsupported");
+    }
     virtual int release() = 0;
     virtual void abandon() noexcept = 0;
     void *const context;
     bool retiring{false};
 };
 
-// A publication's strong reference prevents reuse, including captured runs.
+// Isolated publications prevent reuse, including captured runs. Ordered
+// publications share immutable mappings; their execution order is caller-proven.
 // The runner retains every pool through explicit close or post-reset abandon.
-class SchedulerNotificationCache {
+template <class Mutex>
+class BasicSchedulerNotificationCache {
 public:
     template <class Create>
     int acquire(
@@ -49,7 +55,8 @@ public:
         if (out == nullptr || context == nullptr) return -1;
         *out = {};
         if (count == 0) return 0;
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
+        if (closing_) return -1;
         auto &bank = pools_[{slot, purpose}];
         std::shared_ptr<SchedulerNotificationStorage> selected;
         for (const auto &pool : bank) {
@@ -111,12 +118,65 @@ public:
         }
     }
 
+    template <class Create>
+    // The caller orders every use of this context's grant, including counter initialization.
+    int
+    acquire_ordered(void *context, size_t count, size_t stream_pairs, Create create, SchedulerDoneNotifications *out) {
+        if (out == nullptr || context == nullptr) return -1;
+        *out = {};
+        std::lock_guard lock(mutex_);
+        if (closing_) return -1;
+        if (ordered_pool_ && ordered_pool_->context != context) return -1;
+        if (ordered_pool_ && ordered_pool_->retiring) {
+            const int rc = ordered_pool_->release();
+            if (rc != 0) return rc;
+            ordered_pool_.reset();
+        }
+        if (!ordered_pool_) {
+            ordered_pool_ = create(context, SchedulerNotificationPurpose::CALENDAR_COUNTER);
+            if (!ordered_pool_ || ordered_pool_->context != context) return -1;
+            try {
+                ordered_mapping_ = ordered_pool_->prepare_ordered(count, stream_pairs);
+                ordered_mapping_.owner.reset();
+            } catch (...) {
+                ordered_pool_->retiring = true;
+                throw;
+            }
+        }
+        if (count > ordered_mapping_.addresses().size()) {
+            throw SchedulerNotificationQuotaExceeded(
+                "ordered calendar CntNotify grant exceeded: requested=" + std::to_string(count) +
+                ", granted=" + std::to_string(ordered_mapping_.addresses().size())
+            );
+        }
+        *out = ordered_mapping_;
+        out->owner = ordered_pool_;
+        return 0;
+    }
+
+    int reopen() {
+        std::lock_guard lock(mutex_);
+        if (ordered_pool_ || !pools_.empty()) return -1;
+        closing_ = false;
+        return 0;
+    }
+
     int release() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
+        closing_ = true;
+        if (ordered_pool_ && ordered_pool_.use_count() != 1) return -1;
         for (const auto &entry : pools_)
             for (const auto &pool : entry.second)
                 if (pool.use_count() != 1) return -1;
         int first_error = 0;
+        if (ordered_pool_) {
+            ordered_pool_->retiring = true;
+            first_error = ordered_pool_->release();
+            if (first_error == 0) {
+                ordered_pool_.reset();
+                ordered_mapping_ = {};
+            }
+        }
         for (auto &entry : pools_) {
             auto &bank = entry.second;
             for (auto it = bank.begin(); it != bank.end();) {
@@ -138,7 +198,11 @@ public:
     // The caller proves the old device generation has been reset. Destruction
     // of any remaining host lease must issue no per-resource SDK operations.
     void abandon() noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
+        closing_ = true;
+        if (ordered_pool_) ordered_pool_->abandon();
+        ordered_pool_.reset();
+        ordered_mapping_ = {};
         for (auto &entry : pools_)
             for (auto &pool : entry.second)
                 pool->abandon();
@@ -172,8 +236,13 @@ private:
         return 0;
     }
 
-    std::mutex mutex_;
+    Mutex mutex_;
+    bool closing_{false};
+    std::shared_ptr<SchedulerNotificationStorage> ordered_pool_;
+    SchedulerDoneNotifications ordered_mapping_;
     std::map<
         std::pair<uint32_t, SchedulerNotificationPurpose>, std::vector<std::shared_ptr<SchedulerNotificationStorage>>>
         pools_;
 };
+
+using SchedulerNotificationCache = BasicSchedulerNotificationCache<std::mutex>;

@@ -9,24 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-#include "wse/urma_types.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 7}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 16}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs task;
-    for (unsigned i = 0; i < 4; ++i) {
-        const auto &tensor = args.tensor(i).ref();
-        const auto address = tensor.buffer.addr + tensor.start_offset * sizeof(uint32_t);
-        // The reverse zero-row ACK uses the same two data windows.
-        const auto access = i < 2 ? wse::UrmaAccess::ReadWrite : wse::UrmaAccess::Notify;
-        rt_wse_register_urma_window({i % 2 ? 8u : 2u, i + 1, 1, access, address, tensor.nbytes()});
-        task.add_inout(tensor);
-    }
-    task.add_inout(args.tensor(4).ref());
-    task.add_scalar(rt_wse_device_id());
-    task.add_scalar(args.scalar(0));
-    task.add_scalar(args.scalar(1));
+    for (unsigned i = 0; i < 5; ++i)
+        task.add_inout(args.tensor(i).ref());
+    for (unsigned i = 0; i < 11; ++i)
+        task.add_scalar(args.scalar(i));
     task.launch_spec.set_block_num(2);
     rt_submit_wse_task(0, task, {.thread_num = 1, .placement = {{2, {0}}, {8, {0}}}});
 }

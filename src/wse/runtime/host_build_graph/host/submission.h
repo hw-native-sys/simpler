@@ -36,29 +36,39 @@ struct WseKernelLaunch {
     std::vector<wse::CollectiveMember> collective_peers;
 };
 struct WseLaunchRecords {
+    uint32_t device_id{};
     std::vector<WsePoolPlan> pools;
     std::vector<WseStoragePlan> storage;
     std::vector<WseTensorNotify> notifications;
     std::vector<WseTensorWait> tensor_waits;
+    std::vector<WseReleaseUse> releases;
     std::vector<WseGroupDefinition> groups;
-    std::vector<wse::UrmaRegistration> urma_windows;
+    std::vector<WseBoundaryView> boundary_views;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
+};
+struct WseIndependentGmView {
+    WseBoundaryView view;
+    uint32_t task;
 };
 struct WseLaunchState {
     explicit WseLaunchState(
         const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
         const std::vector<wse::SramAllocation> &local_windows, uint32_t device, const ChipTaskArgs &boundary,
-        const PlatformChipArgs &accepted, int32_t pool_count
+        const PlatformChipArgs &accepted, int32_t pool_count, bool communication_enabled
     ) :
         global_windows(windows),
         sync_windows(sync),
-        device_id(device),
-        sram(local_windows, device, boundary, accepted, pool_count) {}
+        communication_enabled(communication_enabled),
+        sram(local_windows, device, boundary, accepted, pool_count) {
+        launches.device_id = device;
+    }
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
     const std::vector<wse::KernelSyncWindow> &sync_windows;
-    uint32_t device_id;
+    bool communication_enabled;
+    // Actual ordinary task operands/Graph invocation boundaries; not registrations or persistent grants.
+    std::vector<WseIndependentGmView> independent_gm_views;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
     wse::AutoSram sram;

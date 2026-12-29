@@ -10,14 +10,19 @@
 """One resident four-reticle DSv4.1 backbone, from L0 through L39."""
 
 from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from itertools import zip_longest
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
+from simpler.task_interface import DataType
 from simpler.wse import SramBinding
 
 from ...common import indexer_qw
-from ...common.fixed_global_regions import reclamation_pending
+from ...common.fixed_global_regions import allocated, reclamation_pending
+from ...common.host_binding import decode_bf16, read_bytes
+from ...common.tensor_transfer import Endpoint
 from ...common.topology import CORES, device_id, physical_core_id, region_owner
 from ...layers.l0_swa import program as swa
 from ...layers.l2_c2_full import program as c2_full
@@ -29,6 +34,7 @@ from ...layers.l20_c1_full.kernels.orchestration import deploy as c1
 from ...layers.l24_c1_reindex import program as c1_reindex
 from ...layers.l25_c1_reuse import program as c1_reuse
 from ...layers.sources import layer_sources
+from ...operators.dspark_target_hidden.program import FEATURE_LAYERS, SHARDS
 from .launch import execute
 
 
@@ -94,6 +100,7 @@ class Backbone:
         self.steps = schedule()
         self.layers = []
         self.scans = {}
+        self.features = {}
         self.caches = {}
         self.owners = ExitStack()
         self.run = None
@@ -101,17 +108,52 @@ class Backbone:
         self.cores = tuple(physical_core_id(owner) for owner in range(CORES))
         self.core_index = {core: index for index, core in enumerate(self.cores)}
         self.windows = tuple(memory.get_base_addr(coreid=core) for core in self.cores)
-        self.application_bytes = min(window.nbytes for window in self.windows)
+        # Each Core can hold Query plus either the QR packet or Hidden.
+        self.receiver_bytes = 32768 + ((10560 + 127) // 128) * 128
+        self.application_bytes = min(window.nbytes for window in self.windows) - self.receiver_bytes
         self.peak_bytes = {}
+
+    def save_hidden(self, batch, index, layer):
+        """Place each mean alongside the Combine shard that produces its four streams."""
+        source = layer.outputs["x"]
+        cores = tuple(ep.core for ep in source)
+        if len(cores) != SHARDS or any(ep.nbytes != 4096 for ep in source):
+            raise ValueError("expected 80 four-stream residual shards")
+        memory = self.worker.device_memory()
+        addresses = memory.alloc_local(cores, shape=(1024,), dtype=DataType.UINT8)
+        batch.callback(memory.free_local, addresses)
+        allocated(self.worker, addresses)
+        outputs = tuple(
+            Endpoint(addr, 1024, 0, core, self.devices[0]) for core, addr in zip(cores, addresses, strict=True)
+        )
+        for feature in outputs:
+            batch.output(feature.tensor(), address=feature.address, child=0, core=feature.core)
+        self.features[index] = outputs
+        self._check_sram()
+
+    def target_outputs(self):
+        """Copy the final HC boundary and all feature slices before releasing the batch."""
+        if not self.run.finalized or tuple(self.features) != FEATURE_LAYERS or self.steps[-1].layer != 39:
+            raise ValueError("missing completed DSpark Target outputs")
+
+        def collect(endpoints):
+            return np.concatenate(
+                [decode_bf16(read_bytes(self.worker, ep.address, ep.nbytes)).reshape(8, -1, 64) for ep in endpoints],
+                axis=2,
+            )
+
+        last = self.layers[-1].outputs
+        x = collect(last["x"])
+        pre_mix = np.frombuffer(read_bytes(self.worker, last["pre_mix"][0].address, 128), "<f4").reshape(8, 4).copy()
+        f = np.concatenate([collect(self.features[i])[:, 0] for i in FEATURE_LAYERS], axis=1)
+        return x, pre_mix, f
 
     def _check_sram(self):
         # Cache replicas and Scan outputs are included in the allocator high-water mark.
         high = {}
         for _, origin, start, size in self.worker.device_memory().local_allocations().values():
             high[origin] = max(high.get(origin, 0), start + size)
-        if len(self.cores) != len(self.windows):
-            raise ValueError("expected one SRAM window per Core")
-        for core, window in zip(self.cores, self.windows):
+        for core, window in zip(self.cores, self.windows, strict=True):
             end = high.get(window.identity, 0)
             if end > self.application_bytes:
                 raise MemoryError(f"Core {core} exceeds application SRAM")
@@ -127,7 +169,7 @@ class Backbone:
         root = self.root / step.family
         if step.family not in self.built:
             self.built[step.family] = self.programs[step.family].build(build_dir=root, publish_layer_output=True)
-        inputs = dict(vars(sample), publish_layer_output=True, remote_expert_outputs=remote)
+        inputs = dict(vars(sample), graph_inputs=True, publish_layer_output=True, remote_expert_outputs=remote)
         if self.layers:
             previous = self.layers[-1]
             inputs["previous_layer"] = previous
@@ -190,14 +232,24 @@ class Backbone:
 
 
 @contextmanager
-def deploy(worker, samples, *, device_ids, build_dir):
+def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundary=None, capture_hidden=False):
     """Use one transaction for static writes and retain all owners through the readback."""
     model = Backbone(worker, device_ids, build_dir)
     batch = None
     try:
         with SramBinding(worker) as batch:
             for step, (inputs, remote) in layer_samples(model.steps, samples):
-                model.plan(batch, step, inputs, remote)
+                if step.layer == 0 and boundary is not None:
+                    x, pre_mix = boundary
+                    if x.shape != (8, 4, 5120) or pre_mix.shape != (8, 4):
+                        raise ValueError("invalid embedded L0 input")
+                    operands, qr_gamma = inputs.front
+                    inputs = replace(inputs, front=((x, pre_mix, *operands[2:]), qr_gamma))
+                layer = model.plan(batch, step, inputs, remote)
+                if capture_hidden and step.layer in FEATURE_LAYERS:
+                    model.save_hidden(batch, step.layer, layer)
+        if dispatch_dir is not None:
+            model.layers[0].config.output_prefix = str(dispatch_dir)
         model.run = execute(model, batch)
         yield model
     finally:

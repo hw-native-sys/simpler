@@ -160,15 +160,16 @@ constexpr size_t mailbox_run_entry_count(size_t granted_sets) { return granted_s
  * the run. POD and contiguous — it is written by a parent and read by its forked
  * child, so it carries no pointer and no C++ type with a vtable or an allocator.
  *
- * Single-writer per field, with the edges stated beside each one. `state` is the
- * only field two sides write, and they never do so at the same time: the parent
- * owns the `FRAME_STAGED -> ACTIVATE` exchange and the child owns every other
- * transition, with the terminal store as the child's final access to the entry.
+ * The parent initializes the result for each generation before publishing
+ * the request frame. The child may overwrite it until the terminal release
+ * store, its final entry access. The parent acquires that state and reads
+ * the result before recycling the entry.
  */
 struct MailboxRunEntry {
-    /* Child, except the parent's identity-checked FRAME_STAGED -> ACTIVATE CAS. */
+    /* Parent sets IDLE and may CAS FRAME_STAGED to ACTIVATE or CANCEL_STAGED.
+       The child publishes the terminal state. */
     int32_t state;
-    /* Child, before the terminal state. */
+    /* Parent initializes zero. The chip child replaces the result pair on error or nonempty text. */
     int32_t error;
     /* Device, at the kernel-launch marker. Sticky; the parent clears it on allocate. */
     int32_t accepted;
@@ -189,7 +190,7 @@ struct MailboxRunEntry {
     uint64_t task_slot;
     uint64_t group_index;
     uint64_t group_size;
-    /* Child, before the terminal state. NUL-terminated, truncated to fit. */
+    /* Parent initializes an empty string. Child text is NUL-terminated and truncated to fit. */
     char error_text[MAILBOX_ERROR_MSG_SIZE];
     /* Run-resource sets the child reports it can hold. Published atomically
        before physical END and semantic terminal; END leaves the entry owned
@@ -208,6 +209,8 @@ struct MailboxRunEntry {
        (0 -> 1). The child acknowledges successful device submission (1 -> 2).
        Both nonzero values preserve the grant until the entry is retired. */
     int32_t enqueue_before_success;
+    /* Parent publishes the byte offset of this rank's input lease, or -1. */
+    int32_t input_pack_offset;
 };
 static_assert(
     std::is_trivially_copyable_v<MailboxRunEntry> && std::is_standard_layout_v<MailboxRunEntry>,

@@ -179,33 +179,38 @@ TEST(HostLogTest, TimingLevelKeepsTimingAndHigher) {
     EXPECT_NE(captured.err.find("error-msg"), std::string::npos);
 }
 
-TEST(HostLogTest, CannLevelMappingSuppressesInfoAtDefault) {
-    EXPECT_EQ(simpler::log::to_cann_log_level(LogLevel::DEBUG), 0);
-    EXPECT_EQ(simpler::log::to_cann_log_level(LogLevel::INFO), 1);
-    EXPECT_EQ(simpler::log::to_cann_log_level(LogLevel::TIMING), 2);
-    EXPECT_EQ(simpler::log::to_cann_log_level(LogLevel::WARN), 2);
-    EXPECT_EQ(simpler::log::to_cann_log_level(LogLevel::ERROR), 3);
-    EXPECT_EQ(simpler::log::to_cann_log_level(LogLevel::NUL), 4);
-}
-
-TEST(HostLogTest, CannConfigurationUsesGlobalModuleAndRespectsExternalOverride) {
+TEST(HostLogTest, CannConfigurationKeepsSeverityOrderAndRespectsExternalOverride) {
     const char *old_env = std::getenv("ASCEND_GLOBAL_LOG_LEVEL");
     const bool had_old_env = old_env != nullptr;
     const std::string old_value = had_old_env ? old_env : "";
 
+    auto &logger = HostLogger::get_instance();
+    const auto previous = static_cast<LogLevel>(logger.level());
     unsetenv("ASCEND_GLOBAL_LOG_LEVEL");
-    HostLogger::get_instance().set_level(LogLevel::TIMING);
-    g_cann_log_level_call = {};
-    HostLogger::get_instance().configure_cann_log_level(capture_cann_log_level);
-    EXPECT_EQ(g_cann_log_level_call.count, 1);
-    EXPECT_EQ(g_cann_log_level_call.module_id, -1);
-    EXPECT_EQ(g_cann_log_level_call.level, 2);
-    EXPECT_EQ(g_cann_log_level_call.enable_event, 0);
+    for (const auto &[threshold, expected] : {
+             std::pair{LogLevel::DEBUG, 0},
+             std::pair{LogLevel::INFO, 1},
+             std::pair{LogLevel::TIMING, 2},
+             std::pair{LogLevel::WARN, 2},
+             std::pair{LogLevel::ERROR, 3},
+             std::pair{LogLevel::NUL, 4},
+         }) {
+        SCOPED_TRACE(static_cast<int>(threshold));
+        logger.set_level(threshold);
+        g_cann_log_level_call = {};
+        logger.configure_cann_log_level(capture_cann_log_level);
+        EXPECT_EQ(g_cann_log_level_call.count, 1);
+        EXPECT_EQ(g_cann_log_level_call.module_id, -1);
+        EXPECT_EQ(g_cann_log_level_call.level, expected);
+        EXPECT_EQ(g_cann_log_level_call.enable_event, 0);
+    }
 
     setenv("ASCEND_GLOBAL_LOG_LEVEL", "1", 1);
+    logger.set_level(LogLevel::TIMING);
     g_cann_log_level_call = {};
-    HostLogger::get_instance().configure_cann_log_level(capture_cann_log_level);
+    logger.configure_cann_log_level(capture_cann_log_level);
     EXPECT_EQ(g_cann_log_level_call.count, 0);
+    logger.set_level(previous);
 
     if (had_old_env) {
         setenv("ASCEND_GLOBAL_LOG_LEVEL", old_value.c_str(), 1);
@@ -332,8 +337,9 @@ public:
 
 private:
     static void unbind() {
-        g_shared_log_state.log_directory_bound = 0;
-        g_shared_log_state.log_directory[0] = '\0';
+        auto *state = HostLogger::get_instance().state();
+        state->log_directory_bound = 0;
+        state->log_directory[0] = '\0';
     }
 };
 
@@ -418,6 +424,8 @@ TEST(HostLogTest, ForkBoundaryDrainsParentAndChildOpensItsOwnFile) {
     // test in this binary left behind.
     HostLogger::get_instance().set_level(LogLevel::TIMING);
 
+    // Populate the parent's cached TID even when this test runs in isolation.
+    ASSERT_NE(unified_log_host_trace_state(), nullptr);
     const SimplerHostSpan parent_span{8, 0x1234, 1, 0, 100, 25, "parent.span", ""};
     unified_log_host_span(&parent_span);
     // Production uses this same quiescent boundary before a hierarchical
@@ -447,6 +455,8 @@ TEST(HostLogTest, ForkBoundaryDrainsParentAndChildOpensItsOwnFile) {
     const std::string child_contents((std::istreambuf_iterator<char>(child_input)), std::istreambuf_iterator<char>());
     EXPECT_EQ(child_contents.find("name=parent.span"), std::string::npos);
     EXPECT_NE(child_contents.find("name=child.span"), std::string::npos);
+    const auto id = std::to_string(child);
+    EXPECT_NE(child_contents.find(" pid=" + id + " tid=" + id + " "), std::string::npos);
     std::ifstream parent_input(parent_path);
     const std::string parent_contents((std::istreambuf_iterator<char>(parent_input)), std::istreambuf_iterator<char>());
     EXPECT_NE(parent_contents.find("name=parent.span"), std::string::npos);

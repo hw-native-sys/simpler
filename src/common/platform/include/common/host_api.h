@@ -13,6 +13,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <new>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -22,6 +24,7 @@
 #include "common/device_run_result.h"
 #include "common/launch_entry_args.h"
 #include "platform_comm/urma_run_lease.h"
+#include "host/program_input_upload.h"
 #include "host/scheduler_notifications.h"
 
 /**
@@ -38,7 +41,7 @@ struct RegionBanks {
 };
 
 enum class SchedulerStorageKind { Execution, Profiling };
-enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
+enum class CalendarFeedbackMode { Synchronous, Background, Disabled, Isolated };
 enum class CalendarPgoMode : int32_t { Default = 0, GraphOnly = 1, Disabled = 2 };
 
 inline constexpr bool is_valid_calendar_pgo_mode(int32_t mode) noexcept {
@@ -311,6 +314,8 @@ struct HostApiOps {
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out
     ) = nullptr;
     void (*release_host_transfer_staging)(void *runner_ctx, uint32_t pipeline_slot) = nullptr;
+    int (*reserve_calendar_sample)(void *, uint32_t, size_t, void **, std::shared_ptr<void> *) = nullptr;
+    void (*submit_calendar_sample)(void *, std::shared_ptr<void>, std::function<void(const void *)>) = nullptr;
 };
 
 /**
@@ -395,7 +400,7 @@ public:
         if (ops_->acquire_scheduler_notifications != nullptr)
             return ops_->acquire_scheduler_notifications(runner_ctx_, pipeline_slot_, purpose, count, out);
         // CPU and simulator backends use the canonical GM protocol.
-        *out = {std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
+        *out = {std::vector<uint64_t>(count, 0), {}};
         return 0;
     }
 
@@ -406,7 +411,22 @@ public:
     }
     // Indexed by tensor position. Writable destinations stay in the original arguments.
     void set_program_inputs(const void *const *inputs) { program_inputs_ = inputs; }
+    bool has_program_input_plan() const { return program_inputs_ != nullptr; }
     const void *program_input(size_t index) const { return program_inputs_ ? program_inputs_[index] : nullptr; }
+
+    using RetainProgramInput = std::shared_ptr<const void> (*)(void *, const void *, size_t);
+    void defer_program_inputs(RetainProgramInput retain) { retain_program_input_ = retain; }
+    int copy_program_input(void *dst, const void *src, size_t bytes) const {
+        if (retain_program_input_) {
+            if (auto lease = retain_program_input_(runner_ctx_, src, bytes)) {
+                program_uploads_.push_back({dst, std::move(lease), bytes});
+                return 0;
+            }
+        }
+        return copy_to_device(dst, src, bytes);
+    }
+    void swap_program_uploads(std::vector<ProgramInputUpload> &uploads) const { program_uploads_.swap(uploads); }
+
     int copy_from_device(void *host_ptr, const void *dev_ptr, size_t size) const {
         return ops_->copy_from_device(runner_ctx_, host_ptr, dev_ptr, size);
     }
@@ -481,6 +501,27 @@ public:
         return ops_->acquire_calendar_sample_storage(
             runner_ctx_, pipeline_slot_, bytes, alignment, device, host, &owner
         );
+    }
+    int reserve_calendar_sample(size_t bytes, void **device, std::shared_ptr<void> &owner) const {
+        if (calendar_feedback_mode_ == CalendarFeedbackMode::Disabled || !bytes || !device) return -1;
+        if (ops_->reserve_calendar_sample && ops_->submit_calendar_sample)
+            return ops_->reserve_calendar_sample(runner_ctx_, pipeline_slot_, bytes, device, &owner);
+        if (calendar_feedback_mode_ != CalendarFeedbackMode::Synchronous) return -1;
+        // In simulation the host and device address spaces coincide.
+        void *block = ::operator new(bytes, std::align_val_t{64}, std::nothrow);
+        if (!block) return -1;
+        owner.reset(block, [](void *p) {
+            ::operator delete(p, std::align_val_t{64});
+        });
+        *device = std::memset(block, 0, bytes);
+        return 0;
+    }
+    void submit_calendar_sample(std::shared_ptr<void> owner, std::function<void(const void *)> train) const {
+        if (ops_->submit_calendar_sample) {
+            ops_->submit_calendar_sample(runner_ctx_, std::move(owner), std::move(train));
+        } else if (owner && train && calendar_feedback_mode_ == CalendarFeedbackMode::Synchronous) {
+            train(owner.get());
+        }
     }
     std::shared_ptr<void> get_orchestration_scratch() const {
         return ops_->get_orchestration_scratch == nullptr ?
@@ -677,6 +718,8 @@ private:
     RegionBanks banks_{};
     const HostApiOps *ops_{nullptr};
     const void *const *program_inputs_{nullptr};
+    RetainProgramInput retain_program_input_{nullptr};
+    mutable std::vector<ProgramInputUpload> program_uploads_;
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
     CalendarFeedbackMode calendar_feedback_mode_;

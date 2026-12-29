@@ -511,7 +511,6 @@ struct SlotTransition {
 #if SIMPLER_DFX
 struct alignas(64) SchedChipSwimlaneCounters {
     bool chip_swimlane_enabled{false};
-    uint64_t sched_start_ts{0};
     uint64_t sched_complete_cycle{0};
     uint64_t sched_dispatch_cycle{0};
     uint64_t sched_idle_cycle{0};

@@ -9,6 +9,8 @@
 """Standalone Gate -> FFN -> Combine, with no host-supplied EP requests or returns."""
 
 import numpy as np
+import pytest
+from simpler.task_interface import DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_post
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import weights
@@ -20,12 +22,11 @@ from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn_cpu
 from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_cpu
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39_ep2 import test_l0_l39_ep2 as backbone
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.golden import nrms
+from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39.moe.program import deploy_moe_ep2
-from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39.program import schedule
 
 pytestmark = backbone.pytestmark
 ep2_worker = backbone.ep2_worker
-wse_backbone_profile = backbone.wse_backbone_profile
 
 
 def _sample(rank, weight, bias):
@@ -112,18 +113,44 @@ def _check(layer, sample, ref, peer_ref):
     return np.stack(outgoing, axis=1), incoming
 
 
-def test_moe_ep2(ep2_worker, tmp_path):
-    worker, devices, trace = ep2_worker
+def _run_moe(worker, devices, trace, root, *, asymmetric=False):
+    start = trace.stat().st_size if trace.exists() else 0
     _, _, _, weight, bias = ffn_inputs(41080)
     # The same six relative routes on each rank: three local slots, then three on the peer.
     bias.fill(-10)
     bias[:6] = (60, 50, 40, 30, 20, 10)
     samples = [_sample(i, weight, bias) for i in range(2)]
-    with deploy_moe_ep2(worker, samples, device_ids=devices, build_dir=tmp_path / "moe") as layers:
-        backbone._traffic(trace, devices, schedule()[:1])
+    with deploy_moe_ep2(worker, samples, device_ids=devices, build_dir=root) as layers:
+        backbone._traffic(trace, devices, [[layer] for layer in layers], start=start)
+        if asymmetric:
+            left, right = (layer.stages["gate"]["ep2_config"] for layer in layers)
+            for stage in ("gate", "combine"):
+                for a, b in zip(left.endpoints(stage), right.endpoints(stage)):
+                    assert a.address.l2_addr != b.address.l2_addr
         refs = [_reference(samples[i], samples[1 - i]) for i in range(2)]
         (tx0, rx0), (tx1, rx1) = [_check(layer, samples[i], refs[i], refs[1 - i]) for i, layer in enumerate(layers)]
         assert not np.array_equal(tx0, tx1)
         np.testing.assert_array_equal(rx0, tx1)
         np.testing.assert_array_equal(rx1, tx0)
+
+
+def test_moe_ep2(ep2_worker, tmp_path):
+    worker, devices, trace = ep2_worker
+    _run_moe(worker, devices, trace, tmp_path / "moe")
+    assert not worker._fixed_allocations
+
+
+@pytest.mark.device_count(4)
+def test_moe_ep2_relaunch(ep2_worker, tmp_path):
+    """Reuse the same two children with non-contiguous devices and opposite launch orders."""
+    worker, devices, trace = ep2_worker
+    assert devices[1] - devices[0] > 1
+    memory = worker.device_memory(worker_id=0)
+    padding = memory.alloc_local([physical_core_id(i) for i in range(CORES)], shape=(4096,), dtype=DataType.UINT8)
+    try:
+        for index, order in enumerate((devices, devices[::-1])):
+            _run_moe(worker, order, trace, tmp_path / f"launch{index}", asymmetric=True)
+            assert set(worker._fixed_allocations) == {addr.identity for addr in padding}
+    finally:
+        memory.free_local(padding)
     assert not worker._fixed_allocations

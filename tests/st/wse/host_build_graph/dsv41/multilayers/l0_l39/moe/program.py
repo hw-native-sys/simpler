@@ -12,13 +12,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
-from simpler.task_interface import ChipCallable
 from simpler.wse import SramBinding
+from simpler.wse._arena import build_hbg_callable
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ....common.deployment import allocate_frames
-from ....common.ep2 import Ep2Config
+from ....common.ep2 import Ep2Config, paired_records
 from ....common.host_binding import encode_bf16, retire_registrations
 from ....common.tensor_transfer import Endpoint
 from ....common.topology import interleaved_owner, physical_core_id
@@ -54,11 +54,11 @@ def _mixed(batch, device, sample):
     )
 
 
-def _plan(batch, device, peer, sample, root):
+def _plan(batch, device, peer, sample, root, rank):
     worker = batch.worker
     layer = swa.create_binding(worker, device_ids=(device,), built=swa.build(build_dir=root), build_dir=root)
     layer.batch = batch
-    config = Ep2Config(peer, 0, {})
+    config = Ep2Config(peer, 0, {}, rank=rank)
     options = dict(sample["gate"]["options"], ep2_peer=peer, layer=0)
     inputs = dict(sample["gate"], options=options, ep2_config=config)
     routed = layer.stages["gate"] = gate.prepare(worker, inputs, batch=batch)
@@ -84,12 +84,20 @@ def _plan(batch, device, peer, sample, root):
 
 def _launch(batch, layers, devices, root):
     left, right = layers
-    Table().write(
+    args = []
+    signature = left.bindings.signature()
+    for layer in layers:
+        tasks = layer.bindings.arguments()
+        layer.bindings.require_live(layer.batch, tasks)
+        if layer.bindings.signature() != signature:
+            raise ValueError("EP2 MoE ranks must share the root ABI")
+        args.append(tasks[0])
+    Table(len(left.bindings.windows), *args).write(
         root,
         schedule()[:1],
         devices,
-        [(left.bindings.records, None, None)],
-        peer_layers=[(right.bindings.records, None, None)],
+        [(paired_records(left, right), None, None)],
+        peer_layers=[(paired_records(right, left), None, None)],
     )
     children = [*gate.build(build_dir=root / "gate").children, *ffn.build(build_dir=root / "ffn").children]
     kernels = swa.layer_children(left.built, left.bindings, root / "bindings.h", children)
@@ -99,18 +107,16 @@ def _launch(batch, layers, devices, root):
         build_dir=str(root),
         extra_include_dirs=[str(root)],
     )
-    program = ChipCallable.build(
-        platform="wsesim",
-        signature=left.bindings.signature(),
+    # Gate and Combine use ordinary paired SRAM spans, not receiver pools.
+    program = build_hbg_callable(
+        pools=(),
+        signature=signature,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
         children=kernels,
     )
-    for layer in layers:
-        layer.bindings.require_live(layer.batch, layer.bindings.arguments())
-    args = [layer.bindings.arguments()[0] for layer in layers]
-    handle = batch.worker.register(program)
+    handle = batch.worker.register(program.chip)
 
     def group(orch, _args, _config):
         orch.submit_next_level_group(handle, args, left.config, workers=[layer.worker.child for layer in layers])
@@ -142,7 +148,7 @@ def deploy_moe_ep2(worker, samples, *, device_ids, build_dir):
             if len(plans) != len(devices):
                 raise ValueError("expected one rank plan per device")
             layers = [
-                _plan(active, devices[i], devices[1 - i], samples[i], root) for i, (_, active) in enumerate(plans)
+                _plan(active, devices[i], devices[1 - i], samples[i], root, i) for i, (_, active) in enumerate(plans)
             ]
         _launch(batch, layers, devices, root)
         yield layers

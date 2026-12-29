@@ -10,63 +10,90 @@
 """One native group containing every device's backbone tasks."""
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, TaskArgs
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.wse._arena import build_hbg_callable
 
 from ...common import fixed_global_regions as storage
-from ...common.host_binding import retire_registrations
+from ...common.ep2 import paired_records
+from ...common.host_binding import retire_registrations, window_tensor
 from ...layers.l0_swa import program as swa
 from ...layers.l2_c2_full.kernels.orchestration import cache_producers
 from ...operators.sparse_attn import program as attention
 from .bindings import Table, children, compile_root
 
 
-def _member(model, batch):
+def _member(model, batch, peer=None):
     layers, steps = model.layers, model.steps
     data = []
-    if len(layers) != len(steps):
-        raise ValueError("each scheduled step requires one planned layer")
-    for layer, step in zip(layers, steps):
+    taps = {}
+    for layer, step in zip(layers, steps, strict=True):
         abi = layer.bindings
         abi.require_live(batch, abi.arguments())
         front = layer.stages["front"]["bindings"]
         sparse = layer.stages["swa"]["bindings"].records if step.family == "swa" else None
-        data.append((abi.records, front.records, sparse))
+        stages = abi.records if peer is None else paired_records(layer, peer.layers[step.layer])
+        if step.layer in model.features:
+            # Use the actual producer's Core and keep both views until the backbone retires.
+            taps[step.layer] = []
+            for x, y in zip(layer.outputs["x"], model.features[step.layer], strict=True):
+                slot = model.core_index[x.core]
+                window = model.windows[slot]
+                if x.core != y.core or any(
+                    ep.address.base < window.base
+                    or ep.address.base + ep.nbytes > window.base + window.nbytes - model.receiver_bytes
+                    for ep in (x, y)
+                ):
+                    raise ValueError("feature output must reside beside its source")
+                taps[step.layer].append((slot, x.core, x.address.base - window.base, y.address.base - window.base))
+        data.append((stages, front.records, sparse))
     first = layers[0].bindings
     root_args = TaskArgs()
     base = first.arguments()[0]
     for i in range(120):
-        root_args.add_tensor(base.tensor(i), base.tag(i))
-    for step, owner in zip(steps, layers):
+        root_args.add_tensor(window_tensor(model.windows[i], reserve=model.receiver_bytes), base.tag(i))
+    for step, owner in zip(steps, layers, strict=True):
         if step.layer not in model.caches:
             continue
         args = owner.bindings.arguments()[0]
         root_args.add_tensor(args.tensor(120), args.tag(120))
-    return data, root_args, first.signature()[:120] + [D.INOUT] * len(model.caches)
+    return data, root_args, first.signature()[:120] + [D.INOUT] * len(model.caches), taps
 
 
 def _compile(model, batch, peer=None):
-    data, root_args, signature = _member(model, batch)
+    if peer is not None and (
+        model.steps != peer.steps or model.cores != peer.cores or model.receiver_bytes != peer.receiver_bytes
+    ):
+        raise ValueError("EP2 ranks must share the schedule and receiver pool layout")
+    data, root_args, signature, taps = _member(model, batch, peer)
     devices = model.devices
     peer_data = None
     args = [root_args]
     if peer is not None:
-        peer_data, peer_args, peer_signature = _member(peer, peer.layers[0].batch)
-        if signature != peer_signature or model.steps != peer.steps:
-            raise ValueError("EP2 ranks must share the root ABI and schedule")
+        peer_data, peer_args, peer_signature, peer_taps = _member(peer, peer.layers[0].batch, model)
+        if signature != peer_signature or taps != peer_taps:
+            raise ValueError("EP2 ranks must share the root ABI and feature layout")
         devices += peer.devices
         args.append(peer_args)
-    Table().write(model.root, model.steps, devices, data, peer_layers=peer_data)
+    Table(len(model.windows), *args).write(model.root, model.steps, devices, data, peer_layers=peer_data, features=taps)
     kernels = children(model)
     platform = swa._descriptor(model.layers[0].built).platform
     binary = compile_root(model.root, platform=platform)
-    program = ChipCallable.build(
-        platform=platform,
+    program = build_hbg_callable(
+        pools=[(core, model.receiver_bytes) for core in model.cores],
         signature=signature,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
         children=kernels,
     )
+    if peer is not None:
+        # L3 registers the chip directly. Supply the private slots normally
+        # bound by the L2 arena from each rank's reserved window tails.
+        for member, root in zip((model, peer), args, strict=True):
+            for window in member.windows:
+                pool = window + (window.nbytes - member.receiver_bytes)
+                root.add_tensor(pool.tensor((member.receiver_bytes,), DataType.UINT8), TensorArgType.INOUT)
+        return program.chip, args
     return program, args
 
 
@@ -115,8 +142,9 @@ def execute(model, batch, *, peer=None):
     def before_submit():
         for member in models:
             for scan in member.scans.values():
-                if scan.fixed_writes:
-                    storage.begin_writes(member.worker, scan.fixed_writes)
+                writes = scan.writable_writes()
+                if writes:
+                    storage.begin_writes(member.worker, writes)
 
     def group(orch, _args, _config):
         orch.submit_next_level_group(handle, args, first.config, workers=[m.worker.child for m in models])

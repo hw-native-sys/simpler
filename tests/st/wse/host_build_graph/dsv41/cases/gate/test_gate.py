@@ -75,6 +75,20 @@ def test_gate(worker, case, tmp_path):
                 assert count > 0 and not errors, "\n".join(errors)
         finally:
             remapped["batch"].close()
+
+        # All 384 columns fall in one threshold bin. Compare the raw Top6 order before any route sorting.
+        tied = module.prepare(
+            worker, dict(inputs, weights=np.zeros_like(inputs["weights"]), bias=np.zeros_like(inputs["bias"]))
+        )
+        try:
+            batch = tied["batch"]
+            batch.wait(batch.launch(handle, module.arguments(tied, group_ids=(0, 1))), timeout=300)
+            results = module.output_bindings(worker, tied)
+            for ids, weights in zip(results["selected"], results["weights"], strict=True):
+                np.testing.assert_array_equal(read(worker, ids, "<i4", (6,)), np.arange(6))
+                np.testing.assert_allclose(read(worker, weights, "<f4", (6,)), 0.25, atol=1e-6)
+        finally:
+            tied["batch"].close()
     finally:
         worker.unregister(handle)
 

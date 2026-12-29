@@ -13,6 +13,7 @@
 #include <string_view>
 #include "launch.h"
 #include "calendar_plan.h"
+#include "release_order.h"
 
 namespace {
 struct Wire {
@@ -21,13 +22,63 @@ struct Wire {
     WseBlockPlan placements[2]{};
     uint32_t indices[3]{0, 1, 1};
     wse::CalendarRow rows[2]{{0, 0, 0}, {0, 1, 0}};
-    wse::UrmaRegistration registration{};
+    WseBoundaryView boundary{};
 };
 
 void kernel(int64_t *) {}
+
+bool check_chain_order() {
+    // Core 0 retires T0 before T1.0 publishes. T2 forwards that notification
+    // to T3.0. T3.1 only knows T1.1 on Core 1, even though its tick is later.
+    std::vector<wse::CalendarTask> tasks(4);
+    tasks[0].block_cores = {0};
+    tasks[1].block_cores = {0, 1};
+    tasks[2].block_cores = {2};
+    tasks[3].block_cores = {3, 4};
+    const wse::CoreCalendar calendar{
+        {0, 2, 3, 4, 5, 6}, {{0, 0, 0}, {1, 0, 1}, {1, 1, 1}, {2, 0, 2}, {3, 0, 3}, {3, 1, 3}}
+    };
+    const std::vector<WseTensorNotify> out{{1, 0, 0, {2, 0}, 512}, {1, 1, 0, {4, 0}, 512}, {2, 0, 0, {3, 0}, 512}};
+    const std::vector<WseTensorWait> waits{{2, WseTensorWait::ALL_BLOCKS, 0}, {3, 0, 2}, {3, 1, 1}};
+    std::vector<WseReleaseUse> uses{{0, 0, 0, 0}, {0, 3, 0, 1}, {0, 3, 1, 1}, {1, 0, 0, 0},
+                                    {1, 1, 0, 0}, {1, 3, 0, 1}, {2, 0, 0, 0}, {2, 3, 0, 1}};
+    wse::prune_chain_releases(tasks, calendar, out, waits, uses);
+    if (uses.size() != 4 || uses[0].task != 0 || uses[1].task != 3 || uses[1].block != 1 || uses[2].task != 1 ||
+        uses[3].task != 3 || uses[3].block != 0)
+        return false;
+    // The same chain does not prove that an asynchronous push has arrived.
+    tasks[0].async_push = true;
+    uses = {{0, 0, 0, 0}, {0, 3, 0, 1}};
+    wse::prune_chain_releases(tasks, calendar, out, waits, uses);
+    return uses.size() == 2;
+}
+
+bool check_release_order() {
+    // Only Block 0 of Task 2 inherits Task 0's completion through Ready.
+    // Two downstream writers wait on different Blocks of that producer.
+    const std::vector<WseTensorNotify> outputs{{1, 0, 0, {0, 0}, 512}, {2, 0, 0, {0, 1}, 512}, {2, 1, 0, {0, 2}, 512}};
+    const std::vector<WseTensorWait> waits{{2, 0, 0}, {3, 0, 1}, {3, 1, 2}};
+    std::vector<WseReleaseUse> handoff{{0, 0, 0, 0}, {0, 3, 0, 1}, {0, 3, 1, 1}, {0, 4, 0, 1}};
+    wse::prune_releases({{}, {0}, {}, {}, {2}}, outputs, waits, handoff);
+    if (handoff.size() != 2 || handoff[0].task != 0 || handoff[1].task != 3 || handoff[1].block != 1) return false;
+
+    // An independent contributor in the next batch still gates both writers.
+    std::vector<std::vector<int32_t>> fanins(67);
+    handoff.clear();
+    for (uint32_t i = 0; i < 65; ++i) {
+        handoff.push_back({1, i, 0, 0});
+        if (i < 64) fanins[65].push_back(i);
+    }
+    fanins[66] = {65};
+    handoff.push_back({1, 65, 0, 1});
+    handoff.push_back({1, 66, 0, 1});
+    wse::prune_releases(fanins, {}, {}, handoff);
+    return handoff.size() == 3 && handoff[0].task == 64 && handoff[1].task == 65 && handoff[2].task == 66;
+}
 }  // namespace
 
 int main() {
+    if (!check_release_order() || !check_chain_order()) return 1;
     alignas(128) std::byte tasks[SCHEDULER_GRAPH_TASK_STORAGE_STRIDE]{};
     alignas(128) std::byte sram[2][16384]{};
     wse::SramRegion regions[2];
@@ -89,14 +140,17 @@ int main() {
     sync_region.runtime_base = sync_region.base + sync_region.capacity;
     sync_region.reserve = 0;
     const uint64_t idle_usage = admit("explicit_core_0");
-    descriptor.urma_count = 1;
-    descriptor.urma_offset = sizeof(wire);
-    admit("truncated_urma_table");
-    descriptor.urma_offset = offsetof(Wire, registration);
-    admit("missing_urma_port");
+    descriptor.boundary_count = 1;
+    descriptor.boundary_offset = sizeof(wire);
+    admit("truncated_boundary_table");
+    descriptor.boundary_offset = offsetof(Wire, boundary);
+    wire.boundary.base = regions[0].base;
+    wire.boundary.bytes = wire.boundary.dense_bytes = 4;
+    wire.boundary.access = WseBoundaryRead;
+    admit("boundary_without_urma_port");
     wse::UrmaPort empty{};
     admit("incomplete_urma_port", &empty);
-    descriptor.urma_offset = descriptor.urma_count = 0;
+    descriptor.boundary_offset = descriptor.boundary_count = 0;
     sync_region.reserve = sync_region.capacity;
     sync_region.runtime_base = sync_region.base;
     descriptor.nodes_address =
@@ -218,6 +272,61 @@ int main() {
         const auto &right = calendar.rows[i + 2];
         if (left.task != i || right.task != i || left.tick != right.tick || left.block == right.block) return 1;
     }
+    // The two writes serialize on Core 0. The first reader need not wait for the second
+    // write, and a third Block has no input. A control successor must still join all three.
+    std::vector<wse::CalendarTask> fanout{{{0, 0}, {}}, {{1, 2, 3}, {}}, {{4}, {1}}};
+    const std::vector<WseTensorNotify> outputs{{0, 0, 0, {1, 0}, 512}, {0, 1, 0, {2, 0}, 512}};
+    const std::vector<WseTensorWait> inputs{{1, 0, 0}, {1, 1, 1}};
+    auto check_ticks = [&](std::array<uint32_t, 6> ticks) {
+        if (!wse::build_core_calendar(fanout, 5, calendar, outputs, inputs) || calendar.rows.size() != ticks.size())
+            return false;
+        for (size_t i = 0; i < ticks.size(); ++i)
+            if (calendar.rows[i].tick != ticks[i]) return false;
+        return true;
+    };
+    if (!check_ticks({0, 1, 1, 2, 0, 3})) return 1;
+    fanout[1].waits = {0};
+    if (!check_ticks({0, 1, 2, 2, 2, 3})) return 1;
+    if (wse::build_core_calendar(fanout, 5, calendar, outputs, {{1, 3, 0}})) return 1;
+
+    // A completion successor cannot take the Core needed by its predecessor's barrier peer.
+    // Task 1 writes two slices on Core 2. Task 4 needs both its own slice and Task 2's completion.
+    std::vector<wse::CalendarTask> barrier{{{0}, {}}, {{2, 2}, {}}, {{1}, {}}, {{0}, {}}, {{0, 0}, {2}}};
+    barrier[2].uses_group = barrier[3].uses_group = true;
+    const std::vector<WseTensorNotify> slices{{1, 0, 0, {0, 0}, 512}, {1, 1, 0, {0, 1}, 512}};
+    const std::vector<WseTensorWait> reads{{4, 0, 0}, {4, 1, 1}};
+    if (!wse::build_core_calendar(barrier, 3, calendar, slices, reads, {{2, 3}})) return 1;
+    if (calendar.indices[1] != 4 || calendar.rows[1].task != 3 || calendar.rows[2].task != 4 ||
+        calendar.rows[2].block != 0)
+        return 1;
+
+    // A Group member can publish its output before the barrier. Its reader
+    // must still run between that member and the peer waiting for the reader.
+    std::vector<wse::CalendarTask> handoff{{{0}, {}}, {{1}, {}}, {{2}, {1}}};
+    handoff[0].uses_group = handoff[2].uses_group = true;
+    if (!wse::build_core_calendar(handoff, 3, calendar, {outputs[0]}, {inputs[0]}, {{0, 2}})) return 1;
+    if (calendar.rows[0].tick >= calendar.rows[1].tick || calendar.rows[1].tick >= calendar.rows[2].tick) return 1;
+
+    // A release joins contributors across Cores. Only replacement writers
+    // wait, except when synchronized launch requires a single start tick.
+    std::vector<wse::CalendarTask> reuse{{{0, 0}, {}}, {{1, 2}, {}}, {{3, 4}, {}}};
+    const std::vector<WseReleaseUse> uses{{0, 0, 0, 0}, {0, 0, 1, 0}, {0, 1, 0, 0}, {0, 2, 0, 1}, {0, 2, 1, 1}};
+    if (!wse::build_core_calendar(reuse, 5, calendar, {}, {}, {}, uses)) return 1;
+    if (calendar.rows[4].tick != 2 || calendar.rows[5].tick != 2) return 1;
+    reuse[2].sync_start = true;
+    if (!wse::build_core_calendar(reuse, 5, calendar, {}, {}, {}, {{1, 0, 1, 0}, {1, 2, 1, 1}})) return 1;
+    if (calendar.rows[4].tick != 2 || calendar.rows[5].tick != 2) return 1;
+    if (wse::build_core_calendar(reuse, 5, calendar, {}, {}, {}, {{1, 2, 0, 0}, {1, 0, 0, 1}})) return 1;
+
+    // A single retirement can satisfy both the last Task predecessor and
+    // the last contributor. The writer gets exactly one row in that case.
+    const std::vector<wse::CalendarTask> both{{{0}, {}}, {{0}, {0}}, {{0}, {1}}};
+    if (!wse::build_core_calendar(both, 1, calendar, {}, {}, {}, {{0, 0, 0, 0}, {0, 1, 0, 1}})) return 1;
+    if (calendar.rows.size() != 3 || calendar.rows[1].task != 1 || calendar.rows[2].task != 2) return 1;
+
+    // A writer in the same barrier round cannot wait for its peer to retire.
+    if (wse::build_core_calendar(handoff, 3, calendar, {}, {}, {{0, 2}}, {{0, 0, 0, 0}, {0, 2, 0, 1}})) return 1;
+
     // A control has no row, but its successor must inherit the producer's finish tick.
     const std::vector<wse::CalendarTask> chain{{{0}, {}}, {{}, {0}}, {{1}, {1}}};
     const std::vector<std::vector<WseBlockPlan>> blocks{{{0, 1, {0}}}, {}, {{1, 1, {0}}}};

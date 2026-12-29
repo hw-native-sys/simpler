@@ -60,7 +60,9 @@ extern "C" int aicpu_execute(Runtime *) {
     EXPECT_EQ(cpu, kAllowedCpu);
     EXPECT_EQ(clock_reads, 2);
     EXPECT_EQ(platform_aicpu_affinity_thread_idx(), 0);
-    aicpu_phase_set_window(AicpuPhase::SchedWindow, 175, 225);
+    AicpuPhaseTimer timer(runtime_phase<0>(), 0);
+    timer.start(175);
+    timer.finish(225);
     EXPECT_TRUE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0));
     return 0;
 }
@@ -116,5 +118,5 @@ TEST(A5RunWallEntry, FilteredCallbacksDefineBothEndsOfTheLaunch) {
     EXPECT_EQ(buffer.phases[executor].start_cycle, 160u);
     EXPECT_EQ(buffer.phases[executor].end_cycle, 240u);
     EXPECT_EQ(buffer.phases[NUM_AICPU_PHASES + executor].start_cycle, kPhaseUnset);
-    EXPECT_EQ(span[static_cast<int>(AicpuPhase::SchedWindow)], 50u);
+    EXPECT_EQ(span[static_cast<int>(runtime_phase<0>())], 50u);
 }

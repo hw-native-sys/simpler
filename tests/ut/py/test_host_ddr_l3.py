@@ -542,6 +542,8 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         cid=1,
         config=CallConfig(),
         provenance=SimpleNamespace(_asdict=lambda: {}),
+        input_pack_offset=-1,
+        trace_attrs="",
         entry_addr=0,
         entry_buf=None,
         activated=activation == "immediate",

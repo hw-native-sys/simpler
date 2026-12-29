@@ -11,7 +11,9 @@
 
 #include "dma_engine.h"
 #include "wse/dma_counter.h"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <cassert>
 #include <future>
@@ -127,11 +129,145 @@ void check_shared_counter() {
     first.unbind();
     second.unbind();
 }
+void check_batcher_dma() {
+    using namespace wse;
+    std::array<uint8_t, 1024> batcher{}, sram{}, gm{}, public_src{}, public_dst{};
+    for (size_t i = 0; i < batcher.size(); ++i)
+        batcher[i] = static_cast<uint8_t>(i % 251 + 1);
+    public_src.fill(37);
+    const uint64_t staging = reinterpret_cast<uint64_t>(batcher.data());
+    const uint64_t local_sram = reinterpret_cast<uint64_t>(sram.data());
+    const uint64_t local_gm = reinterpret_cast<uint64_t>(gm.data());
+    const uint64_t public_from = reinterpret_cast<uint64_t>(public_src.data());
+    const uint64_t public_to = reinterpret_cast<uint64_t>(public_dst.data());
+
+    // Occupy every public PE ticket and park the public DMA worker mid-copy.
+    // Batcher traffic must still progress without either resource.
+    DmaEngine ordinary(0, {{public_from, public_src.size(), 0, 0}, {public_to, public_dst.size(), 1, 0}}, {}, 1);
+    DmaDescriptor public_slots[DmaSlotsPerCore]{};
+    DmaCompletionWord public_done[DmaSlotsPerCore]{};
+    std::promise<void> public_begun, public_resume;
+    auto public_gate = public_resume.get_future();
+    ordinary.bind(public_slots, public_done, {}, [&](const DmaTraceEntry &entry) {
+        if (entry.phase == DmaPhase::Begin && entry.transfer.dst == public_to) {
+            public_begun.set_value();
+            public_gate.wait();
+        }
+    });
+    const auto port = ordinary.port();
+    std::array<DmaEvent, DmaSlotsPerCore> public_events{};
+    for (uint32_t i = 0; i < public_events.size(); ++i) {
+        public_events[i] =
+            port.submit(port.engine, i / DmaSlotsPerPe, {public_to + i * 8, public_from + i * 8, 1, 8, 0, 0});
+        if (!i) public_begun.get_future().wait();
+    }
+
+    BatcherDmaEngine internal({staging, batcher.size()}, {{local_sram, sram.size()}, {local_gm, gm.size()}});
+    std::atomic<uint32_t> wakes{0};
+    internal.bind([&] {
+        ++wakes;
+    });
+    std::array<DmaEvent, 8> received{};
+    for (uint32_t i = 0; i < received.size(); ++i) {
+        // Cover both legal destination memory types and leave holes in each
+        // destination. The source pitch is deliberately different.
+        const auto destination = (i % 2 ? local_gm : local_sram) + i * 64;
+        const auto event = internal.submit({destination, staging + i * 64, 2, 8, 12, 16});
+        assert(event);
+        received[i] = *event;
+    }
+    internal.drain();
+    assert(wakes == received.size());
+    assert(!port.test(port.engine, public_events[0]));
+    const DmaTransfer next{local_gm + 512, staging + 512, 1, 16, 0, 0};
+    // Completion alone does not recycle the internal ticket.
+    assert(!internal.submit(next));
+    for (uint32_t i = 0; i < received.size(); ++i) {
+        assert(internal.test(received[i]));
+        const auto &destination = i % 2 ? gm : sram;
+        for (uint32_t j = 0; j < 8; ++j) {
+            assert(destination[i * 64 + j] == batcher[i * 64 + j]);
+            assert(destination[i * 64 + 16 + j] == batcher[i * 64 + 12 + j]);
+            assert(destination[i * 64 + 8 + j] == 0);
+            assert(destination[i * 64 + 24 + j] == 0);
+        }
+    }
+    must_reject([&] {
+        internal.test(public_events[0]);
+    });
+    must_reject([&] {
+        port.test(port.engine, received[0]);
+    });
+
+    // The converse: the public DMA can complete while every Batcher ticket is retained.
+    public_resume.set_value();
+    for (const auto event : public_events)
+        port.wait_source(port.engine, event);
+    assert(std::equal(public_src.begin(), public_src.begin() + public_events.size() * 8, public_dst.begin()));
+    assert(!internal.submit(next));
+    ordinary.unbind();
+
+    for (const auto event : received)
+        internal.release(event);
+    must_reject([&] {
+        internal.test(received[0]);
+    });
+    must_reject([&] {
+        internal.release(received[0]);
+    });
+    // The private DMA port rejects kernel-facing or out-of-region transfers.
+    must_reject([&] {
+        internal.submit({staging, local_sram, 1, 4, 0, 0});
+    });
+    must_reject([&] {
+        internal.submit({public_to, staging, 1, 4, 0, 0});
+    });
+    must_reject([&] {
+        internal.submit({local_gm, staging + batcher.size() - 1, 1, 4, 0, 0});
+    });
+    must_reject([&] {
+        internal.submit({local_gm, staging, 2, 8, 8, 4});
+    });
+    must_reject([&] {
+        internal.submit({local_gm, staging, 1, 4, 0, 0, local_gm + 4});
+    });
+
+    // Unbind drains an already accepted receive without needing a PE event
+    // release, then invalidates its ticket before the next run binds.
+    const auto pending = internal.submit(next);
+    assert(pending);
+    internal.unbind();
+    assert(std::equal(batcher.begin() + 512, batcher.begin() + 528, gm.begin() + 512));
+    must_reject([&] {
+        internal.test(*pending);
+    });
+    must_reject([&] {
+        internal.submit(next);
+    });
+    internal.bind([&] {
+        ++wakes;
+    });
+    const auto reused = internal.submit({local_gm + 528, staging + 528, 1, 16, 0, 0});
+    assert(reused && reused->slot == pending->slot && reused->id != pending->id);
+    must_reject([&] {
+        internal.test(*pending);
+    });
+    internal.drain();
+    internal.release(*reused);
+    assert(wakes == received.size() + 2);
+    internal.clear_observer();
+    const auto detached = internal.submit({local_gm + 544, staging + 544, 1, 16, 0, 0});
+    assert(detached);
+    internal.unbind();
+    assert(wakes == received.size() + 2);
+    assert(std::equal(batcher.begin() + 528, batcher.begin() + 560, gm.begin() + 528));
+}
 }  // namespace
 
 int main() {
     check_byte_progress();
     check_shared_counter();
+    check_batcher_dma();
     using namespace wse;
     std::array<uint8_t, 32> src{}, foreign{};
     alignas(uint32_t) std::array<uint8_t, 32> peer{};

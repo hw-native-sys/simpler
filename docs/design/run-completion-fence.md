@@ -48,14 +48,28 @@ requests that record when any diagnostic in its own `CallConfig` is enabled;
 DFX-off eager and captured Kernel calls have no private record. A zero
 result address disables private publication. AICPU binds each invocation
 when its entry gate admits the callback group.
-Required terminal handoff, signed callback errors and explicit RTS observation
-remain part of execution without a private record.
+Required terminal handoff and signed callback errors remain part of execution
+without a private record. Explicit waits check RTS status. For an eager
+framework operator the framework owns asynchronous error observation.
 
-Preparation initializes a cold `NativeInvocationResultStorage` once. When
-reacquiring idle storage it clears just the four-byte verdict before exposing
-the address, preserving replay evidence even if the next launch fails before
-AICPU entry. A failed copy leaves the lease unreadable and available for
+Preparation initializes a cold `NativeInvocationResultStorage` once. On
+reuse it normally clears just the four-byte verdict, preserving replay
+evidence. A failed copy leaves the lease unreadable and available for
 checked retry. Diagnostic capture prepares its allocation before recording.
+
+An A5 Calendar Program call without diagnostics or a completion feedback
+callback needs only error detail. It can skip that copy when the same
+allocation was returned after successful SDK observation, validation and
+reclamation. A failed or contradictory record read also disqualifies the
+allocation. The proof belongs to the allocation and expires on use, including
+an abandoned preparation. An unobserved event or an idle slot alone cannot
+establish success.
+
+On this path a retained `Ok` may predate the launch. The host accepts only
+a published error from the record, leaves any other value undecided, and
+uses the SDK for the outcome. This includes a launch that never reaches
+AICPU entry. Callers needing positive completion evidence, including PGO
+feedback, still start with an undecided record.
 
 Each actual device entry clears the verdict, including on replay. The last
 callback writes the status, source and optional payload, completes any
@@ -96,7 +110,7 @@ So a run gets a boundary of its own.
 
 ## Direct L2 execution completion and result delivery
 
-A direct L2 call can return its execution slot before result observation.
+A direct L2 call with a result handle can return its execution slot before result observation.
 Its native carrier, original streams, error attribution and caller buffer
 borrows remain live through wait/finalize or owner close. An L2
 `RunHandle.done` query can drive physical retirement and cache completion or
@@ -105,6 +119,11 @@ a terminal error. The caller still needs a successful wait before consuming
 explicit wait can observe subsequent work queued on shared streams. On
 A2/A3 and A5, Program early enqueue leases an exclusive pair through result
 observation.
+
+An [eager Kernel operator](native-framework-submission.md#eager-kernel-operators)
+returns no handle. Simpler can release its native carrier and buffer borrows
+after proving last use and completing cleanup. The framework may observe
+asynchronous errors later.
 
 The pipeline grant bounds active executions. Outstanding results can retain
 more carriers than that grant. `ChipWorker.unobserved_completed_run_count`
@@ -189,8 +208,9 @@ polling a drained execution checks `physical_complete`. Caller-owned
 submissions stay `Idle` because the caller observes completion.
 
 On an execution failure, an owned Program context keeps its bounded device drain
-and reset policy. A borrowed kernel context is poisoned without a device-wide
-drain or reset; the caller owns device recovery. The native entry
+and reset policy. Simpler can stop admission on a failed Kernel worker.
+The caller owns recovery of its borrowed context. Simpler never drains or
+resets the whole device on that path. The native entry
 `simpler_launch_run_on_stream` binds a borrowed caller stream to an already
 prepared run. Public `Worker.init(borrowed_context_generation=...)` and
 `Worker.submit(..., caller_stream=...)` use this same native path. Caller-owned
@@ -269,10 +289,13 @@ A growing buffer can fit the pinned memory budget on its own even when the
 old and new buffers cannot coexist. A cached output can also leave too little
 space for a later run's execution gate, URMA drain report or launch metadata.
 If one of these required allocations or the output reservation runs out of
-pinned memory, the runner reclaims idle transfer buffers. An input checkout
-or an outstanding DMA reference protects its buffer. The runner retries only
-the failed allocation, once, if it freed storage. It never repeats preparation,
-queue acquisition or stream submission to recover memory.
+pinned memory, the runner reclaims idle transfer buffers and unused pinned
+Calendar snapshots. A snapshot remains leased from reservation through
+readback and training, including any unconfirmed stream drain. The runner
+can reclaim a snapshot left idle by a failed device allocation. An input
+checkout or outstanding DMA reference also protects its buffer. If the
+runner freed storage, it retries only the failed allocation, once. It never
+repeats preparation, queue acquisition or stream submission to recover memory.
 
 A required allocation that still fails stops preparation. For an output
 reservation that still lacks space, the runner selects direct D2H before
@@ -304,28 +327,62 @@ native run storage alive through explicit wait or close. Launch returns an
 enqueue result; wait/finalize report the native drain outcome, with the status
 scope described below.
 
-Successful caller-stream synchronization observes device execution; it does not
-tear down Simpler's host resources. Native finalization or `Worker.close()` is
-still required, with the borrowed context and stream alive through cleanup.
-`Worker.close()` owns accepted handles, including dropped or unwaited handles;
-callers need not wait each handle separately. Host bookkeeping and cleanup
-failures use the finalization return code or close exception. SDK synchronization
-cannot certify that later host cleanup succeeded, and no asynchronous callback
-or private success verdict is substituted for those lifecycle results.
+Keep the borrowed context and stream alive through cleanup. Native
+finalization or `Worker.close()` releases Simpler's Host resources and can
+report bookkeeping or cleanup failures even after a successful SDK wait.
+`Worker.close()` owns accepted handles, including dropped or unwaited handles.
 
 ```text
 caller/AICPU: prior work -> metadata/descriptor H2D -> record Fork -> kernel -> wait CoreDone -> [output D2H] -> record CpuDone -> record Tail -> later work
 AICore:                                            wait Fork -> kernel -> record CoreDone
 ```
 
-An explicit caller is the actual AICPU execution stream, not a third stream
-joined to a hidden AICPU queue. `Fork` precedes the AICPU kernel: that kernel can
-wait for AICore's handshake, so putting the fork after it would deadlock.
-`CpuDone` follows both the AICPU kernel and the wait for `CoreDone`; caller
+The caller stream executes the AICPU kernel. That kernel can wait for
+AICore's handshake, so `Fork` must precede it to avoid deadlock.
+`CpuDone` follows both the AICPU kernel and the wait for `CoreDone`. Caller
 ordering requires this whole-operator join even without cross-run early enqueue.
-A controlled AICPU failure is therefore on the caller stream itself. Completion
-events and nonblocking queries are not error verdicts; the caller observes the
-RTS execution error through stream synchronization.
+The caller can queue dependent work immediately. An AICPU error occurs on
+the caller stream itself. The wait for `CoreDone` orders access to AICore
+outputs but carries no general guarantee of forwarding a stream-local error.
+
+### Who checks the streams
+
+| Submission | Completion and error observation |
+| ---------- | -------------------------------- |
+| Program or explicit Kernel result | Simpler checks the original bound pair during explicit observation or finalization. |
+| Eager Kernel operator | Simpler retires the call using its own boundaries and cleanup proofs. The framework observes errors at its synchronization points. |
+| Captured Kernel | The model owner observes replay. Model destruction and last use govern release of the original run. |
+
+`Worker.enqueue_kernel` requires a borrowed eager caller reporting
+`ACL_STOP_ON_FAILURE`, DEVICE/NONE tensors and no diagnostics. Simpler checks
+the policy without modifying it. CANN's
+[STOP contract](https://www.hiascend.com/doc_center/source/zh/canncommercial/900/programug/acldevg/runtime_doc_dev_0017.html)
+applies to all streams in the same context, including the internal AICore
+stream on A3. The native launch checks eligibility
+on the actual caller before submitting work. After physical completion,
+execution retirement and release of bindings, `simpler_transfer_completed_kernel_run`
+can release the carrier. Drain and close retry an intact transfer without
+observing either execution stream again. A failed completion check keeps
+the original run live for another attempt at proving last use. If a partial
+launch failed to record its boundaries, recovery can still require a first
+drain. Once both execution boundaries complete, a missing caller tail
+requires only a caller drain.
+
+A3 tests of internal AICore exceptions, scheduler failures and execution
+timeouts surfaced through the framework's Event or caller stream under STOP.
+The framework must also handle host queue errors; an Event can complete even
+when a queued callback was rejected before launch. These observations do not
+prove that every possible error is detectable by an Event alone.
+
+An all-CONTINUE context allowed an internal AICore exception without stopping
+an independent stream; the caller waiting on the failed operation timed out.
+The eager operator entry rejects CONTINUE before launch. Applications that
+need Simpler to check the bound pair select `Worker.submit(...).wait()` or an
+explicit queued ticket. Numerical anomalies such as floating-point infinity
+can complete successfully at the SDK level; checking them belongs to the
+application's numerical validation, with either completion contract.
+
+### Physical retirement and explicit results
 
 Ordinary physical progress and slot refill use the run's own boundaries and
 queued-wait-consumption proofs. They can finish copying Program outputs to
@@ -333,22 +390,14 @@ borrowed Host ranges without a private-result read or whole-stream synchronizati
 The internal `wait_run_completion` follows the same rule. Neither operation
 observes SDK success. Blocking admission may need to observe an older
 completed call to release retained resources.
-Explicit native wait/finalize observes
-the original bound streams once and caches its result. That observation is
-stream-wide: later caller work can affect its latency or returned RTS error.
-There is no isolated per-run error attribution promise. Boundary or `Tail`
-success proves covered last use and does not replace this error observer.
+Explicit wait/finalize checks the original bound streams once and caches
+the result for TMR and HBG, including A5 resident HBG. Later work on either
+stream can affect latency or the returned RTS error. The result cannot
+isolate a fault to one invocation. Normal explicit success requires no
+private-result D2H. Diagnostic records supply detail on a failure.
 
-Explicit observation uses the original run's bound streams for TMR and HBG,
-including A5 resident HBG. Normal explicit success performs no private-result
-D2H; diagnostic records cannot replace the SDK verdict. This completion and
-observation implementation still needs fixed-source hardware qualification.
-Earlier caller-error qualification does not qualify a different source version
-or mode. None of this opens capture/replay or proves arbitrary Core faults use
-the same status channel.
-
-`RunCallerOrder` owns two reusable events for this alias: `Fork` and `Tail`,
-allocated lazily per occupied slot. There is no caller-to-CPU Start edge and no
+`RunCallerOrder` owns two reusable events when the caller runs the AICPU kernel.
+It allocates `Fork` and `Tail` lazily per occupied slot. There is no caller-to-CPU Start edge and no
 CPU-to-caller self wait. Poll queries `Tail`, and drain proves that tail consumed
 before retirement. The helper still supports a distinct caller, whose queued
 exit wait holds the AICPU boundary reference until its tail completes. No caller
@@ -383,8 +432,19 @@ The two kernel boundaries consume an ordinary publication fork; unproven partial
 work requires bounded private-stream discharge or quarantine. Bulk HBG arena
 publication and DFX writes retain their own synchronization. Worker eager
 uses the shared native lane. Native completion events and their caller
-references remain distinct from a captured-graph lifetime contract. A successful caller-owned submission returns its slot immediately.
-The caller finalizes the original run after ending model and in-flight uses.
+references remain distinct from a captured-graph lifetime contract.
+
+### Graph resource release
+
+A successful caller-owned submission returns its slot immediately. A graph
+ticket keeps the original run and its buffers across replays. Release
+requires the model destroy notice and the end of all in-flight uses.
+`finish_caller_submission` synchronizes the caller stream for a fully
+submitted run and drains both bound streams for a partial launch. Failure
+keeps the resources for recovery. The eager operator transfer cannot
+consume a [model-owned run](native-capture-common-contract.md).
+
+### Direct L2 admission and lifetime
 
 A direct L2 Python `Worker` owns the native `_ChipWorker` itself. Its callable
 handles, argument imports, source uses and close journal belong to `Worker`;
@@ -621,16 +681,12 @@ Measured on a2a3 / CANN 9.0, on a run whose AICPU kernel returns a fatal status
 | `aclrtSynchronizeStreamWithTimeout` with the run's timeout | **`507018`** |
 | `aclrtPeekAtLastError` *after* that synchronize | `507018` |
 
-So the stream synchronize does not merely *report* the exception, it is what
-**materializes** it: nothing observes the fault until that call runs, and there
-is no non-blocking form of it.
-
-That splits the drain path in two, and the split is deliberate:
-
-- **completion** — the run's own two boundaries. Bounded, run-scoped, and
-  unaffected by anything queued behind them.
-- **the device's verdict** — `sync_stream_pair`, because no other call produces
-  one.
+In this sample the first observer to report the error was the stream
+synchronization. Other failures can abort the context and surface earlier.
+The run's own boundaries prove physical completion independently of later
+queued work. Simpler uses `sync_stream_pair` for explicit results.
+[Eager framework operators](#who-checks-the-streams) leave the choice of
+error observation point to the framework.
 
 Explicit wait/result touches the whole bound pair under the stream contract.
 Its normal path performs no private-result read, including resident HBG. On an
@@ -657,8 +713,8 @@ D2H if pinned storage ran out. Use `simpler_query_run_completion` to check
 the completion boundary without retiring the run.
 An event/observer error without independent stop proof retains unknown debt.
 
-A live call keeps its opaque carrier and original stream handles through explicit
-observation. Execution scratch and tensor staging remain protected through
+A call with an explicit result keeps its opaque carrier and original stream
+handles through observation. Execution scratch and tensor staging remain protected through
 their last device, transfer and diagnostic uses. Once retirement has finished
 the Host copy, collecting a result does not require its original device
 output staging. The next call obtains backing through the same workspace
@@ -696,7 +752,7 @@ semantic result before terminal publication.
 The hierarchical Program child calls `ChipRun._raise_if_failed()` before sending
 its completion message; that result-delivery step can synchronize streams. It is
 separate from native physical progress and is not a Kernel progression gate.
-Borrowed streams remain live through explicit wait or close.
+Borrowed streams remain live through their last execution and cleanup uses.
 
 Exceptional close keeps unknown owners until the owned Program reset and all
 post-reset probes confirm generation end. Collector writers and host readers are

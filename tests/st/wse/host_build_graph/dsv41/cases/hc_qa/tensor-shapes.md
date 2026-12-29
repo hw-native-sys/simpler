@@ -6,7 +6,7 @@ The independent program and MLA Prolog use the same normalization and QA project
 
 ## Core partitioning
 
-In the 120-Core Runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per block. Block `r` uses Device child `r % 4` and entry `r // 4` in its ordered Core list. Logical block `r` owns hidden-dimension shard `Hᵣ = [64r, 64(r+1))`, covering all 8 tokens and 4 residual branches. The program accepts complete `X [8,4,5120]` and the kernel loads each Core’s `X [8,4,64]` in `[token, residual branch, local hidden channel]` order. Quantization scales are partitioned along the same hidden axis; block `r` corresponds to global MX32 groups `2r` and `2r+1`.
+In the 144-Core runtime, logical blocks 0–79 execute D80–D84, with 4 PEs per block. Block `r` uses region `r % 4` and entry `r // 4` in its ordered Core list. Logical block `r` owns hidden-dimension shard `Hᵣ = [64r, 64(r+1))`, covering all 8 tokens and 4 residual branches. The program accepts complete `X [8,4,5120]` and the kernel loads each Core’s `X [8,4,64]` in `[token, residual branch, local hidden channel]` order. Quantization scales are partitioned along the same hidden axis; block `r` corresponds to global MX32 groups `2r` and `2r+1`.
 
 ## Operator inputs and outputs
 
@@ -31,14 +31,14 @@ In standalone runs, D80 HC Pre also uses `1e-20`. D81 RMSNorm uses `1e-6`, which
 
 ## Simpler deployment
 
-Logical rank `r` uses child `r % 4` and physical Core `cores[r % 4][r // 4]`. The default lists contain Cores 0–19 on each Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. Each Device schedules two 20-Block tasks. `deploy_norm()` submits kernel 201 for local preparation, statistics reduction and gather, normalization and quantization. `deploy_projection()` submits kernel 1 for QA projection, reduction, gather and finalization. After HC Norm, MLA schedules QA Projection and Hidden Gather in parallel:
+Logical rank `r` uses physical Core `cores[r % 4][r // 4]`. The default lists contain the first 20 Cores of each of the four regions on one Device. Deployment uses the same ordered Core list for SRAM binding, task placement and Group members. The Device schedules two 80-Block tasks. `deploy_norm()` submits kernel 201 for local preparation, statistics reduction and gather, normalization and quantization. `deploy_projection()` submits kernel 1 for QA projection, reduction, gather and finalization. After HC Norm, MLA schedules QA Projection and Hidden Gather in parallel:
 
 ```text
 K201 → K1
      ↘ K229 → K18
 ```
 
-K1 occupies the 20 QA Cores and K229 occupies the disjoint 10 KV Cores on each Device. KV Projection waits for Hidden Gather. K201 closes its 80-Core Group so every remote BF16 NORM shard is visible before K229 reads it. Both reductions use the shared in-place AllReduce on the 80 SRAM endpoints registered during Host preparation.
+K1 occupies the 20 QA Cores and K229 occupies the disjoint 10 KV Cores in each region. KV Projection waits for Hidden Gather. K201 closes its 80-Core Group so every remote BF16 NORM shard is visible before K229 reads it. Both reductions use the shared in-place AllReduce on the 80 SRAM endpoints registered during Host preparation.
 
 [Native arena layout](../../operators/hc_qa/kernels/orchestration/layout.py) · [Native deployment](../../operators/hc_qa/kernels/orchestration/deploy.py)
 
@@ -68,3 +68,23 @@ The complete layer directly binds HC norm, residuals and coefficients. QA source
 
 The CPU QA reference accumulates decoded MX dot products in FP64 and
 rounds once to FP32 before BF16 conversion, as in the WO reference.
+
+## Output HC normalization
+
+[The output head](../../operators/hc_qa/kernels/incore/head.cpp) runs on the
+same 80 interleaved owners. K253 takes separate input views for BF16 X[8,4,64],
+FP32 pre_mix[8,4] and BF16 gamma[64]. Each PE owns two rows. The shared HC
+math multiplies the four BF16 streams by the FP32 coefficients, adds in
+stream order, then rounds the sum h to BF16. The output head skips the
+coefficient projection, activation quantization and QA projection.
+
+Each Core produces FP32 SumSq[8] from its h shard. PE 0 issues AllGather
+over all 80 Cores. Each PE adds the returned contributions for its two rows
+in hidden-rank order. Flash RMSNorm covers all 5120 columns with epsilon
+1e-20. The local BF16 h[8,64] and z[8,64] are two independent OUT views.
+Draft explicitly writes zero to row 7 of both outputs and contributes zero
+to SumSq[7]. All PEs participate in Block barriers. Only the private statistics
+workspace is INOUT. K255 reads the 80 z shards after K253 completes.
+
+[The distribution task](../../operators/hc_qa/kernels/incore/distribute.cpp)
+uses AllGatherV to deliver z to every [LM owner](../layers/lm_head/tensor-shapes.md).

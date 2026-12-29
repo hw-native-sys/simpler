@@ -19,7 +19,7 @@ import textwrap
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 import torch
@@ -49,9 +49,11 @@ def test_missing_swimlane_requires_matching_hardware_abort(tmp_path, monkeypatch
     )
     runner = MagicMock(capture=tmp_path)
     runner.submit.return_value.wait.side_effect = RuntimeError(receipt)
-    monkeypatch.setattr(boundaries, "CounterRunner", lambda *_: nullcontext(runner))
+    factory = MagicMock(return_value=nullcontext(runner))
+    monkeypatch.setattr(boundaries, "CounterRunner", factory)
     with pytest.warns(RuntimeWarning, match="Graph consumer execution unverified"):
-        boundaries.test_capacity_overflow_is_not_success("a5", [0], tmp_path, capfd, Scenario.GRAPH, 2)
+        boundaries.test_capacity_overflow_is_not_success("a5", [0], tmp_path, capfd, Scenario.GRAPH, 2, level=4)
+    assert factory.call_args.kwargs == {"profiling_level": 4, "disable_pgo": False}
     assert "Graph consumer execution unverified" in (tmp_path / "overflow.log").read_text()
     for log in (
         "",
@@ -65,12 +67,25 @@ def test_missing_swimlane_requires_matching_hardware_abort(tmp_path, monkeypatch
         failed_calendar_capture(tmp_path, "a5sim", receipt, -102, "ASYNC_WAIT_OVERFLOW")
 
 
+def test_overflow_after_success_without_diagnostics(tmp_path, monkeypatch, capfd):
+    runner = MagicMock()
+    runner.submit.return_value.wait.side_effect = RuntimeError("ASYNC_WAIT_OVERFLOW")
+    factory = MagicMock(return_value=nullcontext(runner))
+    monkeypatch.setattr(boundaries, "CounterRunner", factory)
+
+    boundaries.test_capacity_overflow_is_not_success("a5sim", [0], tmp_path, capfd, Scenario.BASIC, 1, level=0)
+
+    assert factory.call_args.kwargs == {"profiling_level": 0, "disable_pgo": True}
+    runner.assert_has_calls([call.require_support(), call.submit()])
+    runner.close_after_expected_error.assert_called_once_with()
+
+
 @pytest.mark.parametrize("stream", ["aicore", "calendar"])
 @pytest.mark.parametrize("consumer", [TaskId.make_sub_task(0, 2).raw, TaskId.make_global(3).raw])
 def test_overflow_rejects_consumer_despite_zero_host_records(monkeypatch, tmp_path, capfd, stream, consumer):
     runner = MagicMock(slots=6, records=torch.zeros(12, 32), capture=tmp_path)
     runner.submit.return_value.wait.side_effect = RuntimeError("ASYNC_WAIT_OVERFLOW")
-    monkeypatch.setattr(boundaries, "CounterRunner", lambda *_: nullcontext(runner))
+    monkeypatch.setattr(boundaries, "CounterRunner", MagicMock(return_value=nullcontext(runner)))
     raw = {
         "metadata": {
             "scheduler_model": "calendar",
@@ -86,7 +101,7 @@ def test_overflow_rejects_consumer_despite_zero_host_records(monkeypatch, tmp_pa
     }
     (tmp_path / "chip_swimlane_records.json").write_text(json.dumps(raw))
     with pytest.raises(AssertionError, match="Graph consumer"):
-        boundaries.test_capacity_overflow_is_not_success("a5sim", [0], tmp_path, capfd, Scenario.GRAPH, 2)
+        boundaries.test_capacity_overflow_is_not_success("a5sim", [0], tmp_path, capfd, Scenario.GRAPH, 2, level=4)
 
 
 def test_abort_proof_requires_matching_borrow_identity(native, monkeypatch, tmp_path):

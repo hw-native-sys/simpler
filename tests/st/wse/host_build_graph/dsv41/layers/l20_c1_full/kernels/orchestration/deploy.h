@@ -33,9 +33,10 @@ inline Outputs deploy_indexed(
     const auto qr_args = mla_prolog::bindings::qr(front_args->value);
     const auto query_args = mla_prolog::bindings::query(front_args->value);
 
+    std::vector<Tensor> hidden, qr, query;
     const auto norm = graph.call(hc_args->value, hc_qa::deploy_norm, dependencies);
-    const auto delivered = graph.call(hidden_args->value, mla_prolog::deploy_hidden, norm);
-    const auto kv = graph.call(qkv_args->value, window_qkv::deploy_kv, delivered);
+    const auto delivered = graph.call(hidden_args->value, mla_prolog::deploy_hidden, norm, hidden);
+    const auto kv = graph.call(qkv_args->value, window_qkv::project_kv, delivered, hidden);
     const auto updated = graph.call(cache_args->value, window_cache::deploy_compute, kv);
 
     const auto stored = publish(graph, root, norm);
@@ -43,19 +44,19 @@ inline Outputs deploy_indexed(
     const auto weights = index_qw::deploy_weights(graph, idx_weights->value, norm);
     const auto projected = graph.call(hc_args->value, hc_qa::deploy_projection, norm);
     const auto normalized = graph.call(qa_args->value, qa_norm::deploy, projected);
-    const auto replicas = graph.call(qr_args->value, mla_prolog::deploy_qr, normalized);
-    const auto q = graph.call(qkv_args->value, window_qkv::deploy_query, replicas);
+    const auto replicas = graph.call(qr_args->value, mla_prolog::deploy_qr, normalized, qr);
+    const auto q = graph.call(qkv_args->value, window_qkv::project_query, replicas, qr);
     auto idx_qb = paged_bindings::idx_qblock(root);
-    const auto qb = index_qw::deploy_qb(graph, idx_qb->value, replicas);
+    const auto qb = index_qw::deploy_qb(graph, idx_qb->value, qr, replicas);
 
     // The full-die Query gather also publishes the completed W and QB writes.
-    const auto visible = graph.call(query_args->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)));
+    const auto visible = graph.call(query_args->value, mla_prolog::deploy_query, joined(q, joined(qb, weights)), query);
     const auto window = graph.call(cache_args->value, window_cache::deploy_replicas, updated);
     auto idx_post = paged_bindings::idx_postblock(root);
     const auto post = index_qw::deploy_post(graph, idx_post->value, qb, weights, visible);
     auto scan = paged_bindings::scan(root);
     const auto selected = graph.call(scan->value, retrieval::deploy<true>, joined(stored, post));
-    return {stored, selected, paged_layer::tail(graph, root, joined(selected, joined(visible, window)))};
+    return {stored, selected, paged_layer::tail(graph, root, joined(selected, joined(visible, window)), query)};
 }
 
 template <class Publish>

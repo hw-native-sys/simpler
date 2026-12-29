@@ -56,6 +56,11 @@ def physical_core_id(owner, core_ids=None):
     return REGION_CORES * region + local
 
 
+def cores_for(count, placement):
+    mapping = placement_override(placement)
+    return tuple(physical_core_id(interleaved_owner(rank), mapping) for rank in range(count))
+
+
 def device_id(worker, selected=None):
     """Validate the single Device selected by the L2 Worker."""
     if worker.level != 2:

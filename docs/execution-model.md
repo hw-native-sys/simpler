@@ -1,8 +1,17 @@
 # Execution model
 
-This page describes ordinary [Worker submissions](user/reference/python-api.md#execution).
-It distinguishes what a program can rely on from the overlap a particular
-backend can achieve.
+For a **Program**, Simpler manages the device environment and the necessary
+I/O allocations and transfers. Program has no capture mode. A **Kernel**
+borrows the caller's context, stream and tensor storage. The caller keeps
+them valid through their last use. See the [Worker API](user/reference/python-api.md#execution).
+
+Where supported, Kernel eager execution and framework capture share
+native preparation, launch and completion handling. The framework owns
+the graph and retains the original submission and tensor owners until
+graph destruction and cleanup. It can record the target Kernel's first
+call without an eager warmup. Explicit
+[replay](design/native-capture-common-contract.md#execution-scope) runs the
+recorded device work without invoking Host orchestration again.
 
 ## What a new submission executes
 
@@ -14,30 +23,63 @@ callable. For host-built graphs (HBG), each new invocation that reaches
 graph construction runs its Host orchestration entry with the current
 arguments.
 
-Simpler must not skip either callback by restoring a previous run's task
-list, dependencies or arguments. Identical addresses, shapes, scalar values
-and calendar keys do not imply identical Host control data. A callback
-can also update application state or raise an error even when it emits
-the same tasks.
+Identical addresses, shapes, scalar values and Calendar keys do not imply
+identical Host control data. A callback can also update application state
+or raise an error even when it emits the same tasks.
+
+A cache must never bypass either callback on a new submission. Even on a
+[Calendar hit](../src/a5/runtime/host_build_graph/README.md#onboard-task-arguments-and-acl-graph-replay),
+bind this invocation's tasks, dependencies, arguments and table addresses.
+For example, if a Host control value selects a different input buffer,
+restoring a previous run's staged graph or task table after the callback
+can still select the old buffer.
 
 | Situation | What can be reused |
 | --------- | ------------------ |
-| A new A5 HBG invocation hits a Calendar bucket | A scheduling plan. The caller must [choose compatible buckets](user/reference/python-api.md#callconfig). The key never selects which user code to execute. |
+| A new A5 HBG invocation hits a Calendar bucket | A [static or PGO-trained scheduling plan](../src/a5/runtime/host_build_graph/README.md#online-pgo-and-tracing). The caller must [choose compatible buckets](user/reference/python-api.md#callconfig). The key never selects which user code to execute. |
 | A Graph occurs several times in one HBG build | The recorded body under its [Graph identity](../src/common/host_build_graph/docs/GRAPH_EXECUTION.md). Each invocation supplies its own arguments and outer dependencies. |
 | The same invocation pauses for resources after construction | Its [completed Host plan](task-flow.md#automatic-run-admission). Resuming preserves completed work without repeating its side effects. |
 
 An application can supply a [snapshot of task arguments](orchestrator.md#1-python-facade-and-c-internal-api)
 inside its callback. The snapshot neither copies tensor data nor extends
-resource lifetimes. Explicit [model capture and replay](design/native-capture-common-contract.md)
-has its own preparation and lifetime contract.
+resource lifetimes.
+
+### Launch data and execution state
+
+For onboard A5 HBG, Program and Kernel pass read-only task records, tensor
+descriptors and scalar values in the [RTS launch packet](aicpu-kernel-launch-mechanisms.md#runtime-descriptors-and-shared-state)
+alongside the `KernelArgs` header. A read-only descriptor can still point
+to writable tensor data. The AICPU initializes writable state such as
+counters and waits in device global memory (GM).
+
+Eager execution and capture use the same layout. Packet size and relocation
+limits can require [separate storage or copies](design/native-hbg-resource-reset.md#prepared-information-and-mutable-state).
+On replay, a recorded address can stay fixed while the runtime resets the
+execution state at that address.
 
 ## What can overlap
 
 `Worker.run()` waits for completion. `Worker.submit()` returns a handle
-through which the caller observes completion. Consecutive direct L2 Kernel
-eager calls with DEVICE/NONE tensors and diagnostics off can refuse capacity
-without waiting for a predecessor. See the [caller contract](user/reference/python-api.md#execution).
-Other paths can wait for capacity.
+through which the caller observes completion. For consecutive direct L2
+Kernel eager calls on a caller stream with only DEVICE/NONE tensors and
+diagnostics off, the runtime can poll for capacity without waiting for
+the predecessor to finish. If it cannot enqueue in order, it reports
+`RunPreparationRefused` after confirmed rollback.
+The caller decides when to wait and whether repeating Host orchestration
+is safe. Program calls, HOST controls and diagnostic transitions can
+[wait for a predecessor](design/run-completion-fence.md#borrowed-caller-ordering).
+
+For a framework operator, [`Worker.enqueue_kernel()`](user/reference/python-api.md#native-framework-queue-submission)
+queues work on the caller's eager stream and returns without a run handle.
+The runtime orders internal AICore work back onto that stream. It retains
+owners until device access ends. The framework checks asynchronous errors at
+its own boundaries. Once the call's Events prove completion, cleanup and
+close reuse that proof even if resource transfer fails. A partial launch
+can still require a drain when it failed to record a boundary. Program
+results and explicit tickets retain their stream error checks. A captured
+graph keeps its invocation until the model has been destroyed and its last
+use is confirmed.
+
 For a hierarchical submission, the Host callback finishes before
 `submit()` returns. A successful return alone does not establish device
 completion.
@@ -100,6 +142,11 @@ For example, suppose run B uses a value produced by run A.
   or copies in advance, as the held callback cannot issue these operations.
 
 ## Errors and cancellation
+
+With [DFX disabled](../src/a5/runtime/host_build_graph/docs/profiling_levels.md#build-time-controls),
+the runtime still enforces dependencies, propagates execution errors
+and checks that resources can retire. A missing [diagnostic record](design/native-capture-common-contract.md#completion-and-errors)
+proves neither success nor physical completion.
 
 Callback, argument validation and command publication errors surface during
 submission. The Scheduler reports dependency registration and execution

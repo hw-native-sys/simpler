@@ -1039,6 +1039,39 @@ TEST(ThreeRunCapacityOrchestratorTest, ADepthOfTwoStillLeasesAndAuthorizesOneSuc
 
 }  // namespace
 
+TEST(ThreeRunCapacityEndpointTest, ReusedEntryStartsWithSuccessAfterFailedGeneration) {
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+    Ring allocator;
+    allocator.init(0);
+    const auto first = capacity_progress_slot(allocator, 171, 0, 15);
+    const auto next = capacity_progress_slot(allocator, 172, 0, 16);
+    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 1);
+    endpoint.submit_progress(&allocator, WorkerDispatch{first, 0, 181, false});
+    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    auto *entry = capacity_entry(mailbox, 0);
+    const auto generation = entry->entry_generation;
+    entry->error = 7;
+    std::memcpy(entry->error_text, "bad", 4);
+    set_capacity_entry_state(entry, MailboxState::TASK_FAILED);
+    WorkerEndpointProgress progress;
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    ASSERT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+    EXPECT_NE(progress.completion.error_message.find("bad"), std::string::npos);
+
+    endpoint.submit_progress(&allocator, WorkerDispatch{next, 0, 182, false});
+    ASSERT_NE(entry->entry_generation, generation);
+    EXPECT_EQ(entry->error, 0);
+    EXPECT_EQ(entry->error_text[0], 0);
+    // Success publishes the terminal state without rewriting either error field.
+    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    set_capacity_entry_state(entry, MailboxState::TASK_DONE);
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    ASSERT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+    EXPECT_EQ(progress.dispatch.dispatch_id, 182u);
+    EXPECT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+    allocator.shutdown();
+}
+
 TEST(ThreeRunCapacityEndpointTest, PhysicalEndRetainsTheEntryUntilStrongTerminalDelivery) {
     alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
     Ring allocator;

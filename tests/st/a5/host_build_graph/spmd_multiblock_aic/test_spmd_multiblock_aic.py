@@ -160,6 +160,7 @@ def _find_swimlane_records(output_prefix: Path) -> Path:
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_spmd_per_block_trace(st_platform, st_device_ids, tmp_path):
     """Every logical block has its own result and AIV trace record.
 

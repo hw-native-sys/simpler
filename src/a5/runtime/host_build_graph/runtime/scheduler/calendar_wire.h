@@ -17,9 +17,10 @@
  * host/region_plan.h; this header is compiled by the AICore
  * target too, so it includes nothing host-only.
  *
- * Calendar table offsets, including notify_slots_offset, are relative to
- * the start of their calendar image. PercounterControl::calendar_offset
- * locates the range calendar from the scheduler control block. After binding,
+ * Sample offsets are relative to PercounterControl::calendar_sample_base.
+ * Other table offsets are relative to the start of their calendar image.
+ * PercounterControl::calendar_offset locates the range calendar from
+ * the scheduler control block. After binding,
  * commands and addresses identify device memory or SoC SRAM MMIO addresses.
  */
 
@@ -56,6 +57,14 @@ struct CalendarLocalJoin {
 
 static_assert(alignof(CalendarLocalJoin) > CALENDAR_JOIN_TAG);
 
+// Only the terminal callback can publish a successful sample.
+struct alignas(64) CalendarSampleHeader {
+    uint32_t complete;
+};
+
+static_assert(sizeof(CalendarSampleHeader) == 64);
+static_assert(std::is_trivially_copyable_v<CalendarSampleHeader> && std::is_standard_layout_v<CalendarSampleHeader>);
+
 // The producer writes the first line and the defer resolver writes the second.
 struct alignas(64) CalendarTiming {
     uint64_t start;
@@ -66,6 +75,22 @@ struct alignas(64) CalendarTiming {
 
 static_assert(sizeof(CalendarLocalJoin) == 16);
 static_assert(sizeof(CalendarTiming) == 128);
+static_assert(std::is_trivially_copyable_v<CalendarTiming> && std::is_standard_layout_v<CalendarTiming>);
+
+inline constexpr bool calendar_sample_region(uint64_t base, uint32_t bytes) {
+    if (!bytes) return base == 0;
+    return base != 0 && base % alignof(CalendarSampleHeader) == 0 && base <= UINT64_MAX - bytes &&
+           bytes > sizeof(CalendarSampleHeader) && (bytes - sizeof(CalendarSampleHeader)) % sizeof(CalendarTiming) == 0;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_sample_span(uint32_t offset, uint32_t count, uint32_t bytes) {
+    return count && offset >= sizeof(CalendarSampleHeader) &&
+           (offset - sizeof(CalendarSampleHeader)) % sizeof(CalendarTiming) == 0 && offset <= bytes &&
+           count <= (bytes - offset) / sizeof(CalendarTiming);
+}
 
 enum class CalendarPmuPublication : uint32_t { Empty, Executed, Skipped };
 
@@ -127,7 +152,7 @@ struct CalendarHeader {
     uint32_t span_offset;
     uint32_t span_count;
     uint32_t patch_offset;  // CalendarGraphBinding per invocation, indexed by rank.
-    uint32_t has_samples;
+    uint32_t sample_bytes;  // Includes CalendarSampleHeader. Zero disables sampling.
     uint32_t notify_slots_offset;
     uint32_t notify_slots_count;
     uint32_t barrier_kinds_offset{0};  // Barrier operations in DAG order, including cross-group handoffs.

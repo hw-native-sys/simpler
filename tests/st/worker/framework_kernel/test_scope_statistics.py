@@ -26,6 +26,7 @@ pytestmark = [
 ]
 
 
+@pytest.mark.manual(["a2a3", "a5"])
 @pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
 @pytest.mark.parametrize("task_queue", ["0", "1"])
 def test_framework_scope_statistics_each_invocation(runtime, task_queue, framework_module, tmp_path, request):

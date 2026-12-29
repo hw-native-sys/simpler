@@ -29,17 +29,8 @@ static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input, fl
 }
 
 static void apply_norm32(BF *y, BF *gamma, float inv, BF *out, F8 *codes, E8 *scale_byte, F8 *cube, E8 *cube_scale) {
-    Memory<BF, 32> my(y), mg(gamma), mn(out);
-    Vector<BF, 32> yb, gb, norm;
-    Vector<float, 32> yf, gf, unit, weighted;
-    TLOAD(yb, my);
-    TLOAD(gb, mg);
-    TCVT(yf, yb);
-    TCVT(gf, gb);
-    TMULS(unit, yf, inv);
-    TMUL(weighted, unit, gf);
-    TCVT(norm, weighted);
-    TSTORE(mn, norm);
+    Vector<BF, 32> norm;
+    hc_qa_math::normalize32(y, gamma, inv, out, norm);
     dsv41::Ocp32Codes packed;
     dsv41::Ocp32Scale scale;
     dsv41::quantize_ocp32(norm, packed, scale);

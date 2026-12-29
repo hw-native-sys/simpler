@@ -29,8 +29,7 @@ static_assert(sizeof(CombineSources) == 14 * sizeof(peer::Endpoint));
 // The legacy table appends a caller-provided EP return endpoint.
 inline constexpr unsigned table_bytes(bool ep2) { return sizeof(CombineSources) + (ep2 ? 0 : sizeof(peer::Endpoint)); }
 inline constexpr unsigned epoch(uint64_t control) { return (control >> 3) & 63; }
-inline constexpr unsigned peer_device(uint64_t control) { return control >> 9; }
-inline constexpr unsigned window_id(unsigned rank) { return 500 + rank * 3; }
+inline constexpr unsigned peer_rank(uint64_t control) { return control >> 9; }
 inline constexpr unsigned ReturnBytes = 8 * 3 * 64 * 2;
 inline constexpr unsigned ExchangeBytes = ReturnBytes * 2 + 2 * sizeof(uint32_t);
 inline constexpr unsigned XBytes = 8 * 4 * 64 * 2;
