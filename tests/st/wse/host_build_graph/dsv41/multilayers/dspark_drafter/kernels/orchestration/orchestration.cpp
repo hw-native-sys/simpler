@@ -55,7 +55,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
     return {.expected_arg_count = dsv41::drafter::DraftFields + 30};
 }
 
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
     using namespace dsv41;
     auto fields = std::make_unique<drafter::Fields>();
     auto &f = *fields;
@@ -75,6 +75,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         f.experts(i, draft::submit);
     }
     output_head::deploy(last.x, last.pre_mix, f.head_gamma, f.head_w, f.h, f.z, f.logits, f.head_ws, f.cores);
+} catch (const std::invalid_argument &error) {
+    rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "%s", error.what());
 }
 
 // ── Argument Decoding ─────────────────

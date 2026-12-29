@@ -163,6 +163,9 @@ extern "C" void kernel_entry(int64_t *args) {
     auto group = wse::init_group(args, args[6]);
     auto block = wse::init_block_group(args);
     synchronize_inputs(group);
+    // All ranks retire the previous launch before clearing arrivals and saved targets.
+    peer::zero_bytes(local + (layout::COMM_NOTIFY - prefix), layout::COMM_NOTIFY_BYTES, pe);
+    synchronize_inputs(group);
     if (args[8]) {
         const uint32_t remote_mask = *reinterpret_cast<const uint32_t *>(local + (layout::INPUT_MASK_OFF - prefix));
         const auto *plan = local + (layout::INPUT_PLAN_OFF - prefix);

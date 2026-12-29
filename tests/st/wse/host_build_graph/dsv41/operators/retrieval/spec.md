@@ -34,6 +34,11 @@ replicas supply the local slices for active owners below 8. A remote
 reader uses its own page slice and requests data from owner modulo 8.
 A short batch needs six remote readers. A long batch has 14 per server.
 
+For Q and W delivery, the Host prefers split-K replicas on Scan cores.
+If the two placements are disjoint, all eight replicas are candidates.
+C++ orchestration builds the collective groups and combines roles on
+each physical core.
+
 The 2052-byte selection vectors encode one signed count and 512 signed IDs.
 Only the first `4 * (1 + min(512, visible))` bytes are writable. The short
 batch retains a protected host suffix of minus ones. The long batch writes

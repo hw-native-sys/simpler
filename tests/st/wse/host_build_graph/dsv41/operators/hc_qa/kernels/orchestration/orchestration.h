@@ -141,7 +141,6 @@ struct Communication {
     std::array<uint8_t *, compact::RANKS> frame_ptrs{};
     std::array<uint8_t *, compact::RANKS> stat_dests{};
     std::array<uint8_t *, compact::RANKS> stat_bcast_dests{};
-    std::array<uint8_t *, compact::RANKS> packed_dests{};
     std::array<uint8_t *, compact::RANKS> input_dests{};
     std::array<uint32_t, compact::RANKS> input_notifies{};
     bool need_init = false;
@@ -248,10 +247,8 @@ inline void Communication::bind(unsigned rank, uint32_t device, unsigned core, u
     frame_ptrs[rank] = reinterpret_cast<uint8_t *>(base + frame_off);
     if (!frame_ptrs[rank][compact::COMM_READY]) {
         need_init = true;
-        std::memset(frame_ptrs[rank] + compact::COMM_NOTIFY, 0, compact::COMM_NOTIFY_BYTES);
         stat_dests[rank] = frame_ptrs[rank] + compact::STAT_TABLE_OFF;
         stat_bcast_dests[rank] = frame_ptrs[rank] + compact::STAT_BCAST_TABLE_OFF;
-        packed_dests[rank] = frame_ptrs[rank] + compact::PACKED_TABLE_OFF;
         input_dests[rank] = frame_ptrs[rank] + compact::INPUT_PLAN_OFF;
     }
 }
@@ -278,7 +275,7 @@ inline void write_hc_table(
     }
 }
 
-// Rank zero gathers statistics and broadcasts the reduction. The packed QA exchange uses separate counters.
+// K201 and K1 share the gather and broadcast tables for one launch.
 inline void Communication::write_collectives() {
     write_hc_table(places, stat_dests, [&](size_t r, const Placement &m) {
         const auto req = wse::gather_requirements(compact::RANKS, static_cast<uint32_t>(r), compact::STAT_PAYLOAD);
@@ -306,18 +303,6 @@ inline void Communication::write_collectives() {
             0u,
             req.counter_count ? m.offset + compact::STAT_BCAST_NOTIFY_OFF : 0u,
             req.counter_count
-        };
-    });
-    write_hc_table(places, packed_dests, [&](size_t, const Placement &m) {
-        return wse::CollectiveBuffer{
-            m.offset + static_cast<uint32_t>(compact::PACKED),
-            compact::QA_PAYLOAD,
-            (m.offset + compact::PRIVATE_BYTES) + compact::COMM_DST,
-            compact::QA_PAYLOAD,
-            (m.offset + compact::PRIVATE_BYTES) + compact::COMM_SCRATCH,
-            compact::QA_REQ.scratch_bytes,
-            m.offset + compact::PACKED_NOTIFY_OFF,
-            compact::QA_REQ.counter_count
         };
     });
 }

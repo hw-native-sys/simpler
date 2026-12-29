@@ -352,7 +352,6 @@ struct HcTask {
     std::vector<std::array<Tensor, 8>> ext_views;
     std::array<std::vector<Tensor>, 144> sender_sources;
     std::array<bool, 144> owner_seen{};
-    std::array<int, 144> core_to_block;
 
     std::array<dsv41::wo_input::Placement, layout::RANKS> placement{};
     std::array<uint8_t *, layout::RANKS> frames{};
@@ -376,7 +375,6 @@ inline void submit_hc(const Groups &graph, const Inputs &in) {
     const auto device = rt_wse_device_id(), id = in.group;
     if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
     HcTask task{in, device, id};
-    task.core_to_block.fill(-1);
     auto &launch = task.launch;
     launch.thread_num = 4;
     launch.group_ids = {id};
@@ -408,7 +406,6 @@ inline void HcTask::bind_owners() {
         if (offset % layout::ALIGNMENT || offset > UINT32_MAX - layout::REQUIRED)
             throw std::invalid_argument("invalid HC FFN workspace offset");
         owner_seen[core] = true;
-        core_to_block[core] = static_cast<int>(rank);
         masks[rank] = mask;
         if (mask) any_remote = true;
         for (unsigned pe = 0; pe < 4; ++pe)
