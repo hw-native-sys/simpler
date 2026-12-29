@@ -181,7 +181,9 @@ class C2ReuseRecipesTest(unittest.TestCase):
                 patch.object(layer_math, "layer_outputs", return_value={"out": np.zeros(1)}) as out_fn,
             ):
                 result = layer_math.layer_reference(inp)
-            eval_rec.assert_called_once_with(inp, a5_mla=False, a5_mhc=False, wse_mhc=False, observations=None)
+            eval_rec.assert_called_once_with(
+                inp, a5_mla=False, a5_mhc=False, wse_mhc=False, owner_front=False, observations=None
+            )
             out_fn.assert_called_once_with(inp, result_data)
             self.assertIn("out", result)
 
