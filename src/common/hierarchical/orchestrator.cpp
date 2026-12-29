@@ -365,7 +365,7 @@ struct Orchestrator::HostSnapshot {
 
     void bind(
         const Inputs &inputs, Ring &ring, const AllocResult &allocation, std::vector<TaskArgs> &args,
-        GroupTaskArgs *plan = nullptr
+        GroupWireBindings *group = nullptr
     ) const {
         auto store = [&](const Copy &copy, uint8_t *dst) {
             if (is_host_va_buffer(copy.source.buffer)) {
@@ -388,40 +388,34 @@ struct Orchestrator::HostSnapshot {
                 if (copy.heap_offset != SIZE_MAX) store(copy, destination + copy.heap_offset);
         }
 
+        if (group) group->columns.resize(inputs.group_template->plan->tensors.size());
         for (const auto &[rank, index, source, pool, offset] : bindings) {
             const auto &copy = copies[source];
-            Tensor scratch;
-            auto target = inputs.tensor(rank, index, scratch);
             if (pool) {
                 auto *dst = pool->base + offset;
                 store(copy, dst);
                 std::memset(dst + copy.bytes, 0, RetainedTempBump::align_up(copy.bytes) - copy.bytes);
-                target.buffer = pool->descriptor;
-                target.byte_offset = offset;
-            } else {
-                target.buffer = heap;
-                target.byte_offset = start + copy.heap_offset;
             }
-            if (!plan) {
+            const auto &buffer = pool ? pool->descriptor : heap;
+            const auto byte_offset = pool ? offset : start + copy.heap_offset;
+            if (!group) {
                 // Discard any original MPI storage reference after dependency inference.
+                auto target = inputs.args[rank].tensor(index);
+                target.buffer = buffer;
+                target.byte_offset = byte_offset;
                 args[rank].set_tensor(index, target);
                 continue;
             }
-            auto &column = plan->tensors[index];
-            // A broadcast still shares readiness, but each chip's DMA reads
-            // its own pack. Expand only columns with different rank offsets.
-            if (column.offset_bytes || column.rank_stride_bytes) {
-                const auto &original = inputs.group_template->plan->tensors[index];
-                column.sources.resize(inputs.size());
-                for (size_t r = 0; r < inputs.size(); ++r)
-                    column.sources[r] = original.view(r, inputs.size());
-                column.per_rank = true;
-                column.offset_bytes = column.rank_stride_bytes = 0;
-            } else if (pool && !column.per_rank) {
-                column.sources.resize(inputs.size(), column.sources.front());
-                column.per_rank = true;
+            const auto &column = inputs.group_template->plan->tensors[index];
+            auto &addresses = group->columns[index];
+            // Heap broadcasts share one address until a rank uses its own DMA pack.
+            if (addresses.empty()) {
+                const bool expand = pool || column.per_rank || column.offset_bytes || column.rank_stride_bytes;
+                addresses.resize(expand ? inputs.size() : 1);
+            } else if (pool && addresses.size() == 1 && inputs.size() > 1) {
+                addresses.resize(inputs.size(), addresses.front());
             }
-            column.sources[column.per_rank ? rank : 0] = target;
+            addresses[addresses.size() == 1 ? 0 : rank] = GroupWireBindings::Address{buffer, byte_offset};
         }
     }
 };
@@ -2344,18 +2338,20 @@ SubmitResult Orchestrator::build_task_slot(
     int64_t stage_start = 0;
     int64_t stage_ns = 0;
 #endif
-    auto stage = [&](const GroupTaskArgs &plan) {
+    auto stage = [&](const GroupWireBindings *bindings) {
 #if SIMPLER_HOST_STRACE
         if (simpler::host_trace::enabled()) stage_start = simpler::host_trace::now_ns();
 #endif
-        auto staged = group_pool_.stage(plan, count, group_template->contexts, group_template->shm_token, stage_bytes);
+        auto staged = group_pool_.stage(
+            *group_template->plan, count, group_template->contexts, group_template->shm_token, stage_bytes, bindings
+        );
 #if SIMPLER_HOST_STRACE
         if (stage_start) stage_ns = simpler::host_trace::now_ns() - stage_start;
 #endif
         return staged;
     };
     // Bind snapshots to their final offsets before publishing the template.
-    auto payload = group_template && snapshot.bindings.empty() ? stage(*group_template->plan) : nullptr;
+    auto payload = group_template && snapshot.bindings.empty() ? stage(nullptr) : nullptr;
     AllocResult ar = allocator_->alloc(snapshot.bytes, scope_->current_depth());
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator: allocator shutdown");
@@ -2377,10 +2373,10 @@ SubmitResult Orchestrator::build_task_slot(
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
         if (group_template && !snapshot.bindings.empty()) {
-            auto dispatch_plan = *group_template->plan;
-            snapshot.bind(inputs, *allocator_, ar, args_list, &dispatch_plan);
-            stage_bytes = group_wire_size(dispatch_plan, count);
-            payload = stage(dispatch_plan);
+            GroupWireBindings bindings;
+            snapshot.bind(inputs, *allocator_, ar, args_list, &bindings);
+            stage_bytes = group_wire_size(*group_template->plan, count, nullptr, &bindings);
+            payload = stage(&bindings);
         }
 #if SIMPLER_HOST_STRACE
         if (worker_type == WorkerType::NEXT_LEVEL && simpler::host_trace::enabled()) {

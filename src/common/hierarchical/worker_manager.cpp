@@ -402,7 +402,7 @@ bool GroupTemplatePool::trim_idle() {
 
 std::shared_ptr<PosixShmHolder> GroupTemplatePool::stage(
     const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts, const std::string &token,
-    size_t bytes
+    size_t bytes, const GroupWireBindings *bindings
 ) {
     // A killed nested L3 cannot unlink its templates. The root knows the
     // tree token and waits for this entire process group before cleanup.
@@ -440,7 +440,9 @@ std::shared_ptr<PosixShmHolder> GroupTemplatePool::stage(
     }
     block->image = {slot->index, ++storage_->generation};
     block->image_bytes = bytes;
-    write_group_wire(static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation);
+    write_group_wire(
+        static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation, bindings
+    );
     return std::shared_ptr<PosixShmHolder>(lease, block.get());
 }
 

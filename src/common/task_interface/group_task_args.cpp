@@ -255,7 +255,8 @@ GroupArgsExpander::~GroupArgsExpander() {
         thread.join();
 }
 
-size_t group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descriptors) {
+size_t
+group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descriptors, const GroupWireBindings *bindings) {
     if (!count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX) {
         throw std::invalid_argument("invalid Group member or argument count");
     }
@@ -267,12 +268,15 @@ size_t group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descript
         }
         bytes += header + width * element;
     };
-    for (const auto &slot : plan.tensors) {
+    for (size_t i = 0; i < plan.tensors.size(); ++i) {
+        const auto &slot = plan.tensors[i];
         if (slot.sources.size() != (slot.per_rank ? count : 1)) {
             throw std::invalid_argument("GroupTaskArgs tensor slot has the wrong number of sources");
         }
-        add(sizeof(TensorColumn), slot.sources.size(), sizeof(Tensor));
-        tensors += slot.sources.size();
+        const auto width =
+            bindings && !bindings->columns.at(i).empty() ? bindings->columns[i].size() : slot.sources.size();
+        add(sizeof(TensorColumn), width, sizeof(Tensor));
+        tensors += width;
     }
     for (size_t i = 0; i < plan.scalars.size(); ++i) {
         const auto &slot = plan.scalars[i];
@@ -287,7 +291,7 @@ size_t group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descript
 
 void write_group_wire(
     uint8_t *dst, size_t capacity, const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts,
-    uint64_t generation
+    uint64_t generation, const GroupWireBindings *bindings
 ) {
     if (!dst || !count || count > INT32_MAX || plan.tensors.size() > INT32_MAX || plan.scalars.size() > INT32_MAX)
         throw std::invalid_argument("invalid Group template or member count");
@@ -303,20 +307,39 @@ void write_group_wire(
         static_cast<uint32_t>(plan.scalars.size()), generation
     };
     put(&header);
-    for (const auto &slot : plan.tensors) {
+    for (size_t i = 0; i < plan.tensors.size(); ++i) {
+        const auto &slot = plan.tensors[i];
         if (slot.sources.size() != (slot.per_rank ? count : 1))
             throw std::invalid_argument("GroupTaskArgs tensor slot has the wrong number of sources");
         validate_tensor_tag(slot.tag);
+        const auto *addresses = bindings && !bindings->columns.at(i).empty() ? &bindings->columns[i] : nullptr;
+        const size_t width = addresses ? addresses->size() : slot.sources.size();
+        if (width != count && (slot.per_rank || width != 1)) throw std::invalid_argument("invalid Group binding width");
         const TensorColumn column{
-            slot.offset_bytes,
-            slot.rank_stride_bytes,
-            static_cast<uint32_t>(slot.sources.size()),
+            addresses ? 0 : slot.offset_bytes,
+            addresses ? 0 : slot.rank_stride_bytes,
+            static_cast<uint32_t>(width),
             slot.transfer ? static_cast<uint8_t>(*slot.transfer) : kDefaultTransfer,
             slot.tag,
             0
         };
         put(&column);
-        put(slot.sources.data(), slot.sources.size());
+        if (!addresses) {
+            put(slot.sources.data(), width);
+            continue;
+        }
+        // Offsets in rebound columns are absolute. Apply the original slice
+        // exactly once to any rank whose input still has a pending producer.
+        for (size_t rank = 0; rank < width; ++rank) {
+            Tensor value = slot.sources[slot.per_rank ? rank : 0];
+            if (const auto &address = (*addresses)[rank]) {
+                value.buffer = address->buffer;
+                value.byte_offset = address->byte_offset;
+            } else if (slot.offset_bytes || slot.rank_stride_bytes) {
+                value = slot.view(rank, count);
+            }
+            put(&value);
+        }
     }
     for (const auto &slot : plan.scalars) {
         if (const auto *value = std::get_if<uint64_t>(&slot)) {
