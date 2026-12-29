@@ -14,6 +14,7 @@ from simpler import Worker, WorkerSpec
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.engram import application as engram_case
+from tests.st.wse.host_build_graph.dsv41.cases.engram.runner import check_directories
 from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.operators.engram import program as engram
 
@@ -44,6 +45,7 @@ def test_whole_operator(worker, case, tmp_path, st_platform):
             handle = worker.register(engram.build(st_platform, build_dir=tmp_path))
             binding.batch.wait(binding.launch(handle), timeout=300)
         try:
+            check_directories(binding)
             observed = {
                 name: np.stack(
                     [
@@ -67,6 +69,7 @@ def test_whole_operator(worker, case, tmp_path, st_platform):
                 )
                 try:
                     quiet.batch.wait(quiet.launch(handle), timeout=300)
+                    check_directories(quiet)
                     assert tuple(quiet.outputs) == ("y",)
                     quiet_y = np.stack([read(worker, endpoint, "bf16", (8, -1)) for endpoint in quiet.outputs["y"]])
                     np.testing.assert_array_equal(quiet_y.view("<u4"), observed["y"].view("<u4"))

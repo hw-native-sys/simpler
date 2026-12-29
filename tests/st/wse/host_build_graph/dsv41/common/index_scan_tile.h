@@ -11,15 +11,18 @@
 
 #pragma once
 
+#include <wse/collective.h>
 #include <wse/group.h>
 #include <wse/pipe_sync.h>
 #include "../operators/retrieval/kernels/orchestration/layout.h"
-#include "exchange/indexed_rows.h"
+#include "peer.h"
 #include "retrieval/score.hpp"
 #include "retrieval/selection.hpp"
 
 namespace index_scan_tile {
 using BF = __bf16;
+using dsv41::retrieval::CommArena;
+using dsv41::retrieval::PanelReq;
 using dsv41::retrieval::Plan;
 using dsv41::retrieval::Role;
 using dsv41::retrieval::Stripes;
@@ -29,6 +32,21 @@ static_assert(sizeof(Scratch<128>) == 31232);
 static_assert(sizeof(Scratch<1024>) == 40448);
 static_assert(sizeof(Scratch<8192>) == 112128);
 static_assert(sizeof(Scratch<16384>) == 194048);
+
+inline uint8_t *local_range(const peer::Endpoint &view, uint64_t offset, uint64_t bytes) {
+    if (!view.sram_visible || !view.sram || view.published || view.core_id != static_cast<unsigned>(get_core_id()) ||
+        offset > view.extent || bytes > view.extent - offset || view.sram > UINT64_MAX - offset ||
+        view.sram + offset > UINT64_MAX - bytes)
+        __builtin_trap();
+    return reinterpret_cast<uint8_t *>(view.sram + offset);
+}
+
+inline void
+read_local_rows(const peer::Endpoint &source, unsigned index, unsigned pitch, unsigned rows, uint8_t *destination) {
+    if (!pitch || !rows) __builtin_trap();
+    const auto bytes = uint64_t(rows) * pitch;
+    peer::copy_bytes(destination, local_range(source, uint64_t(index) * pitch, bytes), bytes);
+}
 
 struct Span {
     unsigned first, end, rows;
@@ -85,14 +103,139 @@ inline void pad(uint8_t *codes, uint8_t *scales, unsigned rows, unsigned pe) {
     }
 }
 
+inline void
+announce_remote_panels(int64_t *args, CommArena *comm, const Plan *plan, const uint32_t *candidates, unsigned pe) {
+    const auto &cfg = comm->config;
+    if (!cfg.is_remote_reader || pe) return;
+    uint32_t num_panels = 0;
+    if (plan && plan->capacity) {
+        const auto slice = span(plan->member.visible, plan->member.stripe, candidates);
+        if (slice.rows) num_panels = (slice.end - slice.first + 15u) / 16u;
+    }
+    comm->reader_panel_count = num_panels;
+    wse::AllToAllVSend send{0, cfg.self_count_offset, cfg.server_count_offset, 4u, cfg.server_count_notify};
+    wse::alltoallv(args, cfg.cache_pair, &send, 1, {0, 0});
+}
+
+inline void
+serve_cache_readers(int64_t *args, dsv41::retrieval::ServerArena *srv, unsigned pe, const wse::BlockGroup &block) {
+    if (!srv || !srv->reader_count) return;
+    const unsigned m = srv->reader_count;
+    const auto *entries = srv->entries();
+    if (!pe) {
+        // Wait on each (Server, Reader) pair's disjoint count slot.
+        for (unsigned i = 0; i < m; ++i) {
+            wse::alltoallv(args, entries[i].server_pair, nullptr, 0, {entries[i].count_notify_offset, 4u});
+        }
+        const auto *counts = srv->panel_counts();
+        uint32_t max_rounds = 0;
+        for (unsigned i = 0; i < m; ++i)
+            if (counts[i] > max_rounds) max_rounds = counts[i];
+        srv->max_rounds = max_rounds;
+    }
+    pipe_sync();
+    block.sync();
+    const uint32_t max_rounds = srv->max_rounds;
+    const auto *counts = srv->panel_counts();
+    for (uint32_t round = 0; round < max_rounds; ++round) {
+        if (!pe) {
+            for (unsigned i = 0; i < m; ++i) {
+                if (round >= counts[i]) continue;
+                const auto &entry = entries[i];
+                wse::alltoallv(
+                    args, entry.server_pair, nullptr, 0,
+                    {entry.req_notify_offset, static_cast<uint32_t>(sizeof(PanelReq))}
+                );
+                const auto &req = srv->req(i);
+                wse::AllToAllVSend sends[32];
+                uint32_t send_count = 0;
+                unsigned j = 0;
+                while (j < req.blocks) {
+                    const unsigned start_j = j;
+                    const uint32_t start_row = req.row[j];
+                    uint32_t total_rows = req.count[j];
+                    ++j;
+                    while (j < req.blocks && req.count[j - 1] == 8 && req.row[j] == start_row + total_rows) {
+                        total_rows += req.count[j];
+                        ++j;
+                    }
+                    sends[send_count++] = {
+                        1, srv->split_k_offset + start_row * 64u, entry.codes_offset + start_j * 512u, total_rows * 64u,
+                        entry.data_notify_offset
+                    };
+                    sends[send_count++] = {
+                        1, srv->split_s_offset + start_row * 4u, entry.scales_offset + start_j * 32u, total_rows * 4u,
+                        entry.data_notify_offset
+                    };
+                }
+                if (send_count) wse::alltoallv(args, entry.server_pair, sends, send_count, {0, 0});
+            }
+        }
+        pipe_sync();
+        block.sync();
+    }
+}
+
 inline void score_stripe(
-    const Plan &p, Span slice, uint8_t *frame, uint8_t *query, const BF *weight, const uint32_t *pages,
-    const uint32_t *candidates, BF *scores, int32_t *indices, unsigned pe, const wse::BlockGroup &block
+    int64_t *args, CommArena *comm, const Plan &p, Span slice, uint8_t *frame, uint8_t *query, const BF *weight,
+    const uint32_t *pages, const uint32_t *candidates, BF *scores, int32_t *indices, unsigned pe,
+    const wse::BlockGroup &block
 ) {
     if (!slice.rows) return;
     if (slice.rows > p.rows) __builtin_trap();
     dsv41_qli_topk::QueryTile q;
     q.load(query + p.member.token * p.query_stride, weight);
+    const auto &cfg = comm->config;
+    if (cfg.is_remote_reader) {
+        if (p.codes == dsv41::retrieval::Absent || p.scales == dsv41::retrieval::Absent) __builtin_trap();
+        uint8_t *codes = frame + p.codes;
+        uint8_t *scales = frame + p.scales;
+        for (unsigned base = slice.first; base < slice.end; base += 16) {
+            const unsigned done = 8 * (base - slice.first);
+            const auto remaining = slice.rows - done;
+            const bool observe = p.member.roles & Role::Observe;
+            const auto rows = remaining < 128 ? remaining : 128u;
+            const auto valid = observe ? (rows + 7) & ~7u : rows;
+            if (!pe) {
+                auto &req = comm->reader_req;
+                uint32_t expected_bytes = 0;
+                unsigned cnt = 0;
+                for (unsigned j = 0; j < 16 && base + j < slice.end; ++j) {
+                    const unsigned i = base + j;
+                    const auto id =
+                        candidates ? candidate_id(candidates + 1, i, slice.first, slice.end, p.member.visible) : i;
+                    if (id >= (p.member.visible + 7) / 8) __builtin_trap();
+                    const unsigned n = valid - j * 8 < 8 ? valid - j * 8 : 8;
+                    if (candidates) {
+                        for (unsigned k = 0; k < n; ++k)
+                            indices[done + 8 * j + k] = 8 * id + k;
+                    }
+                    req.row[j] = physical_row(p, pages, id, n);
+                    req.count[j] = n;
+                    expected_bytes += n * 68u;
+                    ++cnt;
+                }
+                req.blocks = cnt;
+                wse::AllToAllVSend send{
+                    0, cfg.self_req_offset, cfg.server_req_offset, static_cast<uint32_t>(sizeof(PanelReq)),
+                    cfg.server_req_notify
+                };
+                wse::alltoallv(args, cfg.cache_pair, &send, 1, {0, 0});
+                wse::alltoallv(args, cfg.cache_pair, nullptr, 0, {cfg.self_data_notify, expected_bytes});
+            }
+            pipe_sync();
+            block.sync();
+            if (valid != 128 && !(p.member.roles & Role::Prepadded)) {
+                pad(codes, scales, valid, pe);
+                pipe_sync();
+                block.sync();
+            }
+            dsv41_qli_topk::compute_scores(scores + done, q, codes, scales, pe, observe ? 128 : valid);
+            pipe_sync();
+            block.sync();
+        }
+        return;
+    }
     const auto *cache = reinterpret_cast<const peer::Endpoint *>(frame + p.cache);
     for (unsigned base = slice.first; base < slice.end; base += 16) {
         const unsigned done = 8 * (base - slice.first);
@@ -104,8 +247,8 @@ inline void score_stripe(
         if (!candidates && valid == 128 && (p.member.roles & Role::LocalCache)) {
             const auto row = physical_row(p, pages, base, 8);
             if (physical_row(p, pages, base + 15, 8) == row + 120) {
-                codes = exchange::range(cache[0], uint64_t(row) * 64, 8192);
-                scales = exchange::range(cache[1], uint64_t(row) * 4, 512);
+                codes = local_range(cache[0], uint64_t(row) * 64, 8192);
+                scales = local_range(cache[1], uint64_t(row) * 4, 512);
             }
         }
         if (!codes) {
@@ -123,8 +266,8 @@ inline void score_stripe(
                         indices[done + 8 * j + k] = 8 * id + k;
                 }
                 const auto row = physical_row(p, pages, id, n);
-                exchange::read_indexed_row(cache[0], row, 64, n, codes + 512 * j);
-                exchange::read_indexed_row(cache[1], row, 4, n, scales + 32 * j);
+                read_local_rows(cache[0], row, 64, n, codes + 512 * j);
+                read_local_rows(cache[1], row, 4, n, scales + 32 * j);
             }
             if (valid != 128 && !(p.member.roles & Role::Prepadded)) pad(codes, scales, valid, pe);
             pipe_sync();
@@ -171,43 +314,62 @@ struct Totals {
     unsigned blocks = 0;
 };
 
-inline Totals gather(const Plan &p, const uint32_t *candidates, uint8_t *frame, unsigned pe) {
-    auto *ids = reinterpret_cast<int32_t *>(frame + p.compact_ids);
-    auto *scores = reinterpret_cast<BF *>(frame + p.compact_scores);
+inline Totals gather(int64_t *args, const Plan &p, const CommArena *comm, const uint32_t *candidates, unsigned pe) {
+    const auto flags = p.member.roles;
     Totals total;
-    unsigned index = 0;
+    unsigned my_prefix_pos = 0, my_prefix_blk = 0, my_n = 0, my_blocks = 0;
+    uint32_t remote_bytes = 0;
     for (unsigned s = 0; s < Stripes; ++s) {
         const auto part = span(p.member.visible, s, candidates);
         const auto n = part.take(), blocks = part.end - part.first;
         if (total.positions + n > p.total) __builtin_trap();
-        if (s != p.merge_stripe && (n || candidates)) {
-            if (index >= p.summary_count) __builtin_trap();
-            const auto &packet = reinterpret_cast<const peer::Endpoint *>(frame + p.summaries)[index++];
-            if (n) {
-                exchange::gather_segment(pe, reinterpret_cast<uint8_t *>(ids + total.positions), packet, 0, 4 * n);
-                // Rescan packets reserve different ID capacities, followed by the same number of BF16 scores.
-                if (candidates && (packet.extent % 6 || packet.extent > 6 * 512 || 6 * n > packet.extent))
-                    __builtin_trap();
-                const auto value_offset = candidates ? 4 * (packet.extent / 6) : 4 * n;
-                exchange::gather_segment(
-                    pe, reinterpret_cast<uint8_t *>(scores + total.positions), packet, value_offset, 2 * n
-                );
-                if (p.member.roles & Role::Candidates) {
-                    const unsigned start = (6 * n + 3) & ~3u;
-                    exchange::gather_segment(
-                        pe, reinterpret_cast<uint8_t *>(ids + p.total + total.blocks), packet, start, 4 * blocks
-                    );
-                    exchange::gather_segment(
-                        pe, reinterpret_cast<uint8_t *>(scores + p.total + total.blocks), packet, start + 4 * blocks,
-                        2 * blocks
-                    );
-                }
-            }
+        if (s == p.member.stripe) {
+            my_prefix_pos = total.positions;
+            my_prefix_blk = total.blocks;
+            my_n = n;
+            my_blocks = blocks;
+        }
+        if (s != p.merge_stripe && n) {
+            remote_bytes += 6u * n;
+            if (flags & Role::Candidates) remote_bytes += 6u * blocks;
         }
         total.positions += n;
         total.blocks += blocks;
     }
-    if (index != p.summary_count) __builtin_trap();
+    if (!pe && (flags & Role::Gather)) {
+        const auto &cfg = comm->config;
+        if (!cfg.has_gather) __builtin_trap();
+        if (flags & Role::Merge) {
+            if (remote_bytes) {
+                wse::alltoallv(args, cfg.gather_group, nullptr, 0, {cfg.merge_gather_notify, remote_bytes});
+            }
+        } else if (my_n) {
+            wse::AllToAllVSend sends[4];
+            uint32_t send_count = 0;
+            sends[send_count++] = {
+                p.merge_stripe, cfg.self_ids_offset, cfg.merge_compact_ids_offset + 4u * my_prefix_pos, 4u * my_n,
+                cfg.merge_gather_notify
+            };
+            sends[send_count++] = {
+                p.merge_stripe, cfg.self_values_offset, cfg.merge_compact_scores_offset + 2u * my_prefix_pos, 2u * my_n,
+                cfg.merge_gather_notify
+            };
+            if ((flags & Role::Candidates) && my_blocks) {
+                const uint32_t start = (6u * my_n + 3u) & ~3u;
+                sends[send_count++] = {
+                    p.merge_stripe, cfg.self_ids_offset + start,
+                    cfg.merge_compact_ids_offset + 4u * (p.total + my_prefix_blk), 4u * my_blocks,
+                    cfg.merge_gather_notify
+                };
+                sends[send_count++] = {
+                    p.merge_stripe, cfg.self_ids_offset + start + 4u * my_blocks,
+                    cfg.merge_compact_scores_offset + 2u * (p.total + my_prefix_blk), 2u * my_blocks,
+                    cfg.merge_gather_notify
+                };
+            }
+            wse::alltoallv(args, cfg.gather_group, sends, send_count, {0, 0});
+        }
+    }
     return total;
 }
 
@@ -239,22 +401,23 @@ inline int32_t *result(const Plan &p, uint8_t *frame, bool blocks = false) {
     if (p.member.roles & Role::C1) {
         const auto n = (p.member.visible + 7) / 8;
         const auto count = blocks ? (n < 2048 ? n : 2048) : p.count;
-        field = exchange::range(*reinterpret_cast<const peer::Endpoint *>(field), 0, 4 * (1 + count));
+        field = local_range(*reinterpret_cast<const peer::Endpoint *>(field), 0, 4 * (1 + count));
     }
     return reinterpret_cast<int32_t *>(field);
 }
 
 template <int C>
 inline void
-run(const Plan &p, uint8_t *frame, uint8_t *query, const BF *weight, const uint32_t *pages, const uint32_t *candidates,
-    unsigned pe, const wse::BlockGroup &block, const wse::Group &group) {
+run(int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, uint8_t *query, const BF *weight,
+    const uint32_t *pages, const uint32_t *candidates, unsigned pe, const wse::BlockGroup &block,
+    const wse::Group &group) {
     auto *scratch = reinterpret_cast<Scratch<C> *>(frame + p.scratch);
     if (p.capacity != C || reinterpret_cast<uintptr_t>(scratch) % alignof(Scratch<C>)) __builtin_trap();
     const auto slice = span(p.member.visible, p.member.stripe, candidates);
     if (slice.rows) {
         auto *scores = reinterpret_cast<BF *>(frame + p.scores);
         auto *ids = candidates ? reinterpret_cast<int32_t *>(scores) - p.rows : nullptr;
-        score_stripe(p, slice, frame, query, weight, pages, candidates, scores, ids, pe, block);
+        score_stripe(args, comm, p, slice, frame, query, weight, pages, candidates, scores, ids, pe, block);
         select_local(p, slice, frame, scores, ids, *scratch, pe, block);
     }
     const auto flags = p.member.roles;
@@ -263,7 +426,7 @@ run(const Plan &p, uint8_t *frame, uint8_t *query, const BF *weight, const uint3
         group.sync();
     }
     Totals n;
-    if (flags & Role::Merge) n = gather(p, candidates, frame, pe);
+    if (flags & (Role::Gather | Role::Merge)) n = gather(args, p, comm, candidates, pe);
     if (flags & Role::Gather) {
         pipe_sync();
         group.sync();

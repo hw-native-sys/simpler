@@ -33,8 +33,7 @@ SCALARS = 7 + host_binding.core_words(BLOCKS)
 def _plan_role(role, site, rank, activations, *, odd, main, targets):
     f = L.Frame(role)
     pool = role.pool != L.MISSING
-    f.reserve("table", 3200 if role.reducer != L.MISSING else 0)
-    f.reserve("routes", len(role.routes))
+    f.reserve("exchange", 155648)
     if pool:
         f.reserve("gamma", 2048)
         if role.pool == 0 and odd:
@@ -45,7 +44,6 @@ def _plan_role(role, site, rank, activations, *, odd, main, targets):
             f.reserve("rotated", 128)
         f.reserve("normalized", 896)
     if role.latent != L.MISSING:
-        f.reserve("latent_table", 40 * (4 - int(pool)))
         if not targets:
             f.reserve("latent", 1024)
         elif len(activations) == 2:
@@ -57,7 +55,7 @@ def _plan_role(role, site, rank, activations, *, odd, main, targets):
             if (src.child, src.core) != site or stride != 128:
                 gathers |= 1 << n
     if gathers:
-        f.reserve("scratch", 1024)
+        f.reserve("scratch", 1024 * len(activations))
     for n, parts in enumerate(activations):
         if not parts:
             f.reserve(f"x{n}", 1024)
@@ -307,8 +305,6 @@ def _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, *, pair
             for b, pos in enumerate(slots[role.pool :: 4]):
                 selected[b] = int(pos)
     write(fields[r, "header"], plan.header(selected, gathers, paired=paired))
-    if role.routes:
-        write(fields[r, "routes"], role.routes)
     for name in ("wk", "wg"):
         write(fields[r, name], encode_bf16(np.asarray(inputs[name])[:, r * 64 : (r + 1) * 64].T))
 
@@ -365,6 +361,7 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
                     second.address, second.nbytes, second.child, second.core, second.device
                 )
                 table("C2 second K prefix", (second,), (fields[r, "next_prefix"],))
+        batch.workspace(view(fields[r, "exchange"]), data=0)
         for name in ("kg", "next_carry", "rotated", "normalized", "scratch", "latent"):
             if name not in plan.fields:
                 continue
@@ -379,19 +376,6 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
             if n and not targets:
                 binding.batch.indirect_input(x)
             operands[n, r] = x.tensor
-    table(
-        "C2 partial", [view(fields[i, "kg"]) for i in range(80)], [ep for (_, n), ep in fields.items() if n == "table"]
-    )
-    pools = sorted((role.pool, r) for r, role in enumerate(binding.roles) if role.pool != L.MISSING)
-    for r, role in enumerate(binding.roles):
-        if role.latent == L.MISSING:
-            continue
-        src = []
-        for _, producer in pools:
-            if producer != r:
-                ordinal = role.latent - int(role.latent > binding.roles[producer].latent)
-                src.append(view(fields[producer, "normalized"].slice(128 * ordinal, 128)))
-        table("C2 latent", src, (fields[r, "latent_table"],))
     binding.writes = tuple(writes)
     binding.image = storage.Image(binding.worker, static, batch=batch)
     storage.activate_batch(batch, (binding.image,))

@@ -18,18 +18,17 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     constexpr unsigned Blocks = 120;
-    if (root.tensor_count() != 4 * Blocks || root.scalar_count() != 15)
+    if (root.tensor_count() != 3 * Blocks || root.scalar_count() != 15)
         throw std::invalid_argument("invalid LM root arguments");
-    const auto device = rt_wse_device_id();
     std::vector<CoreTaskArgs> blocks(Blocks);
     WseLaunchSpec launch;
     launch.thread_num = 4;
     for (unsigned rank = 0; rank < Blocks; ++rank) {
         auto &block = blocks[rank];
-        block.add_input(root.tensor(4 * rank).ref());
-        block.add_inout(root.tensor(4 * rank + 1).ref());
-        block.add_input(root.tensor(4 * rank + 2).ref(), root.tensor(4 * rank + 3).ref());
-        block.add_scalar(rank, device);
+        block.add_input(root.tensor(3 * rank).ref());
+        block.add_inout(root.tensor(3 * rank + 1).ref());
+        block.add_input(root.tensor(3 * rank + 2).ref());
+        block.add_scalar(rank);
         const auto core = dsv41::physical_core_id(root, 0, rank, dsv41::interleaved_owner(rank));
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);

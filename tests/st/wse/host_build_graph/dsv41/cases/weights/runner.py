@@ -147,37 +147,27 @@ def _check_reduction(worker, deployment):
     assert owner == 37
     result = _read(worker, deployment.reduced[0].address, 1024)
     for row in range(8):
-        rank = (owner + row) % 80
+        rank = owner
         source = deployment.reduced[row]
         assert _read(worker, source.address, 128) == result[128 * row : 128 * (row + 1)]
         assert (source.child, source.core) == deployment.placement[rank]
 
-    def table(base, entries):
-        data = _read(worker, base, 40 * len(entries))
-        for i, e in enumerate(entries):
-            assert struct.unpack_from("<QQQIIII", data, i * 40) == (
-                e.address.base,
-                0,
-                e.nbytes,
-                e.device_id,
-                e.core,
-                1,
-                0,
-            )
-
+    order = [owner, *(i for i in range(80) if i != owner)]
     for rank, address in enumerate(deployment.addresses):
         child, core = deployment.placement[rank]
-        header = struct.unpack("<11I20x", _read(worker, address, 64))
+        header = struct.unpack("<12I16x", _read(worker, address, 64))
         assert header[:3] == (rank, owner, deployment.device_ids[child])
-        assert header[7] == (rank - owner) % 80 and header[10] == deployment.arenas[rank].nbytes
-        if header[7] < 8:
-            assert header[8] > 0
-            table(address + header[8], [e.slice(header[7] * 128, 128) for e in deployment.partials])
-        else:
-            assert header[8] == 0
+        assert header[7] == (rank - owner) % 80 and header[11] == deployment.arenas[rank].nbytes
+        table = _read(worker, address + header[8] + 64, 4 + 80 * 8)
+        assert struct.unpack_from("<I", table)[0] == order.index(rank)
+        for i, source in enumerate(order):
+            assert struct.unpack_from("<II", table, 4 + i * 8) == (
+                deployment.device_ids[0],
+                deployment.placement[source][1],
+            )
         if rank == owner:
             assert address + header[6] == deployment.weight.address
-            table(address + header[9], deployment.reduced[1:])
+            assert address + header[9] == deployment.reduced[0].address
         else:
             assert header[6] == header[9] == 0
         assert (deployment.inputs[rank].child, deployment.inputs[rank].core) == (child, core)

@@ -115,7 +115,7 @@ def reserve(batch, device_ids, owners, plans):
     return binding, inputs
 
 
-def root_arguments(binding, header, sources):
+def root_arguments(binding, header, sources, *, ranks=120):
     """Pack one rank-ordered Root and retain only SRAM windows used by indirect sources."""
     root = TaskArgs()
     windows = {}
@@ -137,8 +137,8 @@ def root_arguments(binding, header, sources):
     for scalar in header:
         root.add_scalar(scalar)
     words = binding["words"]
-    if len(words) != 120 or any(type(word) is not int or not 0 <= word < 1 << 64 for word in words):
-        raise ValueError("expected 120 unsigned rank words")
+    if len(words) != ranks or any(type(word) is not int or not 0 <= word < 1 << 64 for word in words):
+        raise ValueError(f"expected {ranks} unsigned rank words")
     for word in words:
         root.add_scalar(word)
     host_binding.validate_root_budget(root, physical_windows=binding["owners"], check_direction_order=True)

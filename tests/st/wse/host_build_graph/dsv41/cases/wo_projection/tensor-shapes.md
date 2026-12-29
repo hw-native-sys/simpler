@@ -2,7 +2,7 @@
 
 ## WO projection on a 120-Core die
 
-8 groups × 8 Cores. Each Core projects 128 columns for WO-A, with 32 columns per PE, producing [8,128]; each PE quantizes its MX32 group in registers. For WO-B, each Core generates an FP32 [8,5120] partial sum along the same K128 shard, partitioned into blocks of 32 columns. PE p handles the 40 blocks whose block number modulo 4 is p. The left operand is K128 [8,128], assembled from the four PEs' quantized results: each PE publishes its group with TMOV into a shared tile register and reads the four groups back, assembling the codes in registers. For scales, PE p places the bit patterns of 8 scales in column p of [8,4] and zeros the other columns; the four PEs relay those shards through shared tile registers and merge them with bitwise OR. Codes and scales are reused across WO-B output blocks. The first phase computes FP32 partial sums on logical owners 0–63 and retains them in producer SRAM. After the ready barrier, all 80 owners reduce their own [8,64] shards in producer order using the shared ReduceScatter8x64 collective, then store the BF16 input for FFN.
+8 groups × 8 Cores. Each Core projects 128 columns for WO-A, with 32 columns per PE, producing [8,128]; each PE quantizes its MX32 group in registers. For WO-B, each Core generates an FP32 [8,5120] partial sum along the same K128 shard, partitioned into blocks of 32 columns. PE p handles the 40 blocks whose block number modulo 4 is p. The left operand is K128 [8,128], assembled from the four PEs' quantized results: each PE publishes its group with TMOV into a shared tile register and reads the four groups back, assembling the codes in registers. For scales, PE p places the bit patterns of 8 scales in column p of [8,4] and zeros the other columns; the four PEs relay those shards through shared tile registers and merge them with bitwise OR. Codes and scales are reused across WO-B output blocks. The first phase computes FP32 partial sums on logical owners 0–63 and retains them in producer SRAM. After the ready barrier, all 80 owners reduce their own [8,64] shards in producer order (0–63) using 80-rank `wse::alltoallv` delivery and ascending FP32 accumulation, then store the BF16 input for FFN.
 
 ## WO-A accumulation
 
@@ -43,8 +43,7 @@ Each frame starts with a 1,024-byte BF16 output. The 16 reduction-only owners st
 this output and their table. A projection frame also holds a 163,840-byte partial and
 1,216,512 bytes of local weight and scale shards. Host activations add 33,792 bytes.
 A local resident pair needs no activation storage. When placement requires a transfer,
-four PEs fetch the corresponding Codes and Scales rows into 33,792 bytes of scratch via
-`exchange::gather_input`. A Group barrier precedes those reads and a second follows their
+four PEs receive the corresponding Codes and Scales rows into 33,792 bytes of scratch through the platform AllToAllV delivery plan. A Group barrier precedes those reads and a second follows their
 drain. The projection kernel always synchronizes after partial stores and after the
 ordered reduction.
 

@@ -16,7 +16,7 @@ from .....common import fixed_global_regions as storage
 from .....common import host_binding
 from .....common.deployment import CORES, allocate_frames
 from .....common.host_binding import physical_core_words
-from .....common.peer_binding import SramPeerBinding, prepare_sram_peers
+from .....common.peer_binding import SramPeerBinding
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import physical_core_id
 from . import layout as L
@@ -226,16 +226,13 @@ def _outputs(batch, y, arenas, observe):
 
 def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, observe, initialized):
     columns = np.arange(STREAMS + 1)[:, None] * HIDDEN + np.arange(SHARD)
-    sources, tables = [], []
+    tables = []
     for r, arena in enumerate(arenas):
         batch.output(view(batch, arena.slice(0, L.WEIGHT)))
-        extent = L.PACKET
         if r < LOOKUP_OWNERS:
-            extent = L.WEIGHT
-            if observe:
-                extent = L.ROWS + LOOKUP_TOKENS * HASH_COLS * 4
-                if r:
-                    batch.workspace(view(batch, arena.slice(L.ROWS, extent - L.ROWS)))
+            if observe and r:
+                batch.workspace(view(batch, arena.slice(L.ROWS, LOOKUP_TOKENS * HASH_COLS * 4)))
+            batch.workspace(view(batch, arena.slice(arena.nbytes - L.LOOKUP_EXTRA, L.LOOKUP_EXTRA)))
             for start, data in lookups[r][1]:
                 dest = arena.slice(L.lookup_base(r, observe) + start, data.nbytes)
                 field = view(batch, dest)
@@ -251,15 +248,11 @@ def _initialize(batch, frames, arenas, lookups, codes, scales, weight, mask, obs
             field = view(batch, arena.slice(start, len(payload)))
             batch.input(field, data=payload)
             initialized.append(field)
-        sources.append(view(batch, arena.slice(0, extent)))
-        n = L.directory(r)
-        tables.append(view(batch, frames[r].slice(frames[r].nbytes - n, n)))
-    roots = prepare_sram_peers(batch, name="Engram reduction", sources=sources, targets=tables[:LOOKUP_OWNERS])
-    readers = prepare_sram_peers(
-        batch, name="Engram readers", sources=sources[:LOOKUP_OWNERS], targets=tables[LOOKUP_OWNERS:]
-    )
-    initialized.extend(tables)
-    return SramPeerBinding(roots.endpoints + readers.endpoints)
+        n = L.TABLE_BYTES
+        table = view(batch, frames[r].slice(frames[r].nbytes - n, n))
+        batch.workspace(table, data=0)
+        tables.append(table.tensor)
+    return SramPeerBinding(tuple(tables))
 
 
 def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targets=None, group_id=0, abi=None):
@@ -273,7 +266,7 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
     codes, scales, weight = _prepare_weights(inputs)
     lengths = tuple(L.arena_bytes(r, observe, lookups[r][0] if r < LOOKUP_OWNERS else 0) for r in range(OWNERS))
     extra = (L.SHARD if initial else 0) + (L.SHARD if targets is None else 0)
-    sizes = tuple(n + L.directory(r) + extra for r, n in enumerate(lengths))
+    sizes = tuple(n + L.TABLE_BYTES + extra for n in lengths)
     bases = _frames(batch, memories, sites, sizes, offset)
     frames = tuple(Endpoint(a, n, *site) for a, n, site in zip(bases, sizes, sites, strict=True))
     arenas = tuple(frame.slice(0, n) for frame, n in zip(frames, lengths, strict=True))
@@ -282,7 +275,7 @@ def prepare(batch, inputs, sites, device_ids, *, offset, observe, live=(), targe
     else:
         y, _ = bind_residual(sites, dict(endpoints=targets))
     if initial:
-        x = tuple(frame.slice(frame.nbytes - L.directory(r) - L.SHARD, L.SHARD) for r, frame in enumerate(frames))
+        x = tuple(frame.slice(frame.nbytes - L.TABLE_BYTES - L.SHARD, L.SHARD) for frame in frames)
     protected = list(live)
     if not initial:
         protected.extend((f"x[{r}]", e) for r, e in enumerate(x))

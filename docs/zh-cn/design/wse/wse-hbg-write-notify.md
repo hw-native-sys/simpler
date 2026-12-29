@@ -10,7 +10,7 @@
 
 阶段一的开发和验收使用[标准 wsesim 配置](../../../../src/wse/platform/config/default_simulation.json)。一个 `Worker(WorkerSpec(2, device_id=0))` 绑定一个 `device_id`，管理 144 个 Core 和一个 GM 窗口。按每 36 个连续 Core 对应一个 Reticle 放置算子。四个[同步区域](../../../../src/wse/docs/groups-and-peer-dma.md#logical-ids-and-physical-synchronization-resources)共用一套 Calendar，跨 Reticle 的 SRAM 搬运仍是 Device 内跨核 DMA。区域划分决定 Group 资源范围，仿真结果不能据此推算跨 Reticle 的硬件时延。
 
-沿用 [`build_device_program`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 和 [`deploy_device`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/kernels/orchestration/single_device.py) 的部署方式。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 36 * (owner // 30) + owner % 30`。
+沿用 [`prepare`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 和 [`build_program`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 的部署方式（详见 [`cases/c1_retrieval/test_c1_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 36 * (owner // 30) + owner % 30`。
 
 默认使用的物理 Core 为 0–29、36–65、72–101 和 108–137。迁移其他算子时，保留逻辑 rank、分片和归约顺序，让 Block、Group、Tensor、DMA 和接收端等待使用同一份物理映射。
 
@@ -321,10 +321,11 @@ Host 按物理区间检查别名，覆盖源之前对仍在读取该区间的所
 
 ### 现有功能基线
 
-先运行[单 Device Retrieval 用例](../../../../tests/st/wse/host_build_graph/dsv41/test_retrieval.py)，再核对底层 DMA、SRAM 绑定和手写通信场景。Retrieval 当前用一个计算 Task 的 120 个 Block 验证放置和数值。独立通信行和 WriteWithNotify 由下表的多 Task 用例另行验收。
+先运行[单 Device C1 Retrieval 用例](../../../../tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py)（默认 CI `--manual exclude` 覆盖 `history_513-remapped`；`--manual include` 覆盖含 `history_128k` 在内的完整矩阵），再核对底层 DMA、SRAM 绑定和手写通信场景。Retrieval 当前用一个计算 Task 的 120 个 Block 验证放置和数值。独立通信行和 WriteWithNotify 由下表的多 Task 用例另行验收。
 
 ```sh
-python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual include
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual exclude
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual include
 python -m pytest tests/ut/py/wse --ut-arches wse
 python -m pytest tests/st/wse/host_build_graph/write_notify --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --enable-chip-swimlane 2
 python -m pytest tests/st/wse/host_build_graph/dma/test_dma_exchange.py --platform wsesim --device 0 --require-pto-isa

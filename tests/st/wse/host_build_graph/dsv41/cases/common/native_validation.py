@@ -134,7 +134,6 @@ def _scan_communication(roles):
         merge.update(
             summary_receiver=bool(senders),
             summary_entries=entries,
-            summary_directory_bytes=40 * entries,
             summary_received_bytes=sum(r["summary_bytes"] for r in senders),
         )
 
@@ -214,7 +213,6 @@ def scan_roles(worker, scan):
                 summary_receiver=False,
                 summary_entry=bool((flags & 1 or flags & 16 and flags & 32) and not flags & 2),
                 summary_entries=0,
-                summary_directory_bytes=0,
                 summary_bytes=payload,
                 summary_received_bytes=0,
                 header_sender=bool(flags & 2 and flags & 64),
@@ -243,7 +241,6 @@ def scan_roles(worker, scan):
         "summary_sender",
         "summary_receiver",
         "summary_entries",
-        "summary_directory_bytes",
         "summary_bytes",
         "summary_received_bytes",
         "selection_sender",

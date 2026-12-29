@@ -42,7 +42,7 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=Tr
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.IN, D.INOUT] + [D.IN] * 3 + [D.OUT] * 3 + [D.SCALAR] * 3,
+        signature=[D.IN, D.INOUT] + [D.IN] * 3 + [D.OUT] * 3 + [D.SCALAR] * 9,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",

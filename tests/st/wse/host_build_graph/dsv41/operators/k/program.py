@@ -78,7 +78,7 @@ def prepare(
     *,
     memories=None,
     device_ids=None,
-    workspace_offset=0x10000,
+    workspace_offset=0x20000,
     live_endpoints=(),
     placement=None,
     producer=(),

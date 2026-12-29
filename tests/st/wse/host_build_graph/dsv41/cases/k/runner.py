@@ -9,7 +9,6 @@
 
 import json
 import os
-import struct
 from pathlib import Path
 
 import numpy as np
@@ -148,7 +147,7 @@ def _check_external_reads(worker, binding, sources, mode):
 
 def _check_reductions(worker, binding):
     owner = binding.members.index(binding.owner)
-    record = struct.Struct("<QQQIIII")
+    order = [owner, *(i for i in range(8) if i != owner)]
     for r, core in enumerate(binding.cores):
         fields = binding.fields
         frame = binding.frames[r]
@@ -156,28 +155,21 @@ def _check_reductions(worker, binding):
         header = read(worker, fields[r, "header"], "<u4", (16,))
         tile = read(worker, fields[r, "x"], "<u2", (128, 64))
         assert not np.any(tile[binding.rows :])
-        if (r - owner) % 8 >= binding.rows:
-            assert not header[2] and (r, "sum_table") not in fields
-            continue
-        directory = fields[r, "sum_table"]
+        directory = fields[r, "lanes"]
         assert directory.address == frame.address + int(header[2])
-        table = read(worker, directory, "u1", (8 * record.size,)).tobytes()
-        for i in range(8):
-            source = fields[i, "partial"]
-            assert record.unpack_from(table, i * record.size) == (
-                source.address.base,
-                0,
-                binding.rows * 512,
-                binding.device_ids[0],
-                binding.cores[i],
-                1,
-                0,
-            )
+        words = read(worker, directory, "<u4", (directory.nbytes // 4,))
+        assert words[0] == 1 and words[16] == order.index(r)
+        for i, source in enumerate(order):
+            assert tuple(words[17 + 2 * i : 19 + 2 * i]) == (binding.device_ids[0], binding.cores[source])
+            base = worker.device_memory().get_base_addr(coreid=binding.cores[source])
+            offset, size = words[33 + 8 * i : 35 + 8 * i]
+            assert base + int(offset) == fields[source, "partial"].address
+            assert size == binding.rows * 512
 
 
 def _check_k_preflight(worker, inputs, devices, binding):
-    tables = [e for (_, name), e in binding.fields.items() if name == "sum_table"]
-    assert len(tables) == 8 and all(e.nbytes == 8 * 40 for e in tables)
+    tables = [e for (_, name), e in binding.fields.items() if name == "lanes"]
+    assert len(tables) == 8 and all(e.nbytes == 832 for e in tables)
     with pytest.MonkeyPatch.context() as guard:
 
         def reject(*args, **kwargs):

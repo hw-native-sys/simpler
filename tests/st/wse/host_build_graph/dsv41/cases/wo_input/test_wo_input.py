@@ -52,3 +52,30 @@ def test_whole_operator(tmp_path, st_platform, st_device_ids, monkeypatch):
             return result
 
         input_application.example("fixed_batch", run, np.testing.assert_array_equal)
+
+
+def test_core29_single_source_rotation(tmp_path, st_platform, st_device_ids, monkeypatch):
+    """Verify an external single-source rotation on Core 29 via default wo_input.build()."""
+    from simpler.task_interface import DataType  # noqa: PLC0415
+
+    from tests.st.wse.host_build_graph.dsv41.common.deployment import allocate_frames  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.common.host_binding import preparation  # noqa: PLC0415
+
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    inputs = input_application.golden.make_inputs("fixed_batch")
+    expected = input_application.golden.reference(inputs)
+    coeff = np.asarray(inputs["rotation"].data, dtype="<f4").tobytes()
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        with preparation(worker) as batch:
+            (addr,), cleanup = allocate_frames(batch, (29,), (len(coeff),))
+            view = batch.input(addr.tensor((8, 32, 2), DataType.FLOAT32), address=addr, child=0, core=29, data=coeff)
+            resident = dict(attention=inputs["attention"], rotation=view)
+            binding = wo_input.prepare(worker, resident, batch=batch)
+            wo_input.allocate_workspaces(batch, binding)
+        assert _run(worker, binding, tmp_path / "core29") == 65
+        actual = _outputs(worker, binding)
+        for name, value in expected.items():
+            np.testing.assert_array_equal(actual[name], value)
+        binding["batch"].close()
+        cleanup.close()

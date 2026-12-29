@@ -26,3 +26,4 @@ FIELDS = {
     "kv_rotation": (87104, 2048),
 }
 KV_BYTES = 89152
+KV_WORKSPACE_BYTES = 53248

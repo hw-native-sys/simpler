@@ -59,16 +59,10 @@ def _chip(work_dir, source, signature, kernels, *, platform):
     )
 
 
-def build_device_program(work_dir, *, platform="wsesim", pto_isa_root=None):
-    """One Chip call covers all eight tokens on the executing Device."""
-    core = _core(work_dir, pto_isa_root, "single_device.cpp", [D.INOUT, D.IN, D.IN, D.SCALAR], platform=platform)
-    return _chip(
-        work_dir, "orchestration.cpp", [D.INOUT] * 120 + [D.IN] * 16 + [D.SCALAR] * 15, [(138, core)], platform=platform
-    )
-
-
 def children(platform="wsesim", *, build_dir, pto_isa_root=None):
-    return [(138, _core(build_dir, pto_isa_root, "kernel.cpp", [*BLOCK_SIGNATURE, D.SCALAR], platform=platform))]
+    return [
+        (138, _core(build_dir, pto_isa_root, "kernel.cpp", [*BLOCK_SIGNATURE, D.SCALAR, D.SCALAR], platform=platform))
+    ]
 
 
 def _bind_direct(scan, attention_binding=None):

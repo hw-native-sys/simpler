@@ -72,7 +72,14 @@ def _swa(layer, inputs):
     layer.bindings.add("front", front["bindings"])
     layer.bindings.add("swa", attended["bindings"])
     swa.prepare_output_ffn(layer, inputs, front, attended.output_endpoints)
-    swa.binding_api.bind_output_ffn(layer, projection_group=6, hc_group=5, score_group=5, local_packets=True)
+    packed = layer.stages["wo_input"]
+    wo_cores = set(packed["cores"])
+    local_packets = (
+        len(packed["attention"]) == 16
+        and not packed["remote"]
+        and all(view.core in wo_cores for view in packed["attention"])
+    )
+    swa.binding_api.bind_output_ffn(layer, projection_group=6, hc_group=5, score_group=5, local_packets=local_packets)
     layer.bindings.seal(layer.batch, dependencies=front["dependencies"])
 
 

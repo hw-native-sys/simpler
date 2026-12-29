@@ -113,7 +113,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     result = []
     for kernel_id, source, signature in (
         (20, "incore/kernel.cpp", CACHE_TENSORS + [D.SCALAR] * 3),
-        (221, "incore/replicas.cpp", [D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 3),
+        (221, "incore/replicas.cpp", [D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3),
     ):
         result.append(
             (

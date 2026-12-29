@@ -16,7 +16,6 @@ from simpler.task_interface import TaskArgs, TensorArgType
 from .....common import fixed_global_regions as storage
 from .....common.deployment import allocate_frames
 from .....common.host_binding import physical_core_words
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import interleaved_owner, physical_core_id
 
@@ -93,22 +92,18 @@ def _weights(batch, memories, sites, data, owner):
 def prepare(batch, memories, sites, x, data, source):
     """Register writes and runtime outputs in the caller's single SRAM transaction."""
     weights = _weights(batch, memories, sites, data, source)
-    # Each directory names the local source on the assigned physical Core.
-    sizes = tuple(X_BYTES + 16 * width + 40 for width in WIDTHS)
+    sizes = tuple(X_BYTES + 16 * width for width in WIDTHS)
     frames, _ = _frames(batch, memories, sites, sizes)
     fields, stable = {}, []
     for i, (address, site) in enumerate(zip(frames, sites, strict=True)):
         child, core, _ = site
         src = fields[i, "source"] = Endpoint(address, X_BYTES, *site)
         out = fields[i, "partial"] = Endpoint(address + X_BYTES, 16 * WIDTHS[i], *site)
-        table = fields[i, "directory"] = Endpoint(address + X_BYTES + out.nbytes, 40, *site)
         fields[i, "w"] = weights["shards"][i]
         source_view = batch.view(src.tensor(), child=child, core=core, address=address)
-        table_view = batch.view(table.tensor(), child=child, core=core, address=table.address)
         batch.input(source_view, data=x)
         batch.output(batch.view(out.tensor(), child=child, core=core, address=out.address))
-        prepare_sram_peers(batch, name="vocabulary X", sources=(source_view,), targets=(table_view,))
-        stable.extend((_region("source", src), _region("directory", table)))
+        stable.append(_region("source", src))
     image = storage.Image(batch.worker, stable)
     batch.callback(image.close)
     image.retain(batch.worker, batch)
@@ -118,7 +113,7 @@ def prepare(batch, memories, sites, x, data, source):
 def arguments(fields, sites):
     args = TaskArgs()
     for rank in range(CORES):
-        for name in ("source", "partial", "w", "directory"):
+        for name in ("source", "partial", "w"):
             tag = TensorArgType.INOUT if name == "partial" else TensorArgType.INPUT
             args.add_tensor(fields[rank, name].tensor(), tag)
     for word in physical_core_words((core for _, core, _ in sites), capacity=CORES):

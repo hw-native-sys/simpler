@@ -184,7 +184,7 @@ def build_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     root = Path(__file__).parent / "kernels"
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",

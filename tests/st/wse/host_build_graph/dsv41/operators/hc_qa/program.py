@@ -95,8 +95,8 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     include = compiler.get_orchestration_include_dirs("host_build_graph")
     children = []
     for kernel_id, source, signature in (
-        (1, "incore/kernel.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 3),
-        (201, "incore/norm.cpp", [D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 5),
+        (1, "incore/kernel.cpp", [D.INOUT] + [D.SCALAR] * 4),
+        (201, "incore/norm.cpp", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 6),
     ):
         children.append(
             (
@@ -119,7 +119,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 def _signature(mask):
     if type(mask) is not int or mask not in range(4):
         raise ValueError("invalid HC QA resident mask")
-    return [D.INOUT] * 80 + [D.IN] * (80 + 80 * mask.bit_count()) + [D.SCALAR] * 13
+    return [D.INOUT] * 80 + [D.IN] * (80 * mask.bit_count()) + [D.SCALAR] * 13
 
 
 def build(binding=None, *, platform="wsesim", build_dir, pto_isa_root=None):

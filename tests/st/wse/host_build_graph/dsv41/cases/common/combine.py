@@ -113,7 +113,11 @@ def _receiver(layer, ledger, root, rank, *, scratch, host):
     record = layer.bindings.records["combine"]
     group = layer.stages["front"]["hc"]["group_id"]
     assert record["scalars"] == [group]
-    assert len(record["tensors"]) == call.tensor_count() == 160
+    participants = layer.stages["combine"].participants
+    assert len(record["tensors"]) == call.tensor_count() == 160 + len(participants)
+    workspace = ledger.resolve_native(root, record["tensors"][160 + rank])
+    assert workspace == ledger.resolve(call.tensor(160 + rank))
+    assert workspace.owner == (device, core) and workspace.nbytes == 32768
     assert [call.scalar(i) for i in range(call.scalar_count())] == record["scalars"]
     views = []
     for index, tag in enumerate((TensorArgType.INOUT, TensorArgType.INPUT), start=2 * rank):
@@ -146,9 +150,9 @@ def _audit_sources(ledger, frame, rank, raw, sources, traffic, accesses):
             # Only one 64-column half of each shared row crosses this boundary.
             n = 1024 if name == "packed3" else source.nbytes
             traffic[name] += n
-            method = "exchange::gather_segments" if name == "packed3" else "exchange::read_indexed_row"
+            method = "wse::alltoallv"
             transfer = Transfer(method, (source.owner, frame.owner), (index,), n)
-            accesses.append(Access(name, rank, frame.owner, source, "TLOAD", "read", transfer))
+            accesses.append(Access(name, rank, frame.owner, source, "DMA", "read", transfer))
             source = frame
         accesses.append(Access(name, rank, frame.owner, source, "local operand", "read"))
     check_directory(rank, raw, expected)

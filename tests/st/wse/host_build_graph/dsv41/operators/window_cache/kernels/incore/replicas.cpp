@@ -8,9 +8,10 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../common/exchange/rows.h"
-#include "../orchestration/layout.h"
 #include <wse/collective.h>
+#include <wse/pipe_sync.h>
+#include "../../../../common/peer.h"
+#include "../orchestration/layout.h"
 #include "intrinsic.h"
 #include "tensor.h"
 
@@ -20,23 +21,68 @@ uint8_t *address(const Tensor &tensor) {
 }
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
+    namespace L = dsv41::window_cache::layout;
     auto tensor = [&](unsigned index) -> const Tensor & {
         return *reinterpret_cast<const Tensor *>(args[index]);
     };
     const unsigned pe = get_pe_id(args);
-    auto group = wse::init_group(args, args[4]);
+    auto group = wse::init_group(args, args[3]);
+    auto *ws = address(tensor(2));
+    const auto &hdr = *reinterpret_cast<const L::Header *>(ws + L::HeaderOff);
     pipe_sync();
     group.sync();
-    const unsigned role = args[5];
-    auto &state = *reinterpret_cast<dsv41::window_cache::ReplicaScratch *>(address(tensor(3)));
-    if (pe == 0) wse::alltoallv(args, state.group, state.sends.data(), state.count, state.receive);
+    for (unsigned ret = 0; ret < 4; ++ret) {
+        if (!pe && (hdr.gather_mask & (1u << ret))) {
+            const uint8_t *tbl = ws + L::GatherTblBaseOff + ret * L::GatherTblStride;
+            if (hdr.gather_n[ret] == 8u) {
+                const auto &t = *reinterpret_cast<const L::Table<8> *>(tbl);
+                wse::gather(args, t.group, t.buffers, L::ShardBytes);
+            } else {
+                const auto &t = *reinterpret_cast<const L::Table<9> *>(tbl);
+                wse::gather(args, t.group, t.buffers, L::ShardBytes);
+            }
+        }
+        pipe_sync();
+        group.sync();
+    }
+    if (hdr.is_rep) {
+        if (!pe) {
+            const unsigned ret = hdr.rep_ret;
+            for (unsigned local = 0; local < 8; ++local) {
+                peer::copy_bytes(
+                    ws + L::RetBufOff + local * L::ShardBytes,
+                    ws + L::GatherDstOff + hdr.gather_perm[ret][local] * L::ShardBytes, L::ShardBytes
+                );
+            }
+            pipe_sync();
+            const auto &ag = *reinterpret_cast<const L::Table<4> *>(ws + L::AgTblOff);
+            wse::allgather(args, ag.group, ag.buffers, L::ReticleBytes);
+            pipe_sync();
+            for (unsigned r = 0; r < 4; ++r) {
+                for (unsigned local = 0; local < 8; ++local) {
+                    const unsigned rank = 4u * local + r;
+                    peer::copy_bytes(
+                        ws + L::BcastSrcOff + rank * L::ShardBytes, ws + L::AgDstOff + (r * 8u + local) * L::ShardBytes,
+                        L::ShardBytes
+                    );
+                }
+            }
+        }
+    }
+    pipe_sync();
+    group.sync();
+    if (!pe && hdr.is_recv) {
+        const auto &bc = *reinterpret_cast<const L::Table<20> *>(ws + L::BcastTblOff);
+        wse::broadcast(args, bc.group, bc.buffers, L::FullBytes);
+    }
+    pipe_sync();
     wse::init_block_group(args).sync();
-    if (role == 1) {
+    if (args[4]) {
         auto *window = address(tensor(0));
         const auto &slots = tensor(1);
         auto *slot_data = reinterpret_cast<const uint32_t *>(address(slots));
-        auto *sources = state.staging[0];
-        const unsigned valid_rows = args[6];
+        const auto *sources = ws + L::BcastDstOff;
+        const unsigned valid_rows = args[5];
         unsigned written[8];
         for (unsigned token = 0; token < valid_rows; ++token) {
             written[token] = slot_data[token * slots.strides[0]];
@@ -48,14 +94,9 @@ extern "C" void kernel_entry(int64_t *args) {
                 if (written[next] == written[token]) latest = false;
             if (!latest) continue;
             auto *record = window + written[token] * 544;
-            auto codes = [&](unsigned chunk, uint64_t) {
-                return sources + (4 * token + chunk) * 136;
-            };
-            auto scales = [&](unsigned chunk, uint64_t bytes) {
-                return codes(chunk, bytes) + 128;
-            };
-            exchange::gather_rows(pe, 1, 4, exchange::UniformColumns{128}, codes, record);
-            exchange::gather_rows(pe, 1, 4, exchange::UniformColumns{8}, scales, record + 512);
+            const auto *chunk = sources + (4 * token + pe) * 136;
+            peer::copy_bytes(record + pe * 128, chunk, 128);
+            peer::copy_bytes(record + 512 + pe * 8, chunk + 128, 8);
         }
     }
     pipe_sync();

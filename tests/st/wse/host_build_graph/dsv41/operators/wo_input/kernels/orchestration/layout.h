@@ -30,8 +30,42 @@ constexpr unsigned NOTIFY = SCRATCH + SCRATCH_BYTES;
 constexpr unsigned COUNTERS = REQ.counter_count;
 constexpr unsigned READY = 0;
 constexpr unsigned END = NOTIFY + wse::collective_counter_bytes(COUNTERS);
-constexpr unsigned REQUIRED = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned EXCHANGE = (END + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned ROT_HOP_NOTIFY = 0;
+constexpr unsigned ROT_BCAST_NOTIFY = 8;
+constexpr unsigned ATTN_HOP_NOTIFY = 16;
+constexpr unsigned ATTN_DIST_NOTIFY = 24;
+constexpr unsigned ROT_META = 32;
+constexpr unsigned ROT_STAGE = 96;
+constexpr unsigned ROT_TABLE = ROT_STAGE + 2048;
+constexpr unsigned ROT_TABLE_BYTES =
+    ((sizeof(wse::CollectiveGroup<64>) + 64 * sizeof(wse::CollectiveBuffer)) + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned ROT_SENDS = ROT_TABLE + ROT_TABLE_BYTES;
+constexpr unsigned ROT_SENDS_BYTES = ((64 * sizeof(wse::AllToAllVSend)) + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned ATTN_GROUP = ROT_SENDS + ROT_SENDS_BYTES;
+constexpr unsigned ATTN_GROUP_BYTES = (sizeof(wse::CollectiveGroup<64>) + ALIGNMENT - 1) / ALIGNMENT * ALIGNMENT;
+constexpr unsigned ATTN_SENDS = ATTN_GROUP + ATTN_GROUP_BYTES;
+constexpr unsigned ATTN_SENDS_BYTES = 512 * sizeof(wse::AllToAllVSend);
+constexpr unsigned EXCHANGE_BYTES = ATTN_SENDS + ATTN_SENDS_BYTES;
+constexpr unsigned REQUIRED = EXCHANGE + EXCHANGE_BYTES;
+static_assert(REQUIRED <= 65536);
 static_assert(ALIGNMENT % REQ.alignment == 0);
+
+struct ExchangeHeader {
+    uint32_t rot_hop_src_core;
+    uint32_t rot_mode;  // 0=none, 1=broadcast<64>, 2=alltoallv<64>
+    uint32_t rot_send_count;
+    uint32_t attn_hop_bytes;
+    uint32_t attn_hop_src_core;
+    uint32_t attn_dist_bytes;
+    uint32_t attn_send_count;
+    uint32_t flags;  // bit 0: has_rot_hop, bit 1: has_attn_hop, bit 2: has_attn_dist
+    uint32_t device;
+    uint32_t local_core;
+    uint32_t ex_off;
+    uint32_t reserved;
+};
+static_assert(sizeof(ExchangeHeader) <= 64);
 
 constexpr wse::CollectiveBuffer buffer(uint32_t base) {
     return {base + PACKET, PAYLOAD,       base + GATHERED, RANKS * PAYLOAD, SCRATCH_BYTES ? base + SCRATCH : 0,

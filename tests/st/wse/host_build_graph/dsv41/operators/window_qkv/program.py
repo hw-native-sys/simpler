@@ -129,7 +129,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     for kernel_id, source, signature in (
         (17, "incore/standard.cpp", [D.INOUT, D.IN]),
         (137, "incore/compensated.cpp", [D.INOUT, D.IN]),
-        (18, "incore/kernel.cpp", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 3),
+        (18, "incore/kernel.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 3),
     ):
         result.append(
             (
@@ -155,7 +155,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.INOUT] * 104 + [D.IN] * 40 + [D.SCALAR] * 15,
+        signature=[D.INOUT] * 104 + [D.SCALAR] * 15,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,

@@ -28,7 +28,7 @@ def _members(devices, cores):
 
 
 def _ffn_group_round_count(keep_down_shards):
-    return 5 + int(keep_down_shards)
+    return 26 + int(keep_down_shards)
 
 
 def _check_packed_down(rounds, devices, *, keep_down_shards, first_combine, cores=None):
@@ -85,11 +85,13 @@ def check_index_publication(kernels, rounds, roles, key, physical_cores):
         if first["kind"] == "group" and role(first) == 138 and first["group_id"] == 24:
             assert {endpoint(e) for e in barrier["arrivals"].values()} == _members(key.device_ids, physical_cores)
             releases.append(min(e["monotonic_ns"] for e in barrier["releases"].values()))
-    # K shares the records at its fourth Group round and retires all replica writes at its fifth.
-    assert len(publication) == 5 and len(releases) == 2
-    shared, retired = sorted(publication)[-2:]
-    assert sum(shared <= marker <= retired for marker in markers) == 1, "missing delayed K writer rendezvous"
+    # K shares the records through platform gather/broadcast after its entry Group round.
+    assert len(publication) == 1 and len(releases) == 2
+    shared = publication[0]
     latest = max(end["monotonic_ns"] for begin, end in kernels.values() if role(begin) == 132)
+    assert len(markers) == 5 and sum(shared <= marker <= latest for marker in markers) == 4, (
+        "missing delayed K writer rendezvous"
+    )
     assert latest <= min(releases), "Scan passed its entry barrier before K finished publishing"
 
 
@@ -123,6 +125,49 @@ def check_attention_groups(path, devices):
     assert observed == Counter({(d, h): 20 for d in devices for h in range(16)})
 
 
+def _external_senders(primary, candidates):
+    seen = set(primary)
+    return tuple(sorted({core for core in candidates if core is not None and core not in seen}))
+
+
+def _attention_ext_cores(stages):
+    attn_ext = []
+    attn_plans = stages["attention"].get("plans")
+    if attn_plans is not None:
+        for key, plan in attn_plans.bindings.items():
+            meta = plan.get("metadata", ())
+            if meta and meta[0] and plan.get("query_core") is not None:
+                attn_ext.append(plan["query_core"])
+            if len(meta) > 6 and (meta[6] & 64) and plan.get("window_core") is not None:
+                attn_ext.append(plan["window_core"])
+            if plan.get("source") is not None and len(meta) > 6 and not (meta[6] & 128):
+                attn_ext.append(plan["source"].core)
+            elif attn_plans.source is not None:
+                ep = attn_plans.source.endpoints.get(key, {})
+                if "directory" in ep and len(meta) > 6 and not (meta[6] & 128):
+                    attn_ext.append(ep["selection"].core)
+    return attn_ext
+
+
+def _combine_ext_cores(stages):
+    ffn_stage = stages["ffn"]
+    gate_stage = stages["gate"]
+    hc_stage = stages["hc_ffn"]
+    comb_ext = []
+    for slot in range(4):
+        key = f"{slot}_packed"
+        for plan in ffn_stage["plans"]:
+            if key in plan.offsets:
+                comb_ext.append(plan.endpoint(key).core)
+    for rank in (0, 30, 60):
+        if "selected" in gate_stage["plans"][rank].offsets:
+            comb_ext.append(gate_stage["plans"][rank].endpoint("selected").core)
+    for name in ("post_z", "ffn_coeff"):
+        for ep in hc_stage["outputs"].get(name, ()):
+            comb_ext.append(ep.core)
+    return comb_ext
+
+
 def _host_orders(binding, layer, combine):
     """Return the planned physical Core of every Block in submission order."""
     stages = binding.stages
@@ -132,9 +177,22 @@ def _host_orders(binding, layer, combine):
     kv = front["qkv"]["kv_cores"]
     cache = front["cache"]
     qa = front["qa"]
+    attn_cores = tuple(chain.from_iterable(stages["attention"]["cores"]))
+    attn_ext = _attention_ext_cores(stages)
+    wo_in_cores = tuple(stages["wo_input"]["cores"])
+    wo_in_ext = [
+        *(getattr(ep, "core", None) for ep in stages["wo_input"].get("rotation", ())),
+        *(getattr(ep, "core", None) for ep in stages["wo_input"].get("attention", ())),
+    ]
+    wo_cores = tuple(core for _, core in stages["wo_projection"]["placement"])
+    wo_ext = [ep.core for pair in stages["wo_projection"].get("sources", ()) for ep in pair if hasattr(ep, "core")]
+    hc_cores = tuple(core for _, core in stages["hc_ffn"]["placement"])
+    hc_ext = [v.core for views in stages["hc_ffn"].get("resident", {}).values() for v in views if hasattr(v, "core")]
+    gate_owners = tuple(stages["gate"]["owners"])
+    gate_ext = [ep.core for ep in stages["gate"].get("sources", ()) if hasattr(ep, "core")]
     orders = {
         201: dense_rank_order,
-        229: tuple(kv),
+        229: front["physical_cores"],
         18: tuple(kv),
         20: tuple(chain.from_iterable(cache["cores"])),
         1: dense_rank_order,
@@ -143,11 +201,11 @@ def _host_orders(binding, layer, combine):
         17: tuple(front["qkv"]["query_cores"]),
         216: front["physical_cores"],
         221: front["physical_cores"],
-        134: tuple(chain.from_iterable(stages["attention"]["cores"])),
-        26: tuple(stages["wo_input"]["cores"]),
-        101: tuple(core for _, core in stages["wo_projection"]["placement"]),
-        234: tuple(core for _, core in stages["hc_ffn"]["placement"]),
-        238: tuple(stages["gate"]["owners"]),
+        134: (*attn_cores, *_external_senders(attn_cores, attn_ext)),
+        26: (*wo_in_cores, *_external_senders(wo_in_cores, wo_in_ext)),
+        101: (*wo_cores, *_external_senders(wo_cores, wo_ext)),
+        234: (*hc_cores, *_external_senders(hc_cores, hc_ext)),
+        238: (*gate_owners, *_external_senders(gate_owners, gate_ext)),
         244: tuple(stages["ffn"]["owners"]),
     }
     if "engram" in binding.bindings.records:
@@ -159,7 +217,9 @@ def _host_orders(binding, layer, combine):
         orders[131] = tuple(core for _, core in index.delivery.placement)
         orders["qb"] = tuple(payload.core for payload, _ in index.projection.inputs)
         posts = index.scan_inputs["scan_q"]
-        orders["post"] = tuple(posts[key].core for key in sorted(posts))
+        receivers = tuple(posts[key].core for key in sorted(posts))
+        senders = {*orders["qb"], index.delivery.weight.core}
+        orders["post"] = (*receivers, *sorted(senders - set(receivers)))
         orders[138] = tuple(scan.frames[key].site[1] for key in sorted(scan.frames))
     if layer in (2, 14, 20):
         compressor = stages["compressor"] if layer in (2, 14) else binding.indexed.cache.compressor
@@ -167,7 +227,8 @@ def _host_orders(binding, layer, combine):
         orders[60 if layer == 20 else 61] = tuple(core for _, core in compressor.placement)
         orders[132] = tuple(key.cores)
     if combine:
-        orders[136] = tuple(ep.core for ep in binding.outputs["x"])
+        comb_owners = tuple(stages["combine"].participants)
+        orders[136] = (*comb_owners, *_external_senders(comb_owners, _combine_ext_cores(stages)))
     return orders
 
 
@@ -186,17 +247,17 @@ def _layer_groups(binding, orders):
         return binding.bindings.records[name]["scalars"][i]
 
     hc, die, kv = front["group_ids"]
-    add(201, hc, 4 + 2 * bool(front["hc"]["mask"]))
-    add(1, hc, 3)
-    add(229, kv, 2)
-    add(18, kv, 3)
-    add(61, 3, 4)
-    add(132, 0, 5)
-    add(131, 3, 3)
+    add(201, hc, 1)
+    add(1, hc, 1)
+    add(229, die, 2)
+    add(18, kv, 1)
+    add(61, 3, 7)
+    add(132, 0, 1)
+    add(131, 3, 1)
     add(226, hc, 2)
-    add(216, die, 2)
-    add(221, die, 2)
-    add(138, 24, 2)
+    add(216, die, 3)
+    add(221, die, 7)
+    add(138, 24, 2, orders[138][:120])
     scan = stages["retrieval"]
     attention = stages["attention"]
     for token in range(8):
@@ -209,23 +270,28 @@ def _layer_groups(binding, orders):
             add(134, 16 + token, 2, paired)
     for head in range(16):
         add(134, 32 + head, 19, orders[134][5 * head : 5 * head + 5])
-    add(134, 2, 1)
+    add(134, 2, 1, orders[134][:80])
     packet_group = scalar("wo_input")
     if scalar("wo_input", 2):
         for panel in range(4):
             add(26, packet_group + panel, 1, orders[26][16 * panel : 16 * (panel + 1)])
     else:
-        add(26, packet_group, 1)
-    add(101, scalar("wo"), 2 + 2 * stages["wo_projection"]["exchange"])
-    add(234, scalar("hc_ffn"), 2)
+        attn_ext_hop = any(
+            getattr(ep, "core", None) not in set(stages["wo_input"]["cores"])
+            for ep in stages["wo_input"].get("attention", ())
+        )
+        add(26, packet_group, 3 if attn_ext_hop else 1, orders[26][:64])
+    add(101, scalar("wo"), 2 + 2 * stages["wo_projection"]["exchange"], orders[101][:80])
+    add(234, scalar("hc_ffn"), 2, orders[234][:80])
     gate = stages["gate"]
-    add(238, scalar("gate") & 7, 7, tuple(gate["owners"][rank] for rank in gate["scores"]))
-    add(238, scalar("gate") >> 3, 5)
-    add(244, scalar("ffn"), _ffn_group_round_count(stages["ffn"]["keep_down_shards"]))
+    # Score inputs, partials and reduced logits are published in three scoring rounds.
+    add(238, scalar("gate") & 7, 3, tuple(gate["owners"][rank] for rank in gate["scores"]))
+    add(238, scalar("gate") >> 3, 12, orders[238][:120])
+    add(244, scalar("ffn"), _ffn_group_round_count(stages["ffn"]["keep_down_shards"]), orders[244][:120])
     if 104 in orders:
-        add(104, scalar("engram"), 4)
+        add(104, scalar("engram"), 3)
     if 136 in orders:
-        add(136, scalar("combine"), 2)
+        add(136, scalar("combine"), 3, orders[136][:80])
     return groups
 
 

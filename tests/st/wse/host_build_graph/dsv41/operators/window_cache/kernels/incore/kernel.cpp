@@ -9,12 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <wse/group.h>
+#include <wse/pipe_sync.h>
 #include "tensor.h"
 #include "intrinsic.h"
 #include "../../../../common/linx_core_context.h"
 
 #include "cache_quant.h"
-#include "../../../../common/peer.h"
 #include "../../../../common/indices.h"
 
 namespace {

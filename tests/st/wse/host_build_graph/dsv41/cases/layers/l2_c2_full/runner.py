@@ -188,16 +188,24 @@ def run_case(case, work, *, platform, device_id, chip_level=0, remap=False, publ
             stages = {}
             for kernel, expected_cores in (
                 (138, set(layout)),
-                (134, {layout[owner] for group in FA_GROUPS for owner in group}),
+                (
+                    134,
+                    {layout[owner] for group in FA_GROUPS for owner in group},
+                ),
             ):
                 (stage,) = (task for task in graph["tasks"] if task["kernel_ids"][0] == kernel)
-                assert stage["block_num"] == len(expected_cores)
-                stages[kernel] = stage["task_id"]
-                assert {
+                active_cores = {
                     core
                     for core, row in enumerate(calendar["cores"])
                     if any(str(job["task"]) == stage["task_id"] for job in row)
-                } == expected_cores
+                }
+                stages[kernel] = stage["task_id"]
+                if kernel == 134 and remap:
+                    # sparse_attn adds pure-sender blocks; check_layer verifies exact order.
+                    assert stage["block_num"] == len(active_cores) and expected_cores <= active_cores
+                else:
+                    assert stage["block_num"] == len(expected_cores)
+                    assert active_cores == expected_cores
             assert (stages[138], stages[134]) in {(edge["pred"], edge["succ"]) for edge in graph["edges"]}
             sync_checked = check_layer(binding, inputs.options["layer"])
             evidence = dict(

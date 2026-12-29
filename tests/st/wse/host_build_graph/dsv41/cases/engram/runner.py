@@ -30,20 +30,67 @@ def check_directories(binding):
     if binding.all_masked:
         assert binding.peers is None
         return
+
+    def check_table(raw, offset, ranks, local_rank, expected_sites, expected_bufs, arena_bounds):
+        actual = struct.unpack_from("<I", raw, offset)[0]
+        assert actual == local_rank
+        members = struct.unpack_from(f"<{2 * ranks}I", raw, offset + 4)
+        actual_sites = list(zip(members[::2], members[1::2], strict=True))
+        assert actual_sites == expected_sites
+        buf_off = offset + ((4 + 8 * ranks + 3) & ~3)
+        for rank_idx, (src_bytes, dst_bytes, need_notify) in enumerate(expected_bufs):
+            src_o, src_n, dst_o, dst_n, scr_o, scr_n, notify_o, counter_n = struct.unpack_from(
+                "<8I", raw, buf_off + 32 * rank_idx
+            )
+            a_base, a_end = arena_bounds[rank_idx]
+            assert src_n == src_bytes and dst_n == dst_bytes
+            for off, n in ((src_o, src_n), (dst_o, dst_n), (scr_o, scr_n)):
+                if n:
+                    assert a_base <= off and off + n <= a_end
+            if need_notify:
+                assert counter_n > 0 and notify_o % 4 == 0
+                assert a_base + 17344 <= notify_o and notify_o + 8 * counter_n <= a_base + L.PACKET
+            for x_o, x_n, y_o, y_n in (
+                (src_o, src_n, dst_o, dst_n),
+                (src_o, src_n, scr_o, scr_n),
+                (dst_o, dst_n, scr_o, scr_n),
+            ):
+                if x_n and y_n:
+                    assert x_o + x_n <= y_o or y_o + y_n <= x_o
+
+    def check_zero(raw, offset, size):
+        assert raw[offset : offset + size] == b"\x00" * size
+
+    all_sites = [(arena.device_id, arena.core) for arena in binding.arenas]
+    all_bounds = []
+    for arena in binding.arenas:
+        win = binding.worker.device_memory(worker_id=arena.child).get_base_addr(coreid=arena.core)
+        start = arena.address.base - win.base
+        all_bounds.append((start, start + arena.nbytes))
     directories = []
     for r, (tensor, arena) in enumerate(zip(binding.peers.endpoints, binding.arenas, strict=True)):
-        n = 80 if r < 4 else 4
         address, size = native_span(tensor)
-        assert size == 40 * n
+        assert size == L.TABLE_BYTES
         owner = Endpoint(arena.address + (address - arena.address.base), size, arena.child, arena.core, arena.device_id)
-        data = read(binding.worker, owner, "u1", (size,)).tobytes()
-        expected = []
-        for source, ep in enumerate(binding.arenas[:n]):
-            span = 384 if source >= 4 else (L.ROWS + 192 if binding.write_lookup else 51072)
-            expected.append((ep.address.base, 0, span, ep.device_id, ep.core, 1, 0))
-        assert list(struct.iter_unpack("<QQQIIII", data)) == expected
+        raw = read(binding.worker, owner, "u1", (size,)).tobytes()
+        assert raw[0] == 1 and raw[1 : L.READY_BYTES] == b"\x00" * (L.READY_BYTES - 1)
+        check_table(raw, L.READY_BYTES, 80, r, all_sites, [(768, 768, True)] * 80, all_bounds)
+        if r < 4:
+            check_table(raw, L.READY_BYTES + 3204, 4, r, all_sites[:4], [(12672, 50688, True)] * 4, all_bounds[:4])
+        else:
+            check_zero(raw, L.READY_BYTES + 3204, 164)
+        root = r % 4
+        bcast_sites = [all_sites[4 * i + root] for i in range(20)]
+        bcast_bounds = [all_bounds[4 * i + root] for i in range(20)]
+        bcast_bufs = [(50688 if i == 0 else 0, 50688, i != 0) for i in range(20)]
+        check_table(raw, L.READY_BYTES + 3204 + 164, 20, r // 4, bcast_sites, bcast_bufs, bcast_bounds)
+        if r < 4 and binding.write_lookup:
+            row_bufs = [(192, 768 if i == 0 else 0, i == 0) for i in range(4)]
+            check_table(raw, L.READY_BYTES + 3204 + 164 + 804, 4, r, all_sites[:4], row_bufs, all_bounds[:4])
+        else:
+            check_zero(raw, L.READY_BYTES + 3204 + 164 + 804, 164)
         directories.append(size)
-    assert sum(directories) == 24960
+    assert sum(directories) == 80 * L.TABLE_BYTES
 
 
 def check_owners(binding, device_ids, owners, placement=None):

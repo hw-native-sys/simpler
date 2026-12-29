@@ -417,8 +417,9 @@ def _plan(batch, inputs, devices, cores, sel, table, fixed):
                 remote = False
                 w = q = positions = None
                 fallback = group[0]
+                query_site = site if site in group else fallback
                 if "front" in inputs:
-                    q = queries[site] if site in group else queries[fallback]
+                    q = queries[query_site]
                 if not lane:
                     positions, w, remote = _window(windows, site, fallback, visible[t])
                 words = _page_words(sel, t, lane, n, len(table)) if reader else 0
@@ -442,11 +443,21 @@ def _plan(batch, inputs, devices, cores, sel, table, fixed):
                     end=end,
                     visible=positions,
                     query=q,
+                    query_core=None if q is None or isinstance(q, int) else query_site[1],
                     window=w,
+                    window_core=_window_core(w),
                     rank=page_sites.get(site),
                     metadata=(int(q is not None), int(q is not None), 1, words, 0, n, role, sel.form),
                 )
     return plans, tuple(map(tuple, rows)), sizes, tuple(roles)
+
+
+def _window_core(window):
+    if isinstance(window, tuple):
+        return window[0].core
+    if window is not None and not isinstance(window, np.ndarray):
+        return window.core
+    return None
 
 
 def _endpoint(view):
@@ -685,4 +696,13 @@ def fields(batch, inputs, devices, cores, memories, workspace, initialized, *, f
         prepare_sram_peers(batch, name=f"attention.reuse{key}", sources=(ids, paired), targets=(directory,))
         initialized.append(directory)
         endpoints["directory"] = _endpoint(directory)
-    return paged.PagedFields(rows, frames, cleanup, spaces, plans, roles, source.homes, source)
+    return paged.PagedFields(
+        rows,
+        frames,
+        cleanup,
+        spaces,
+        plans,
+        roles,
+        source.homes,
+        source,
+    )

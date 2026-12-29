@@ -36,7 +36,7 @@ def post(count, heads, profile, rope, record, hadamard, weight, missing, factor)
 
 
 def arguments(stages, kernel):
-    """Build native Chip arguments per Q phase (up to 120 blocks x 3 = 360 tensors)."""
+    """Bind Q projection and postprocessing operands in physical launch order."""
     if type(kernel) is not int or not 0 <= kernel <= 0xFFFFFFFF:
         raise ValueError("invalid Q kernel ID")
     groups = []
@@ -50,7 +50,8 @@ def arguments(stages, kernel):
             for tensor in operands:
                 args.add_tensor(tensor, TensorArgType.INPUT)
         if flat:
-            for value in (len(flat), stage, kernel, *physical_core_words(core for core, *_ in flat)):
+            cores = tuple(core for core, *_ in flat)
+            for value in (len(flat), stage, kernel, *physical_core_words(cores)):
                 args.add_scalar(value)
         groups.append(args)
     return tuple(groups)
@@ -99,6 +100,8 @@ class Frame:
             reserve("record", 2176)
             if not local_weight:
                 reserve("weight_row", 64)
+            self.extent = (self.extent + 63) // 64 * 64
+            reserve("post_comm", 24576)
             self.payload_size = self.extent - self.payload_start
             reserve("post_ctl", POST.size)
             if fused_q:

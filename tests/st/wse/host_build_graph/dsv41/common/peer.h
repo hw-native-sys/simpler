@@ -119,43 +119,6 @@ inline Group mixed_group(
     group.barrier = barrier;
     return group;
 }
-// Publish only the rows/columns produced by the invoking PE. A nonzero block
-// size retains cyclic N-block ownership; zero selects consecutive column
-// stripes.
-inline void publish_rows(
-    const Group &group, const void *reference, uint64_t rows, uint64_t row_bytes, uint64_t stride_bytes, unsigned pe,
-    uint64_t block_bytes = 0
-) {
-    if (pe >= 4 || stride_bytes < row_bytes) __builtin_trap();
-    auto *source = reinterpret_cast<const uint8_t *>(reference);
-    for (uint64_t row = 0; row < rows; ++row) {
-        if (block_bytes) {
-            for (uint64_t column = block_bytes * pe; column < row_bytes; column += 4 * block_bytes) {
-                const auto bytes = row_bytes - column < block_bytes ? row_bytes - column : block_bytes;
-                group.publish(source + row * stride_bytes + column, bytes);
-            }
-        } else {
-            const auto first = row_bytes * pe / 4, last = row_bytes * (pe + 1) / 4;
-            group.publish(source + row * stride_bytes + first, last - first);
-        }
-    }
-}
-inline void publish_rows_for_receivers(
-    const Group &group, const void *reference, uint64_t rows, uint64_t row_bytes, uint64_t stride_bytes, unsigned pe,
-    unsigned first_owner, unsigned owners_per_row, uint64_t chunk_bytes
-) {
-    if (pe >= 4 || !group.endpoints || first_owner >= group.members || !chunk_bytes || stride_bytes < row_bytes ||
-        row_bytes != 4 * owners_per_row * chunk_bytes)
-        __builtin_trap();
-    const auto *source = reinterpret_cast<const uint8_t *>(reference);
-    for (uint64_t row = 0; row < rows; ++row)
-        for (unsigned chunk = 0; chunk < owners_per_row; ++chunk) {
-            const auto owner = (first_owner + row * owners_per_row + chunk) % group.members;
-            if (group.endpoints[owner].sram_visible) continue;
-            if (!group.endpoints[group.rank()].published) __builtin_trap();
-            group.publish(source + row * stride_bytes + pe * (row_bytes / 4) + chunk * chunk_bytes, chunk_bytes);
-        }
-}
 
 }  // namespace peer
 

@@ -165,13 +165,13 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
     dense = tuple(placement[interleaved_owner(i)] for i in range(80))
     kv = tuple(placement[interleaved_owner(i)] for i in range(80, 120))
     groups = {
-        201: (1, dense, 6),
-        229: (7, kv, 2),
-        18: (7, kv, 3),
-        1: (1, dense, 3),
+        201: (1, dense, 1),
+        229: (4, placement, 2),
+        18: (7, kv, 1),
+        1: (1, dense, 1),
         226: (1, dense, 2),
-        216: (4, placement, 2),
-        221: (4, placement, 2),
+        216: (4, placement, 3),
+        221: (4, placement, 7),
         26: (0, dense[:64], 1),
         101: (5, dense, 2),
         234: (6, dense, 2),

@@ -10,13 +10,12 @@
  */
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
-#include "../../../../common/exchange/rows.h"
+#include <wse/collective.h>
 #include "intrinsic.h"
 #include <wse/group.h>
 #include "../orchestration/layout.h"
 #include "../../../../common/mx_tile.h"
 #include "../../../../common/shared_relay.h"
-#include "../../../../common/exchange/reduce_scatter.h"
 #include "../../../../common/linx_core_context.h"
 namespace {
 using namespace pto;
@@ -232,41 +231,95 @@ static uint8_t *bytes(int64_t arg) {
 template <bool Compensated>
 static void wo_entry(int64_t *args) {
     auto *arena = bytes(args[0]);
-    auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[1]));
-    const unsigned owner = args[8], projection = args[9], id = args[10], pe = get_pe_id();
+    const unsigned owner = args[7], projection = args[8], id = args[9], pe = get_pe_id();
+    const uint64_t word = static_cast<uint64_t>(args[10]);
+    const bool has_exchange = (word & 1u) != 0;
+    const unsigned in_send_count = static_cast<unsigned>((word >> 8) & 0xffu);
+    const uint32_t local_core = static_cast<uint32_t>((word >> 16) & 0xffu);
+    const uint32_t device = static_cast<uint32_t>(word >> 32);
+    auto push_in_sends = [&]() {
+        for (unsigned i = 0; i < in_send_count; ++i) {
+            const uint64_t w0 = static_cast<uint64_t>(args[11 + 2 * i]);
+            const uint64_t w1 = static_cast<uint64_t>(args[12 + 2 * i]);
+            const uint32_t src_off = static_cast<uint32_t>(w0);
+            const uint32_t dst_off = static_cast<uint32_t>(w0 >> 32);
+            const uint32_t notify_off = static_cast<uint32_t>(w1);
+            const uint32_t dst_core = static_cast<uint32_t>((w1 >> 32) & 0xffu);
+            const uint32_t bytes_len = static_cast<uint32_t>(w1 >> 40);
+            wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+            const wse::AllToAllVSend send{1u, src_off, dst_off, bytes_len, notify_off};
+            wse::alltoallv(args, pair, &send, 1u, {});
+        }
+    };
+    if (owner == 80) {
+        if (!pe && in_send_count) push_in_sends();
+        return;
+    }
+    const auto size = reinterpret_cast<const Tensor *>(args[0])->nbytes() - layout::Workspace;
+    auto *ws = arena + size;
     auto barrier = wse::init_group(args, id);
     operator_linx::invoke(args, [&] {
-        const bool transfer = reinterpret_cast<const Tensor *>(args[0])->shapes[0] > layout::SCRATCH;
-        // A remap can leave some projection Cores without a matching resident replica.
-        if (args[11]) {
+        const bool transfer = size > layout::SCRATCH;
+        if (has_exchange) {
             pipe_sync();
             barrier.sync();
-            if (transfer) {
-                exchange::gather_input(pe, *reinterpret_cast<const Tensor *>(args[2]), arena + layout::SCRATCH, 32768);
-                exchange::gather_input(
-                    pe, *reinterpret_cast<const Tensor *>(args[3]), arena + layout::SCRATCH + 32768, 1024
-                );
+            if (!pe) {
+                if (in_send_count) push_in_sends();
+                const auto *in_meta = reinterpret_cast<const uint32_t *>(ws + layout::InputPlan + 16);
+                const uint32_t expected = in_meta[0];
+                if (expected) {
+                    const uint32_t notify_off = in_meta[4];
+                    const uint32_t meta_core = in_meta[5];
+                    wse::CollectiveGroup<2> pair{1u, {{{device, in_meta[2]}, {device, meta_core}}}};
+                    wse::alltoallv(args, pair, nullptr, 0u, {notify_off, expected});
+                }
             }
             pipe_sync();
             barrier.sync();
         }
         if (projection < 64) {
             project<Compensated>(
-                pe, reinterpret_cast<dsv41::F8 *>(transfer ? arena + layout::SCRATCH : bytes(args[2])),
-                reinterpret_cast<dsv41::E8 *>(transfer ? arena + layout::SCRATCH + 32768 : bytes(args[3])),
-                reinterpret_cast<dsv41::F8 *>(bytes(args[4])), reinterpret_cast<dsv41::E8 *>(bytes(args[5])),
-                reinterpret_cast<dsv41::F8 *>(bytes(args[6])), reinterpret_cast<dsv41::E8 *>(bytes(args[7])),
+                pe, reinterpret_cast<dsv41::F8 *>(transfer ? arena + layout::SCRATCH : bytes(args[1])),
+                reinterpret_cast<dsv41::E8 *>(transfer ? arena + layout::SCRATCH + 32768 : bytes(args[2])),
+                reinterpret_cast<dsv41::F8 *>(bytes(args[3])), reinterpret_cast<dsv41::E8 *>(bytes(args[4])),
+                reinterpret_cast<dsv41::F8 *>(bytes(args[5])), reinterpret_cast<dsv41::E8 *>(bytes(args[6])),
                 reinterpret_cast<float *>(arena + layout::PARTIAL)
             );
         }
         pipe_sync();
         barrier.sync();
-        // Every reduction uses the same bounded origin, including owners without a local partial.
-        auto *origin = reinterpret_cast<uint8_t *>(endpoints[0].sram);
-        auto lane = peer::mixed_group(origin, 8 * 5120 * 4, 0, 64, endpoints, endpoints[0].device_id, &barrier);
-        exchange::ReduceScatter8x64<64, 80>::run(
-            lane, reinterpret_cast<float *>(origin), reinterpret_cast<__bf16 *>(arena), owner, pe
-        );
+        if (!pe) {
+            struct OutHeader {
+                uint32_t send_count;
+                wse::AllToAllVReceive recv;
+                wse::CollectiveGroup<80> group;
+            };
+            const auto *plan = ws + layout::OutputPlan + 64;
+            const auto &hdr = *reinterpret_cast<const OutHeader *>(plan);
+            const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(OutHeader));
+            wse::alltoallv(args, hdr.group, sends, hdr.send_count, hdr.recv);
+        }
+        pipe_sync();
+        wse::init_block_group(args).sync();
+        if ((pe >> 1) == (owner & 1)) {
+            using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
+            using Memory = pto::global_tensor<float, pto::RowMajor<8, 64>>;
+            const unsigned half = 32 * (pe & 1);
+            auto *rows = reinterpret_cast<float *>(ws + layout::Rows) + half;
+            Sum total;
+            Memory first(rows);
+            pto::TLOAD(total, first);
+            for (unsigned r = 1; r < 64; ++r) {
+                Sum next;
+                Memory value(rows + r * 512);
+                pto::TLOAD(next, value);
+                pto::TADD(total, total, next);
+            }
+            pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
+            pto::TCVT(rounded, total);
+            pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(reinterpret_cast<__bf16 *>(arena) + half);
+            pto::TSTORE(target, rounded);
+        }
         pipe_sync();
         barrier.sync();
     });

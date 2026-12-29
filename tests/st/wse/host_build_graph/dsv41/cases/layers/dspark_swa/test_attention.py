@@ -93,7 +93,7 @@ def _prepare(worker, cores, n, params, kernels, path):
 def _check_history(worker, b, n, replay, expected):
     records = b["history"]["bindings"].records
     tags = [t["tag"] for t in records["history_qkv"]["tensors"]]
-    assert tags == [TensorArgType.INOUT.value] * 40 + [TensorArgType.INPUT.value] * 40
+    assert tags == [TensorArgType.INOUT.value] * 40
     assert len(records["history_qkv"]["scalars"]) == 6 and records["history_cache"]["scalars"][-1] == n
     assert b["front"]["bindings"].records["cache"]["scalars"][-1] == 7
     hidden = b["history"]["qkv"]["activations"]["hidden"]
