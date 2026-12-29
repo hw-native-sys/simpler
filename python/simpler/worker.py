@@ -2054,6 +2054,9 @@ def _read_request_frame_header(buf: memoryview) -> tuple[int, int, int]:
     )
 
 
+_ENTRY_IDENTITY = struct.Struct("=7Q")
+
+
 class _RunEntryIdentity(NamedTuple):
     run_id: int
     slot_id: int
@@ -2062,6 +2065,9 @@ class _RunEntryIdentity(NamedTuple):
     task_slot: int
     group_index: int
     group_size: int
+
+    def matches(self, buf: memoryview) -> bool:
+        return _ENTRY_IDENTITY.unpack_from(buf, _OFF_ENTRY_RUN_ID) == self
 
 
 class _TracedDispatch:
@@ -2081,7 +2087,7 @@ class _TracedDispatch:
 
 
 def _read_run_entry_identity(buf: memoryview) -> _RunEntryIdentity:
-    return _RunEntryIdentity(*struct.unpack_from("=7Q", buf, _OFF_ENTRY_RUN_ID))
+    return _RunEntryIdentity(*_ENTRY_IDENTITY.unpack_from(buf, _OFF_ENTRY_RUN_ID))
 
 
 def _can_deliver_unrequested(live_execution: bool, pending_activation: bool, entry_addrs: list[int]) -> bool:
@@ -4252,7 +4258,6 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
                 raise RuntimeError(f"chip run lane returned invalid preparation disposition {disposition}")
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_PREPARATION_DISPOSITION, disposition)
-            _write_entry_error(staged.entry_buf, 0, "")
             staged.published_disposition = disposition
             if defer_staged_publish:
                 return
@@ -4451,10 +4456,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id}: task completion hook", e)
             code, msg = finish_task_logging(staged.config, code, msg)
-            # rc and text first, the terminal state last: from the instant the parent observes
-            # that state it is the entry's sole accessor, so everything it will read has to be
-            # in place before the store that hands it over. This is the child's final access.
-            _write_entry_error(staged.entry_buf, code, msg)
+            # The parent clears both fields before publishing each generation.
+            # Only failure or a nonempty hook message replaces that initial pair.
+            # Finish all writes before the terminal store hands the entry back.
+            if code or msg:
+                _write_entry_error(staged.entry_buf, code, msg)
             # What this endpoint can hold, measured after this run released its
             # own resources. Published here for the same reason and under the
             # same ordering as the rc: the parent reads it only once it owns the
@@ -4485,10 +4491,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 or _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
             ):
                 return True
-            if (
-                _mailbox_load_u64(staged.entry_addr + _OFF_ENTRY_GENERATION) != staged.entry_generation
-                or _read_run_entry_identity(staged.entry_buf) != staged.identity
-            ):
+            if _mailbox_load_u64(
+                staged.entry_addr + _OFF_ENTRY_GENERATION
+            ) != staged.entry_generation or not staged.identity.matches(staged.entry_buf):
                 shutdown_message = f"chip_process dev={device_id}: stale held enqueue authorization"
                 return False
             try:
@@ -4515,11 +4520,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             for staged in list(staged_runs.values()):
                 entry_state = _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_STATE)
                 if entry_state == _CANCEL_STAGED:
-                    if (
-                        staged.activated
-                        or staged.native_activated
-                        or _read_run_entry_identity(staged.entry_buf) != staged.identity
-                    ):
+                    if staged.activated or staged.native_activated or not staged.identity.matches(staged.entry_buf):
                         shutdown_message = f"chip_process dev={device_id}: stale staged cancellation"
                         return False
                     try:
@@ -4528,16 +4529,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         shutdown_message = _format_exc("chip run cancellation", e)
                         return False
                     continue
+                if staged.native_activated:
+                    continue
                 if (
                     not staged.prepare_ordered
-                    and not staged.native_activated
                     and _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PREPARE_ORDERED)
                     and not _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
                 ):
-                    if (
-                        _mailbox_load_u64(staged.entry_addr + _OFF_ENTRY_GENERATION) != staged.entry_generation
-                        or _read_run_entry_identity(staged.entry_buf) != staged.identity
-                    ):
+                    if _mailbox_load_u64(
+                        staged.entry_addr + _OFF_ENTRY_GENERATION
+                    ) != staged.entry_generation or not staged.identity.matches(staged.entry_buf):
                         shutdown_message = f"chip_process dev={device_id}: stale preparation authorization"
                         return False
                     try:
@@ -4550,13 +4551,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         return False
                 if not enqueue_held_if_authorized(staged, entry_state):
                     return False
-                if (
-                    staged.native_activated
-                    or staged.cancelled_before_launch
-                    or (entry_state != _ACTIVATE and not staged.activated)
-                ):
+                if staged.cancelled_before_launch or (entry_state != _ACTIVATE and not staged.activated):
                     continue
-                if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                if not staged.identity.matches(staged.entry_buf):
                     stale_message = f"chip_process dev={device_id}: stale activation identity"
                     try:
                         abandon_before_launch(staged, stale_message)
@@ -4766,7 +4763,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if not staged.observation_requested and _mailbox_load_i32(
                         staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED
                     ):
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        if not staged.identity.matches(staged.entry_buf):
                             shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
                             break
                         staged.observation_requested = True
@@ -4831,8 +4828,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # Every activation above is processed before a blocking observer. The
                 # staged loop already polls this shared mailbox continuously, so a
                 # parent request needs no new sleeping waiter or wakeup primitive.
-                live_execution = any(run.launched_published and not run.ended_published for run in staged_runs.values())
-                pending_activation = any(not run.activated for run in staged_runs.values())
+                # Snapshot both flags before observation can activate or retire another entry.
+                live_execution = pending_activation = False
+                for run in staged_runs.values():
+                    if not run.activated:
+                        pending_activation = True
+                        break
+                    if run.launched_published and not run.ended_published:
+                        live_execution = True
                 deliver_unrequested = None
                 for staged in ordered:
                     # Activation can terminal-publish and remove another member
@@ -4844,7 +4847,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     )
                     newly_requested = requested and not staged.observation_requested
                     if newly_requested:
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        if not staged.identity.matches(staged.entry_buf):
                             shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
                             stop_progress = True
                             break
@@ -4872,10 +4875,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     # parent publication. Service any frame that arrived since
                     # the scan before entering the stream-wide observer, which
                     # would otherwise prevent this thread from staging it.
-                    if any(_mailbox_load_i32(address + _OFF_STATE) in ready_states for address in frame_addrs):
+                    if _mailbox_load_i32(state_addr0) in ready_states or _mailbox_load_i32(state_addr1) in ready_states:
                         break
                     try:
-                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                        if not staged.identity.matches(staged.entry_buf):
                             raise RuntimeError("stale observation request identity")
                         code, msg = publish_completed_run(staged)
                         if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):

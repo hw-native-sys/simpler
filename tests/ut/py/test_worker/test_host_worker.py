@@ -1280,6 +1280,7 @@ class _TwoFrameLoopHarness:
         *,
         supports_concurrent_native_prepare: bool = False,
         reports_admissible_sets: bool = False,
+        on_task_done_success=None,
         chip_runtime: str = "",
         chip_platform: str = "a2a3",
         owner_instance_id: Optional[bytes] = None,
@@ -1332,6 +1333,7 @@ class _TwoFrameLoopHarness:
                 "chip_count": 1 if chip_platform == "a5" else 0,
                 "prepared": self.prepared,
                 "reports_admissible_sets": reports_admissible_sets,
+                "on_task_done_success": on_task_done_success,
                 "granted_sets": granted_sets,
                 "provider_region_store": _chip_loop_provider_region_store(chip_platform=chip_platform),
             },
@@ -1396,6 +1398,7 @@ class _TwoFrameLoopHarness:
         entry_off = self._entry_offset(index)
         entry = self.buf[entry_off : entry_off + worker_mod.MAILBOX_RUN_ENTRY_STRIDE]
         try:
+            worker_mod._write_entry_error(entry, 0)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_RUN_ID, run_id)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_SLOT_ID, index)
             struct.pack_into("=Q", entry, worker_mod._OFF_ENTRY_LEASE_GENERATION, generation)
@@ -1971,6 +1974,24 @@ def test_mailbox_preserves_input_pool_offset_through_staging(monkeypatch):
         harness.start()
         harness.wait_state(0, worker_mod._TASK_DONE)
         assert submit.call_args.kwargs["input_pack_offset"] == 2048
+    finally:
+        harness.close()
+
+
+@pytest.mark.parametrize(("code", "message"), [(0, ""), (0, "note"), (7, ""), (7, "rejected")])
+def test_two_frame_success_uses_parent_defaults_unless_hook_provides_a_result(code, message):
+    harness = _TwoFrameLoopHarness(on_task_done_success=lambda: (code, message))
+    try:
+        harness.cw.completed[0].set()
+        harness.publish(0, 1)
+        with patch.object(worker_mod, "_write_entry_error", wraps=worker_mod._write_entry_error) as write:
+            harness.start()
+            harness.wait_state(0, worker_mod._TASK_FAILED if code else worker_mod._TASK_DONE)
+            assert write.call_count == int(bool(code or message))
+        offset = harness._entry_offset(0)
+        assert struct.unpack_from("=i", harness.buf, offset + worker_mod._OFF_ENTRY_ERROR)[0] == code
+        text = offset + worker_mod._OFF_ENTRY_ERROR_TEXT
+        assert bytes(harness.buf[text : text + len(message) + 1]) == message.encode() + b"\x00"
     finally:
         harness.close()
 

@@ -1654,7 +1654,6 @@ class TestWorkerNativeChip:
             index=0,
             identity=worker_module._RunEntryIdentity(1, 0, 1, 1, 0, 0, 1),
             entry_addr=100,
-            entry_buf=b"a",
             activated=True,
             native_activated=True,
             prepare_ordered=False,
@@ -1666,7 +1665,6 @@ class TestWorkerNativeChip:
             index=1,
             identity=worker_module._RunEntryIdentity(2, 1, 1, 2, 1, 0, 1),
             entry_addr=200,
-            entry_buf=b"b",
             activated=False,
             native_activated=False,
             enqueued_held=False,
@@ -1677,6 +1675,9 @@ class TestWorkerNativeChip:
             ended_published=False,
             observation_requested=False,
         )
+        # A still owns its entry. B's published dispatch no longer matches.
+        a.entry_buf = bytes(worker_module._OFF_ENTRY_RUN_ID) + struct.pack("=7Q", *a.identity)
+        b.entry_buf = bytes(worker_module._OFF_ENTRY_RUN_ID) + struct.pack("=7Q", *b.identity._replace(dispatch_id=3))
         staged_runs = {0: a, 1: b}
         host_uses = {b.identity} if mapped else set()
 
@@ -1731,9 +1732,10 @@ class TestWorkerNativeChip:
             "pending_activation": True,
             "entry_addrs": [a.entry_addr, b.entry_addr],
             "_can_deliver_unrequested": worker_module._can_deliver_unrequested,
-            "frame_addrs": [],
+            "state_addr0": 0,
+            "state_addr1": 4,
+            "ready_states": set(),
             "_mailbox_load_i32": load,
-            "_read_run_entry_identity": lambda buf: a.identity if buf == b"a" else (),
             "fail_run": fail,
             "publish_completed_run": publish,
             **{

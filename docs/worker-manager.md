@@ -153,14 +153,23 @@ validates that the mailbox has room for all entries in this grant.
 
 ### Who writes what
 
-| Field | Sole writer | Reader |
-| ----- | ----------- | ------ |
+| Field | Writer and phase | Reader |
+| ----- | ---------------- | ------ |
 | `E.identity{…}`, `E.entry_generation` | parent, on allocate and free | child, identity check |
 | `F.state` (`TASK_READY`) | parent | child, acquire |
 | `E.frame_consumed_generation` | **child**, once | parent — a **level** |
-| `E.state` `FRAME_STAGED → ACTIVATE` | **parent**, identity-checked CAS | child, acquire |
-| `E.state` later, `E.error`, `E.error_text` | **child** writes the return code and text before the terminal state, its **final** access | parent, acquire |
+| `E.state` at `FRAME_STAGED` | parent, identity-checked CAS to `ACTIVATE` or `CANCEL_STAGED` | child, acquire |
+| `E.error`, `E.error_text` | parent initializes each generation, then the child may replace the result | parent, after acquiring the terminal state |
+| `E.state` at completion | child, terminal release store as its final entry access | parent, acquire |
 | `E.accepted` | **child's native runner**, at the kernel-launch marker | parent and child |
+
+Before publishing the request frame, the parent sets `E.error` to zero and
+clears `E.error_text` for **every** generation, including reuse after failure.
+The chip child keeps these defaults for ordinary success. If the code is
+nonzero or the message is nonempty, it writes both fields before publishing
+the terminal state. The parent acquires that state, checks the identity and
+reads the result before recycling the entry. Returning the request frame
+alone never transfers ownership of the result.
 
 Both reclaim decisions are levels rather than pulses, so an observation a poll
 misses the next one sees. Every cross-side reference carries

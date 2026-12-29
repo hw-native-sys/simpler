@@ -10,6 +10,7 @@
 
 import ast
 import inspect
+import struct
 from types import SimpleNamespace
 
 import pytest
@@ -37,8 +38,8 @@ def test_held_grant_prepares_before_enqueue_without_authorizing_execution(stale,
         prepare_ordered=False,
         entry_addr=100,
         entry_generation=9,
-        entry_buf=b"owned-entry",
-        identity=(1, 2, 3),
+        entry_buf=bytes(module._OFF_ENTRY_RUN_ID) + struct.pack("=7Q", 1, 2, 3, 4, 5, 0, 1),
+        identity=module._RunEntryIdentity(1, 2, 3, 4, 5, 0, 1),
     )
 
     def enqueue():
@@ -65,7 +66,6 @@ def test_held_grant_prepares_before_enqueue_without_authorizing_execution(stale,
         _mailbox_load_i32=lambda address: int(address == 100 + module._OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS),
         _mailbox_store_i32=lambda address, value: events.append((address, value)),
         _mailbox_load_u64=lambda address: 8 if stale else 9,
-        _read_run_entry_identity=lambda buffer: staged.identity,
         republish_native_preparation=lambda run: events.append("publish-prepared"),
     )
     code = compile(
