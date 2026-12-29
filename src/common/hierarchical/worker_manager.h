@@ -108,7 +108,6 @@ enum class MailboxState : int32_t {
     ACTIVATE = 11,
     PREPARE_READY = 12,
     TASK_ENDED = 13,
-    ACTIVE_PREPARE_READY = 14,
     CANCEL_STAGED = 15,
 };
 
@@ -131,6 +130,8 @@ static constexpr size_t MAILBOX_FIRST_TASK_FRAME = 1;
 static constexpr size_t MAILBOX_ERROR_MSG_SIZE = 256;
 // A collective release may be retried once every participant has retired its uses.
 static constexpr int32_t MAILBOX_ERROR_DEFERRED = 2;
+// A failed native run without last-use proof retains its resources until teardown.
+static constexpr int32_t MAILBOX_ERROR_EXECUTION_UNCONFIRMED = 3;
 
 /**
  * Request frames: how many payload hand-offs may be outstanding at once.
@@ -556,7 +557,6 @@ struct WorkerDispatch {
     int32_t group_index{0};
     uint64_t dispatch_id{0};
     bool prepare_only{false};
-    bool active_prepare{false};
 };
 
 enum class WorkerProgressKind : int32_t {
@@ -606,13 +606,16 @@ struct WorkerEndpointCaps {
     bool supports_control{true};
     uint32_t max_inflight_tasks{1};
     bool supports_frame_staging{false};
-    bool supports_cohort_prepare{false};
+    // A local mailbox can also serve a child graph or a CPU SubWorker.
+    bool local_chip{false};
     bool supports_host_staging{false};
     bool supports_host_none{false};
     bool supports_host_stage_barrier{false};
     bool local_host{false};
     std::string transport{"local-mailbox"};
     MailboxLayout mailbox_layout;
+
+    bool is_local_chip() const { return kind == WorkerEndpointKind::LOCAL_MAILBOX && local_chip; }
 };
 
 // The endpoint refused this task before publication and remains usable.
@@ -754,7 +757,7 @@ public:
     // CONTROL_DONE into a reported failure instead of an endless spin-poll.
     LocalMailboxEndpoint(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, GroupTemplatePool *templates = nullptr, MailboxLayout layout = {}
+        bool local_chip = false, GroupTemplatePool *templates = nullptr, MailboxLayout layout = {}
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
@@ -885,7 +888,6 @@ private:
         bool activation_requested{false};
         bool cancellation_requested{false};
         bool activation_published{false};
-        GroupPreparation preparation;
         // The disposition this run was last reported with. A staged run may be
         // prepared later than it was staged — its own predecessor had not
         // launched yet when it arrived — and that promotion is published by the
@@ -985,20 +987,10 @@ public:
         start(ring, on_complete, on_accept, {}, std::move(endpoint));
     }
 
-    // Submit a dispatch to the endpoint. Non-blocking.
-    struct ActiveCohortStatus {
-        bool occupied{false};
-        bool awaiting_activation{false};
-        bool staged{false};
-        RunId run_id{INVALID_RUN_ID};
-        MailboxPreparationDisposition disposition{MailboxPreparationDisposition::NONE};
-    };
-
-    // An error after the endpoint takes ownership stops further group publication.
-    // The endpoint still owes a terminal result for this dispatch.
-    void dispatch(WorkerDispatch d, std::string *owned_error = nullptr);
-    void dispatch_active_prepared(WorkerDispatch d, std::string *owned_error = nullptr);
-    void dispatch_prepared(WorkerDispatch d, std::string *owned_error = nullptr);
+    // False indicates a publication failure. A nonempty owned_error means
+    // the endpoint still owes a terminal result for this dispatch.
+    bool dispatch(WorkerDispatch d, std::string *owned_error = nullptr);
+    bool dispatch_prepared(WorkerDispatch d, std::string *owned_error = nullptr, bool authorized = false);
     // Complete a slot the scheduler already claimed when publication fails.
     // No endpoint capacity was consumed, but the run-level acceptance waiter
     // still needs its conservative terminal fallback.
@@ -1009,9 +1001,6 @@ public:
     bool authorize_preparation(RunId run_id);
     bool authorize_held_enqueue(RunId run_id);
     bool activate_prepared(RunId run_id);
-    bool activate_active_cohort(RunId run_id);
-    void release_active_cohort();
-    ActiveCohortStatus active_cohort_status() const;
 
     /**
      * Authorize the staged run to launch its device work now, without moving it
@@ -1162,9 +1151,7 @@ private:
 
     struct LaneState {
         bool occupied{false};
-        bool awaiting_cohort_activation{false};
         bool device_accepted{false};
-        bool cohort_staged{false};
         bool activation_requested{false};
         // The endpoint owns the sticky intent, including publication delayed
         // until staging. Promotion preserves this fact with the dispatch.
@@ -1278,12 +1265,12 @@ public:
     // `child_pid` is the forked child servicing `mailbox`; pass -1 when the
     // caller owns no waitable child.
     void add_next_level(
-        void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, MailboxLayout layout = {}
+        void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1, bool local_chip = false,
+        MailboxLayout layout = {}
     );
     void add_next_level_at(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, MailboxLayout layout = {}
+        bool local_chip = false, MailboxLayout layout = {}
     );
     void add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
     void add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint);
@@ -1320,15 +1307,11 @@ public:
     WorkerThread *pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const;
 
     bool any_busy() const;
-    bool any_sub_busy() const;
-    size_t cohort_prepare_worker_count() const;
     bool has_staged_run(RunId run_id) const;
     void cancel_staged_run(RunId run_id);
     bool authorize_preparation(RunId run_id);
     bool authorize_held_enqueue(RunId run_id);
     bool activate_prepared_run(RunId run_id);
-    bool activate_active_cohort(RunId run_id);
-    void release_all_active_cohorts();
     /** @see WorkerThread::authorize_staged_launch. */
     bool authorize_staged_launch(RunId run_id);
 
@@ -1415,7 +1398,7 @@ private:
         size_t mailbox_bytes{0};
         int child_pid{-1};
         uint32_t granted_sets{1};
-        bool supports_cohort_prepare{false};
+        bool local_chip{false};
         MailboxLayout layout;
     };
     struct LocalSubEntry {

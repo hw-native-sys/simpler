@@ -9,6 +9,7 @@
 """Shared Host MAP preparation, reuse and uncertain cleanup without a device."""
 
 import contextlib
+import os
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -509,7 +510,7 @@ def test_failed_import_retains_cleanup_record_without_native_unmap(group, monkey
         ("activation-unproven", "delayed"),
     ],
 )
-def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(group, outcome, activation):
+def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(group, outcome, activation, monkeypatch):
     import ast  # noqa: PLC0415
     import inspect  # noqa: PLC0415
 
@@ -522,9 +523,17 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         "cancel_before_activation",
         "settle_before_launch",
         "discard_unlaunched_ccu",
+        "request_ordered_preparation",
+        "finish_and_publish",
+        "write_result",
+        "publish_terminal",
+        "fail_run",
     }
-    functions: list[ast.stmt] = [
-        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in helpers
+    definitions: list[ast.stmt] = [
+        node
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.FunctionDef) and node.name in helpers)
+        or (isinstance(node, ast.ClassDef) and node.name == "_StagedRun")
     ]
     child = group.children[0]
     args = args_for(group.native)
@@ -535,22 +544,6 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     peer_key = key._replace(slot_id=1, dispatch_id=2)
     if outcome == "allocation-refused":
         child.acquire(peer_key, args)
-    staged = SimpleNamespace(
-        identity=key,
-        pending_args=args,
-        chip_run=None,
-        cid=1,
-        config=CallConfig(),
-        provenance=SimpleNamespace(_asdict=lambda: {}),
-        input_pack_offset=-1,
-        trace_attrs="",
-        entry_addr=0,
-        entry_buf=None,
-        activated=activation == "immediate",
-        prepare_front=outcome in ("prepare-front-refused", "prepare-front-unknown"),
-        ccu_binding=None,
-        native_activated=False,
-    )
 
     def submit(_cid, chip_args, *_args, **_kwargs):
         assert group.chips[0]._map_host_ddr.call_count == 1
@@ -569,9 +562,13 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             return SimpleNamespace(bind_peer_cancel=Mock(side_effect=error("early preparation failed")))
         if outcome in ("prepare-front-refused", "prepare-front-unknown"):
             error = worker_module.RunPreparationRefused if outcome == "prepare-front-refused" else RuntimeError
+            failure = error("front preparation failed")
             return SimpleNamespace(
+                preparation_disposition=worker_module._VALIDATED_ONLY,
                 bind_peer_cancel=Mock(),
-                _prepare_front=Mock(side_effect=error("front preparation failed")),
+                _prepare_front=Mock(side_effect=failure),
+                _raise_if_failed=Mock(side_effect=failure),
+                _owner_recovery_required=outcome == "prepare-front-unknown",
             )
         if activation is not None:
             return SimpleNamespace(
@@ -582,10 +579,14 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             )
         return SimpleNamespace(preparation_disposition=worker_module._NATIVE_PREPARED, bind_peer_cancel=Mock())
 
+    spans = []
+    parent_pid = os.getppid()
+    monkeypatch.setattr(worker_module, "_host_spans_active", lambda: True)
+    monkeypatch.setattr(worker_module, "_emit_host_span", lambda *record: spans.append(record))
     native = Mock(side_effect=submit)
     namespace = dict(vars(worker_module))
     namespace.update(
-        _StagedRun=SimpleNamespace,
+        parent_pid=parent_pid,
         chip_platform="a2a3",
         import_registry=group.imports[0],
         registry={1: ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])},
@@ -593,13 +594,54 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         _mailbox_load_i32=Mock(return_value=0),
         _mailbox_store_i32=Mock(),
         _write_entry_error=Mock(),
+        _write_entry_admissible_sets=Mock(),
+        reports_admissible_sets=False,
+        ccu_terminal_requested=False,
+        device_id=0,
+        finish_task_logging=lambda _config, code, msg: (code, msg),
         staged_runs={},
     )
     if outcome == "materialization-failed":
         namespace["_materialize_chip_task_args"] = Mock(side_effect=ValueError("materialization failed"))
-    exec(compile(ast.Module(body=functions, type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
+    descriptor = worker_module.build_chip_callable_descriptor(target=namespace["registry"][1], platform="a2a3")
+    staged = namespace["_StagedRun"](
+        index=0,
+        identity=key,
+        cid=1,
+        config=CallConfig(),
+        provenance=worker_module._DispatchProvenance(
+            owner_instance_id=group.table.identity.owner_instance_id,
+            task_slot=key.task_slot,
+            group_index=key.group_index,
+            group_size=key.group_size,
+        ),
+        input_pack_offset=-1,
+        entry_addr=0,
+        entry_buf=memoryview(bytearray(worker_module.MAILBOX_RUN_ENTRY_STRIDE)),
+        entry_generation=key.generation,
+        digest=worker_module._descriptor_digest(descriptor),
+        activated=activation == "immediate",
+    )
+    staged.pending_args = args
     if outcome == "accepted":
         namespace["submit_run"](staged)
+    elif outcome in ("prepare-front-refused", "prepare-front-unknown"):
+        namespace["submit_run"](staged)
+        namespace["staged_runs"][staged.index] = staged
+        with pytest.raises(RuntimeError, match="front preparation failed") as failure:
+            namespace["request_ordered_preparation"](staged)
+        assert key in child._uses
+        if outcome == "prepare-front-refused":
+            code, message = namespace["finish_and_publish"](staged, None)
+            assert code == 1 and "front preparation failed" in message
+        else:
+            namespace["fail_run"](staged, str(failure.value))
+            code = namespace["_write_entry_error"].call_args.args[1]
+            assert code == worker_module.MAILBOX_ERROR_EXECUTION_UNCONFIRMED
+        assert [record[6] for record in spans if record[0] == "chip.publish_result"] == [
+            f"hk=i ho=c{parent_pid:x}.1.0.0.1 run_id=1 dispatch_id=1 outcome={code}"
+        ]
     else:
         with pytest.raises((RuntimeError, ValueError, MemoryError)):
             namespace["submit_run"](staged)

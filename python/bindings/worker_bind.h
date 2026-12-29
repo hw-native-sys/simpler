@@ -30,14 +30,12 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 
 #include <cerrno>
-#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -47,11 +45,9 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
-#include <tuple>
 #include <utility>
 #include <vector>
 
-#include "chip_run_lane.h"
 #include "ring.h"
 #include "mpi_direct_transport.h"
 #include "orchestrator.h"
@@ -315,14 +311,6 @@ inline void mailbox_store_u64(uint64_t addr, uint64_t v) {
     *ptr = v;
 #else
     __atomic_store(ptr, &v, __ATOMIC_RELEASE);
-#endif
-}
-
-inline void mailbox_spin_pause() {
-#if defined(__aarch64__)
-    __asm__ volatile("yield" ::: "memory");
-#elif defined(__x86_64__)
-    __builtin_ia32_pause();
 #endif
 }
 
@@ -757,14 +745,14 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "add_next_level_worker",
             [](Worker &self, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-               bool supports_cohort_prepare, const std::string &chip_platform) {
+               bool local_chip, const std::string &chip_platform) {
                 self.add_worker(
                     WorkerType::NEXT_LEVEL, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes),
-                    child_pid, granted_sets, supports_cohort_prepare, chip_mailbox_layout(chip_platform)
+                    child_pid, granted_sets, local_chip, chip_mailbox_layout(chip_platform)
                 );
             },
             nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1, nb::arg("granted_sets") = 1,
-            nb::arg("supports_cohort_prepare") = false, nb::arg("chip_platform") = "",
+            nb::arg("local_chip") = false, nb::arg("chip_platform") = "",
             "Add a NEXT_LEVEL sub-worker. `mailbox_ptr` is the address of a MAP_SHARED region and "
             "`mailbox_bytes` must cover the chip platform's mailbox layout for this grant. The child process loop is "
             "Python-managed (child bootstrap + _chip_process_loop). `child_pid` is that "
@@ -773,14 +761,14 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "add_next_level_worker_at",
             [](Worker &self, int32_t worker_id, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid,
-               uint32_t granted_sets, bool supports_cohort_prepare) {
+               uint32_t granted_sets, bool local_chip) {
                 self.add_next_level_worker(
                     worker_id, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes), child_pid,
-                    granted_sets, supports_cohort_prepare
+                    granted_sets, local_chip
                 );
             },
             nb::arg("worker_id"), nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1,
-            nb::arg("granted_sets") = 1, nb::arg("supports_cohort_prepare") = false,
+            nb::arg("granted_sets") = 1, nb::arg("local_chip") = false,
             "Add a NEXT_LEVEL sub-worker with an explicit worker id."
         )
         .def(
@@ -1336,6 +1324,7 @@ inline void bind_worker(nb::module_ &m) {
     m.attr("MAILBOX_OFF_ERROR_MSG") = static_cast<int>(MAILBOX_OFF_ERROR_MSG);
     m.attr("MAILBOX_ERROR_MSG_SIZE") = static_cast<int>(MAILBOX_ERROR_MSG_SIZE);
     m.attr("MAILBOX_ERROR_DEFERRED") = static_cast<int>(MAILBOX_ERROR_DEFERRED);
+    m.attr("MAILBOX_ERROR_EXECUTION_UNCONFIRMED") = static_cast<int>(MAILBOX_ERROR_EXECUTION_UNCONFIRMED);
     // The MailboxState values as the C++ side defines them, keyed by
     // enumerator name. They are a cross-process wire contract: the word at
     // MAILBOX_OFF_STATE is written by a parent and read by its forked child,
@@ -1359,7 +1348,6 @@ inline void bind_worker(nb::module_ &m) {
     mailbox_states["TASK_FAILED"] = static_cast<int32_t>(MailboxState::TASK_FAILED);
     mailbox_states["ACTIVATE"] = static_cast<int32_t>(MailboxState::ACTIVATE);
     mailbox_states["PREPARE_READY"] = static_cast<int32_t>(MailboxState::PREPARE_READY);
-    mailbox_states["ACTIVE_PREPARE_READY"] = static_cast<int32_t>(MailboxState::ACTIVE_PREPARE_READY);
     m.attr("MAILBOX_STATE_VALUES") = mailbox_states;
     nb::dict mailbox_dispositions;
     mailbox_dispositions["NONE"] = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
@@ -1405,75 +1393,6 @@ inline void bind_worker(nb::module_ &m) {
             mailbox_store_u64(addr, value);
         },
         nb::arg("addr"), nb::arg("value"), "Release-store a 64-bit mailbox word at `addr`."
-    );
-    m.def(
-        "_publish_staged_and_wait_activate",
-        [](ChipRun &chip_run, uint64_t mailbox_addr, uint64_t state_addr, uint64_t shutdown_addr, uint64_t entry_addr,
-           const std::tuple<uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t> &expected_identity,
-           bool direct_activate, uint32_t max_spin_us) -> int32_t {
-            const auto
-                [exp_run_id, exp_slot_id, exp_gen, exp_dispatch_id, exp_task_slot, exp_group_idx, exp_group_size] =
-                    expected_identity;
-            int32_t outcome = 0;
-            {
-                nb::gil_scoped_release release;
-                constexpr int32_t idle_state = static_cast<int32_t>(MailboxState::IDLE);
-                constexpr int32_t staged_state = static_cast<int32_t>(MailboxState::FRAME_STAGED);
-                constexpr int32_t activate_state = static_cast<int32_t>(MailboxState::ACTIVATE);
-                const uint64_t state_offset = state_addr - mailbox_addr;
-                const uint64_t entry_state_addr = entry_addr + offsetof(MailboxRunEntry, state);
-                const uint64_t peer_cancel_addr = entry_addr + offsetof(MailboxRunEntry, peer_cancel_requested);
-
-                mailbox_store_i32(entry_state_addr, staged_state);
-                const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(max_spin_us);
-                uint32_t spins = 0;
-                for (;;) {
-                    const int32_t cur = mailbox_load_i32(entry_state_addr);
-                    if (cur == activate_state) {
-                        if (mailbox_load_i32(peer_cancel_addr) != 0) {
-                            outcome = 1;
-                            break;
-                        }
-                        const bool identity_ok =
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, run_id)) == exp_run_id &&
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, slot_id)) == exp_slot_id &&
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, generation)) == exp_gen &&
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, dispatch_id)) == exp_dispatch_id &&
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, task_slot)) == exp_task_slot &&
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, group_index)) == exp_group_idx &&
-                            mailbox_load_u64(entry_addr + offsetof(MailboxRunEntry, group_size)) == exp_group_size;
-                        if (!identity_ok || !direct_activate) {
-                            outcome = 1;
-                            break;
-                        }
-                        chip_run.activate();
-                        outcome = 2;
-                        break;
-                    }
-                    if (cur != staged_state || mailbox_load_i32(peer_cancel_addr) != 0 ||
-                        mailbox_load_i32(state_addr) != idle_state || mailbox_load_i32(shutdown_addr) != 0) {
-                        break;
-                    }
-                    bool new_frame = false;
-                    for (size_t f = 0; f < MAILBOX_REQUEST_FRAMES; ++f) {
-                        const uint64_t req_state_addr =
-                            mailbox_addr + (MAILBOX_FIRST_TASK_FRAME + f) * MAILBOX_FRAME_SIZE + state_offset;
-                        if (mailbox_load_i32(req_state_addr) != idle_state) {
-                            new_frame = true;
-                            break;
-                        }
-                    }
-                    if (new_frame) break;
-                    if ((++spins & 63U) == 0U && std::chrono::steady_clock::now() >= deadline) break;
-                    mailbox_spin_pause();
-                }
-            }
-            return outcome;
-        },
-        nb::arg("chip_run"), nb::arg("mailbox_addr"), nb::arg("state_addr"), nb::arg("shutdown_addr"),
-        nb::arg("entry_addr"), nb::arg("expected_identity"), nb::arg("direct_activate"),
-        nb::arg("max_spin_us") = 50000U,
-        "Publish FRAME_STAGED and spin for ACTIVATE with the GIL released, activating directly in C++ when eligible."
     );
     m.def(
         "_read_control_copy_request",

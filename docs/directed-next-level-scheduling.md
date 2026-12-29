@@ -46,8 +46,10 @@ at submission and tasks released by a completing dependency use the same
 routing operation.
 
 For the active run, the scheduler checks the group FIFO head first.
-It claims the group once every target has a free active lane and request
-capacity. A blocked head reserves its targets against new singles. Other
+Ordinary dispatch requires a free active lane and request capacity on
+every target. For [overlapping local Groups](orchestrator.md#group-ordering-within-a-run),
+a busy chip that accepted the preceding Group can use its staged lane.
+A blocked head reserves its targets against new singles. Other
 workers can dispatch singles. Later groups stay queued and reserve nothing.
 The scheduler checks the shared SUB FIFO before dispatching directed SUB tasks.
 
@@ -56,14 +58,17 @@ Each target must have a free staged lane and request frame. Earlier tasks
 for that target must already be published.
 
 On local A5 workers, [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
-requires matching chip sets, acceptance of every predecessor dispatch
-without a known error, and native preparation on every successor chip.
+requires matching chip sets, closed predecessor submission and acceptance
+of every predecessor dispatch without a known error. For individual calls,
+Groups and mixed submissions, L3 can grant permission in each initial
+frame. Each L2 then prepares and enqueues independently.
 Member order can differ across runs. In each run, `workers[i]` receives
 the arguments for logical rank `i` from the list or template.
 
-On A3 and A5, a Direct MPI L3 using `host_build_graph` applies the same
-checks to adjacent runs with one task per participating chip. Each L2
-must have staging capacity for the successor. Adjacent runs can alternate
+On A3 and A5, a Direct MPI L3 using `host_build_graph` also requires
+native preparation on every successor chip before ordered activation.
+Each L2 must have staging capacity for the successor. Adjacent runs
+with one task per participating chip can alternate
 between singles and groups on the same retained Device domain. Groups
 accept a list of `TaskArgs` or a `GroupTaskArgs` template. A group that
 needs chunked Host staging or a first-use Host FD stays at the FIFO head
@@ -72,8 +77,8 @@ reserves any target for early preparation.
 
 ## Invariants
 
-- PENDING tasks live in task-slot state, not in a ready queue; a task is routed
-  only once all producers complete successfully.
+- PENDING tasks live in task-slot state. Routing to a ready queue requires
+  all dependencies to permit dispatch, including any per-chip ordering waits.
 - A failed producer poisons its dependents instead of enqueuing them.
 - A group is one DAG node and completes only after every member reaches a
   terminal state.

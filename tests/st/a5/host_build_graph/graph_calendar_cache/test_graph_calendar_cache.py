@@ -34,7 +34,7 @@ from simpler.task_interface import (
     _bind_host_log_session_directory,
     _flush_host_log,
 )
-from simpler.worker import Worker
+from simpler.worker import RunReclamationUnconfirmed, Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
 
@@ -862,10 +862,13 @@ def test_group_with_missing_outer_hash_reports_one_failure_and_recovers(st_platf
         host = worker.create_buffer(_OUT_ELEMENTS * 4)
         buffers = [[worker.device_memory(worker_id=i).malloc(host.nbytes) for _ in range(2)] for i in (1, 0)]
         sentinel = _expected_output(2, None)
-        ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
-        for pair in buffers:
-            for buf in pair:
-                worker.copy_to(buf, host)
+
+        def make_frames(invocations):
+            ctypes.memmove(host.base, sentinel.data_ptr(), host.nbytes)
+            for pair in buffers:
+                for buf in pair:
+                    worker.copy_to(buf, host)
+            return [_graph_args(pair, sentinel.shape, 2, invocation) for pair, invocation in zip(buffers, invocations)]
 
         def check_outputs(invocations):
             with host.host_view() as view:
@@ -880,21 +883,17 @@ def test_group_with_missing_outer_hash_reports_one_failure_and_recovers(st_platf
             orch.submit_next_level_group(handle, frames, config, workers=[1, 0])
 
         submit_entry = worker.register(submit, kind="orch")
-        first = _Invocation(mark=1)
-        frames = [
-            _graph_args(buffers[0], sentinel.shape, 2, first),
-            _graph_args(buffers[1], sentinel.shape, 2, _Invocation(mark=2, graph=0)),
-        ]
+        frames = make_frames((_Invocation(mark=1), _Invocation(mark=2, graph=0)))
         completions = []
         with pytest.raises(RuntimeError, match="prepare_native_run failed"):
             worker.submit(submit_entry, completion_callback=completions.append).wait(timeout=30)
         assert len(completions) == 1 and completions[0] is not None
-        check_outputs((None, None))
+        assert not isinstance(completions[0], RunReclamationUnconfirmed)
 
-        second = _Invocation(mark=2)
-        frames[1] = _graph_args(buffers[1], sentinel.shape, 2, second)
+        retry = (_Invocation(mark=3), _Invocation(mark=4))
+        frames = make_frames(retry)
         worker.submit(submit_entry, completion_callback=completions.append).wait(timeout=30)
         assert len(completions) == 2 and completions[1] is None
-        check_outputs((first, second))
+        check_outputs(retry)
     finally:
         worker.close()

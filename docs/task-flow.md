@@ -624,12 +624,17 @@ request frame, with earlier tasks for that worker already published. The
 active lanes may still be executing the predecessor.
 
 `FRAME_STAGED` records the child's immutable snapshot. The associated
-disposition distinguishes validation from native preparation. Only a
-natively prepared successor with FIFO authorization may receive an early
-`ACTIVATE`. For an [A5 group](comm-domain.md#declaring-domains-for-early-enqueue),
-the adjacent runs must use the same chip set. All predecessor dispatches
-must be accepted without a known error and every successor chip must
-report `NATIVE_PREPARED`. The lane checks backend support, storage borrows
+disposition distinguishes validation from native preparation. A chip
+request staged with `PREPARE_READY` needs FIFO authorization and native
+preparation before early `ACTIVATE`.
+
+For an [eligible local A5 chip task](comm-domain.md#declaring-domains-for-early-enqueue),
+adjacent runs must use the same chip set. The predecessor must have
+closed submission and all its dispatches must be accepted without a
+known error. L3 can then send `TASK_READY` in the initial frames.
+Each L2 prepares and enqueues independently without waiting for
+`NATIVE_PREPARED` from peers or a later `ACTIVATE`.
+The lane checks backend support, storage borrows
 on both runs, communication ownership, diagnostics and stream readiness. If it
 cannot join, the run keeps its place until ordinary execution is safe.
 An accepted launch still orders device execution after its predecessor.

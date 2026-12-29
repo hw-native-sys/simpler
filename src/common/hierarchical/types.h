@@ -691,7 +691,7 @@ struct TaskSlotState : TaskSubmission {
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     std::atomic<int32_t> group_terminal_count{0};
-    // Local chip endpoints report preparation under separate progress locks.
+    // Direct MPI members share a Host staging barrier.
     // The group slot outlives every member's terminal event.
     std::atomic<int32_t> pending_host_prepares{0};
     size_t retained_stage_bytes{0};

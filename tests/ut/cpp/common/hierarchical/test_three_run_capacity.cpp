@@ -501,9 +501,7 @@ TaskSlot capacity_progress_slot(Ring &ring, RunId run_id, uint32_t pipeline_slot
     return allocation.slot;
 }
 
-// A busy SubWorker can make the scheduler dispatch a group directly. Even
-// then neither chip may launch on the strength of its own preparation alone.
-TEST(ThreeRunCapacityEndpointTest, DirectGroupWaitsForBothNativePreparations) {
+TEST(ThreeRunCapacityEndpointTest, DirectGroupNeedsNoParentActivation) {
     alignas(8) std::array<char, MAILBOX_SIZE> first{}, second{};
     Ring allocator;
     allocator.init(/*heap_bytes=*/0);
@@ -512,34 +510,29 @@ TEST(ThreeRunCapacityEndpointTest, DirectGroupWaitsForBothNativePreparations) {
     auto *group = allocator.slot_state(slot);
     group->is_group_ = true;
     group->task_args_list.resize(2);
-    group->pending_host_prepares = 2;
-    LocalMailboxEndpoint a(0, first.data(), first.size(), -1, 1, /*supports_cohort_prepare=*/true);
-    LocalMailboxEndpoint b(1, second.data(), second.size(), -1, 1, /*supports_cohort_prepare=*/true);
+    LocalMailboxEndpoint a(0, first.data(), first.size(), -1, 1, /*local_chip=*/true);
+    LocalMailboxEndpoint b(1, second.data(), second.size(), -1, 1, /*local_chip=*/true);
     a.submit_progress(&allocator, WorkerDispatch{slot, 0, 81});
     b.submit_progress(&allocator, WorkerDispatch{slot, 1, 82});
     for (auto *mailbox : {&first, &second}) {
         int32_t state;
         std::memcpy(&state, capacity_task_frame(*mailbox, 0) + MAILBOX_OFF_STATE, sizeof(state));
-        EXPECT_EQ(static_cast<MailboxState>(state), MailboxState::ACTIVE_PREPARE_READY);
+        EXPECT_EQ(static_cast<MailboxState>(state), MailboxState::TASK_READY);
     }
     auto *early = capacity_entry(first, 0);
-    auto *late = capacity_entry(second, 0);
+    __atomic_store_n(&early->accepted, MAILBOX_TASK_ACCEPTED, __ATOMIC_RELEASE);
     WorkerEndpointProgress progress;
-    capacity_consume_frame(first, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
     ASSERT_TRUE(a.poll_progress(progress));
-    EXPECT_FALSE(a.poll_progress(progress));
-    capacity_consume_frame(second, 0, MailboxPreparationDisposition::VALIDATED_ONLY);
-    ASSERT_TRUE(b.poll_progress(progress));
-    EXPECT_EQ(late->prepare_ordered, 1);
-    EXPECT_FALSE(a.poll_progress(progress));
-    EXPECT_EQ(capacity_entry_state(early), MailboxState::FRAME_STAGED);
-    EXPECT_EQ(capacity_entry_state(late), MailboxState::FRAME_STAGED);
-
-    set_capacity_entry_disposition(late, MailboxPreparationDisposition::NATIVE_PREPARED);
-    ASSERT_TRUE(b.poll_progress(progress));
-    EXPECT_FALSE(a.poll_progress(progress));
-    EXPECT_EQ(capacity_entry_state(early), MailboxState::ACTIVATE);
-    EXPECT_EQ(capacity_entry_state(late), MailboxState::ACTIVATE);
+    EXPECT_EQ(progress.kind, WorkerProgressKind::ACCEPTED);
+    EXPECT_EQ(capacity_entry_state(capacity_entry(second, 0)), MailboxState::IDLE);
+    a.request_peer_cancel(71);
+    EXPECT_EQ(early->peer_cancel_requested, 1);
+    EXPECT_EQ(early->observation_requested, 1);
+    early->error = MAILBOX_ERROR_EXECUTION_UNCONFIRMED;
+    set_capacity_entry_state(early, MailboxState::TASK_FAILED);
+    ASSERT_TRUE(a.poll_progress(progress));
+    EXPECT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+    EXPECT_TRUE(progress.completion.execution_unconfirmed);
     allocator.shutdown();
 }
 
@@ -552,16 +545,12 @@ TEST(ThreeRunCapacityEndpointTest, FailedPeerWakesPreparedGroupMemberOnlyToAband
     auto *group = allocator.slot_state(slot);
     group->is_group_ = true;
     group->task_args_list.resize(2);
-    group->pending_host_prepares = 2;
-    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 1, /*supports_cohort_prepare=*/true);
+    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 1, /*local_chip=*/true);
     endpoint.submit_progress(&allocator, WorkerDispatch{slot, 0, 83, /*prepare_only=*/true});
     auto *entry = capacity_entry(mailbox, 0);
     capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
     WorkerEndpointProgress progress;
     ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_FALSE(endpoint.authorize_held_enqueue(72));
-    EXPECT_EQ(entry->enqueue_before_success, 0);
-    ASSERT_TRUE(endpoint.activate_progress(72));
     EXPECT_EQ(capacity_entry_state(entry), MailboxState::FRAME_STAGED);
     endpoint.request_peer_cancel(72);
     EXPECT_EQ(entry->peer_cancel_requested, 1);
@@ -615,8 +604,10 @@ TEST(ThreeRunCapacityEndpointTest, ALaterNativePreparationIsReportedOnceMore) {
     ASSERT_NE(active_slot, INVALID_SLOT);
     ASSERT_NE(staged_slot, INVALID_SLOT);
 
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/3);
+    LocalMailboxEndpoint endpoint(
+        /*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+        /*granted_sets=*/3
+    );
     endpoint.submit_progress(&allocator, WorkerDispatch{active_slot, 0, /*dispatch_id=*/81, /*prepare_only=*/false});
     endpoint.submit_progress(&allocator, WorkerDispatch{staged_slot, 0, /*dispatch_id=*/82, /*prepare_only=*/true});
 
@@ -661,8 +652,10 @@ TEST(ThreeRunCapacityEndpointTest, APromotionDoesNotDisturbAnActivationAlreadyPu
     const TaskSlot staged_slot = capacity_progress_slot(allocator, /*run_id=*/73, /*pipeline_slot=*/0, 7);
     ASSERT_NE(staged_slot, INVALID_SLOT);
 
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/3);
+    LocalMailboxEndpoint endpoint(
+        /*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
+        /*granted_sets=*/3
+    );
     endpoint.submit_progress(&allocator, WorkerDispatch{staged_slot, 0, /*dispatch_id=*/83, /*prepare_only=*/true});
     MailboxRunEntry *staged_entry = capacity_entry(mailbox, 0);
 

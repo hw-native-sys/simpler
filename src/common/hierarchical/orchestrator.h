@@ -577,6 +577,7 @@ private:
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
     void request_run_observation(RunState &run);
     bool wait_root_since(RunState &run, std::chrono::steady_clock::time_point start, double timeout_seconds);
+    void cancel_run(RunId run_id, const std::string &message);
     void cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message);
     void register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members = 1);
     void clear_run_ready_queues(RunId run_id);

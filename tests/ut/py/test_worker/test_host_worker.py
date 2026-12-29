@@ -1357,6 +1357,9 @@ class _TwoFrameLoopHarness:
     def accepted_addr(self, index: int) -> int:
         return self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_ACCEPTED
 
+    def error_code(self, index: int) -> int:
+        return struct.unpack_from("=i", self.buf, self._entry_offset(index) + worker_mod._OFF_ENTRY_ERROR)[0]
+
     def preparation_disposition(self, index: int) -> int:
         return _mailbox_load_i32(
             self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_PREPARATION_DISPOSITION
@@ -2077,6 +2080,7 @@ def test_two_frame_hbg_publishes_failure_instead_of_staged_when_prepare_fails():
         harness.publish(0, 1)
         harness.start()
         harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert harness.error_code(0) == 1
         assert not harness.cw.prepared[0].is_set()
         assert not harness.cw.launched[0].is_set()
         assert _mailbox_load_i32(harness.accepted_addr(0)) == 0
@@ -2340,17 +2344,22 @@ def test_two_frame_hbg_lone_prepare_ready_stages_before_native_prepare():
         harness.close()
 
 
-def test_two_frame_active_prepare_ready_prepares_at_front_before_activation():
+def test_two_frame_ordered_preparation_at_front_waits_for_activation():
     harness = _TwoFrameLoopHarness(
         supports_concurrent_native_prepare=True,
         chip_runtime="host_build_graph",
     )
     try:
-        harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY)
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY)
         harness.start()
         harness.wait_state(0, worker_mod._FRAME_STAGED)
-        assert harness.preparation_disposition(0) == worker_mod._NATIVE_PREPARED
+        _mailbox_store_i32(harness.state_addr(0) + worker_mod._OFF_ENTRY_PREPARE_ORDERED, 1)
+        _wait_for_observed_state(
+            lambda: harness.preparation_disposition(0) == worker_mod._NATIVE_PREPARED,
+            "ordered preparation was not published",
+        )
         assert harness.cw.prepared[0].is_set()
+        assert _mailbox_load_i32(harness.state_addr(0)) == worker_mod._FRAME_STAGED
         assert not harness.cw.launched[0].is_set()
 
         _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
@@ -2677,13 +2686,21 @@ def test_ccu_validation_failure_rejects_remaining_frames_before_native_submit(
     submit.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "state",
-    [worker_mod._TASK_READY, worker_mod._PREPARE_READY, worker_mod._ACTIVE_PREPARE_READY],
-    ids=["direct", "promoted", "cohort"],
-)
+def _start_ccu_preparation(harness, path):
+    staged = path in ("promoted", "ordered")
+    harness.publish(0, 1, state=worker_mod._PREPARE_READY if staged else worker_mod._TASK_READY)
+    harness.start()
+    if staged:
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        if path == "ordered":
+            _mailbox_store_i32(harness.state_addr(0) + worker_mod._OFF_ENTRY_PREPARE_ORDERED, 1)
+        else:
+            _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+
+
+@pytest.mark.parametrize("path", ["direct", "promoted", "ordered"])
 @pytest.mark.parametrize("released", [True, False], ids=["rollback-complete", "rollback-unconfirmed"])
-def test_ccu_rejected_prepare_never_starts_missions(ccu_run_frames, monkeypatch, state, released):
+def test_ccu_rejected_prepare_never_starts_missions(ccu_run_frames, monkeypatch, path, released):
     harness = ccu_run_frames
     cw = harness.cw
     reason = "native preparation rejected"
@@ -2691,12 +2708,7 @@ def test_ccu_rejected_prepare_never_starts_missions(ccu_run_frames, monkeypatch,
     cw.prepare_errors[(0, 11)] = error(reason)
     if not released:
         monkeypatch.setattr(_FakeChipRun, "_owner_recovery_required", property(lambda _run: True))
-    # A single member can receive TASK_READY directly while a SubWorker is busy.
-    harness.publish(0, 1, state=state)
-    harness.start()
-    if state == worker_mod._PREPARE_READY:
-        harness.wait_state(0, worker_mod._FRAME_STAGED)
-        _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+    _start_ccu_preparation(harness, path)
     harness.wait_state(0, worker_mod._TASK_FAILED)
     offset = harness._entry_offset(0) + worker_mod._OFF_ENTRY_ERROR_TEXT
     assert reason.encode() in bytes(harness.buf[offset : offset + MAILBOX_ERROR_MSG_SIZE])
@@ -2764,8 +2776,10 @@ def _cancel_after_retry(harness, monkeypatch, command, error):
     def publish_successor(address, value):
         store(address, value)
         if address == harness.state_addr(0) and value == worker_mod._TASK_ENDED:
-            state = worker_mod._TASK_READY if command == "peer" else worker_mod._ACTIVE_PREPARE_READY
+            state = worker_mod._TASK_READY if command == "peer" else worker_mod._PREPARE_READY
             harness.publish(1, 2, state=state, run_id=6)
+        if command != "peer" and address == harness.state_addr(1) and value == worker_mod._FRAME_STAGED:
+            _mailbox_store_i32(address + worker_mod._OFF_ENTRY_PREPARE_ORDERED, 1)
 
     def observe_predecessor(run):
         if run.submission.slot_id == 0:
@@ -2833,7 +2847,7 @@ def test_ccu_native_peer_cancel_does_not_fence_lane(ccu_run_frames, monkeypatch)
     harness.cw.reclaim_stopped_ccu_owners.assert_not_called()
 
 
-@pytest.mark.parametrize("path", ["direct", "cohort", "delayed"])
+@pytest.mark.parametrize("path", ["direct", "ordered", "delayed"])
 def test_ccu_prepare_and_discard_errors_reach_parent_once(ccu_run_frames, monkeypatch, path):
     harness = ccu_run_frames
     cw = harness.cw
@@ -2843,15 +2857,14 @@ def test_ccu_prepare_and_discard_errors_reach_parent_once(ccu_run_frames, monkey
     if path == "delayed":
         # A resource wait arms a retry by the progress loop.
         monkeypatch.setattr(_FakeChipRun, "_prepare_front", lambda run: setattr(run, "prepare_at_front", True))
-    harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY if path == "cohort" else worker_mod._TASK_READY)
-    harness.start()
+    _start_ccu_preparation(harness, path)
     message = _check_ccu_recovery(harness, 0, terminals)
     assert "original preparation refusal" in message
     assert "CCU discard unconfirmed" in message.split("original preparation refusal", 1)[1]
     assert [call.args[-1] for call in cw.control_ccu_run_set.call_args_list] == [7]
 
 
-@pytest.mark.parametrize("path", ["direct", "cohort", "ordered", "poll"])
+@pytest.mark.parametrize("path", ["direct", "promoted", "ordered", "poll"])
 def test_ccu_native_cancel_preserves_ended_predecessor(ccu_run_frames, monkeypatch, path):
     from _task_interface import _ChipRunCancelledBeforeLaunch
 
@@ -2867,10 +2880,13 @@ def test_ccu_native_cancel_preserves_ended_predecessor(ccu_run_frames, monkeypat
         store(address, value)
         if address == harness.state_addr(0) and value == worker_mod._TASK_ENDED:
             # A has returned its execution quota but still owns its result entry.
-            state = {"cohort": worker_mod._ACTIVE_PREPARE_READY, "ordered": worker_mod._PREPARE_READY}
-            harness.publish(1, 2, state=state.get(path, worker_mod._TASK_READY), run_id=6)
-        if path == "ordered" and address == harness.state_addr(1) and value == worker_mod._FRAME_STAGED:
-            _mailbox_store_i32(address + worker_mod._OFF_ENTRY_PREPARE_ORDERED, 1)
+            state = worker_mod._PREPARE_READY if path in ("ordered", "promoted") else worker_mod._TASK_READY
+            harness.publish(1, 2, state=state, run_id=6)
+        if address == harness.state_addr(1) and value == worker_mod._FRAME_STAGED:
+            if path == "ordered":
+                _mailbox_store_i32(address + worker_mod._OFF_ENTRY_PREPARE_ORDERED, 1)
+            elif path == "promoted":
+                _mailbox_store_i32(address, worker_mod._ACTIVATE)
 
     def native_prepare(run):
         if run.submission.slot_id == 0:
@@ -2926,8 +2942,7 @@ def test_ccu_native_cancel_requires_confirmed_cleanup(ccu_run_frames, monkeypatc
     if fault == "discard":
         cw.control_ccu_run_set.side_effect = RuntimeError("discard failed")
 
-    harness.publish(0, 1, state=worker_mod._ACTIVE_PREPARE_READY if fault == "mapping" else worker_mod._TASK_READY)
-    harness.start()
+    _start_ccu_preparation(harness, "ordered" if fault == "mapping" else "direct")
     message = _check_ccu_recovery(harness, 0, terminals)
     assert "native peer cancellation" in message
     if fault in ("mapping", "discard"):
@@ -3712,6 +3727,7 @@ def test_poisoned_chip_keeps_host_cleanup_endpoint_until_parent_shutdown(monkeyp
         assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
         assert terminal[0].wait(5.0)
+        assert harness.error_code(0) == worker_mod.MAILBOX_ERROR_EXECUTION_UNCONFIRMED
         assert mappings[0]._uses
         assert control(_Action.RECOVER) != 0
         assert mappings[0]._uses
@@ -3738,6 +3754,7 @@ def test_poisoned_chip_keeps_host_cleanup_endpoint_until_parent_shutdown(monkeyp
         # owns transport shutdown, and later task publications must be refused.
         harness.publish(1, 2)
         assert terminal[1].wait(5.0)
+        assert harness.error_code(1) == 1
         assert _mailbox_load_i32(harness.accepted_addr(1)) == 0
         assert (
             _mailbox_load_u64(
@@ -10739,8 +10756,24 @@ def test_the_cpp_pre_bind_level_word_is_the_ladder_word_for_l3():
 
 @pytest.mark.parametrize(
     ("recovery_required", "ccu_started", "activation_raises"),
-    [(False, False, False), (True, False, False), (False, True, False), (False, True, True)],
-    ids=["native-stopped", "native-unconfirmed", "ccu-started", "ccu-started-activation-raises"],
+    [
+        (False, False, False),
+        (True, False, False),
+        (False, False, True),
+        (True, False, True),
+        (False, True, False),
+        (True, True, False),
+        (False, True, True),
+    ],
+    ids=[
+        "native-stopped",
+        "native-unconfirmed",
+        "activation-stopped",
+        "activation-unconfirmed",
+        "ccu-started",
+        "ccu-unconfirmed",
+        "ccu-started-activation-raises",
+    ],
 )
 def test_child_host_use_retirement_consumes_native_failure_proof(
     monkeypatch, request, recovery_required, ccu_started, activation_raises
@@ -10778,6 +10811,8 @@ def test_child_host_use_retirement_consumes_native_failure_proof(
     harness.start()
     harness.wait_state(0, worker_mod._TASK_FAILED)
     assert bool(uses) == (recovery_required or ccu_started)
+    expected = worker_mod.MAILBOX_ERROR_EXECUTION_UNCONFIRMED if recovery_required and not ccu_started else 1
+    assert harness.error_code(0) == expected
     if ccu_started:
         assert [call.args[-1] for call in harness.cw.control_ccu_run_set.call_args_list] == [1]
 
@@ -10836,6 +10871,8 @@ def test_peer_cancel_before_activation_preserves_owner_proof(monkeypatch, prepar
         assert not harness.cw.launched[1].is_set()
         assert _mailbox_load_i32(harness.accepted_addr(1)) == 0
         assert (target_identity in uses) is (cleanup != "released")
+        expected = 1 if cleanup == "released" else worker_mod.MAILBOX_ERROR_EXECUTION_UNCONFIRMED
+        assert harness.error_code(1) == expected
         assert releases.count(target_identity) == int(cleanup == "released")
         assert sum(event == ("finalize", 1) for event in harness.cw.events) == int(prepared)
         # A healthy predecessor remains in flight; cancellation is not its completion.
@@ -10850,7 +10887,7 @@ def test_peer_cancel_before_activation_preserves_owner_proof(monkeypatch, prepar
 
 
 @contextlib.contextmanager
-def _two_card_cohort_worker():
+def _two_card_mailbox_worker():
     harnesses = (
         _TwoFrameLoopHarness(supports_concurrent_native_prepare=True),
         _TwoFrameLoopHarness(supports_concurrent_native_prepare=True),
@@ -10870,33 +10907,78 @@ def _two_card_cohort_worker():
         harnesses[0].close()
 
 
-def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True], ids=["singles", "group"])
+def test_local_chips_launch_independently_and_drain_on_peer_prepare_failure(monkeypatch, grouped):
+    preparing = threading.Event()
+    release = threading.Event()
+    peer_cancelled = threading.Event()
+
+    with _two_card_mailbox_worker() as (fast, slow, orch):
+        observe = _FakeChipRun.observe
+
+        def fail_prepare(_run):
+            preparing.set()
+            assert release.wait(10.0)
+            raise worker_mod.RunPreparationRefused("second chip refused preparation")
+
+        def observe_cancel(run):
+            if run._lane is fast.cw and _mailbox_load_i32(run.peer_cancel_address):
+                peer_cancelled.set()
+            return observe(run)
+
+        monkeypatch.setattr(slow.cw, "_prepare", fail_prepare)
+        monkeypatch.setattr(_FakeChipRun, "observe", observe_cancel)
+        task = orch._begin_run()
+        orch._scope_begin()
+        chip = (fast.digest, "CHIP_CALLABLE", "LOCAL_CHIP")
+        completion = TaskCompletion()
+        try:
+            if grouped:
+                orch.submit_next_level_group(
+                    *chip, [TaskArgs(), TaskArgs()], CallConfig(), [1, 0], completion=completion
+                )
+            else:
+                orch.submit_next_level(*chip, TaskArgs(), CallConfig(), 1, completion=completion)
+                assert preparing.wait(5.0)
+                orch.submit_next_level(*chip, TaskArgs(), CallConfig(), 0)
+            orch._scope_end()
+            orch._close_run_submission(task.id)
+            assert preparing.wait(5.0)
+            assert fast.cw.launched[0].wait(5.0)
+            assert not completion.done
+            release.set()
+            assert peer_cancelled.wait(5.0)
+        finally:
+            release.set()
+            fast.cw.completed[0].set()
+        with pytest.raises(RuntimeError, match="second chip refused preparation"):
+            orch._wait_run_for(task, 5.0)
+        orch._release_run(task.id)
+        with pytest.raises(RuntimeError, match="second chip refused preparation"):
+            completion.wait(0)
+        assert fast.cw.finalized[0].is_set() and not slow.cw.launched[0].is_set()
+
+
+def test_parent_cancel_drains_launched_group_member_and_discards_unstarted_peer(monkeypatch):
     prepare_entered_1 = threading.Event()
     release_prepare_1 = threading.Event()
-    staged0 = threading.Event()
     terminals = ([], [])
     store = worker_mod._mailbox_store_i32
     entry_count = (worker_mod.mailbox_size(2) - worker_mod.MAILBOX_RUN_ENTRY_TABLE_OFFSET) // (
         worker_mod.MAILBOX_RUN_ENTRY_STRIDE
     )
     try:
-        with _two_card_cohort_worker() as (harness0, harness1, native_orch):
-            orig_prepare_1 = harness1.cw._prepare
-
-            def gated_prepare_1(run):
-                prepare_entered_1.set()
-                assert release_prepare_1.wait(5.0)
-                orig_prepare_1(run)
-
-            monkeypatch.setattr(harness1.cw, "_prepare", gated_prepare_1)
+        with _two_card_mailbox_worker() as (harness0, harness1, native_orch):
             entry_addrs = (
                 {harness0.state_addr(i) for i in range(entry_count)},
                 {harness1.state_addr(i) for i in range(entry_count)},
             )
 
             def observe_store(address, value):
-                if address in entry_addrs[0] and value == worker_mod._FRAME_STAGED:
-                    staged0.set()
+                if address in entry_addrs[1] and value == worker_mod._FRAME_STAGED:
+                    # Pause the second member just before its local activation check.
+                    prepare_entered_1.set()
+                    assert release_prepare_1.wait(5.0)
                 for idx in (0, 1):
                     if address in entry_addrs[idx] and value in (worker_mod._TASK_DONE, worker_mod._TASK_FAILED):
                         terminals[idx].append(value)
@@ -10911,15 +10993,16 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
             )
             native_orch._scope_end()
             native_orch._close_run_submission(run_id)
-            assert staged0.wait(5.0) and prepare_entered_1.wait(5.0)
+            assert harness0.cw.launched[0].wait(5.0) and prepare_entered_1.wait(5.0)
 
             native_orch._request_parent_cancel(run_id)
             release_prepare_1.set()
+            harness0.cw.completed[0].set()
             with pytest.raises(RuntimeError):
                 assert native_orch._wait_run_for(task, 5.0)
             native_orch._release_run(run_id)
-            assert not harness0.cw.launched[0].is_set() and not harness1.cw.launched[0].is_set()
-            assert terminals == ([worker_mod._TASK_FAILED], [worker_mod._TASK_FAILED])
+            assert harness0.cw.finalized[0].is_set() and not harness1.cw.launched[0].is_set()
+            assert terminals == ([worker_mod._TASK_DONE], [worker_mod._TASK_FAILED])
     finally:
         release_prepare_1.set()
 
@@ -10928,7 +11011,7 @@ def test_parent_cancel_wakes_active_cohort_staged_member_and_finishes_run(monkey
 def test_open_callback_receives_group_completion_after_both_chips(use_template):
     from uuid import uuid4
 
-    with _two_card_cohort_worker() as (first, last, orch):
+    with _two_card_mailbox_worker() as (first, last, orch):
         task = orch._begin_run()
         run_id = task.id
         orch._scope_begin()
@@ -10967,7 +11050,7 @@ def test_open_callback_receives_group_completion_after_both_chips(use_template):
 
 
 def test_two_card_mailbox_open_callback_receives_worker0_reply_before_returning():
-    with _two_card_cohort_worker() as (harness0, harness1, native_orch):
+    with _two_card_mailbox_worker() as (harness0, harness1, native_orch):
         task = native_orch._begin_run()
         run_id = task.id
         native_orch._scope_begin()

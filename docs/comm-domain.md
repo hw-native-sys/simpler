@@ -197,11 +197,19 @@ retained resources can queue early when they target the same set of
 chips and submit one call per chip with no pending dependencies or
 diagnostics. Submit calls individually or through
 `submit_next_level_group`. L3 compares the chip sets while preserving
-each group's argument order. Every
-participating chip must accept the predecessor and prepare the successor
-for native launch. A recorded predecessor error prevents early activation.
+each group's argument order. The predecessor must have closed submission
+and every chip must have accepted its dispatch without a known error.
 No declaration is needed, even when both runs read the same Device or
 local Host window.
+
+When all local chips support staging a second run, L3 can authorize
+each call in its initial `TASK_READY` frame. This applies to individual
+calls, Groups and runs that combine both. Each chip binds and enqueues
+behind its own predecessor as soon as local resources allow, even while
+another chip is preparing. If the frame was staged before permission
+arrived, a prepared chip can receive `ACTIVATE` independently.
+An explicit `success_predecessor` holds execution until the predecessor
+succeeds.
 
 **Ordered activation on A3 and A5 Direct MPI.** With `host_build_graph`,
 a standalone or parent-dispatched L3 can enqueue two adjacent runs using
@@ -1592,17 +1600,17 @@ whole-operator completion boundary. The kernels run in order on each chip.
 For [ordered activation](#declaring-domains-for-early-enqueue), the
 predecessor must have closed submission, all dispatches must be accepted,
 and no error may be known. Both runs must retain their runtime resources.
-Each successor callable must be natively prepared before the group can
-activate. Local completion cannot fence a remote read. Follow the
+An eligible local Group can receive permission before any member has
+finished native preparation. Local completion cannot fence a remote read.
+Follow the
 [two caller obligations](#caller-responsibilities-for-asynchronous-runs).
 
 For a successor made of singles, a complete declaration can independently
 authorize activation before all chips are prepared. The declaration must
 establish disjoint domains and no conflicting tensor accesses against
-every earlier parent. A group always requires the full set of
-native preparations for ordered activation, even without a domain fence.
-If neither condition for early activation holds, the communication
-constraint keeps the whole-parent physical END fence.
+every earlier parent. Groups require ordered activation even without a
+domain fence. If neither condition for early activation holds, the
+communication constraint keeps the whole-parent physical END fence.
 
 This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries. Unknown partial submission retains resources and poisons admission; it is not reported as a clean cancellation. The existing failure contract remains conservative: all launched consumers must prove last use before their loans retire. Result observation retains the SDK stream synchronization verdict; a device completion record alone does not replace it. An unknown drain or partially failed launch retains storage, and poisoned communication cleanup refuses domain release, session destruction and reset. This does not promise transparent recovery after a failed communication run. Explicit domain release continues to use ordered cleanup.
 
