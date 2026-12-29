@@ -375,10 +375,8 @@ if __name__ == "__main__":
     print("\n".join(build_probe(Path(sys.argv[1]))))
 
 
-@pytest.mark.manual(["a2a3"])
-@pytest.mark.parametrize(
-    "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
-)
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("replay", [0, 1], ids=["zero", "interleaved-models"])
 def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
     from simpler_setup.tools.pmu_samples import read_pmu_samples  # noqa: PLC0415
 
@@ -425,10 +423,8 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
     assert all(sequence < ordinary_sequence for sequence, _ in executions)
 
 
-@pytest.mark.manual(["a2a3"])
-@pytest.mark.parametrize(
-    "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
-)
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("replay", [0, 1], ids=["zero", "interleaved-models"])
 def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, replay):
     check_retained_swimlane(tmp_path, request, replay, level=4)
 

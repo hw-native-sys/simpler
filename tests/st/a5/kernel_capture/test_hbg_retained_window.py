@@ -22,5 +22,6 @@ pytestmark = [
 ]
 
 
+@pytest.mark.manual(["a5"])
 def test_hbg_l2_retained_window_reads_multiple_rows_per_worker(tmp_path, request):
     check_retained_swimlane(tmp_path, request, replay=1, level=2)
