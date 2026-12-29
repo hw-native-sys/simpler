@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <type_traits>
 #include "platform_comm/async/writer.h"
 
 namespace simpler::comm::async {
@@ -25,6 +26,9 @@ struct HbgTokenCheck {
 // The executor flushes and seals the group.
 template <typename Ctx, typename TokenCheck = HbgTokenCheck>
 struct HbgCompletionWriter {
+    // The default writer reuses the group address. URMA has a separate queue-row checker.
+    static constexpr bool kReuseGroup = std::is_same_v<TokenCheck, HbgTokenCheck>;
+
     Ctx &ctx;
     TokenCheck token_check{};
     uint32_t written{0};
@@ -65,7 +69,11 @@ struct HbgCompletionWriter {
     __aicore__ bool reserve(uint32_t upper_bound, CompletionReservation &out) {
         out = {};
         written = 0;
-        reservation = pto2::resident::reserve_conditions(ctx.resident, upper_bound);
+        if constexpr (kReuseGroup) {
+            reservation = pto2::resident::detail::reserve_in_group(ctx.resident, current_group(), upper_bound);
+        } else {
+            reservation = pto2::resident::reserve_conditions(ctx.resident, upper_bound);
+        }
         if (reservation.serial == 0) {
             if (local_error == SIMPLER_ERROR_NONE) local_error = error_code();
             if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
@@ -82,23 +90,38 @@ struct HbgCompletionWriter {
             pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
             return fail_registration();
         }
-        if (!pto2::resident::detail::commit_validated_condition(ctx.resident, reservation, token, token_check(token))) {
-            return fail_registration();
-        }
+        if (!commit_reserved(token)) return fail_registration();
         ++written;
         return true;
     }
 
     __aicore__ bool finish(CompletionReservation &out, uint32_t actual_count) {
-        if (!out.valid || !pto2::resident::finish_reservation(ctx.resident, reservation, actual_count)) {
-            return fail_registration();
-        }
+        if (!out.valid || !finish_reserved(actual_count)) return fail_registration();
         out.valid = false;
         return true;
     }
 
     // The executor flushes and seals the group.
     __aicore__ void publish() {}
+
+private:
+    __aicore__ bool commit_reserved(const CompletionToken &token) {
+        if constexpr (kReuseGroup) {
+            return pto2::resident::detail::update_in_group(
+                group, ctx.resident, reservation, &token, token_check(token), 0
+            );
+        }
+        return pto2::resident::detail::commit_validated_condition(ctx.resident, reservation, token, token_check(token));
+    }
+
+    __aicore__ bool finish_reserved(uint32_t actual_count) {
+        if constexpr (kReuseGroup) {
+            return pto2::resident::detail::update_in_group(
+                group, ctx.resident, reservation, nullptr, false, actual_count
+            );
+        }
+        return pto2::resident::finish_reservation(ctx.resident, reservation, actual_count);
+    }
 };
 
 }  // namespace simpler::comm::async
