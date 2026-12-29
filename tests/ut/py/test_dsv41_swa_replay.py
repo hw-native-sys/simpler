@@ -131,10 +131,13 @@ def test_empty_compressed_selection_preserves_single_key_rounding():
 
 
 def test_gate_cutoff_tie_after_fp32_softplus_rounding():
-    """The last two probabilities round to zero before the stable Top-6."""
+    """Experts 5 and 6 round to zero in FP32, so stable Top-6 keeps expert 5."""
     hidden = np.ones((1, 1), dtype=np.float32)
-    weights = np.array([5, 4, 3, 2, 1, -20, -19], dtype=np.float32)[:, None]
-    ids, scores = gate(hidden, weights, np.zeros(7, dtype=np.float32))
+    weights = np.zeros((384, 1), dtype=np.float32)
+    weights[:7, 0] = [5, 4, 3, 2, 1, -20, -19]
+    bias = np.zeros(384, dtype=np.float32)
+    bias[7:] = -1  # Keep the remaining experts strictly below the cutoff.
+    ids, scores = gate(hidden, weights, bias)
     np.testing.assert_array_equal(ids, [[0, 1, 2, 3, 4, 5]])
     assert scores[0, 5] == 0
 
