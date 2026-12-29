@@ -336,29 +336,33 @@ atomically. ADD and OR have no return value. A consumer observes the resulting
 word with a separate load from SET. The kernel output fence precedes either
 completion command on the producer.
 
-For ordinary Program runs, the first calendar preparation queries the driver's
-available CntNotify count. SDK events use the same resource. The first event on
-each fresh AICPU or AICore stream needs one counter. Preparation leaves room for
-both streams of the first run and both streams of its joined successor (four
-counters, or two for a single-slot context). An automatic admission directory
-can name many more slots than this initial pair of runs.
+For ordinary Program runs, the first calendar preparation queries the
+driver for the available CntNotify count `C`. The calendar requests exactly
+`floor(3 * C / 4)` handles, independent of the slot directory size and the
+first request. It leaves the remaining counters in the shared pool for SDK
+events. With 2,047 available counters it creates and maps 1,535 handles.
+The other 512 stay in the pool throughout preparation.
 
-The calendar targets three quarters of the available count, rounded down.
-It raises that target when the first request needs more and caps it at the
-capacity left after accounting for stream events. The shared snapshot may
-overstate what a virtual device can allocate. Preparation therefore creates
-handles for the target and the stream allowance together. A quota error from
-handle creation can reduce the grant. The runtime returns the stream allowance
-unmapped and maps only the calendar handles. For example, with twelve available
-counters the two-slot grant is eight. A five-word request needs at least nine
-available counters for two slots or seven for one slot.
+If the first request exceeds the grant, preparation fails before creating
+any handles. The driver can overstate the local quota. If SDK creation
+stops early at `A` handles due to quota exhaustion, the calendar applies
+the same fraction to `A` and releases the excess before mapping. If the
+reduced grant is too small or another SDK operation fails, preparation
+publishes no table. The runtime releases any partial allocation and keeps
+failed cleanup retryable.
 
-If the first request and stream allowance cannot both fit, preparation fails
-before launch. Query, non-quota creation, ID, mapping and validation failures
-also publish no table. The runtime releases any partial allocation and keeps
-failed cleanup retryable. A subsequent preparation can retry. The returned
-stream capacity is shared, so concurrent allocation by another user or extra
-streams retained beyond this initial depth can still exhaust the SDK pool.
+Each fresh AICPU or AICore stream needs one counter for its first event.
+The remaining counters are shared, so a successful calendar grant cannot
+guarantee stream capacity. When an exclusive stream pair
+is created or its AICore stream is replaced, the runner records a dedicated
+event on each stream before any upload on that pair, predecessor wait or
+kernel launch. These records acquire the actual SDK counters. The event has
+no waiters and is destroyed immediately, including on a failed record.
+Otherwise its last successful record can keep a counter occupied after the
+stream is destroyed. On failure the runner releases the unpublished pair
+and returns `NotStarted`. Failed event cleanup is retried at the next pair
+initialization or close. Earlier runs can still complete. Reusing an
+initialized pair requires no additional admission records or Host waits.
 
 A successful grant stays fixed for the context lifetime. One word is reserved
 for START/EXIT and every round can use all remaining business words for DONE,
@@ -368,6 +372,12 @@ ADD aliases from the aligned SET addresses and performs no physical allocation
 or mapping. A request larger than the published grant fails bind with the
 requested and granted counts. Close and reinitialize the Worker to obtain a
 different grant.
+
+For example, with 18 available counters the grant is 13 words. Requests
+of 4 then 13 or 13 then 4 share the same table. Five counters remain, enough
+for two fresh stream pairs. A third concurrent pair needs a sixth counter
+and is refused before launch. With 21 available counters the grant is 15,
+leaving six for three pairs.
 
 The native-run admission contract serializes these Program runs. A joined
 successor queues the predecessor's whole-operator completion wait before its

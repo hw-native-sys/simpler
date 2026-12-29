@@ -273,12 +273,7 @@ int DeviceRunner::acquire_scheduler_notifications(
     const auto rc = aclrtGetCurrentContext(&context);
     if (rc != ACL_SUCCESS) return rc;
     if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_ordered_calendar_reservation(slot)) {
-        // Automatic admission sizes a directory of potential slots. Only the
-        // initial run and its joined successor need fresh pairs at bootstrap.
-        const auto pairs = std::min<size_t>(run_resource_grant(), kDefaultRunResourceSets);
-        return scheduler_notifications_.acquire_ordered(
-            context, count, pairs, make_scheduler_notification_storage, out
-        );
+        return scheduler_notifications_.acquire_ordered(context, count, make_scheduler_notification_storage, out);
     }
     const bool can_wait = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
     return scheduler_notifications_.acquire(
@@ -286,13 +281,42 @@ int DeviceRunner::acquire_scheduler_notifications(
     );
 }
 
+int DeviceRunner::initialize_exclusive_streams(void *aicpu, void *aicore) {
+    // Retry any failed destruction before acquiring another event.
+    const int retry_rc = release_stream_admission_event();
+    if (retry_rc != 0) return retry_rc;
+    aclrtEvent event = nullptr;
+    auto rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
+    if (rc != ACL_SUCCESS) return rc;
+    stream_admission_event_ = event;
+    rc = aclrtRecordEvent(event, aicpu);
+    if (rc == ACL_SUCCESS) rc = aclrtRecordEvent(event, aicore);
+    // This event has no waiters. Its last successful record can hold a
+    // counter even after a refused pair's streams have been destroyed.
+    const int destroy_rc = release_stream_admission_event();
+    if (destroy_rc != 0 && rc != ACL_SUCCESS) {
+        LOG_ERROR("A5 stream admission record failed (%d) and event cleanup failed (%d)", rc, destroy_rc);
+    }
+    return destroy_rc != 0 ? destroy_rc : rc;
+}
+
+int DeviceRunner::release_stream_admission_event() {
+    if (stream_admission_event_ == nullptr) return 0;
+    const auto rc = aclrtDestroyEvent(stream_admission_event_);
+    if (rc == ACL_SUCCESS) stream_admission_event_ = nullptr;
+    return rc;
+}
+
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
     if (abandon_device_resources) {
         run_streams_.abandon();
+        stream_admission_event_ = nullptr;
         scheduler_notifications_.abandon();
     } else {
         const int stream_rc = run_streams_.destroy();
         if (stream_rc != 0) return stream_rc;
+        const int event_rc = release_stream_admission_event();
+        if (event_rc != 0) return event_rc;
         const int notify_rc = scheduler_notifications_.release();
         if (notify_rc != 0) {
             LOG_ERROR("A5 CntNotify resource release failed: %d", notify_rc);

@@ -127,7 +127,7 @@ TEST(SchedulerNotificationCache, OrderedCloseDuringColdAcquisitionPreservesThePu
     auto closing = close_contended.get_future();
     auto acquisition = std::async(std::launch::async, [&] {
         return f.cache.acquire_ordered(
-            &f.context, 5, 2,
+            &f.context, 5,
             [&](void *context, SchedulerNotificationPurpose purpose) {
                 creation_entered.set_value();
                 resume_creation.get();

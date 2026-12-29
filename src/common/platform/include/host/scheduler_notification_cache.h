@@ -32,7 +32,7 @@ public:
     virtual ~SchedulerNotificationStorage() = default;
     virtual size_t capacity() const = 0;
     virtual SchedulerDoneNotifications prepare(size_t count) = 0;
-    virtual SchedulerDoneNotifications prepare_ordered(size_t /*minimum*/, size_t /*stream_pairs*/) {
+    virtual SchedulerDoneNotifications prepare_ordered(size_t /*minimum*/) {
         throw std::logic_error("ordered scheduler notifications are unsupported");
     }
     virtual int release() = 0;
@@ -120,8 +120,7 @@ public:
 
     template <class Create>
     // The caller orders every use of this context's grant, including counter initialization.
-    int
-    acquire_ordered(void *context, size_t count, size_t stream_pairs, Create create, SchedulerDoneNotifications *out) {
+    int acquire_ordered(void *context, size_t count, Create create, SchedulerDoneNotifications *out) {
         if (out == nullptr || context == nullptr) return -1;
         *out = {};
         std::lock_guard lock(mutex_);
@@ -136,7 +135,7 @@ public:
             ordered_pool_ = create(context, SchedulerNotificationPurpose::CALENDAR_COUNTER);
             if (!ordered_pool_ || ordered_pool_->context != context) return -1;
             try {
-                ordered_mapping_ = ordered_pool_->prepare_ordered(count, stream_pairs);
+                ordered_mapping_ = ordered_pool_->prepare_ordered(count);
                 ordered_mapping_.owner.reset();
             } catch (...) {
                 ordered_pool_->retiring = true;

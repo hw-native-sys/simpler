@@ -116,7 +116,10 @@ struct Control {
     size_t cnt_notify_query_calls{0};
     std::optional<std::pair<uint32_t, uint32_t>> cnt_notify_resource_snapshot;
     bool cnt_notify_shared_with_stream_events{false};
-    std::unordered_set<void *> event_cnt_notify_streams;
+    // A stream and the events last recorded on it share one SDK counter.
+    std::unordered_map<void *, size_t> event_cnt_notify_streams;
+    std::unordered_map<void *, size_t> event_cnt_notify_events;
+    std::unordered_map<size_t, size_t> event_cnt_notify_refs;
     size_t event_cnt_notify_created{0};
     size_t event_cnt_notify_destroyed{0};
     size_t cnt_notify_create_calls{0};
