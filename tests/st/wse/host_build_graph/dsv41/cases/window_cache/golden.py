@@ -15,7 +15,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import read_bf16, update_window
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import read_bf16, window_records
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, decode_fp8
 
@@ -81,7 +81,11 @@ def gather(views):
 
 
 def window_cache(kv, gamma, cos, sin, initial, slots):
-    return update_window(kv, gamma, bf16(cos), bf16(sin), initial, slots, norm_eps=1e-6)
+    records = window_records(kv, gamma, bf16(cos), bf16(sin), norm_eps=1e-6)
+    result = initial.copy()
+    for token, slot in enumerate(slots):
+        result[slot] = records[token]
+    return result
 
 
 def make_inputs(case):

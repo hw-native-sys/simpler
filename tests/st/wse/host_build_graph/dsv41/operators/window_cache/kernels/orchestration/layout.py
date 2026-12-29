@@ -11,4 +11,4 @@
 
 FIELDS = {"shard": (0, 136), "gamma": (192, 256)}
 ARENA_BYTES = 448
-WINDOW_BYTES = 139264
+WINDOW_BYTES = 256 * 544

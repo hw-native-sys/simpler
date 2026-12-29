@@ -11,6 +11,9 @@
 #include <cstdio>
 #include "arguments.h"
 #include "bindings.h"
+#if DSV41_TARGET_HIDDEN
+#include "../../../../operators/dspark_target_hidden/kernels/orchestration/deploy.h"
+#endif
 #include "sparse_bindings.h"
 #define DSV41_L0_WITH_SWA
 #include "../../../../layers/l0_swa/kernels/orchestration/deploy.h"
@@ -54,6 +57,22 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
             break;
         }
         if (ready.empty()) throw std::logic_error("missing layer output dependency");
+#if DSV41_TARGET_HIDDEN
+        if (Capture[layer]) {
+            target_hidden::Shards x, features;
+            target_hidden::Cores cores{};
+            for (unsigned r = 0; r < cores.size(); ++r) {
+                const auto &[slot, core, src, dst] = FeatureOffsets[Capture[layer] - 1][r];
+                const auto &window = root.tensor(slot).ref();
+                cores[r] = core;
+                x[r] = window.slice(0, src, src + 4096);
+                features[r] = window.slice(0, dst, dst + 1024);
+            }
+            target_hidden::preflight(x, features, cores);
+            // The legacy Combine publishes its completion explicitly.
+            target_hidden::deploy(x, features, cores, ready);
+        }
+#endif
     }
 } catch (const std::exception &error) {
     std::fprintf(stderr, "DSv4.1 backbone at layer index %u failed with %s\n", dsv41::backbone::layer, error.what());

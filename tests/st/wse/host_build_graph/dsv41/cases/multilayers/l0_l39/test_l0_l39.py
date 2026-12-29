@@ -18,12 +18,11 @@ from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler import Worker, WorkerSpec
 
-from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
+from tests.st.wse.build_profile import L0_L39_CONFIG
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import fixture, with_index_history
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mix import owner_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference, make_inputs
@@ -87,15 +86,6 @@ def _check_reuse(model, step, layer):
         assert readers == set(range(8)), step
 
 
-def _owner_norm(y, gamma):
-    """HC Norm sums two 32-lane halves per owner, then the 80 owners in rank order."""
-    halves = (y * y).reshape(8, 80, 2, 32)
-    sums = np.add.accumulate(halves, axis=-1)[..., -1]
-    total = np.add.accumulate(sums[:, :, 0] + sums[:, :, 1], axis=1)[:, -1:]
-    inverse = np.float32(1) / np.sqrt(total * np.float32(1 / 5120) + np.float32(1e-20))
-    return bf16((y * inverse) * gamma)
-
-
 def _matched_reference(local, step, layer, inp, remote):
     """Mirror the SWA/C2 front reduction only on the post-run pass. Preserve the CPU recurrence."""
     if step.layer >= 20:
@@ -108,7 +98,7 @@ def _matched_reference(local, step, layer, inp, remote):
     def with_owner_norm(x, pre, fn, gamma, *args, **kwargs):
         mix = hc(x, pre, fn, gamma, *args, **kwargs)
         if gamma is front_gamma:
-            norm = _owner_norm(mix["y"], gamma)
+            norm = owner_norm(mix["y"], gamma)
             norms.append((mix["norm"], norm))
             mix["norm"] = norm
         return mix
@@ -187,38 +177,6 @@ def _long_history(step, root):
             inp.index.update(history=history, main_page_table=table.tolist(), external_pool_slots=len(pool))
             inp = with_index_history(inp)
     return inp
-
-
-@pytest.fixture(scope="module")
-def wse_backbone_profile(tmp_path_factory):
-    selected = os.environ.get("DSV41_PROFILE")
-    if selected:
-        profile = json.loads(Path(selected).read_text())
-        if profile.get("config_sha256") == digest(L0_L39_CONFIG):
-            for path, sha in profile["binaries"].items():
-                if digest(path) != sha:
-                    raise ValueError("selected runtime binary differs from its recorded SHA256: " + path)
-            return profile
-    root = tmp_path_factory.mktemp("dsv41-l0-l39-144core")
-    return build_profile(L0_L39_CONFIG, root)
-
-
-@pytest.fixture
-def wse_backbone_worker(st_platform, st_device_ids, wse_backbone_profile):
-    previous = RuntimeBuilder._LIB_DIR
-    worker = None
-    try:
-        RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
-        worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
-        worker.init()
-        assert worker.device_memory().get_base_addr(coreid=143).nbytes == (160 << 20) - (2 << 20)
-        yield worker
-    finally:
-        try:
-            if worker is not None:
-                worker.close()
-        finally:
-            RuntimeBuilder._LIB_DIR = previous
 
 
 def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
@@ -324,3 +282,38 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
                 records.append(record)
     assert not worker._fixed_allocations
     assert all(row["passed"] for row in records), [row for row in records if not row["passed"]]
+
+
+def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
+    """Exercise the rescan branch and check every captured residual before release."""
+    steps = tuple(schedule()[i] for i in (0, 2, 20, 36, 37, 38, 39))
+    worker = wse_backbone_worker
+    remote = np.zeros((8, 3, 5120), np.float32)
+    samples = ((make_inputs(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
+    x = bf16(np.random.default_rng(73).standard_normal((8, 4, 5120), dtype=np.float32))
+    mix = np.zeros((8, 4), np.float32)
+    mix[:, 0] = 1
+    with (
+        patch.object(program, "schedule", return_value=steps),
+        patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
+        deploy(
+            worker,
+            samples,
+            device_ids=st_device_ids,
+            build_dir=tmp_path / "build",
+            boundary=(x, mix),
+            capture_hidden=True,
+        ) as model,
+    ):
+        submit.assert_called_once()
+        audit_sram(model, L0_L39_CONFIG)
+        actual, pre, f = model.target_outputs()
+        for step, layer in zip(steps[-4:], model.layers[-4:], strict=True):
+            current = np.concatenate([read(worker, e, "bf16", (8, 4, 64)) for e in layer.outputs["x"]], axis=2)
+            if step.layer == 39:
+                np.testing.assert_array_equal(actual, current)
+                np.testing.assert_array_equal(pre, read(worker, layer.outputs["pre_mix"][0], "<f4", (8, 4)))
+            else:
+                start = (step.layer - 36) * 5120
+                np.testing.assert_array_equal(f[:, start : start + 5120], bf16(current.mean(axis=1)))
+    assert not worker._fixed_allocations

@@ -45,7 +45,9 @@ def remote_expert_outputs(sample, result):
     hidden, choices, weights = result["dispatch_input"], result["choices"], result["weights"]
     if any(set(row) != set(range(6)) for row in choices) or np.any(weights == 0):
         raise ValueError("expected six distinct nonzero routes per token for the EP fixture")
-    return remote_experts.expert_outputs(hidden, choices, sample.options.get("expert_seed", 41112))
+    return remote_experts.expert_outputs(
+        hidden, choices, sample.options.get("expert_seed", 41112), weights=sample.expert_weights
+    )
 
 
 def with_boundary(sample, x, pre_mix, incoming):

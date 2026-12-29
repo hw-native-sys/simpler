@@ -11,6 +11,7 @@
 
 from pathlib import Path
 
+import numpy as np
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CoreCallable
 
@@ -26,7 +27,15 @@ from .kernels.orchestration import deploy as deployment
 from .kernels.orchestration.deploy import norm_source, output_bindings, qr_source
 
 
-def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
+def _cache_inputs(cache):
+    gamma = np.frombuffer(encode_bf16(cache["gamma"]), "<u2").reshape(512)
+    window = np.asarray(cache["window"])
+    if window.shape != (256, 544) or window.dtype != np.uint8:
+        raise ValueError("expected a UINT8 window [256,544]")
+    return dict(cache, gamma=gamma, window=window, slots=np.asarray(cache["slots"]))
+
+
+def prepare(worker, inputs, *, batch=None, pending_x=False, seal=True, **kwargs):
     inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
     operands, gamma = inputs["front"]
     front = dict(zip(hc_qa.deployment.OPERANDS, operands, strict=True))
@@ -34,7 +43,12 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
     if pending_x and batch is None:
         raise ValueError("pending HC residual requires a layer batch")
     previous = inputs.get("previous_layer")
-    if previous is None:
+    if inputs.get("resident_batch") is not None:
+        if batch is None or inputs["resident_batch"] is not batch or batch.worker is not worker:
+            raise ValueError("incoming activations must belong to the same SRAM batch")
+        hc_qa.resident_endpoints(front)
+        deps = ()
+    elif previous is None:
         _, deps = hc_qa.bind_resident_inputs(front)
     else:
         if batch is None or previous.batch is not batch or previous.worker is not worker:
@@ -46,12 +60,16 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
                 raise ValueError("pending HC inputs differ from the preceding layer")
         deps = ()
     front = hc_qa.encode_inputs(front, pending_x=pending_x)
-    options = inputs["options"]
-    q, kv, rotation = window_qkv.capture_projection_inputs(options)
-    qkv = window_qkv.encode_inputs(dict(q, **kv, rotation=rotation))
-    capture = options.get("rotated_cache_by_layer", {}).get(str(options.get("layer")), options["cache_capture"])
-    cache = window_cache.cache_inputs(dict(options, cache_capture=capture))
-    cache["gamma"] = window_cache.cache_gamma(options).reshape(512)
+    if "qkv" in inputs:
+        qkv = window_qkv.encode_inputs(inputs["qkv"])
+        cache = _cache_inputs(inputs["cache"])
+    else:
+        options = inputs["options"]
+        q, kv, rotation = window_qkv.capture_projection_inputs(options)
+        qkv = window_qkv.encode_inputs(dict(q, **kv, rotation=rotation))
+        capture = options.get("rotated_cache_by_layer", {}).get(str(options.get("layer")), options["cache_capture"])
+        cache = window_cache.cache_inputs(dict(options, cache_capture=capture))
+        cache["gamma"] = window_cache.cache_gamma(options).reshape(512)
     fields = dict(
         hc=front,
         pending_x=pending_x,
@@ -59,6 +77,8 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
         qa_gamma=encode_bf16(gamma),
         qkv=qkv,
         cache=cache,
+        delivery_tables=inputs.get("delivery_tables"),
+        valid_rows=inputs.get("valid_rows", 8),
         compensated_wq_b=inputs.get("compensated_wq_b", False),
         dependencies=deps,
     )
@@ -67,7 +87,10 @@ def prepare(worker, inputs, *, batch=None, pending_x=False, **kwargs):
     with preparation(worker, batch) as active:
         binding = deployment.prepare(active, fields, **kwargs)
         abi = binding["bindings"]
-        binding["root_args"] = abi.seal(active, dependencies=deps)
+        if seal:
+            binding["root_args"] = abi.seal(active, dependencies=deps)
+        elif batch is None or deps:
+            raise ValueError("deferred MLA binding requires a single resident batch")
     if batch is None:
         for replica in binding["outputs"]["rotation"]["endpoints"]:
             replica.retain_initialized(binding["cleanup"])
@@ -156,6 +179,8 @@ def deploy(worker, inputs, *, rms_epsilon=1e-6, **kwargs):
 
 __all__ = [
     "prepare",
+    "prepare_context_kv",
+    "history_children",
     "arguments",
     "binding_header",
     "children",
@@ -167,3 +192,31 @@ __all__ = [
     "norm_source",
     "qr_source",
 ]
+
+
+def prepare_context_kv(batch, qkv, cache, *, valid_rows, core_ids=None):
+    """Bind the layer-private KV weights and the shared history/query window."""
+    window_cache.deployment.check_valid_rows(valid_rows)
+    return deployment.prepare_context_kv(
+        batch,
+        window_qkv.encode_inputs(qkv, kv_only=True),
+        _cache_inputs(cache),
+        device=device_id(batch.worker, None),
+        cores=placement_override(core_ids),
+        valid_rows=valid_rows,
+    )
+
+
+def history_children(platform, build_dir):
+    root = Path(__file__).parent / "kernels"
+    compiler = KernelCompiler(platform)
+    hidden = CoreCallable.build(
+        signature=[D.IN, D.OUT, D.INOUT],
+        binary=compiler.compile_incore(
+            str(root / "incore/history.cpp"),
+            core_type="",
+            build_dir=build_dir,
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+        ),
+    )
+    return [(231, hidden)]

@@ -48,6 +48,7 @@ def prepare(
     cores=None,
     group_id=4,
     rms_epsilon=1e-6,
+    valid_rows=8,
     resident=None,
     upstream=None,
 ):
@@ -84,13 +85,18 @@ def prepare(
         else:
             if data.shape != shape:
                 raise ValueError(f"cache {name} shape must be {shape}")
-            if name == "slots" and (np.any(data < 0) or np.any(data >= 256)):
-                raise ValueError("cache slots outside [0,256)")
-            data = data.astype({"kv_sum": "<f4", "slots": "<u4", "window": "u1"}[name])
+            if name != "slots":
+                data = data.astype({"kv_sum": "<f4", "window": "u1"}[name])
         encoded[name] = data
     with preparation(worker, batch, upstream) as active:
         result = deployment.prepare(
-            active, encoded, device_ids=device, cores=cores, group_id=group_id, rms_epsilon=rms_epsilon
+            active,
+            encoded,
+            device_ids=device,
+            cores=cores,
+            group_id=group_id,
+            rms_epsilon=rms_epsilon,
+            valid_rows=valid_rows,
         )
         result["dependencies"] = deps
         if batch is None:
@@ -106,8 +112,8 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     include = compiler.get_orchestration_include_dirs("host_build_graph")
     result = []
     for kernel_id, source, signature in (
-        (20, "incore/kernel.cpp", CACHE_TENSORS + [D.SCALAR] * 2),
-        (221, "incore/replicas.cpp", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 2),
+        (20, "incore/kernel.cpp", CACHE_TENSORS + [D.SCALAR] * 3),
+        (221, "incore/replicas.cpp", [D.INOUT, D.IN, D.IN, D.INOUT] + [D.SCALAR] * 3),
     ):
         result.append(
             (
@@ -132,7 +138,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.INOUT] * 112 + [D.IN] * 256 + [D.SCALAR] * 21,
+        signature=[D.INOUT] * 232 + [D.IN] * 176 + [D.SCALAR] * 22,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=KernelCompiler(platform).compile_orchestration(

@@ -55,9 +55,11 @@ def capture_projection_inputs(opts):
     )
 
 
-def encode_inputs(inputs):
+def encode_inputs(inputs, *, kv_only=False):
     encoded = {}
     for name, (shape, _) in deployment.SPECS.items():
+        if kv_only and name in ("qr_input", "qr_scales", "wq", "sq"):
+            continue
         if name not in inputs and name in ("qr_input", "qr_scales", "hidden"):
             continue
         value = inputs[name]

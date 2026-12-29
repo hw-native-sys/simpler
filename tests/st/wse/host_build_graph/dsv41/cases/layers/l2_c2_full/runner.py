@@ -338,6 +338,18 @@ def _byte_comparison(left, right):
     )
 
 
+def _check_rebound_front(binding, observed):
+    """Check each K201 shard and each K1 replica against the independent rank-ordered reference."""
+    outputs = binding.stages["front"]["hc"].output_endpoints
+    for rank in range(80):
+        norm = read(binding.worker, outputs["norm"][rank], "bf16", (8, 64))
+        qa = read(binding.worker, outputs["qa"][rank], "bf16", (8, 1280))
+        np.testing.assert_array_equal(
+            norm, observed["attn_norm"][:, 64 * rank : 64 * (rank + 1)], err_msg=f"Norm {rank}"
+        )
+        np.testing.assert_array_equal(qa, observed["qa"], err_msg=f"QA {rank}")
+
+
 def run_rebind(work, *, platform, device_id, change, monkeypatch):
     sync = os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1"
     if sync:
@@ -394,7 +406,8 @@ def run_rebind(work, *, platform, device_id, change, monkeypatch):
             inputs,
             attention=dict(inputs.attention, sink=inputs.attention["sink"] + np.float32(0.125), visible=visible),
         )
-    changed_expected = golden.reference(sample)
+    front = {} if change == "x" else None
+    changed_expected = golden.reference(sample, owner_front=front is not None, observations=front)
     worker_options = dict(spec=WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph")
     with Worker(**worker_options) as worker:
         worker.init()
@@ -437,6 +450,8 @@ def run_rebind(work, *, platform, device_id, change, monkeypatch):
                 with pytest.raises(ValueError, match="no longer live"):
                     prior.stages["scan_attention"].producer.require_live()
                 changed_actual, changed_raw = _read_layer(worker, rebound, changed_expected)
+                if front is not None:
+                    _check_rebound_front(rebound, front)
             finally:
                 rebound.batch.close()
         finally:
@@ -446,6 +461,8 @@ def run_rebind(work, *, platform, device_id, change, monkeypatch):
         fresh = deploy(worker, sample)
         try:
             fresh_actual, fresh_raw = _read_layer(worker, fresh, changed_expected)
+            if front is not None:
+                _check_rebound_front(fresh, front)
         finally:
             fresh.batch.close()
     checks.update(

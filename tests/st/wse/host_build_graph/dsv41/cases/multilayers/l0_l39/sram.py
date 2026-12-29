@@ -25,6 +25,9 @@ def _usage(ranges, capacity, reserve):
 
 
 def _resident(model):
+    for shards in model.features.values():
+        for ep in shards:
+            yield "hidden", ep, 1024
     for cache in model.caches.values():
         main, index = cache.main_cache, cache.index_cache
         split, combined = index["split_table"].size, index["combined_table"].size

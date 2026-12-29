@@ -154,6 +154,19 @@ def bf16_bytes(values):
     return np.where(special, bits >> 16, rounded).astype("<u2").tobytes()
 
 
+def read_bytes(worker, address, size):
+    host = worker.create_buffer(size)
+    try:
+        worker.copy_from(host, address, nbytes=size)
+        return bytes(host.host_view()[:size])
+    finally:
+        worker.release_buffer(host)
+
+
+def decode_bf16(packed):
+    return (np.frombuffer(packed, "<u2").astype("<u4") << 16).view("<f4")
+
+
 def encode_bf16(values):
     values = np.asarray(values)
     if values.dtype.kind == "u" and values.dtype.itemsize == 2:

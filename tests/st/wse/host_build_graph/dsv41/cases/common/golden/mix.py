@@ -12,6 +12,15 @@ import numpy as np
 from .numerics import bf16
 
 
+def owner_norm(y, gamma):
+    """HC Norm sums two 32-lane halves per owner, then the 80 owners in rank order."""
+    halves = (y * y).reshape(8, 80, 2, 32)
+    sums = np.add.accumulate(halves, axis=-1)[..., -1]
+    total = np.add.accumulate(sums[:, :, 0] + sums[:, :, 1], axis=1)[:, -1:]
+    inverse = np.float32(1) / np.sqrt(total * np.float32(1 / 5120) + np.float32(1e-20))
+    return bf16((y * inverse) * gamma)
+
+
 def hc_results(x, pre, fn, gamma, scale, bias, hf32=True, *, attention_cube=None):
     y = bf16((x * pre[:, :, None]).sum(1))
     norm = bf16((y / np.sqrt((y * y).mean(1, keepdims=True) + np.float32(1e-20))) * gamma)

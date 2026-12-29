@@ -144,3 +144,18 @@ def encode_query(values):
     else:
         words = np.frombuffer(host_binding.encode_bf16(query), dtype="<u2")
     return words.reshape(8, 64, 512)
+
+
+def draft_visibility(positions, slots):
+    """Translate the full K7 noncausal block to K134's physical window indices."""
+    slots = np.asarray(slots)
+    positions = np.asarray(positions)
+    if positions.shape != (8, 256) or np.any(positions[:, 128:] != -1) or np.any(positions[7] != -1):
+        raise ValueError("Draft requires seven window queries and one empty PAD query")
+    visible = positions[:, :128]
+    valid = visible >= 0
+    if np.any(visible[valid] >= len(slots)) or np.any(visible < -1):
+        raise ValueError("Draft query refers to a missing history or temporary slot")
+    result = np.full((8, 128), -1, "<i4")
+    result[valid] = slots[visible[valid]]
+    return result

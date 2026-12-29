@@ -12,38 +12,22 @@
 #include <pto/pto-inst.hpp>
 #include "../../../../common/shared_relay.h"
 
-// Gate routing scores: sqrtsoftplus scoring + noaux_tc top-6 selection.
-// Pipeline stage 40 (gate_select): input is the complete logits[8,384] from stages 38->39,
-// with each of 8 query roots (ranks 0..7) handling one token. Implements the final three steps:
-//
-//   score   = sqrt(softplus(logit)) = sqrt(log(1 + exp(logit)))
-//   rank    = score + bias                 (bias affects selection, not weights)
-//   weight  = score                        (weights exclude bias)
-//   top-6   = argmax_k(rank)                (stable: equal rank favors smaller indices)
-//   weights = score[top6] * 1.5 / sum(score[top6])
-//
-// Nonlinear sqrtsoftplus uses vectorized tile operations on 384 logits (3 chunks x 32 per PE,
-// using VEC TEXP/TLOG/TSQRT). Each PE computes its own 96-element slice,
-// retaining tile registers for direct key conversion (no SRAM-mediated cross-PE transfer, source principle 5).
-//
-// Four PEs cooperate on bucket radix selection.
-// In-core synchronization relays a tile through shared tile registers (TMOV), without block.sync
-// (source principle 6).
-// The pinned source rationale (topk-scalar-vs-tile-radix-gate) reports that, for 384->6, bucket selection uses
-// 5-15x fewer operations, with TLSU same-bin histogram serialization as the bottleneck (atom_beat_latency=4 + L2 round
-// trip); this is source commentary, not a measurement from this migration.
+// Stable bias-corrected selection for Target (384 to 6) and Draft (128 to 3).
+// The radix threshold uses BF16 keys. PE0 resolves the complete boundary bin
+// with FP32 scores and original column order, then normalizes unbiased weights.
 
 namespace gate_math {
 using namespace pto;
 
-// ===== Shared weight normalization: scalar, 6 elements =====
-inline void normalize_top6(float *logits, int32_t *ids, float *weights) {
-    float total = 1e-20f;
-    for (unsigned j = 0; j < 6; ++j) {
+template <unsigned TopK>
+inline void normalize_top(const float *logits, int32_t *ids, float *weights) {
+    float total = 0.f;
+    for (unsigned j = 0; j < TopK; ++j) {
         weights[j] = logits[ids[j]];
         total += weights[j];
     }
-    for (unsigned j = 0; j < 6; ++j)
+    total += 1e-20f;
+    for (unsigned j = 0; j < TopK; ++j)
         weights[j] = weights[j] / total * 1.5f;
 }
 
@@ -54,14 +38,13 @@ inline void normalize_top6(float *logits, int32_t *ids, float *weights) {
 constexpr unsigned kLane = 32;
 constexpr unsigned kHistBins = 256;
 constexpr unsigned kNCols = 384;  // 12 cells of 32 lanes
-constexpr unsigned kTopK = 6;
 
 struct RadixScratch {
     alignas(64) int32_t hist[kHistBins * 2];     // 256 bin + 256 padding
     alignas(64) int32_t control[4][32];          // Threshold broadcast from PE0 to all 4 PEs
-    alignas(64) uint16_t keys[kNCols];           // FP16 sorting keys
+    alignas(64) uint16_t keys[kNCols];           // BF16 sorting keys
     alignas(64) int32_t indices[kNCols];         // Original indices
-    alignas(64) int32_t selected_index[kNCols];  // Output (compact may select >6; sort and take the first 6)
+    alignas(64) int32_t selected_index[kNCols];  // Compaction includes the full threshold bin.
     int32_t slots;                               // Used by compact
 };
 
@@ -69,7 +52,7 @@ using C32 = VecTileM32<int32_t, kLane, 1>;
 using U16 = VecTileM32<uint16_t, kLane, 2, kLane, 1>;
 using P32 = PredicateTile<C32>;
 
-// Each PE computes three score tiles. The quadratic term preserves small exp(-|x|)
+// The quadratic term preserves small exp(-|x|)
 // values when 1 + exp(-|x|) rounds to 1 in FP32.
 inline void sqrtsoftplus_tile(VecTileM32<float, kLane, 1> &sv, VecTileM32<float, kLane, 1> &lv) {
     VecTileM32<float, kLane, 1> neg, az, zv, z2v, small, one_z, big, lv_lp, pos, spv;
@@ -102,7 +85,6 @@ inline void store32(int32_t *p, C32 &t) {
     global_tensor<int32_t, RowMajor<kLane, 1>> g(p);
     TSTORE(g, t);
 }
-inline int min_i(int a, int b) { return a < b ? a : b; }
 
 // MGATHER_ADD: atomic add at base[index] with value, returning the old value; same-address operations serialize.
 inline void mgather_add(C32 &old, int32_t *base, C32 &offset, C32 &value) {
@@ -176,13 +158,9 @@ inline int shared_broadcast(int value, RadixScratch &s, int pe) {
 
 // ===== Bucket radix-select: 4 cooperating PEs =====
 //
-// Uses the radix_round structure from source qli/topk_cooperative.hpp, adapted to gate FP32 scores
-// + K=6 + N=384. Stages 0/1 select the high/low key byte; stage 2 uses four original-index rounds
-// for tie-breaking (smaller indices preserve stability).
-inline int radix_round(
-    RadixScratch &s, int n, int pe, int stage, int score_prefix, int index_prefix, uint32_t index_mask, int shift,
-    int remaining
-) {
+// Stages 0 and 1 of qli/topk_cooperative.hpp select the high and low key bytes.
+// Gate resolves ties with the full FP32 scores below.
+inline int radix_round(RadixScratch &s, int n, int pe, int score_prefix, int remaining) {
     if (pe == 0) {
         VecTileM32<int32_t, kLane, 16> zero;
         TEXPANDS(zero, 0);
@@ -193,52 +171,21 @@ inline int radix_round(
 
     // Each PE handles n/4 elements in cells of 32, with stride=4*32.
     for (int p = pe * kLane; p < n; p += 4 * kLane) {
-        C32 lane = load_lanes(), active, digit, offset, old;
-        P32 pred;
-        TCMPS<CmpMode::LT>(pred, lane, min_i(kLane, n - p));
+        U16 keys;
+        global_tensor<uint16_t, RowMajor<kLane, 1>> kg(s.keys + p);
+        TLOAD(keys, kg);
+        C32 key, active, digit, offset, old;
+        TCVT(key, keys);
         TEXPANDS(active, 1);
-        TSELS(active, pred, 0, active);
-
-        if (stage == 0) {
-            // High byte of the sorting key.
-            U16 ku;
-            global_tensor<uint16_t, RowMajor<kLane, 1>> kg(s.keys + p);
-            TLOAD(ku, kg);
-            C32 key;
-            TCVT(key, ku);
+        if (score_prefix < 0) {
             TSHRS(digit, key, 8);
-        } else if (stage == 1) {
-            // Low key byte; only lanes whose high byte matches score_prefix participate.
-            U16 ku;
-            global_tensor<uint16_t, RowMajor<kLane, 1>> kg(s.keys + p);
-            TLOAD(ku, kg);
-            C32 key;
-            TCVT(key, ku);
+        } else {
             C32 high;
+            P32 pred;
             TSHRS(high, key, 8);
             TCMPS<CmpMode::EQ>(pred, high, score_prefix);
-            TEXPANDS(active, 1);
             TSELS(active, pred, 0, active);
             TANDS(digit, key, 255);
-        } else {
-            // Stage 2: ties are broken by original-index bytes (smaller index = descending digit).
-            U16 ku;
-            global_tensor<uint16_t, RowMajor<kLane, 1>> kg(s.keys + p);
-            TLOAD(ku, kg);
-            C32 key;
-            TCVT(key, ku);
-            TCMPS<CmpMode::EQ>(pred, key, score_prefix);
-            TEXPANDS(active, 1);
-            TSELS(active, pred, 0, active);  // Only lanes whose complete key matches the threshold participate
-            C32 idx = load32(s.indices + p), prefix, upper;
-            TANDS(prefix, idx, int32_t(index_mask));
-            TCMPS<CmpMode::EQ>(pred, prefix, index_prefix);
-            TEXPANDS(active, 1);
-            TSELS(active, pred, 0, active);
-            TSHRS(digit, idx, shift);
-            TANDS(digit, digit, 255);
-            TEXPANDS(upper, 255);
-            TSUB(digit, upper, digit);  // 255-digit (descending selection favors smaller indices)
         }
         TMULS(offset, digit, 4);
         mgather_add(old, s.hist, offset, active);
@@ -255,35 +202,19 @@ inline int radix_round(
     return shared_broadcast(packed, s, pe);
 }
 
-// compact scatters elements with key>threshold into selected (selecting the k highest scores).
-// After key transformation, larger scores have larger keys; GT selects larger scores.
-// PE0 handles all 384 elements (stride=kLane); PE1-3 have already returned.
-inline void compact_radix(RadixScratch &s, int n, int threshold, int limit, int pe) {
+// Include the entire boundary bin for the final FP32 tie break on PE0.
+inline void compact_radix(RadixScratch &s, int n, int threshold) {
     for (int p = 0; p < n; p += kLane) {
         U16 ku;
         global_tensor<uint16_t, RowMajor<kLane, 1>> kg(s.keys + p);
         TLOAD(ku, kg);
-        C32 key, idx = load32(s.indices + p), lane = load_lanes();
+        C32 key, idx = load32(s.indices + p), active, zero;
         TCVT(key, ku);
-        C32 active, eq, le, valid, zero;
         P32 pm;
         TEXPANDS(zero, 0);
-        TCMPS<CmpMode::GT>(pm, key, threshold);
+        TCMPS<CmpMode::GE>(pm, key, threshold);
         TEXPANDS(active, 1);
         TSELS(active, pm, 0, active);
-        TCMPS<CmpMode::EQ>(pm, key, threshold);
-        TEXPANDS(eq, 1);
-        TSELS(eq, pm, 0, eq);
-        TCMPS<CmpMode::LE>(pm, idx, limit);
-        TEXPANDS(le, 1);
-        TSELS(le, pm, 0, le);
-        TAND(eq, eq, le);
-        TOR(active, active, eq);
-        TCMPS<CmpMode::LT>(pm, lane, min_i(kLane, n - p));
-        TEXPANDS(valid, 1);
-        TSELS(valid, pm, 0, valid);
-        TAND(active, active, valid);
-        TCMPS<CmpMode::NE>(pm, active, 0);
         C32 slot, byte;
         mgather_add(slot, reinterpret_cast<int32_t *>(&s.slots), zero, active);
         TMULS(byte, slot, 4);
@@ -291,29 +222,20 @@ inline void compact_radix(RadixScratch &s, int n, int threshold, int limit, int 
     }
 }
 
-// ===== Bucket top-6 entry: 4 cooperating PEs =====
-//
-// Input: scores[384] FP32 (raw logits; the caller has not applied sqrtsoftplus).
-// Output: ids[6] int32 + weights[6] FP32.
-//
-// Distributed sqrtsoftplus: each PE computes its 96-element slice (3x32, stride=128),
-// retaining tile registers for direct key conversion (no SRAM staging, source principle 5);
-// TSTORE also writes SRAM solely for subsequent scalar normalization by PE0.
-//
-// All synchronization relays tiles through shared tile registers, without block.sync (source principle 6).
-inline void
-select_six_radix(const float *scores, const float *bias, int32_t *ids, float *weights, RadixScratch &s, int pe) {
-    // Each PE computes sqrtsoftplus + key conversion for its 96-element slice (3 chunks x 32).
+// A score row occupies complete Core4 waves of 32 lanes per PE.
+template <unsigned Columns, unsigned TopK>
+inline void select_radix(float *scores, const float *bias, int32_t *ids, float *weights, RadixScratch &s, int pe) {
+    static_assert(Columns <= kNCols && Columns % (4 * kLane) == 0 && TopK <= Columns);
     // Scores remain in tile registers for reuse, without TLOAD from SRAM (source principle 5).
     {
-        int n = kNCols;
+        int n = Columns;
         for (int p = pe * kLane; p < n; p += 4 * kLane) {
             VecTileM32<float, kLane, 1> lv, sv;
-            global_tensor<float, RowMajor<kLane, 1>> lm(const_cast<float *>(scores) + p);
+            global_tensor<float, RowMajor<kLane, 1>> lm(scores + p);
             TLOAD(lv, lm);
             sqrtsoftplus_tile(sv, lv);
             // TSTORE serves only subsequent PE0 scalar normalization (no cross-PE transfer).
-            global_tensor<float, RowMajor<kLane, 1>> sm(const_cast<float *>(scores) + p);
+            global_tensor<float, RowMajor<kLane, 1>> sm(scores + p);
             TSTORE(sm, sv);
             // Key conversion uses sv directly in tile registers, without TLOAD.
             VecTileM32<float, kLane, 1> bv, rv;
@@ -325,7 +247,7 @@ select_six_radix(const float *scores, const float *bias, int32_t *ids, float *we
             global_tensor<__bf16, RowMajor<kLane, 1>> bk(reinterpret_cast<__bf16 *>(s.keys + p));
             TSTORE(bk, bf);
             // Sorting-key conversion (qli style): positive key=bits|0x8000 (larger), negative key=~bits (smaller).
-            // Ascending keys follow ascending scores; compact uses GT to select larger keys and scores.
+            // Ascending keys preserve score order. Compaction keeps the entire threshold bin.
             U16 bits;
             global_tensor<uint16_t, RowMajor<kLane, 1>> kg(s.keys + p);
             TLOAD(bits, kg);
@@ -349,11 +271,9 @@ select_six_radix(const float *scores, const float *bias, int32_t *ids, float *we
     }
     shared_barrier();  // All 4 PEs finish writing keys/indices before radix_round
 
-    // Stage 0: high key byte; stage 1: low byte. Stage 2 index tie-breaking is skipped;
-    // compact selects the entire threshold bin, then scalar selection fills the final 6 positions.
-    int control = radix_round(s, kNCols, pe, 0, 0, 0, 0, 8, kTopK);
+    int control = radix_round(s, Columns, pe, -1, TopK);
     int high = control & 255, remaining = control >> 8;
-    control = radix_round(s, kNCols, pe, 1, high, 0, 0, 0, remaining);
+    control = radix_round(s, Columns, pe, high, remaining);
     int threshold = (high << 8) | (control & 255);
 
     // Only PE0 performs compact + output: radix_round's shared-tile relay has synchronized all 4 PEs,
@@ -361,12 +281,12 @@ select_six_radix(const float *scores, const float *bias, int32_t *ids, float *we
     if (pe != 0) return;
 
     s.slots = 0;
-    compact_radix(s, kNCols, threshold, 0x7fffffff, pe);
+    compact_radix(s, Columns, threshold);
 
     // compact selects key > threshold directly and all elements with key == threshold.
-    // There may be >6 elements: take the first 6 by descending rank and then ascending index.
+    // There may be excess elements. Take the first TopK by descending rank and then ascending index.
     int count = s.slots;
-    for (unsigned i = 0; i < unsigned(count < kTopK ? count : kTopK); ++i) {
+    for (unsigned i = 0; i < unsigned(count < TopK ? count : TopK); ++i) {
         for (unsigned j = i + 1; j < unsigned(count); ++j) {
             unsigned ai = s.selected_index[i], aj = s.selected_index[j];
             float ri = scores[ai] + bias[ai], rj = scores[aj] + bias[aj];
@@ -376,9 +296,9 @@ select_six_radix(const float *scores, const float *bias, int32_t *ids, float *we
             }
         }
     }
-    for (unsigned j = 0; j < kTopK; ++j)
+    for (unsigned j = 0; j < TopK; ++j)
         ids[j] = s.selected_index[j];
-    normalize_top6(const_cast<float *>(scores), ids, weights);
+    normalize_top<TopK>(scores, ids, weights);
 }
 
 }  // namespace gate_math

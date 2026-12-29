@@ -13,6 +13,7 @@
 #include "intrinsic.h"
 #include "sram_args.h"
 #include "../orchestration/layout.h"
+#include "combine_math.h"
 #include "../../../../common/exchange/indexed_rows.h"
 #include "../../../../common/exchange/segments.cpp"
 #include "../../../../common/linx_core_context.h"
@@ -20,62 +21,14 @@
 using namespace pto;
 
 namespace {
-using BF = __bf16;
-constexpr unsigned tokens = 8, local_experts = 3, top_k = 6, width = 64, streams = 4, tile_width = 32;
-using BFVec = VecTileM32<BF, 1, tile_width>;
-using Vec = VecTileM32<float, 1, tile_width>;
-using BFMem = global_tensor<BF, RowMajor<1, tile_width>>;
+using namespace dsv41::combine;
+constexpr unsigned tokens = 8, local_experts = 3, top_k = 6;
 
 struct Selection {
     int32_t ids[top_k];
     float weights[top_k];
 };
 static_assert(sizeof(Selection) == 48);
-
-__attribute__((always_inline)) inline void load_bf16(Vec &values, BF *source) {
-    BFVec bits;
-    BFMem memory(source);
-    TLOAD(bits, memory);
-    TCVT(values, bits);
-}
-
-__attribute__((always_inline)) inline void round_bf16(Vec &values) {
-    BFVec rounded;
-    TCVT(rounded, values);
-    TCVT(values, rounded);
-}
-
-__attribute__((always_inline)) inline void
-finish_half(Vec &routed, Vec &moe, BF *post_z, const float *coeff, BF *output) {
-    // Decode EP produces BF16 routed output before the model adds shared in BF16.
-    round_bf16(routed);
-    TADD(moe, routed, moe);
-    round_bf16(moe);
-
-    // The four output streams use the same input tiles and distinct coefficients.
-    Vec z0, z1, z2, z3;
-    load_bf16(z0, post_z);
-    load_bf16(z1, post_z + width);
-    load_bf16(z2, post_z + 2 * width);
-    load_bf16(z3, post_z + 3 * width);
-    if (post_z == output) pipe_sync();
-    for (unsigned out = 0; out < streams; ++out) {
-        Vec contribution, coefficient;
-        TMULS(contribution, moe, coeff[4 + out]);
-        TEXPANDS(coefficient, coeff[8 + out]);
-        TFMA(contribution, z0, coefficient, contribution);
-        TEXPANDS(coefficient, coeff[12 + out]);
-        TFMA(contribution, z1, coefficient, contribution);
-        TEXPANDS(coefficient, coeff[16 + out]);
-        TFMA(contribution, z2, coefficient, contribution);
-        TEXPANDS(coefficient, coeff[20 + out]);
-        TFMA(contribution, z3, coefficient, contribution);
-        BFVec result;
-        TCVT(result, contribution);
-        BFMem dest(output + out * width);
-        TSTORE(dest, result);
-    }
-}
 
 struct Receiver {
     unsigned device, core;

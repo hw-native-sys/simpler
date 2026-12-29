@@ -15,8 +15,7 @@ from pathlib import Path
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable, TaskArgs, TensorArgType
 
-from simpler_setup.kernel_compiler import KernelCompiler
-
+from ...common.compiler import flash_norm_compiler
 from ...common.host_binding import preparation
 from ...common.tensor_transfer import Endpoint
 from ...common.topology import device_id, placement_override
@@ -38,12 +37,12 @@ class Program:
         return [(234, self.core)]
 
 
-def build(platform="wsesim", *, build_dir, pto_isa_root=None):
-    compiler = KernelCompiler(platform)
+def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=True):
+    compiler = flash_norm_compiler(platform, flash_norm=flash_norm)
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    core = CoreCallable.build(
-        signature=[D.INOUT] * 2 + [D.IN] * 3 + [D.SCALAR] * 3,
+    return CoreCallable.build(
+        signature=[D.IN, D.INOUT] + [D.IN] * 3 + [D.OUT] * 3 + [D.SCALAR] * 3,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -52,6 +51,11 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
+
+
+def build(platform="wsesim", *, build_dir, pto_isa_root=None):
+    core = build_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root)
+    compiler = flash_norm_compiler(platform, flash_norm=True)
     chip = ChipCallable.build(
         platform=platform,
         signature=[D.INOUT] * 160 + [D.IN] * 240 + [D.SCALAR] * 81,

@@ -28,7 +28,10 @@ constexpr unsigned kMixCount = 24;
 constexpr unsigned kStatSlots = 32;
 constexpr unsigned kStatSumSqZ = 24;
 constexpr unsigned kStatSumSqY = 25;
-constexpr float kRmsEpsilon = 1e-20f;
+#ifndef DSV41_LAYER_RMS_NORM_EPS
+#define DSV41_LAYER_RMS_NORM_EPS 1e-6f
+#endif
+constexpr float kRmsEpsilon = DSV41_LAYER_RMS_NORM_EPS;
 constexpr float kSinkhornEpsilon = 1e-6f;
 constexpr unsigned kSinkhornPasses = 20;
 
@@ -408,7 +411,7 @@ extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
     auto *io = operand_pointer(args[0]);
     auto *arena = operand_pointer(args[1]);
-    const unsigned rank = args[5], id = args[6], mask = args[7], pe = get_pe_id();
+    const unsigned rank = args[8], id = args[9], mask = args[10], pe = get_pe_id();
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, id);
         pipe_sync();
@@ -431,7 +434,8 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
         post_and_mix_ffn(
             rank, pe, residual, attention, coeff, reinterpret_cast<float *>(io + layout::FN),
-            reinterpret_cast<BF *>(io + layout::Z), work, statistics, reinterpret_cast<BF *>(arena + layout::PRE_NORM)
+            reinterpret_cast<BF *>(operand_pointer(args[5])), work, statistics,
+            reinterpret_cast<BF *>(arena + layout::PRE_NORM)
         );
         pipe_sync();
         // Keep the FP64 totals for RMSNorm and round the coefficient statistics to FP32.
@@ -472,8 +476,8 @@ extern "C" void kernel_entry(int64_t *args) {
         normalize_ffn_owner(
             rank, pe, total, reinterpret_cast<float *>(io + layout::SCALE),
             reinterpret_cast<float *>(io + layout::BIAS), reinterpret_cast<BF *>(io + layout::GAMMA), work, statistics,
-            reinterpret_cast<float *>(io + layout::FFN_COEFF), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
-            reinterpret_cast<BF *>(io + layout::NORM)
+            reinterpret_cast<float *>(operand_pointer(args[7])), reinterpret_cast<BF *>(arena + layout::PRE_NORM),
+            reinterpret_cast<BF *>(operand_pointer(args[6]))
         );
         pipe_sync();
         block.sync();

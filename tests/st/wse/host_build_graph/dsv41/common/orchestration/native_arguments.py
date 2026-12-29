@@ -362,7 +362,8 @@ class NativeBindings:
         )
         return self.build_callable(binary, children, platform=platform)
 
-    def generate(self, build_dir, namespace="native_bindings"):
+    def generate(self, build_dir, namespace="native_bindings", *, bind_record=None):
+        """Validate the original binding before mapping fields into an enclosing entry."""
         if not re.fullmatch(r"[a-zA-Z_]\w*(?:::[a-zA-Z_]\w*)*", namespace):
             raise ValueError("invalid native binding namespace")
         if self.home is not None and self.root_args is None:
@@ -370,11 +371,13 @@ class NativeBindings:
         layout = self._layout()
         if self.root_args is not None and (self._retired or self._manifest != self._digest(layout)):
             raise ValueError("cannot compile stale native arguments")
+        if bind_record is not None:
+            layout["records"] = {name: bind_record(name, record) for name, record in self.records.items()}
         manifest = dict(layout, namespace=namespace)
         output = Path(build_dir) / ("bindings-" + self._digest(manifest).hex())
         output.mkdir(parents=True, exist_ok=True)
         lines = ["#pragma once", f"namespace {namespace} {{", "using dsv41::orchestration::NativeArguments;"]
-        for name, record in self.records.items():
+        for name, record in layout["records"].items():
             tensors, scalars = record["tensors"], record["scalars"]
             lines += [
                 f"inline std::unique_ptr<NativeArguments> {name}(const ChipTaskArgs &root) {{",

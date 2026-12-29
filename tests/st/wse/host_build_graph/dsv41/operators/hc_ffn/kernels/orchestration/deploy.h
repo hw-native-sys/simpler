@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <array>
+#include "../../../../common/core_map.h"
 #include <wse/collective_requirements.h>
 #include <stdexcept>
 #include <vector>
@@ -20,14 +21,16 @@ namespace dsv41::hc_ffn {
 #include "layout.h"
 inline constexpr unsigned Owners = 80, Tensors = 5 * Owners;
 
-inline void deploy(const ChipTaskArgs &args) {
+using Shards = std::array<Tensor, Owners>;
+inline void
+deploy_results(const ChipTaskArgs &args, const Shards &post_z, const Shards &xffn, const Shards &ffn_coeff) {
     if (args.tensor_count() != Tensors || args.scalar_count() != 1 + Owners)
         throw std::invalid_argument("invalid HC FFN arguments");
     const auto device = rt_wse_device_id(), id = args.scalar<unsigned>(0);
     if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
     std::vector<wse::GroupEndpoint> members;
     std::vector<CoreTaskArgs> blocks(Owners);
-    std::vector<std::array<Tensor, 5>> views(Owners);
+    std::vector<std::array<Tensor, 8>> views(Owners);
     std::array<bool, 144> seen{};
     std::array<orchestration::Placement, layout::RANKS> placement{};
     std::array<uint8_t *, layout::RANKS> frames{};
@@ -64,9 +67,24 @@ inline void deploy(const ChipTaskArgs &args) {
         for (auto &field : v)
             field.manual_dep = true;
         auto &block = blocks[rank];
-        block.add_inout(v[0]);
+        const auto io = v[0];
+        v[0] = io.slice(0, 0, layout::Z);
+        constexpr unsigned offsets[] = {layout::Z, layout::NORM, layout::FFN_COEFF};
+        v[5] = post_z[rank];
+        v[6] = xffn[rank];
+        v[7] = ffn_coeff[rank];
+        for (unsigned field = 0; field < 3; ++field) {
+            const auto &output = v[5 + field];
+            if (!output.is_contiguous || output.dtype != DataType::UINT8 ||
+                output.nbytes() != layout::ACTIVATION_BYTES[field] ||
+                output.buffer.addr + output.start_offset != io.buffer.addr + io.start_offset + offsets[field])
+                throw std::invalid_argument("HC output differs from the activation view");
+        }
+        block.add_input(v[0]);
         block.add_inout(v[1]);
         block.add_input(v[2], v[3], v[4]);
+        for (unsigned i = 5; i < 8; ++i)
+            block.add_output(v[i]);
         block.add_scalar(rank, id, mask);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
@@ -81,4 +99,18 @@ inline void deploy(const ChipTaskArgs &args) {
     orchestration::submit(234, invocation, launch);
 }
 
+inline void deploy(const ChipTaskArgs &args) {
+    if (args.tensor_count() != Tensors) throw std::invalid_argument("invalid HC FFN tensors");
+    Shards post_z, xffn, ffn_coeff;
+    for (unsigned rank = 0; rank < Owners; ++rank) {
+        const auto &io = args.tensor(rank).ref();
+        if (io.nbytes() != layout::IO_BYTES || io.dtype != DataType::UINT8 || !io.is_contiguous)
+            throw std::invalid_argument("invalid HC FFN storage");
+        post_z[rank] = io.slice(0, layout::Z, layout::FFN_COEFF);
+        xffn[rank] = io.slice(0, layout::NORM, layout::IO_BYTES);
+        ffn_coeff[rank] = io.slice(0, layout::FFN_COEFF, layout::NORM);
+        post_z[rank].manual_dep = xffn[rank].manual_dep = ffn_coeff[rank].manual_dep = true;
+    }
+    deploy_results(args, post_z, xffn, ffn_coeff);
+}
 }  // namespace dsv41::hc_ffn
