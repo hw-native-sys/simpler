@@ -19,18 +19,21 @@ import os
 class SharedMemoryAttachment:
     """A local mapping without resource-tracker registration or unlink ownership."""
 
-    def __init__(self, fd: int):
+    def __init__(self, fd: int, *, expected: tuple[int, int, int] | None = None):
         self.name = ""
-        self.size = os.fstat(fd).st_size
+        info = os.fstat(fd)
+        if expected is not None and (info.st_dev, info.st_ino, info.st_size) != expected:
+            raise ValueError("Host backing identity or size changed before import")
+        self.size = info.st_size
         self._mmap: mmap.mmap | None = mmap.mmap(fd, self.size)
         self._buffer: memoryview | None = memoryview(self._mmap)
         self.address = ctypes.addressof(ctypes.c_char.from_buffer(self._mmap))
 
     @classmethod
-    def from_name(cls, name: str) -> SharedMemoryAttachment:
+    def from_name(cls, name: str, *, expected: tuple[int, int, int] | None = None) -> SharedMemoryAttachment:
         fd = _posixshmem.shm_open("/" + name.lstrip("/"), os.O_RDWR, mode=0o600)
         try:
-            attachment = cls(fd)
+            attachment = cls(fd, expected=expected)
             attachment.name = name
             return attachment
         finally:

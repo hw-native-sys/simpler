@@ -313,6 +313,43 @@ static void prepare_peer(CommHandle h, uint64_t id, bool release_marker) {
     }
 }
 
+static void test_borrowed_host_windows() {
+    auto h = std::make_unique<CommHandle_>();
+    h->rank = 0;
+    h->nranks = 2;
+    h->sdma_workspace = {0x12340000, 16384};
+    const uint32_t ranks[] = {0, 1};
+    uint64_t bases[2]{};
+    for (int rank : {0, 1}) {
+        auto *cpu = static_cast<char *>(mmap(nullptr, 64, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+        assert(cpu != MAP_FAILED);
+        cpu[63] = "AB"[rank];
+        bases[rank] = reinterpret_cast<uint64_t>(cpu);
+    }
+    uint64_t ctx = 0, base = 0;
+    size_t size = 0;
+    const auto mask = comm_workspace_bit(CommWorkspaceKind::SDMA);
+    auto allocate = [&](int id, const uint64_t *imports) {
+        return comm_alloc_host_domain_windows(
+            h.get(), id, ranks, 2, 0, 64, mask, nullptr, &ctx, &base, &size, nullptr, imports
+        );
+    };
+    const uint64_t missing[] = {bases[0], 0};
+    assert(allocate(1, missing) == COMM_INITIALIZATION_ABORT_REQUIRED && registered_hosts.size() == 1);
+    assert(comm_abort_domain_windows(h.get(), 1, 2, 0) == 0 && registered_hosts.empty());
+    assert(allocate(2, bases) == 0 && size == 64);
+    auto *context = reinterpret_cast<CommContext *>(ctx);
+    assert(context->winSize == 64 && context->windowsOut[0] == base && !context->windowsOut[1]);
+    assert(reinterpret_cast<char *>(context->windowsIn[1])[63] == 'B');
+    reinterpret_cast<char *>(base)[63] = 'X';
+    assert(comm_release_domain_windows(h.get(), 2, 2, 0) == 0 && registered_hosts.empty());
+    for (int rank : {0, 1}) {
+        auto *cpu = reinterpret_cast<char *>(bases[rank]);
+        assert(cpu[63] == (rank ? 'B' : 'X'));
+        assert(munmap(cpu, 64) == 0);
+    }
+}
+
 static void test_host_registration_lifecycle(const std::string &scenario) {
     const bool fail_init = scenario == "host_register_failure";
     const bool sdma = scenario == "host_borrow_sdma";
@@ -697,6 +734,10 @@ int main(int argc, char **argv) {
     }
     if (scenario == "host_notify_release" || scenario == "host_notify_abort" || scenario == "host_notify_destroy") {
         test_host_cleanup_failure_notifies_peer(scenario);
+        return 0;
+    }
+    if (scenario == "host_borrowed_windows") {
+        test_borrowed_host_windows();
         return 0;
     }
     if (scenario == "host_sdma_unsupported" || scenario == "host_sdma_capability_failure" ||

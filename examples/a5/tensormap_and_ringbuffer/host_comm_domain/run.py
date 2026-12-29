@@ -54,7 +54,7 @@ def _specs(*, outputs=False, depth=1):
     return specs
 
 
-def _allocate(orch, source, *, initializer=None, depth=1):
+def _allocate(orch, source, *, initializer=None, depth=1, window_buffers=None):
     host = source == "host"
     buffers = _specs(outputs=not host, depth=depth)
     return orch.get_or_allocate_domain(
@@ -66,6 +66,7 @@ def _allocate(orch, source, *, initializer=None, depth=1):
         workspace_engines=("urma",),
         retain_after_run=True,
         initializer=initializer,
+        window_buffers=window_buffers,
     )
 
 
@@ -116,7 +117,15 @@ def _gather_worker(devices, runtime, transport):
     )
 
 
-def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="mailbox"):
+def _create_windows(worker):
+    windows = {rank: worker.create_buffer(PREFIX_BYTES + TABLE_BYTES) for rank in range(2)}
+    for rank, source in windows.items():
+        with source.host_view() as view:
+            view[PREFIX_BYTES:] = _table(rank, 1).tobytes()
+    return windows
+
+
+def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="mailbox", borrow=False):  # noqa: PLR0915 -- retained-domain lifecycle
     if aiv_blocks not in (1, 4):
         raise ValueError("aiv_blocks must be 1 or 4")
     depth = 2 if staged else 1
@@ -128,6 +137,7 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="ma
         worker.init()
         verify_l2_transport(worker, transport, len(devices))
         scratch = worker.create_buffer(OUTPUT_BYTES)
+        windows = _create_windows(worker) if borrow else None
 
         def initialize_host(domain):
             _write_host(domain, 1)
@@ -135,7 +145,13 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="ma
 
         def submit(orch, _args, config, *, sources=("host", "device"), slot=0):
             for source in sources:
-                domain = _allocate(orch, source, initializer=initialize_host if source == "host" else None, depth=depth)
+                domain = _allocate(
+                    orch,
+                    source,
+                    depth=depth,
+                    initializer=initialize_host if source == "host" and not borrow else None,
+                    window_buffers=windows if source == "host" else None,
+                )
                 previous = domains.get(source)
                 if previous is None:
                     if source == "device":
@@ -196,7 +212,7 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="ma
                 original_host_id = host.domain_id
                 original_host_bases = tuple(host.local_context(rank).local_window_base for rank in range(2))
             assert host.buffer_range("table") == (PREFIX_BYTES, TABLE_BYTES)
-            assert initialized == [original_host_id]
+            assert initialized == ([] if borrow else [original_host_id])
             for slot in range(depth):
                 verify(generation, slot=slot)
             assert host.domain_id == original_host_id and not host.freed
@@ -215,6 +231,12 @@ def run_gathers(devices, *, staged, aiv_blocks, compiled, runtime, transport="ma
         verify(2)
         assert host.released and host.freed
         assert saved_buffer.shm.buf is None
+        if windows:
+            for rank, source in windows.items():
+                with source.host_view() as view:
+                    assert view[PREFIX_BYTES:] == _table(rank, 2).tobytes()
+                worker.release_buffer(source)
+            print(f"PASS borrowed Host buffers preserved on {transport}", flush=True)
 
         def device_only(orch, args, config):
             submit(orch, args, config, sources=("device",))

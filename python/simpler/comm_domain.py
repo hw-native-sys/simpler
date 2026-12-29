@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import operator
+from contextlib import ExitStack
 from dataclasses import dataclass, fields
 from multiprocessing import resource_tracker
 from typing import TYPE_CHECKING
@@ -58,6 +59,7 @@ class DomainConfig:
     workspace_engines: tuple[str, ...] = ()
     memory_source: AddressSpace = AddressSpace.DEVICE
     workspace_configs: tuple[tuple[str, WorkspaceEngineConfig], ...] = ()
+    window_buffers: tuple = ()
 
     @classmethod
     def capture(
@@ -141,11 +143,46 @@ class DomainConfig:
         return ""
 
 
-class HostBufferMapping(HostSharedMemory):
-    """Borrow an L2-owned POSIX window through the standard SharedMemory API.
+class HostWindowPins(ExitStack):
+    """Keep caller exports alive until all members have finished using them."""
 
-    L3 only closes its mapping. Creation and unlink belong to the native L2
-    domain, so Python's resource tracker must not claim the backing.
+    def __init__(self):
+        super().__init__()
+        self._owners: list[HostSharedMemory] = []
+        self.unconfirmed = False
+
+    def pin(self, source, name, allocation_id):
+        self.enter_context(source._pin_host_mapping())
+        owner = source.shm
+        self._owners.append(owner)
+
+        def forget():
+            with owner._export_lock:
+                owner._domain_borrows.pop(allocation_id, None)
+
+        self.callback(forget)
+        with owner._export_lock:
+            owner._domain_borrows[allocation_id] = (
+                f"Host Buffer {source.identity.buffer_id} borrowed by domain {name!r} (allocation {allocation_id})"
+            )
+
+    def retire(self, handle):
+        # Match seal_host_mappings lock order. A closer observing freed must
+        # wait for every pin to drop, even across a multi-rank release.
+        with ExitStack() as locks:
+            for owner in sorted(self._owners, key=id):
+                locks.enter_context(owner._export_lock)
+            try:
+                handle._mark_freed()
+            finally:
+                if handle.freed:
+                    self.close()
+
+
+class HostBufferMapping(HostSharedMemory):
+    """A domain-scoped CPU view of an L2 window or a pinned L3 Buffer.
+
+    Closing this view cannot unlink either owner's backing.
     """
 
     def __init__(self, name: str, size: int):
@@ -160,5 +197,25 @@ class HostBufferMapping(HostSharedMemory):
             self.close()
             raise ValueError("Host domain shared memory is smaller than the mapped window")
 
+    @classmethod
+    def borrow(cls, source: HostSharedMemory) -> HostBufferMapping:
+        """Share L3's pinned mmap, with independent export admission for domain views."""
+        mapping = cls.__new__(cls)
+        mapping._init_exports()
+        mapping._name = source._name
+        mapping._size = source.size
+        mapping._mmap = source._mmap
+        mapping._borrowed = True
+        return mapping
+
+    def close(self) -> None:
+        if getattr(self, "_borrowed", False):
+            self.seal()
+            self._mmap = None
+        else:
+            super().close()
+
     def unlink(self) -> None:
+        if getattr(self, "_borrowed", False):
+            raise RuntimeError("Host domain storage belongs to the caller; use domain.release()")
         raise RuntimeError("Host domain shared memory belongs to L2; use domain.release()")

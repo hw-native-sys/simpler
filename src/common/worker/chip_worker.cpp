@@ -3279,7 +3279,7 @@ uint64_t ChipWorker::comm_derive_context(
 std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t comm_handle, uint64_t allocation_id, const std::vector<uint32_t> &rank_ids, uint32_t domain_rank,
     size_t window_size, uint32_t workspace_mask, uint64_t *ownership_flag, const std::string &host_shm_name,
-    const CommWorkspaceConfig *workspace_config, bool retain_after_run
+    const CommWorkspaceConfig *workspace_config, bool retain_after_run, const std::vector<uint64_t> &host_window_bases
 ) {
     require_comm_cleanup_confirmed();
     if (comm_alloc_domain_windows_fn_ == nullptr) {
@@ -3301,7 +3301,11 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     uint64_t device_ctx = 0;
     uint64_t local_window_base = 0;
     size_t actual_window_size = 0;
-    if (!host_shm_name.empty() && comm_alloc_host_domain_windows_fn_ == nullptr) {
+    const bool borrowed = !host_window_bases.empty();
+    if (borrowed && (!host_shm_name.empty() || host_window_bases.size() != rank_ids.size()))
+        throw std::invalid_argument("Host domain requires one import slot per rank and no allocation name");
+    const bool host = borrowed || !host_shm_name.empty();
+    if (host && comm_alloc_host_domain_windows_fn_ == nullptr) {
         throw std::runtime_error("Host-source communication domains are not supported by this runtime");
     }
     advance_comm_join_generation();
@@ -3312,15 +3316,15 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         joined_domain_spans_.try_emplace(identity, JoinedDomainAllocation{rank_ids.size(), domain_rank, {}});
     if (!inserted) throw std::runtime_error("communication allocation already tracked");
     const int rc =
-        host_shm_name.empty() ?
+        !host ?
             comm_alloc_domain_windows_fn_(
                 reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
                 window_size, workspace_mask, &device_ctx, &local_window_base, &actual_window_size, workspace_config
             ) :
             comm_alloc_host_domain_windows_fn_(
                 reinterpret_cast<void *>(comm_handle), allocation_id, rank_ids.data(), rank_ids.size(), domain_rank,
-                window_size, workspace_mask, host_shm_name.c_str(), &device_ctx, &local_window_base,
-                &actual_window_size, workspace_config
+                window_size, workspace_mask, borrowed ? nullptr : host_shm_name.c_str(), &device_ctx,
+                &local_window_base, &actual_window_size, workspace_config, borrowed ? host_window_bases.data() : nullptr
             );
     const bool owns_allocation =
         rc == 0 || rc == COMM_INITIALIZATION_ABORT_REQUIRED || rc == COMM_RECLAMATION_UNCONFIRMED;
@@ -3382,9 +3386,8 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         }
         register_domain_owner(comm_handle, allocation_id, views);
         const bool joinable =
-            host_shm_name.empty() ||
-            (retain_after_run && actual_window_size >= window_size &&
-             covers_domain_windows(views, rank_ids.size(), device_ctx, local_window_base, actual_window_size));
+            !host || (retain_after_run && actual_window_size >= window_size &&
+                      covers_domain_windows(views, rank_ids.size(), device_ctx, local_window_base, actual_window_size));
         if (workspace_mask == 0 && joinable) {
             std::vector<CallerDeviceSpan> spans;
             spans.reserve(count);

@@ -779,26 +779,39 @@ def test_a2_does_not_mask_second_fabric_probe_failure(monkeypatch):
     assert probe.call_args_list == [call(4), call(5)]
 
 
+def test_domain_import_release_retries_transient_failure():
+    with Worker(WorkerSpec(2, device_id=0)) as worker:
+        control = Mock(side_effect=[RuntimeError("lost reply"), None])
+        args = (1, int(wire.ControlName.RELEASE_HOST_FD), b"key")
+        worker._release_window_import(control, *args)
+        assert control.call_args_list == [call(*args), call(*args)]
+        control.side_effect = RuntimeError("transport failed")
+        with pytest.raises(RuntimeError, match="transport failed"):
+            worker._release_window_import(control, *args)
+        with pytest.raises(RuntimeError, match="admission stopped"):
+            worker._check_domain_allocation_admission()
+
+
 def test_native_domain_context_checks_target_and_revokes_on_release(monkeypatch):
     from simpler import worker as worker_mod  # noqa: PLC0415
 
-    def release(_chip, _name, _base, *, revoke):
+    def release(_chip, _name, _base, *, revoke, domain_imports):
         revoke(7)
         return None, None
 
-    monkeypatch.setattr(worker_mod, "_allocate_native_windows", lambda *_: (7, 1, 1234, ()))
+    monkeypatch.setattr(worker_mod, "_allocate_native_windows", lambda *_, imports, domain_imports: (7, 1, 1234, ()))
     monkeypatch.setattr(worker_mod, "_release_native_windows", release)
     with Worker(WorkerSpec(2, device_id=0)) as chip, monkeypatch.context() as patch:
         patch.setattr(chip, "_chip_worker", Mock())
         binding = SimpleNamespace(owner_instance_id=b"owner-id", domain_id=7, generation=1, domain_rank=1)
         payload = worker_mod._MPI_DOMAIN_REQUEST.pack(binding.owner_instance_id, b"request", b"reply")
         revoke = Mock()
-        chip._mpi_native_domain_control(wire.ControlName.ALLOC_CHIP_DOMAIN, payload, Mock(), revoke)
+        chip._mpi_native_domain_control(wire.ControlName.ALLOC_CHIP_DOMAIN, payload, Mock(), revoke, {})
         assert chip._resolve_domain_context_scalar(binding, 0) == 1234
         binding.domain_rank = 0
         with pytest.raises(ValueError, match="rank does not belong"):
             chip._resolve_domain_context_scalar(binding, 0)
-        chip._mpi_native_domain_control(wire.ControlName.RELEASE_CHIP_DOMAIN, b"release", Mock(), revoke)
+        chip._mpi_native_domain_control(wire.ControlName.RELEASE_CHIP_DOMAIN, b"release", Mock(), revoke, {})
         revoke.assert_called_once_with(7, 1)
         binding.domain_rank = 1
         with pytest.raises(ValueError, match="no committed grant"):

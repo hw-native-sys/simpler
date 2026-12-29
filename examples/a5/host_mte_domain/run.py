@@ -37,7 +37,7 @@ def _input_key(name, worker_id, generation):
     return f"{name}_{worker_id}_{generation}"
 
 
-def generate_inputs():
+def generate_inputs() -> dict:
     return {
         _input_key(name, worker_id, generation): (
             np.arange(COUNT, dtype=np.float32)
@@ -114,6 +114,10 @@ def _write_host(domain, name, generation, inputs):
 def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- one retained-domain lifecycle
     domains, outputs, initialized = {}, {}, []
     scratch = worker.create_buffer(NBYTES)
+    windows = {i: worker.create_buffer(PREFIX_BYTES + NBYTES) for i in DOMAIN_MEMBERS["forward"]}
+    for member, source in windows.items():
+        with source.host_view() as data:
+            data[PREFIX_BYTES:] = inputs[_input_key("forward", member, 1)].tobytes()
     try:
         for name in DOMAIN_MEMBERS:
             for worker_id in (0, 1):
@@ -133,7 +137,8 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
                 memory_source=AddressSpace.DEVICE if name == "device" else AddressSpace.HOST,
                 workspace_engines=(),
                 retain_after_run=True,
-                initializer=initialize if name != "device" else None,
+                initializer=initialize if name == "reverse" else None,
+                window_buffers=windows if name == "forward" else None,
             )
             if name in domains:
                 assert domain is domains[name]
@@ -202,7 +207,7 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
             if identities is None:
                 identities = current
             assert current == identities
-            assert initialized == [(name, domains[name].domain_id) for name in ("forward", "reverse")]
+            assert initialized == [("reverse", domains["reverse"].domain_id)]
             verify(names, generation)
 
         saved_mapping = domains["forward"].member(0).buffers["payload"].shm
@@ -216,6 +221,10 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
 
         release_domain_during_reads(worker, domains["forward"], submit_gated)
         assert domains["forward"].freed and saved_mapping.buf is None
+        for member, source in windows.items():
+            with source.host_view() as data:
+                assert data[PREFIX_BYTES:] == inputs[_input_key("forward", member, 2)].tobytes()
+            worker.release_buffer(source)
         verify(names, 2)
         print(f"PASS runtime={runtime} release_while_peer_reads_gated=True", flush=True)
 

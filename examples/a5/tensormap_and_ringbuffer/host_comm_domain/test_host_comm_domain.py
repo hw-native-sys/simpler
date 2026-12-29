@@ -22,9 +22,11 @@ class TestHostCommDomain(SceneTestCase):
     CASES = [{"name": "host_comm_domain", "platforms": ["a5"], "manual": ["a5"], "config": {"device_count": 2}}]
 
     @pytest.mark.device_count(2)
-    @pytest.mark.parametrize("staged", [False, True], ids=["serial", "staged"])
+    @pytest.mark.parametrize(
+        "staged,borrow", [(False, False), (True, False), (False, True)], ids=["serial", "staged", "borrowed"]
+    )
     @pytest.mark.parametrize("aiv_blocks", [1, 4], ids=["single_aiv", "multi_aiv"])
-    def test_run(self, st_platform, st_device_ids, staged, aiv_blocks, request):
+    def test_run(self, st_platform, st_device_ids, staged, borrow, aiv_blocks, request):
         if not self._matching_cases(st_platform, request):
             pytest.skip("Host communication domain case was not selected")
         devices = tuple(map(int, st_device_ids))
@@ -32,7 +34,9 @@ class TestHostCommDomain(SceneTestCase):
         from .run import run_gathers  # noqa: PLC0415 -- only the transfer path needs the worker
 
         compiled = self._compile_l3_callables(st_platform)["gather"]
-        run_gathers(devices, compiled=compiled, staged=staged, aiv_blocks=aiv_blocks, runtime=self._st_runtime)
+        run_gathers(
+            devices, compiled=compiled, staged=staged, aiv_blocks=aiv_blocks, runtime=self._st_runtime, borrow=borrow
+        )
 
 
 @scene_level(SceneTestLevel.NODE)
@@ -42,14 +46,23 @@ class TestHostCommDomain(SceneTestCase):
 @pytest.mark.manual(["a5"])
 @pytest.mark.direct_mpi
 @pytest.mark.requires_capability("host_urma_read")
-def test_mpi_host_urma(st_platform, st_device_ids, require_mpi):
+@pytest.mark.parametrize("borrow", [False, True], ids=["allocated", "borrowed"])
+def test_mpi_host_urma(st_platform, st_device_ids, require_mpi, borrow):
     require_mpi(native=True, default_mpich=True)
-    run_mpi_host_urma(TestHostCommDomain, st_platform, st_device_ids)
+    run_mpi_host_urma(TestHostCommDomain, st_platform, st_device_ids, borrow=borrow)
 
 
-def run_mpi_host_urma(scene, st_platform, st_device_ids):
+def run_mpi_host_urma(scene, st_platform, st_device_ids, *, borrow=False):
     from .run import run_gathers  # noqa: PLC0415
 
     devices = tuple(map(int, st_device_ids))
     compiled = scene._compile_l3_callables(st_platform)["gather"]
-    run_gathers(devices, compiled=compiled, staged=False, aiv_blocks=1, runtime=scene._st_runtime, transport="mpi")
+    run_gathers(
+        devices,
+        compiled=compiled,
+        staged=False,
+        aiv_blocks=1,
+        runtime=scene._st_runtime,
+        transport="mpi",
+        borrow=borrow,
+    )
