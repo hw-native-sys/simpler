@@ -195,7 +195,7 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
     dense = tuple(placement[interleaved_owner(i)] for i in range(80))
     kv = tuple(placement[interleaved_owner(i)] for i in range(80, 120))
     groups = {
-        201: (1, dense, 1),
+        201: (1, dense, 2),  # Retire the preceding launch and publish the counter reset.
         229: (4, placement, 2),
         18: (7, kv, 1),
         1: (1, dense, 1),

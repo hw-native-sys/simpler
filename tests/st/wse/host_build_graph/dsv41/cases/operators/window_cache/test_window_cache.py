@@ -19,6 +19,11 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_valida
 from tests.st.wse.host_build_graph.dsv41.cases.operators.window_cache import golden
 from tests.st.wse.host_build_graph.dsv41.operators.window_cache import program
 
+# Byte offsets from window_cache/kernels/orchestration/layout.h.
+BCAST_NOTIFY_WORD = 17920 // 4
+HEADER_WORD = 18048 // 4
+IS_REP_WORD = HEADER_WORD + 5
+
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
     pytest.mark.platforms(["wsesim"]),
@@ -84,8 +89,9 @@ def test_prefix_slots(tmp_path, st_platform, st_device_ids):
                         np.testing.assert_array_equal(read(worker, endpoint, "u1", (256, 544)), expected)
                         # Framework broadcast counters track remote bytes only, accumulating on replay.
                         words = read(worker, binding["workspace"][endpoint.core], "<u4", (-1,))
-                        is_root = bool(words[18048 // 4 + 5])
+                        is_root = bool(words[IS_REP_WORD])
                         incoming = 0 if is_root else 4352 * run
-                        np.testing.assert_array_equal(words[17920 // 4 : 17920 // 4 + 2], (incoming, incoming))
+                        counters = words[BCAST_NOTIFY_WORD : BCAST_NOTIFY_WORD + 2]
+                        np.testing.assert_array_equal(counters, (incoming, incoming))
             finally:
                 binding["batch"].close()

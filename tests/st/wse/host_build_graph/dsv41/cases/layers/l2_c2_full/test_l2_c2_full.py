@@ -200,7 +200,7 @@ def _roles(binding, inputs, placement, remap):
         groups[kernel, group] = (_members(binding.device_ids, orders[kernel] if members is None else members), rounds)
 
     for k, g, n in (
-        (201, 3, 1),
+        (201, 3, 2),
         (1, 3, 1),
         (229, 4, 2),
         (18, 7, 1),
