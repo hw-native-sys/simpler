@@ -83,14 +83,17 @@ thread may have to finish A's completion callback before B can activate.
 Observe A's result before submitting C if C needs direct control.
 C can still build and submit tasks without synchronous device control.
 
-`Worker.wait_any(handles)` requests native result observation and waits for any
-selected parent to become terminal. Its returned handle still needs `result()`
-to run cleanup and the outer callback. If every selected run is behind
-an unresolved success dependency, include the pending predecessor in the
-selection. In the example above, wait on A, B and C together, then resolve
-the returned handle before refreshing the selection. Selecting only B and C
-raises `ValueError`. A callback waiting for a run held by that same callback
-raises `RuntimeError`.
+`Worker.wait_any(handles)` requests native result observation and returns a
+selected handle when its outcome is observable. Call `result()` to complete
+cleanup and the outer callback. If a child loses contact and Simpler cannot
+confirm that execution stopped, `result()` raises for both running and queued
+runs. The Worker retains their resources until teardown and rejects new runs.
+
+If every selected run is behind an unresolved success dependency, include
+the pending predecessor in the selection. In the example above, wait on
+A, B and C together, then resolve the returned handle before refreshing
+the selection. Selecting only B and C raises `ValueError`. A callback waiting
+for a run held by that same callback raises `RuntimeError`.
 
 A single completion consumer can use
 `wake_wait_any()` to refresh its set and `cancel_wait_any()` to stop; both wake

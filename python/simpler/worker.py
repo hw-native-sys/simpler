@@ -18372,7 +18372,11 @@ class Worker:
         self._hierarchical_start_cv.notify_all()
 
     def wait_any(self, handles: Sequence[RunHandle], timeout: float | None = None) -> RunHandle | None:
-        """Wait for any hierarchical native terminal; call result() to finish cleanup.
+        """Wait for a selected hierarchical run whose outcome can be observed.
+
+        Call result() on the returned handle to complete cleanup or raise the
+        error. If a child loses contact, the Worker can retain resources until
+        teardown even after result() raises.
 
         Include the pending success predecessor if a held run blocks every
         selected run. Observation alone cannot finalize that predecessor.

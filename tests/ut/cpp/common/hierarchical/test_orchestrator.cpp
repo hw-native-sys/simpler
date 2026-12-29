@@ -2668,20 +2668,57 @@ TEST_F(OrchestratorFixture, LostRouteFailsTaskAndRunWaitersWithoutPublishingPhys
     auto completion = std::make_shared<TaskCompletion>();
     auto task =
         orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0, {}, {}, completion);
+    S(task.task_slot).state.store(TaskState::RUNNING);
+    orch.mark_task_accepted(task.task_slot);
     orch.close_run_submission(run_id);
     const auto queued = orch.begin_run();
+    const auto pending = orch.submit_next_level(C(78), TaskArgs{}, cfg, 0);
     orch.close_run_submission(queued);
+    ASSERT_TRUE(orch.can_dispatch_run(run_id));
+    ASSERT_FALSE(orch.can_dispatch_run(queued));
+    EXPECT_EQ(orch.wait_any_run({run_id, queued}, 0.0), INVALID_RUN_ID);
     orch.note_l2_draining(run_id);
     orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost staging receipt")));
     EXPECT_TRUE(orch.run_l2_draining(run_id));
     EXPECT_FALSE(orch.run_l2_draining(queued));
     EXPECT_THROW((void)completion->wait(0.0), std::runtime_error);
-    EXPECT_THROW(orch.wait_run(run_id), ParentCancelCleanupFailed);
-    EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);
-    EXPECT_FALSE(orch.run_done(run_id));
-    EXPECT_THROW(orch.release_run(run_id), std::logic_error);
+    for (const auto id : {run_id, queued}) {
+        EXPECT_EQ(orch.wait_any_run({id}, 0.0), id);
+        try {
+            orch.wait_run(id);
+            FAIL() << "lost route reported success";
+        } catch (const ParentCancelCleanupFailed &exc) {
+            EXPECT_NE(std::string(exc.what()).find("lost staging receipt"), std::string::npos);
+        }
+        EXPECT_FALSE(orch.run_done(id));
+        EXPECT_THROW(orch.release_run(id), std::logic_error);
+    }
     EXPECT_THROW(orch.begin_run(), ParentCancelCleanupFailed);
-    EXPECT_NE(S(task.task_slot).state.load(), TaskState::CONSUMED);
+    EXPECT_EQ(S(task.task_slot).state.load(), TaskState::RUNNING);
+    EXPECT_NE(S(pending.task_slot).state.load(), TaskState::CONSUMED);
+}
+
+TEST_F(OrchestratorFixture, LostRouteWakesBlockedWaitAnyWithoutAnotherNotification) {
+    const auto slot = orch.submit_next_level(C(77), TaskArgs{}, cfg, 0).task_slot;
+    S(slot).state.store(TaskState::RUNNING);
+    orch.close_run_submission(run_id);
+    std::promise<void> waiting;
+    orch.set_test_hook([&](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::RUN_WAIT_BLOCK) waiting.set_value();
+    });
+    auto observer = std::async(std::launch::async, [&] {
+        return orch.wait_any_run({run_id}, -1.0);
+    });
+    const auto limit = std::chrono::seconds(5);
+    EXPECT_EQ(waiting.get_future().wait_for(limit), std::future_status::ready);
+    orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost route")));
+    if (observer.wait_for(limit) != std::future_status::ready) {
+        orch.cancel_wait_any();
+        ADD_FAILURE() << "wait_any did not wake on route loss";
+    }
+    EXPECT_EQ(observer.get(), run_id);
+    orch.set_test_hook({});
+    EXPECT_FALSE(orch.run_done(run_id));
 }
 
 TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingTheRun) {

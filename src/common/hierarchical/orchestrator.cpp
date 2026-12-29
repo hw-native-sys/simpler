@@ -3217,22 +3217,31 @@ RunId Orchestrator::wait_any_run(const std::vector<RunId> &run_ids, double timeo
         if (!is_terminal(run->phase.load(std::memory_order_acquire))) request_run_observation(*run);
     }
     lk.lock();
+    RunId ready_id = INVALID_RUN_ID;
     auto ready = [&] {
         if (completion_wait_cancelled_ || completion_wait_wake_) return true;
-        return std::any_of(selected.begin(), selected.end(), [](const auto &run) {
-            return is_terminal(run->phase.load(std::memory_order_acquire));
-        });
+        // Under runs_mu_, abandonment records a failure on every nonterminal
+        // run without certifying that execution has stopped.
+        for (const auto &run : selected) {
+            if (cancel_cleanup_failed_ || is_terminal(run->phase.load(std::memory_order_acquire))) {
+                ready_id = run->id;
+                return true;
+            }
+        }
+        return false;
     };
-    if (timeout_seconds < 0) runs_cv_.wait(lk, ready);
-    else if (!runs_cv_.wait_for(lk, std::chrono::duration<double>(timeout_seconds), ready)) return INVALID_RUN_ID;
+    if (timeout_seconds < 0) {
+        if (test_hook_) test_hook_(OrchestratorTestPoint::RUN_WAIT_BLOCK);
+        runs_cv_.wait(lk, ready);
+    } else if (!runs_cv_.wait_for(lk, std::chrono::duration<double>(timeout_seconds), ready)) {
+        return INVALID_RUN_ID;
+    }
     if (completion_wait_cancelled_) return INVALID_RUN_ID;
     if (completion_wait_wake_) {
         completion_wait_wake_ = false;
         return INVALID_RUN_ID;
     }
-    for (const auto &run : selected)
-        if (is_terminal(run->phase.load(std::memory_order_acquire))) return run->id;
-    return INVALID_RUN_ID;
+    return ready_id;
 }
 
 void Orchestrator::wake_wait_any() {
