@@ -36,9 +36,9 @@ Returning from a child or Entry ends only that part of graph construction. Devic
 
 **New operator.** Start from the requested outputs and state changes. Work backwards through the equations to the inputs. Mark branches that can start independently and where their results meet. Establish numerical order, precision, valid lengths and placement constraints. If there is no fixed Kernel ABI, derive it after deciding where the work runs. A supplied Kernel constrains only the interfaces and behavior it actually fixes.
 
-**Refactor.** Trace standalone and nested callers forward, and actual reads, writes and waits back to their producers. Preserve observable semantics, public contracts and explicitly fixed ABIs. Identify which private signatures, intermediate layouts and task boundaries can change. Redraw the flow without old wrappers or submission order. Use the [migration checks](references/migration.md) to find hidden consumers, aliases and publication guarantees before removing anything.
+**Refactor.** Trace standalone and nested callers forward, and actual reads, writes and waits back to their producers. Preserve observable semantics, public contracts and explicitly fixed ABIs. Identify which private signatures, intermediate layouts and task boundaries can change. Redraw the flow without old wrappers or submission order. Identify hidden consumers, aliases and publication guarantees before removing anything.
 
-**For either path**, trace one concrete request all the way through the graph.
+**Before coding on either path**, [check ownership and reuse](references/migration.md). Repack private storage within budget, change a Kernel slot or remove a debug read. Each change should stay with its owner. Trace one concrete request through the graph.
 
 - Map each value to a producer, generation, dtype, shape, strides, valid bytes, direction and last reader. Track mutable state separately. A later layer can consume an earlier cache and a more recent selection.
 - For each communication domain, derive one ordered `rank → (device, core)` mapping. Map shard and replica indices to consumers explicitly across different rank spaces. N shards across Cores are N Tensors. A logical rank need not equal a Core ID.
@@ -48,17 +48,17 @@ Returning from a child or Entry ends only that part of graph construction. Devic
 
 **Split where the choice changes.** Keep operations together when the same PEs can consume register or Tile results immediately. A reusable result, different placement or independently ready work can justify a function boundary. Make a separate Task when the scheduler needs to see that independence or a handoff. Weigh that benefit against a launch and materializing the result in SRAM. Group uniform shards into Blocks of one Task when a shared completion point is acceptable. Avoid a wrapper per launch.
 
-**Let the caller choose destinations.** A standalone caller can supply an external result where a parent would supply a graph temporary. Place an intermediate in the narrowest scope covering its producer and all readers. Give only direct children their named Views. Keep private layout and Kernel slots in the leaf.
+**Let the caller choose destinations.** A standalone caller can supply an external result where a parent would supply a graph temporary. Place an intermediate in the narrowest scope covering its producer and all readers. Give only direct children their named Views. Keep each private layout with its owner and Kernel slots in the leaf.
 
 ```cpp
-// Avoid making a parent understand the child's standalone launch.
-run_child(make_child_args(host_bindings, slots), kernel_ids);
-// Reuse the same function with either destination.
-project(in, out, placement);
+// Avoid reaching into a child, even through a shared launcher.
+submit(child::detail::Stage(frame.slice(0, begin, end), stage_id));
+// Choose a named algorithm. The child owns its stages and slots.
+project(in, out, Algorithm::Standard, placement);
 if (rt_is_fatal()) return;
 ```
 
-Pass named Views directly for small interfaces. Group larger sets of Tensors or ordered arrays by direction. Use `Inputs` for reads, `Outputs` for caller-owned write targets and `Inouts` for read-before-update, even within one Run. Never rebind a destination. Pass operator Scalars in `Params` or by name. Pass placement, authorized Workspace Views and group IDs only where needed. Private directories and staging belong to Workspace regardless of access direction. Declare their real access at the Host boundary and in each Task.
+Composable C++ computations, including the root under Entry, must take `Inputs → Outputs → Inouts → Params → Placement → Workspace → Sync group IDs` in that order. Omit absent categories. Pass named Views and typed Scalars directly or group data by direction. Across the whole call, inputs are read-only, outputs overwrite caller targets without reading old values or rebinding, and inouts read then update, even within one Run. Pass placement, authorized Workspace and group IDs separately. Private tables and staging are Workspace. Declare actual access at Host and Task boundaries. This order excludes pure layout and slicing helpers and framework or device Kernel ABIs.
 
 **Make readiness follow the data.** Write directly into compatible local Views. Across Cores, use a framework transfer when ordinary local Kernels suffice. Consider notified direct writes when the producer supports them and early arrival helps. Use a private protocol only with a concrete need and explicit visibility and lifetime guarantees. Implement required conversion, reordering or reduction. A copy alone preserves bytes.
 
@@ -76,16 +76,10 @@ The join must read both results. Declare a whole frame only for whole-frame acce
 
 **Give storage to the owner that knows its lifetime.** Keep stable and cross-Run data under an external owner. Prefer managed roots for graph-local handoffs when supported. Use explicit Workspace for prefilled address tables, special alignment or proven manual reuse. A consumer becoming ready does not release a source still being forwarded.
 
-## Challenge the design
+## Review the design with evidence
 
-| Change one assumption | Evidence to check |
-| --------------------- | ----------------- |
-| Replace a leaf with two Kernels at the same external contract and budget. | Build may change. Host must not enumerate descendants, reconstruct child arguments or calculate private offsets. |
-| Nest a standalone operator, or expose an internal result. | Both paths call the same business function and Kernels. Parents supply destinations and never fetch child compute launch objects. Justify copies by layout, location or lifetime. |
-| Delay one branch or permute Cores. | Predict branches from inputs, never from the graph. Check both directions for unwanted paths. Verify shard identity, endpoints, waits and the first reader at each join. |
-| Add a late reader or shorten a valid range. | Identify authorized bytes, version, last use and the event permitting reuse. A read-only alias cannot become writable. |
-| Remove a manual wait or scratch allocation on paper. | Who could read too soon or overwrite a live source? Name the publication, alignment or lifetime the framework cannot supply. Prove the replacement before deleting protection. |
+Give separate **functional** and **architectural** verdicts. Before passing an affected boundary, show both standalone and nested call paths to the actual leaf submission and trace internal values to their owning composition. Include generated code and downstream callers. A shared name or a passing graph cannot prove reuse.
 
-When participant, shard and receiver counts differ, audit both ends. Cover every receive range with one writer or complementary slices. Trace every direct and indirect source back to its producer and forward through its last use.
+Cite revision, paths and symbols or lines for passes and failures. Mark uncovered paths unverified. Explain what a change would affect. Block new violations and those in scope. A new call into an old mechanism is a new dependency. Report untouched neighboring debt separately.
 
-When defining an Entry or handing off across Runs, check [signatures, ownership and acceptance](references/boundary.md). For placement, allocation and synchronization, consult [Tasks, storage and communication](references/tasks.md). Never invent framework APIs. Report the missing operation or guarantee and the affected paths. Give runnable sources, independent reference checks and graph evidence. Separate static reasoning, compilation, simulation, accuracy and unverified behavior.
+For the external ABI, cross-Run ownership and runtime evidence see [signatures and acceptance](references/boundary.md). For allocation, placement, waits and transfers see [Tasks and communication](references/tasks.md). Never invent framework APIs. Report the missing guarantee and affected paths. Supply runnable sources, independent references and graph evidence. Distinguish compilation, simulation and accuracy.

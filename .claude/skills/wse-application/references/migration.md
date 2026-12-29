@@ -1,21 +1,28 @@
-# Refactor from the dataflow
+# Trace design decisions across execution paths
 
-Search both ways from operator symbols, builds, tests and standalone Entries. Include nested layers, other graphs, generated consumers, repository-wide `#include` chains and source path references. Record each path's input origins, variants, outputs, owners and acceptance criteria.
+## Who owns each value?
 
-Read the Kernel's actual argument decoding and visible effects. Preserve fixed symbols, slot order, directions, widths, layouts, participants, error and completion guarantees. Keep indivisible records at the leaf. Redesign private interfaces together with every consumer. Never hide a new interface in a record or table.
+Fix the revision, scope and variants. Follow every real entry through standalone, nested and multi-layer paths. Trace readers back to writers. Search Host helpers, generated headers, build lists, includes, source paths and consumers repository-wide. Preserve behavior, fixed symbols, slots, widths, layouts, participation, errors and completion guarantees. Keep indivisible records at the leaf. Separate untouched neighbors from old mechanisms you use, rename or recreate.
 
-## Trace a submission back to Build and Host
+Trace each version per path from producer through all readers and forwarders, including indirect reads, to last use and safe reuse. The innermost common parent declares the intermediate and authorizes its target View before submission. Renaming a container or letting a child fill an empty one with its own destination grants no authority. External storage can back the View. Entry decodes the boundary, checks totals and coordinates shared groups. Descendants own their private Views.
 
-Follow `worker.submit` to its argument sources and `worker.register` to its program on both paths. Inspect old prepare routines, nested bindings and generated child argument headers, including renamed equivalents.
+**Change the reader.** Remove debug readback. Does the temporary still cross Entry? A standalone output can stay local when nested. Add a sibling reader and lift just that result to the common parent. For cross-Run use identify the external owner, generation and completion fence. Justify copies by location, layout or lifetime.
 
-| What the existing code produces | Where it belongs |
-| ------------------------------- | ---------------- |
-| Sources, compiler settings, variants, signatures, IDs | Leaves supply definitions. Build merges direct dependencies and may generate named IDs and top-level slot constants. |
-| Weight shards, encodings, external initial values | Keep conversions from logical data and placement to named shards or bytes. Host allocates, uploads, retains and assembles only Entry TaskArgs. |
-| Child slot tables, root argument indices, private offsets, predecessors | Remove generation and decoding layers. Parents pass named Views. Leaves assemble compute Kernel arguments. A direct parent may construct CoreTaskArgs for a boundary transfer. Never reconstruct ChipTaskArgs or NativeBindings in children. |
-| Required ordered members and communication tables | Keep specialized preparation in the leaf. Use actual placement and bound Workspace. Initialize per protocol and retain tables and targets through last use. Never store unplaced logical addresses. |
+## Who has to change?
 
-Build an Entry for each execution boundary. Never register child programs inside a composition or recreate per-operator `graph.call`, submission forwarders or last-Task chains. Audit `TaskId`, `task_id()`, `set_dependencies` and `previous_round` through aliases, return values and fields. [Check each edge](tasks.md#audit-predecessor-dependencies), including joins that publish another branch's writes.
+| Change one assumption | Evidence to inspect |
+| --------------------- | ------------------- |
+| Replace a leaf with two Kernels | Build collects definitions, signatures and variants. Host prepares external arguments, placement, weight shards, encoding and initialization. Protect borrowed storage without wiring siblings in Python. Trace generated fields and caller checks. Even static tables need stable public meaning. Reject child slot tables even with columns removed. Use owner-validated Views with provenance and lifetime instead of deriving private addresses. |
+| Repack private Workspace within budget | Trace a field from sizing to slicing. Host supplies per-Core budgets, possibly published static totals. C++ owners use one layout calculation for both steps and report requirements to direct parents. Keep private formulas local. Check capacity and alignment against the authorized span. Only a fixed public ABI can require an exact length. |
+| Change a compute Kernel slot | Follow both callers to Block construction, PE selection, operand order and submission. Check actual registrations, signatures and execution constraints across programs and revisions. Precision, format or algorithm can justify distinct binaries and IDs. Share one submission implementation for the same contract. Cite any ABI, placement or protocol difference requiring separate launches. |
+| Vary one request field per class in turn | Fix Worker, signature, deployment and algorithm. Include read/write location metadata. Check build artifacts and reuse keys. Per reusable entry, verify one registration, two submissions on one handle and new results. Justify static specialization by contract. |
+| Switch layer or deployment | Bind each call from one immutable mapping or reject a mismatch at Build. Compare actual IDs, precision and weight formats. Never select by mutable global or thread-local layer number, even if IDs coincide. |
+
+Physical suballocation and upload are valid. For prefilled tables, identify the required ABI and initializer. Have the owning module derive them from authorized, already bound storage and ordered members. Retain the tables and indirect targets until their last use. Never prefill unplaced logical addresses. Probe a shorter valid range and verify authorization, version and bounds. A read-only alias must stay read-only.
+
+**Replace a neighbor's algorithm and stage count.** Its private fields, stages and ID selectors must stay out of your signatures and resources. The common parent can choose named algorithms and submit boundary transfers. Build may emit named IDs and public slot constants. Keep raw IDs and compute or custom communication slots at leaves. Do not drive private stages, register children in a composition or recreate child `ChipTaskArgs`, `NativeBindings`, `graph.call` or per-Core tails. Reject implicit thread-local routing and explicit chains of predecessors across operators. [Trace each edge](tasks.md#audit-predecessor-dependencies). Keep waits and publication local to delivery. Who reads too early without the wait? Accept equivalent protocols with proven inputs, visibility at each reader and correct results.
+
+**Challenge parallelism.** Predict branches from inputs before reading the capture. Delay one side or permute Cores. Check paths both ways and the first reader at each join. Match every receive range to unique or complementary writers and every indirect source to a live producer, especially when participant, shard and receiver counts differ.
 
 ## Check whether byte fields can pass directly to the Kernel
 
@@ -52,4 +59,4 @@ Check `src/common/host_build_graph/host/dep_compute.h`, `tensormap.h` in the sam
 
 Keep private exchange in one operator. The caller supplies inputs, destinations and authorized resources. Prepare tables and submit sends and receives internally. The device protocol must establish destination visibility and consume source tickets. Graph construction does not wait for execution. Deliver via the actual written targets. Send completion alone cannot prove arrival. A table-only ABI needs an existing authorization, publication and retention protocol covering real targets. Never hide managed accesses. Change storage or Kernel contracts where permitted, otherwise report the unresolved path without a compatibility wrapper.
 
-Update affected builds, callers, tests and contracts together. Remove replaced paths and search again for obsolete symbols and wrappers. Build and run standalone, nested and affected out-of-directory cases. Compare ordinary edges, notification or barrier events and last-use ordering with the intended paths. Test a missing arrival, a barrier-only participant, a delayed reader, wrong dtype and same-Core overlap. Mark missing evidence as unverified.
+Update builds, contracts, callers and tests together. Recheck every former caller of deleted functions, including rejection tests. Review structure before costly runs. Build and run standalone, nested and affected out-of-directory cases. Check expected edges, notifications, barriers and last uses. Test missing arrivals, barrier-only participants, delayed readers, wrong dtype and same-Core overlap. Mark evidence gaps unverified.
