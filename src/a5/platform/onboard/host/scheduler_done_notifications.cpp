@@ -10,10 +10,14 @@
  */
 #include "device_runner.h"
 #include "host/scheduler_notification_address.h"
+#include "common/acl_hal_device.h"
 #include "common/unified_log.h"
 
 #include <acl/acl.h>
-#include <rt_external_device.h>
+#include <algorithm>
+#include <ascend_hal.h>
+#include <dlfcn.h>
+#include <runtime/rts/rts_device.h>
 #include <stdexcept>
 #include <string>
 
@@ -22,11 +26,23 @@ void check(int rc, const char *operation) {
     if (rc != 0) throw std::runtime_error(std::string("CntNotify ") + operation + ": " + std::to_string(rc));
 }
 
+size_t available_counters() {
+    const auto query = reinterpret_cast<decltype(&halResourceInfoQuery)>(dlsym(RTLD_DEFAULT, "halResourceInfoQuery"));
+    if (query == nullptr) throw std::runtime_error("CntNotify resource query is unavailable");
+    int32_t device = -1;
+    check(aclrtGetDevice(&device), "get device");
+    const auto hal_device = pto::acl_to_hal_device_id(device);
+    halResourceInfo resources{};
+    // A5 has one TS shared by calendar words and lazily allocated stream events.
+    constexpr uint32_t kA5TsId = 0;
+    check(query(static_cast<uint32_t>(hal_device), kA5TsId, DRV_RESOURCE_CNT_NOTIFY_ID, &resources), "query resources");
+    return resources.capacity > resources.usedNum ? resources.capacity - resources.usedNum : 0U;
+}
+
 struct Notification {
     aclrtCntNotify handle{nullptr};
     rtDevResInfo mapping{0, RT_PROCESS_CP1, RT_RES_TYPE_STARS_CNT_NOTIFY_RECORD, 0, 0};
     uint64_t address{0};
-    uint64_t add_address{0};
     bool mapped{false};
 };
 
@@ -40,46 +56,94 @@ public:
 
     SchedulerDoneNotifications prepare(size_t count) override {
         if (retiring) throw std::invalid_argument("invalid CntNotify pool acquire");
-        SchedulerDoneNotifications result{std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
         notifications_.reserve(count);
         while (notifications_.size() < count) {
-            notifications_.emplace_back();
-            auto &notification = notifications_.back();
-            const auto rc = aclrtCntNotifyCreate(&notification.handle, 0);
-            if (rc == ACL_ERROR_RT_NO_NOTIFY_RESOURCE || rc == ACL_ERROR_RT_RESOURCE_ALLOC_FAIL) {
-                notifications_.pop_back();
+            if (const int rc = create_handle(); rc != 0) {
                 if (required_) throw SchedulerNotificationQuotaExceeded("CntNotify create: " + std::to_string(rc));
                 LOG_WARN(
                     "A5 scheduler: optional CntNotify capacity exhausted at %zu/%zu", notifications_.size(), count
                 );
                 break;
             }
-            check(rc, "create");
-            check(aclrtCntNotifyGetId(notification.handle, &notification.mapping.resId), "get id");
-            map(notification.mapping, notification.address, notification.mapped);
-            if (required_ && a5_soc_sram_add_address(notification.address) == 0)
-                throw std::runtime_error("scheduler requires an aligned SoC SRAM SET slot");
-            if (counter_) {
-                // The SDK handle leases one SoC SRAM word. The ADD alias
-                // shares the SET/read mapping and handle lifetime.
-                notification.add_address = a5_soc_sram_add_address(notification.address);
-            }
+            map_handle(notifications_.back());
         }
+        return table(count);
+    }
+
+    SchedulerDoneNotifications prepare_ordered(size_t minimum, size_t stream_pairs) override {
+        if (retiring) throw std::invalid_argument("invalid CntNotify pool acquire");
+        const size_t available = available_counters();
+        const size_t events = 2 * stream_pairs;
+        const size_t limit = available > events ? available - events : 0;
+        const size_t target = std::min(limit, std::max(minimum, available * 3 / 4));
+        try {
+            // The shared HAL snapshot can exceed the local allocation domain.
+            // Verify one counter per fresh stream alongside the calendar grant,
+            // then return those handles unmapped for the SDK's first event records.
+            if (target >= minimum) {
+                notifications_.reserve(target + events);
+                while (notifications_.size() < target + events) {
+                    if (create_handle() != 0) break;
+                }
+            }
+            const size_t acquired = notifications_.size();
+            const size_t grant = acquired > events ? acquired - events : 0;
+            if (grant < minimum)
+                throw SchedulerNotificationQuotaExceeded(
+                    "CntNotify initial calendar grant shortfall: requested=" + std::to_string(minimum) +
+                    ", granted=" + std::to_string(grant) + ", stream events=" + std::to_string(events)
+                );
+            while (notifications_.size() > grant) {
+                check(aclrtCntNotifyDestroy(notifications_.back().handle), "return stream event capacity");
+                notifications_.pop_back();
+            }
+            for (auto &notification : notifications_)
+                map_handle(notification);
+            return table(grant);
+        } catch (...) {
+            // No partial grant is published. Failed cleanup remains owned by
+            // the cache for explicit close or a later acquisition to retry.
+            const int release_rc = release();
+            if (release_rc != 0) LOG_ERROR("A5 calendar CntNotify grant cleanup failed: %d", release_rc);
+            throw;
+        }
+    }
+
+private:
+    int create_handle() {
+        notifications_.emplace_back();
+        auto &notification = notifications_.back();
+        const auto rc = aclrtCntNotifyCreate(&notification.handle, 0);
+        if (rc == ACL_ERROR_RT_NO_NOTIFY_RESOURCE || rc == ACL_ERROR_RT_RESOURCE_ALLOC_FAIL) {
+            notifications_.pop_back();
+            return rc;
+        }
+        check(rc, "create");
+        return 0;
+    }
+
+    void map_handle(Notification &notification) const {
+        check(aclrtCntNotifyGetId(notification.handle, &notification.mapping.resId), "get id");
+        map(notification.mapping, notification.address, notification.mapped);
+        if (required_ && a5_soc_sram_add_address(notification.address) == 0)
+            throw std::runtime_error("scheduler requires an aligned SoC SRAM SET slot");
+    }
+
+    SchedulerDoneNotifications table(size_t count) const {
+        std::vector<uint64_t> addresses(count, 0);
         size_t unavailable_counters = 0;
         for (size_t index = 0; index < count && index < notifications_.size(); ++index) {
-            auto &notification = notifications_[index];
+            const auto &notification = notifications_[index];
             if (!notification.mapped) throw std::runtime_error("CntNotify pool has an incomplete mapping");
-            result.addresses[index] = notification.address;
-            if (counter_) {
-                result.add_addresses[index] = notification.add_address;
-                if (notification.add_address == 0) ++unavailable_counters;
-            }
+            addresses[index] = notification.address;
+            if (counter_ && a5_soc_sram_add_address(notification.address) == 0) ++unavailable_counters;
         }
         if (unavailable_counters != 0)
             LOG_WARN("A5 HBG: %zu optional SoC SRAM mappings have no aligned ADD alias", unavailable_counters);
-        return result;
+        return {std::move(addresses), {}};
     }
 
+public:
     int release() override {
         retiring = true;
         aclrtContext previous = nullptr;

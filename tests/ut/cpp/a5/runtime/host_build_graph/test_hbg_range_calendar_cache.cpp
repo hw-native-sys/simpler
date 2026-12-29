@@ -993,7 +993,14 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
     ASSERT_TRUE(bind_calendar(inplace, layout, &ref_host, notifications));
 
     std::vector<std::byte> dest_buf = source.bytes;
-    ASSERT_TRUE(bind_calendar_to_buffer(source, layout, &buf_host, dest_buf.data(), dest_buf.size(), notifications));
+    auto worker_grant = notifications;
+    worker_grant.insert(worker_grant.begin(), 0x10000ULL);
+    worker_grant.push_back(0);
+    ASSERT_TRUE(bind_calendar_to_buffer(source, layout, &buf_host, dest_buf.data(), dest_buf.size(), worker_grant, 1));
+    EXPECT_EQ(worker_grant.front(), 0x10000ULL);
+    EXPECT_FALSE(bind_calendar_to_buffer(
+        source, layout, &buf_host, dest_buf.data(), dest_buf.size(), worker_grant, worker_grant.size() + 1
+    ));
 
     // Source image bytes must remain completely untouched.
     EXPECT_EQ(source.bytes, pristine_bytes);

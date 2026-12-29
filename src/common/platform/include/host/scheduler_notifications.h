@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <vector>
 
 enum class SchedulerNotificationPurpose : uint32_t {
@@ -39,7 +40,16 @@ inline constexpr bool scheduler_notification_uses_counter(SchedulerNotificationP
 }
 
 struct SchedulerDoneNotifications {
-    std::vector<uint64_t> addresses;
-    std::vector<uint64_t> add_addresses;
+    SchedulerDoneNotifications() = default;
+    SchedulerDoneNotifications(std::vector<uint64_t> addresses, std::shared_ptr<const void> owner) :
+        mapping(std::make_shared<const std::vector<uint64_t>>(std::move(addresses))),
+        owner(std::move(owner)) {}
+
+    const std::vector<uint64_t> &addresses() const {
+        static const std::vector<uint64_t> empty;
+        return mapping ? *mapping : empty;
+    }
+
+    std::shared_ptr<const std::vector<uint64_t>> mapping;
     std::shared_ptr<const void> owner;
 };

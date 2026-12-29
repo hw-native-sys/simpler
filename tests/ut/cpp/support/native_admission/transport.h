@@ -15,10 +15,13 @@
 #include <functional>
 #include <limits>
 #include <list>
+#include <map>
+#include <optional>
 #include <utility>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "runtime/rt.h"
 namespace native_admission_transport {
@@ -42,6 +45,10 @@ struct StreamEvent {
     Op op;
     void *stream;
     void *event;
+};
+struct alignas(32) CntNotifySlot {
+    uint32_t value{0};
+    bool mapped{false};
 };
 struct Control {
     size_t ceiling{std::numeric_limits<size_t>::max()};
@@ -104,6 +111,25 @@ struct Control {
     std::function<void()> ctrl_query_hook;
     int ctrl_query_rc{0};
     size_t ctrl_query_calls{0};
+    size_t cnt_notify_capacity{0};
+    int cnt_notify_query_rc{0};
+    size_t cnt_notify_query_calls{0};
+    std::optional<std::pair<uint32_t, uint32_t>> cnt_notify_resource_snapshot;
+    bool cnt_notify_shared_with_stream_events{false};
+    std::unordered_set<void *> event_cnt_notify_streams;
+    size_t event_cnt_notify_created{0};
+    size_t event_cnt_notify_destroyed{0};
+    size_t cnt_notify_create_calls{0};
+    size_t cnt_notify_created{0};
+    size_t cnt_notify_map_calls{0};
+    size_t cnt_notify_get_id_calls{0};
+    size_t cnt_notify_destroyed{0};
+    size_t cnt_notify_release_calls{0};
+    size_t fail_cnt_notify_create{0};
+    size_t fail_cnt_notify_get_id{0};
+    size_t fail_cnt_notify_map{0};
+    int cnt_notify_release_rc{0};
+    std::map<uint32_t, CntNotifySlot> cnt_notify_slots;
     size_t topology_query_calls{0};
     int topology_query_rc{0};
     uint64_t topology_mask{0xf};

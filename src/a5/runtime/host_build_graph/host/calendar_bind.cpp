@@ -24,8 +24,8 @@ uint64_t range_add_command(const PercounterCounter &counter) {
 
 bool resolve_wait_patch(
     const CalendarBindings &image, const CalendarImage::WaitPatch &patch, const PercounterLayout &layout,
-    const PercounterCounter *counters, const std::vector<uint64_t> &notifications, size_t first_fanin_slot,
-    CalendarWait *out
+    const PercounterCounter *counters, const uint64_t *notifications, size_t notification_count,
+    size_t first_fanin_slot, CalendarWait *out
 ) {
     switch (patch.kind) {
     case CalendarImage::WaitKind::COMPLETION:
@@ -42,7 +42,7 @@ bool resolve_wait_patch(
         return true;
     case CalendarImage::WaitKind::FANIN: {
         const size_t slot = first_fanin_slot + patch.index;
-        if (slot >= notifications.size()) return false;
+        if (slot >= notification_count) return false;
         *out = CalendarWait{notifications[slot] | CALENDAR_WAIT_NOTIFY, patch.target};
         return true;
     }
@@ -50,7 +50,7 @@ bool resolve_wait_patch(
         if (patch.index >= image.fused_fanins.size()) return false;
         const auto &group = image.fused_fanins[patch.index];
         const size_t slot = first_fanin_slot + group.slot;
-        if (slot >= notifications.size()) return false;
+        if (slot >= notification_count) return false;
         const uint64_t target = (uint64_t{group.producer_count} << 32) | group.credits;
         *out = CalendarWait{notifications[slot] | CALENDAR_WAIT_FUSED_FANIN, target};
         return true;
@@ -73,7 +73,7 @@ CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t ta
 
 bool bind_calendar_to_buffer(
     const CalendarImage &calendar, const PercounterLayout &layout, void *host, std::byte *host_calendar,
-    size_t calendar_upload, const std::vector<uint64_t> &notifications
+    size_t calendar_upload, const std::vector<uint64_t> &mapping, size_t first_notification
 ) {
     if (host == nullptr || host_calendar == nullptr || calendar_upload < sizeof(CalendarHeader) ||
         calendar_upload != calendar.header.source_bytes)
@@ -83,10 +83,13 @@ bool bind_calendar_to_buffer(
     };
     const auto &header = calendar.header;
     const auto &image = calendar.bindings();
-    if (calendar.task_count != layout.task_count || notifications.size() != header.notify_slots_count ||
-        image.completion.tasks.size() > layout.task_count ||
+    const size_t notification_count = header.notify_slots_count;
+    if (first_notification > mapping.size() || notification_count > mapping.size() - first_notification ||
+        calendar.task_count != layout.task_count || image.completion.tasks.size() > layout.task_count ||
         image.barrier_only_completion.size() != image.completion.tasks.size())
         return false;
+    const auto *notifications = mapping.data();
+    if (first_notification != 0) notifications += first_notification;
     const uint32_t stride = image.dispatch_stride;
     const uint32_t execution_stride = header.patch_offset ? header.replica_stride : stride;
     if (image.auxiliary_end > calendar_upload ||
@@ -97,18 +100,16 @@ bool bind_calendar_to_buffer(
           header.graph_output_end > header.execution_bytes)))
         return false;
     const uint32_t inline_delta = header.patch_offset ? header.dispatch_offset - header.outer_bindings : 0;
-    for (size_t i = 0; i < notifications.size(); ++i) {
+    for (size_t i = 0; i < notification_count; ++i) {
         if (a5_soc_sram_add_address(notifications[i]) == 0) return false;
     }
-    if (!notifications.empty()) {
-        std::memcpy(
-            host_calendar + header.notify_slots_offset, notifications.data(), notifications.size() * sizeof(uint64_t)
-        );
+    if (notification_count != 0) {
+        std::memcpy(host_calendar + header.notify_slots_offset, notifications, notification_count * sizeof(uint64_t));
     }
     if (header.boundary_count != 0 || header.graph_order_offset != 0) {
-        if (notifications.empty() || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
+        if (notification_count == 0 || uint64_t{header.boundary_count} + header.worker_count > CALENDAR_COUNT_MASK)
             return false;
-        const uint64_t progress_notify = notifications.back();
+        const uint64_t progress_notify = notifications[notification_count - 1];
         store_at(offsetof(CalendarHeader, progress_notify), progress_notify);
     }
     auto *counters = region_at<PercounterCounter>(host, layout.counters_offset);
@@ -126,7 +127,7 @@ bool bind_calendar_to_buffer(
     const size_t first_fanin_slot = calendar.completion.slot_count;
     for (const auto &group : image.fused_fanins) {
         const size_t slot = first_fanin_slot + group.slot;
-        if (slot >= notifications.size()) return false;
+        if (slot >= notification_count) return false;
         for (uint32_t member = 0; member < group.producer_count; ++member) {
             const uint32_t producer = group.producers[member];
             if (producer >= layout.task_count || counters[producer].completion_notify_address != 0) return false;
@@ -140,7 +141,10 @@ bool bind_calendar_to_buffer(
     for (const auto &patch : image.waits) {
         if (patch.inlined) continue;
         CalendarWait wait{};
-        if (!resolve_wait_patch(image, patch, layout, counters, notifications, first_fanin_slot, &wait)) return false;
+        if (!resolve_wait_patch(
+                image, patch, layout, counters, notifications, notification_count, first_fanin_slot, &wait
+            ))
+            return false;
         store_at(patch.offset, wait);
     }
     for (const auto &patch : image.dispatches) {
@@ -153,8 +157,8 @@ bool bind_calendar_to_buffer(
         const bool has_inline_wait = patch.inline_wait_index != UINT32_MAX;
         if (has_inline_wait) {
             if (!resolve_wait_patch(
-                    image, image.waits[patch.inline_wait_index], layout, counters, notifications, first_fanin_slot,
-                    &dispatch.inline_wait
+                    image, image.waits[patch.inline_wait_index], layout, counters, notifications, notification_count,
+                    first_fanin_slot, &dispatch.inline_wait
                 ))
                 return false;
             dispatch.waits_offset += inline_delta;

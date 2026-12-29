@@ -400,7 +400,7 @@ public:
         if (ops_->acquire_scheduler_notifications != nullptr)
             return ops_->acquire_scheduler_notifications(runner_ctx_, pipeline_slot_, purpose, count, out);
         // CPU and simulator backends use the canonical GM protocol.
-        *out = {std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
+        *out = {std::vector<uint64_t>(count, 0), {}};
         return 0;
     }
 

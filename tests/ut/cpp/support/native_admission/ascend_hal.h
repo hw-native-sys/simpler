@@ -24,6 +24,23 @@ constexpr int ADDR_MAP_TYPE_REG_AIC_PMU_CTRL = 3;
 constexpr int PROCESS_CP1 = 1;
 constexpr int RES_AICORE = 0;
 constexpr int DEV_SVM_MAP_HOST = 1;
+using drvError_t = int;
+enum drvResourceType_t {
+    DRV_RESOURCE_STREAM_ID = 0,
+    DRV_RESOURCE_EVENT_ID,
+    DRV_RESOURCE_MODEL_ID,
+    DRV_RESOURCE_NOTIFY_ID,
+    DRV_RESOURCE_CMO_ID,
+    DRV_RESOURCE_SQ_ID,
+    DRV_RESOURCE_CQ_ID,
+    DRV_RESOURCE_CNT_NOTIFY_ID,
+    DRV_RESOURCE_INVALID_ID,
+};
+struct halResourceInfo {
+    uint32_t capacity;
+    uint32_t usedNum;
+    uint32_t reserve[2];
+};
 struct AddrMapInPara {
     unsigned int addr_type;
     unsigned int devid;
@@ -44,4 +61,5 @@ int halGetDeviceInfo(uint32_t device, int32_t module, int32_t info, int64_t *out
 int halGetDeviceInfoByBuff(uint32_t device, int32_t module, int32_t info, void *out, int32_t *bytes);
 int halMemCtl(int type, void *input, size_t bytes, void *output, size_t *output_bytes);
 int halResMap(unsigned int device, res_map_info *info, uint64_t *address, unsigned int *bytes);
+drvError_t halResourceInfoQuery(uint32_t device, uint32_t ts, drvResourceType_t type, halResourceInfo *info);
 }

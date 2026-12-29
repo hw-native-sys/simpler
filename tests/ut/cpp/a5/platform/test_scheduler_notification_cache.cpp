@@ -10,12 +10,193 @@
  */
 #include "../../support/scheduler_notification_cache_fixture.h"
 #include "host/scheduler_notification_address.h"
+#include <chrono>
+#include <condition_variable>
+#include <future>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 using scheduler_notification_test::FakePool;
 using scheduler_notification_test::Fixture;
+
+TEST(SchedulerNotificationCache, OrderedCalendarsShareTheWholeGrantWhileEarlierResultsRemainLive) {
+    Fixture f;
+    f.counts.capacity_limit = 8;
+    SchedulerDoneNotifications rounds[4];
+    ASSERT_EQ(f.acquire_ordered(rounds[0], 5), 0);
+    ASSERT_EQ(f.acquire_ordered(rounds[1], 5), 0);
+    ASSERT_EQ(f.acquire_ordered(rounds[2], 6), 0);
+    ASSERT_EQ(f.acquire_ordered(rounds[3], 6), 0);
+    EXPECT_EQ(f.counts.created, 1);
+    EXPECT_EQ(f.counts.prepared, 1);
+    EXPECT_EQ(f.counts.mapped, 8u);
+    for (const auto &round : rounds) {
+        EXPECT_EQ(round.owner, rounds[0].owner);
+        EXPECT_EQ(round.mapping, rounds[0].mapping);
+        ASSERT_EQ(round.addresses().size(), 8u);
+        EXPECT_NE(round.addresses().front(), round.addresses().back());
+    }
+    for (auto &round : rounds)
+        round = {};
+    EXPECT_EQ(f.cache.release(), 0);
+    EXPECT_EQ(f.counts.allocated, 0u);
+}
+
+TEST(SchedulerNotificationCache, OrderedGrantExhaustionDoesNotGrowOrInvalidateLiveMappings) {
+    Fixture f;
+    f.counts.capacity_limit = 6;
+    SchedulerDoneNotifications first, rejected, next;
+    ASSERT_EQ(f.acquire_ordered(first, 5), 0);
+    f.counts.capacity_limit = 12;
+    EXPECT_THROW(f.acquire_ordered(rejected, 7), SchedulerNotificationQuotaExceeded);
+    EXPECT_FALSE(rejected.owner);
+    EXPECT_TRUE(rejected.addresses().empty());
+    ASSERT_EQ(f.acquire_ordered(next, 6), 0);
+    EXPECT_EQ(next.mapping, first.mapping);
+    EXPECT_EQ(f.counts.mapped, 6u);
+    EXPECT_EQ(f.counts.prepared, 1);
+    first = next = {};
+    ASSERT_EQ(f.cache.release(), 0);
+    ASSERT_EQ(f.cache.reopen(), 0);
+    ASSERT_EQ(f.acquire_ordered(next, 12), 0);
+    EXPECT_EQ(next.addresses().size(), 12u);
+    EXPECT_EQ(f.counts.mapped, 18u);
+    EXPECT_EQ(f.counts.prepared, 2);
+    next = {};
+    EXPECT_EQ(f.cache.release(), 0);
+}
+
+TEST(SchedulerNotificationCache, InsufficientFirstRequestDoesNotFreezeAnUnusableGrant) {
+    for (const size_t initial_grant : {size_t{0}, size_t{4}}) {
+        SCOPED_TRACE(initial_grant);
+        Fixture f;
+        f.counts.capacity_limit = initial_grant;
+        SchedulerDoneNotifications lease;
+        EXPECT_THROW(f.acquire_ordered(lease, 5), SchedulerNotificationQuotaExceeded);
+        EXPECT_FALSE(lease.owner);
+        EXPECT_TRUE(lease.addresses().empty());
+        EXPECT_EQ(f.counts.allocated, 0u);
+        EXPECT_EQ(f.counts.prepared, 1);
+        f.counts.capacity_limit = 12;
+        ASSERT_EQ(f.acquire_ordered(lease, 5), 0);
+        EXPECT_EQ(lease.addresses().size(), 12u);
+        EXPECT_EQ(f.counts.mapped, 12u);
+        EXPECT_EQ(f.counts.prepared, 2);
+        lease = {};
+        EXPECT_EQ(f.cache.release(), 0);
+    }
+}
+
+class ObservedMutex {
+public:
+    static inline thread_local std::promise<bool> *on_lock = nullptr;
+
+    void lock() {
+        std::unique_lock lock(mutex_);
+        // The owner cannot unlock between observing contention and entering the wait.
+        if (auto *probe = std::exchange(on_lock, nullptr)) probe->set_value(held_);
+        if (!available_.wait_for(lock, std::chrono::seconds(10), [&] {
+                return !held_;
+            }))
+            throw std::runtime_error("cache test mutex remained locked");
+        held_ = true;
+    }
+    void unlock() {
+        std::lock_guard lock(mutex_);
+        held_ = false;
+        available_.notify_one();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable available_;
+    bool held_{false};
+};
+
+TEST(SchedulerNotificationCache, OrderedCloseDuringColdAcquisitionPreservesThePublishedLease) {
+    scheduler_notification_test::CacheFixture<BasicSchedulerNotificationCache<ObservedMutex>> f;
+    f.counts.capacity_limit = 6;
+    SchedulerDoneNotifications lease, refused;
+    std::promise<void> creation_entered, continue_creation;
+    std::promise<bool> close_contended;
+    auto creating = creation_entered.get_future();
+    auto resume_creation = continue_creation.get_future();
+    auto closing = close_contended.get_future();
+    auto acquisition = std::async(std::launch::async, [&] {
+        return f.cache.acquire_ordered(
+            &f.context, 5, 2,
+            [&](void *context, SchedulerNotificationPurpose purpose) {
+                creation_entered.set_value();
+                resume_creation.get();
+                return std::make_shared<FakePool>(context, purpose, f.counts);
+            },
+            &lease
+        );
+    });
+    if (creating.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        continue_creation.set_value();
+        FAIL() << "acquisition did not reach pool creation";
+    }
+    auto release = std::async(std::launch::async, [&] {
+        ObservedMutex::on_lock = &close_contended;
+        return f.cache.release();
+    });
+    const auto close_status = closing.wait_for(std::chrono::seconds(10));
+    continue_creation.set_value();
+    ASSERT_EQ(close_status, std::future_status::ready);
+    ASSERT_TRUE(closing.get()) << "close did not contend with pool creation";
+    ASSERT_EQ(acquisition.get(), 0);
+    EXPECT_NE(release.get(), 0);
+    EXPECT_EQ(f.counts.released, 0);
+    EXPECT_EQ(f.counts.allocated, 6u);
+    ASSERT_EQ(lease.addresses().size(), 6u);
+    EXPECT_NE(f.acquire_ordered(refused, 5), 0);
+    EXPECT_FALSE(refused.owner);
+    lease = {};
+    EXPECT_EQ(f.cache.release(), 0);
+    EXPECT_EQ(f.counts.allocated, 0u);
+}
+
+TEST(SchedulerNotificationCache, OrderedCloseRetainsBorrowedAddressesAndStopsFurtherAcquisition) {
+    Fixture f;
+    f.counts.capacity_limit = 6;
+    SchedulerDoneNotifications lease, refused;
+    ASSERT_EQ(f.acquire_ordered(lease, 5), 0);
+    EXPECT_NE(f.cache.release(), 0);
+    EXPECT_EQ(f.counts.released, 0);
+    EXPECT_EQ(f.counts.allocated, 6u);
+    EXPECT_NE(f.acquire_ordered(refused, 5), 0);
+    EXPECT_FALSE(refused.owner);
+    lease = {};
+    f.counts.fail_release = true;
+    EXPECT_EQ(f.cache.release(), -7);
+    EXPECT_EQ(f.counts.allocated, 6u);
+    f.counts.fail_release = false;
+    EXPECT_EQ(f.cache.release(), 0);
+    EXPECT_EQ(f.counts.allocated, 0u);
+}
+
+TEST(SchedulerNotificationCache, OrderedResetAbandonsOldLeasesBeforeReopeningTheGrant) {
+    Fixture f;
+    f.counts.capacity_limit = 6;
+    SchedulerDoneNotifications old, current;
+    ASSERT_EQ(f.acquire_ordered(old, 5), 0);
+    f.cache.abandon();
+    EXPECT_EQ(f.counts.abandoned, 1);
+    EXPECT_EQ(f.counts.released, 0);
+    EXPECT_NE(f.acquire_ordered(current, 5), 0);
+    ASSERT_EQ(f.cache.reopen(), 0);
+    ASSERT_EQ(f.acquire_ordered(current, 5), 0);
+    EXPECT_NE(current.owner, old.owner);
+    EXPECT_NE(current.mapping, old.mapping);
+    EXPECT_NE(current.addresses().front(), old.addresses().front());
+    old = current = {};
+    EXPECT_EQ(f.cache.release(), 0);
+    EXPECT_EQ(f.counts.released, 1);
+}
 
 TEST(SchedulerNotificationCache, CalendarQuotaWaitsForLivePredecessorAndRetriesAcrossSlots) {
     Fixture f;
@@ -76,7 +257,6 @@ TEST(SchedulerNotificationCache, ReusesAndGrowsUnleasedPoolWithIndependentPurpos
     first = {};
     ASSERT_EQ(f.acquire(first, 16), 0);
     EXPECT_EQ(first.owner.get(), identity);
-    EXPECT_EQ(first.add_addresses[14], 0u);
     SchedulerDoneNotifications mix;
     ASSERT_EQ(f.acquire(mix, 6, SchedulerNotificationPurpose::MIX_ACK), 0);
     EXPECT_NE(mix.owner, first.owner);
@@ -132,16 +312,6 @@ TEST(SchedulerNotificationCache, RefusesReuseAcrossContextGenerations) {
     EXPECT_EQ(f.counts.created, 1);
     EXPECT_EQ(f.cache.release(), 0);
 }
-TEST(SchedulerNotificationCache, CounterAliasesArePurposeSpecific) {
-    Fixture f;
-    SchedulerDoneNotifications counter;
-    ASSERT_EQ(f.acquire(counter, 4, SchedulerNotificationPurpose::COMPLETION_COUNTER), 0);
-    EXPECT_EQ(counter.addresses[0], 32u);
-    EXPECT_EQ(counter.add_addresses[0], 40u);
-    counter = {};
-    EXPECT_EQ(f.cache.release(), 0);
-}
-
 TEST(SchedulerNotificationCache, FailedHbgAllocationRetiresThePartialPoolAndCanBeRetried) {
     for (auto purpose :
          {SchedulerNotificationPurpose::HBG_REQUIRED_TASK_STATE,
@@ -152,15 +322,12 @@ TEST(SchedulerNotificationCache, FailedHbgAllocationRetiresThePartialPoolAndCanB
         SchedulerDoneNotifications lease;
         EXPECT_THROW(f.acquire(lease, 4, purpose), std::runtime_error);
         EXPECT_EQ(lease.owner, nullptr);
-        EXPECT_TRUE(lease.addresses.empty());
+        EXPECT_TRUE(lease.addresses().empty());
         f.counts.capacity_limit = 4;
         ASSERT_EQ(f.acquire(lease, 4, purpose), 0);
         EXPECT_EQ(f.counts.released, 1);
         EXPECT_EQ(f.counts.created, 2);
-        EXPECT_EQ(lease.addresses.back(), 32u);
-        EXPECT_EQ(
-            lease.add_addresses.back(), purpose == SchedulerNotificationPurpose::HBG_REQUIRED_TASK_STATE ? 0u : 40u
-        );
+        EXPECT_NE(lease.addresses().back(), 0u);
         lease = {};
         EXPECT_EQ(f.cache.release(), 0);
     }
@@ -176,7 +343,7 @@ TEST(SchedulerNotificationCache, LargerGraphReclaimsIdleOptionalPoolsButPreserve
     auto replay = captured.owner;
     supply = bootstrap = captured = {};
     ASSERT_EQ(f.acquire(required, 6, SchedulerNotificationPurpose::HBG_REQUIRED_COMPLETION_COUNTER), 0);
-    EXPECT_EQ(required.add_addresses.back(), 40u);
+    EXPECT_NE(required.addresses().back(), 0u);
     EXPECT_EQ(f.counts.prepared, 5);
     EXPECT_EQ(f.counts.released, 2);
     EXPECT_EQ(f.counts.allocated, 8u);
@@ -209,23 +376,20 @@ TEST(SchedulerNotificationCache, FailedOptionalReclaimRetainsResourcesForRetry) 
     EXPECT_EQ(f.counts.allocated, 4u);
     f.counts.fail_release = false;
     ASSERT_EQ(f.acquire(lease, 4, SchedulerNotificationPurpose::HBG_REQUIRED_TASK_STATE), 0);
-    EXPECT_NE(lease.addresses.back(), 0u);
+    EXPECT_NE(lease.addresses().back(), 0u);
     lease = {};
     EXPECT_EQ(f.cache.release(), 0);
     EXPECT_EQ(f.counts.allocated, 0u);
 }
 
-TEST(SchedulerNotificationCache, CapacityFallbackKeepsWholeCounterPairsAndLease) {
+TEST(SchedulerNotificationCache, CapacityFallbackZeroFillsUnavailableCountersAndKeepsLease) {
     Fixture f;
     f.counts.capacity_limit = 2;
     SchedulerDoneNotifications counter;
     ASSERT_EQ(f.acquire(counter, 4, SchedulerNotificationPurpose::COMPLETION_COUNTER), 0);
-    ASSERT_EQ(counter.addresses.size(), 4u);
-    ASSERT_EQ(counter.add_addresses.size(), 4u);
-    EXPECT_EQ(counter.addresses[0], 32u);
-    EXPECT_EQ(counter.add_addresses[0], 40u);
-    EXPECT_EQ(counter.addresses[2], 0u);
-    EXPECT_EQ(counter.add_addresses[2], 0u);
+    ASSERT_EQ(counter.addresses().size(), 4u);
+    EXPECT_EQ(counter.addresses()[0], 32u);
+    EXPECT_EQ(counter.addresses()[2], 0u);
     EXPECT_NE(counter.owner, nullptr);
     EXPECT_NE(f.cache.release(), 0);
     counter = {};

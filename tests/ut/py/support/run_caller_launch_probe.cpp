@@ -890,7 +890,7 @@ public:
     ) override {
         // A6 CntNotify slots are 128 bytes with the ADD alias at byte 32.
         if (std::strcmp(get_platform(), "a6") == 0)
-            return scheduler_test::acquire_notifications<128, 32>(purpose, count, out);
+            return scheduler_test::acquire_notifications<128>(purpose, count, out);
         return scheduler_test::acquire_notifications(purpose, count, out);
     }
 };

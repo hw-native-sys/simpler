@@ -121,7 +121,7 @@ int DeviceRunner::capture_owned_context(int device_id) {
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     owned_context_ = context;
-    return 0;
+    return scheduler_notifications_.reopen();
 }
 
 int DeviceRunner::bind_current_thread(int device_id) {
