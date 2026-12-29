@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <optional>
@@ -4182,6 +4183,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         if (dfx_rc != 0) return dfx_rc;
         dfx_execution_gm_ = nullptr;
     }
+    if (const int err = release_frequency_ring(abandon_device_resources); err != 0) return err;
 
     // Teardown invariant: finalize_common() is the single place that releases
     // every RTS/device-owning resource, and the subclass runs it BEFORE its
@@ -4740,6 +4742,65 @@ int DeviceRunnerBase::ensure_device_run_result_region(
     return 0;
 }
 
+int DeviceRunnerBase::release_frequency_ring(bool abandon_device_resources) {
+    frequency_ring_ready_ = false;
+    if (!abandon_device_resources && frequency_ring_) {
+        if (const int rc = mem_alloc_.free(frequency_ring_); rc != 0) return rc;
+    }
+    frequency_ring_ = nullptr;
+    return 0;
+}
+
+simpler::dfx::FrequencyReader DeviceRunnerBase::frequency_reader(const simpler::dfx::FrequencyCpus &cpus) noexcept try {
+    aclrtContext context = nullptr;
+    if (const int rc = aclrtGetCurrentContext(&context); rc != 0 || !context) {
+        LOG_WARN("ChipSwimlane: no context for AI Core frequency sampling on device %d (rc=%d)", device_id_, rc);
+        return {};
+    }
+    if (!frequency_ring_ready_) {
+        using Ring = simpler::dfx::FrequencyRing;
+        if (std::none_of(std::begin(cpus.physical), std::end(cpus.physical), [](auto id) {
+                return id != 0;
+            }))
+            return {};
+        // A failed rollback still owns storage. Never publish or overwrite its address.
+        if (frequency_ring_ && release_frequency_ring(false) != 0) return {};
+        int rc = 0;
+        frequency_ring_ = static_cast<Ring *>(mem_alloc_.alloc(sizeof(Ring), &rc));
+        const char *stage = "allocation";
+        if (frequency_ring_ && rc == 0) {
+            stage = "reset";
+            rc = device_memset(frequency_ring_, 0, offsetof(Ring, samples));
+            if (rc == 0) {
+                stage = "topology upload";
+                rc = copy_to_device(&frequency_ring_->cpus, &cpus, sizeof(cpus));
+            }
+        }
+        if (!frequency_ring_ || rc != 0) {
+            LOG_WARN("ChipSwimlane: frequency ring %s failed on device %d (rc=%d)", stage, device_id_, rc);
+            (void)release_frequency_ring(false);
+            return {};
+        }
+        frequency_ring_ready_ = true;
+    }
+    return {
+        frequency_ring_,
+        [this, context, kernel = execution_mode_latch().is_kernel()](void *dst, const void *src, size_t bytes) -> int {
+            if (const int rc = aclrtSetCurrentContext(context); rc != 0) return rc;
+            if (!kernel) return copy_from_device(dst, src, bytes);
+            // The writer can overlap an unrelated GLOBAL capture on this context.
+            auto mode = ACL_MODEL_RI_CAPTURE_MODE_RELAXED;
+            if (const int rc = aclmdlRICaptureThreadExchangeMode(&mode); rc != 0) return rc;
+            const int rc = copy_from_device(dst, src, bytes);
+            const int restore = aclmdlRICaptureThreadExchangeMode(&mode);
+            return rc != 0 ? rc : restore;
+        }
+    };
+} catch (...) {
+    LOG_WARN("ChipSwimlane: cannot initialize frequency reader on device %d", device_id_);
+    return {};
+}
+
 int DeviceRunnerBase::bind_dfx_execution(KernelArgs &args, uint32_t features) {
     args.dfx_enabled_features = features;
     if (features == 0) {
@@ -4787,7 +4848,11 @@ int DeviceRunnerBase::bind_dfx_execution(KernelArgs &args, uint32_t features) {
 
 int DeviceRunnerBase::open_dfx_execution(const KernelArgs &args) {
     if (args.dfx_enabled_features == 0) return 0;
-    return dfx_execution_.open(args.dfx_recording_key, args.dfx_enabled_features) ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    if (!dfx_execution_.open(args.dfx_recording_key, args.dfx_enabled_features)) return PTO_RUNTIME_ERR_INTERNAL;
+    // Core Swimlane on A5 allocates its required backing after the END queue.
+    if (args.dfx_enabled_features & dfx_feature_bit(DfxExecutionFeature::ChipSwimlane))
+        chip_swimlane_collector_.bind_frequency();
+    return 0;
 }
 
 const DfxExecutionEndRecord *DeviceRunnerBase::program_dfx_end(const PreparedExecution &prepared) const {
@@ -5512,6 +5577,7 @@ int DeviceRunnerBase::prepare_caller_resources(PreparedExecution &prepared) {
         }
     };
     if (!dfx_execution_.open_live(key, features, publish)) return PTO_RUNTIME_ERR_INTERNAL;
+    if (opened & chip) chip_swimlane_collector_.bind_frequency();
     rollback_window.dismiss();
     prepared.caller_dfx_open = opened;
     prepared.diagnostic_window_open = true;

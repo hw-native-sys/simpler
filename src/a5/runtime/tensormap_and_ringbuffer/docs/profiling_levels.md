@@ -238,10 +238,15 @@ not republish a level or clear producer-owned queues.
 | Level | Collects |
 | ----- | -------- |
 | 0 | Nothing (disabled) |
-| 1 | AICore timing only (start/end/task_token) — AICPU `complete_task` is bypassed |
+| 1 | AICore timing (start/end/task_token) and optional AI Core frequency — AICPU `complete_task` is bypassed |
 | 2 | + Scheduler per-task dispatch_time, finish_time |
 | 3 | + Scheduler phases (`SCHED_*`) |
 | 4 | + Orchestrator phases (full) |
+
+On hardware, levels 1–4 also request
+[AI Core frequency samples](../../../../../docs/dfx/chip-swimlane-profiling.md#ai-core-frequency-sampling)
+every 1 ms when a spare callback runs on an idle physical AICPU core.
+A synchronous HAL query can delay END and cause a launch timeout.
 
 At level 1 the AICore record carries the full `task_token`
 (`(ring_id << 32) | local_id`), read straight from

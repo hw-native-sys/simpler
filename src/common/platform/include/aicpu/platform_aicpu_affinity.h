@@ -96,6 +96,7 @@ struct AicpuEntryGateResult {
     int32_t callback_index{-1};
     int32_t status{-1};
     bool execute{false};
+    bool sampler{false};
 };
 
 struct AicpuEntryGateInitializer {
@@ -105,6 +106,8 @@ struct AicpuEntryGateInitializer {
     // The initializer must be independent of admission, TLS and other callbacks.
     bool initialize_on_first_callback{false};
     int32_t preflight_status{0};
+    // Return one dropped callback index or -1 after all execution slots are assigned.
+    int32_t (*select_sampler)(const int32_t *cpus, const int32_t *roles, int32_t count, int32_t active){nullptr};
 };
 
 // All participants provide the same trusted N and execution binding. A local

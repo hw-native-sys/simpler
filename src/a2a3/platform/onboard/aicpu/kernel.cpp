@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "aicpu/native_invocation_entry.h"
+#include "aicpu/soc_frequency_aicpu.h"
 #include "aicpu/abort_aicore_startup.h"
 #include "aicpu_loader/finalize_args.h"
 #include "aicpu/cache_maintenance.h"
@@ -194,9 +195,10 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         configure_dfx_execution_aicpu,
         aicpu_finish_dfx_execution
     };
+    auto initializer = invocation.initializer();
+    initializer.select_sampler = select_frequency_sampler;
     const auto entry = platform_aicpu_entry_gate_filter(
-        runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        invocation.initializer()
+        runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks, initializer
     );
     const int status = invocation.complete(
         entry,
@@ -218,7 +220,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
         [runtime, args] {
             (void)abort_aicore_startup(runtime, args->regs);
         },
-        [] {
+        [&entry] {
+            finish_frequency_role(entry);
             return platform_aicpu_affinity_bind_thread(nullptr);
         }
     );

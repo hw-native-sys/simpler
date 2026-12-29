@@ -1108,6 +1108,23 @@ platform_single_case(test_aicore_pmu_lease.cpp
     INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/host)
 set_target_properties(test_aicore_pmu_lease PROPERTIES ENABLE_EXPORTS ON)
 
+# Drive the device sampler with a simulated HAL and counter.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    platform_case(test_soc_frequency.cpp PER_ARCH PER_RUNTIME TIER aicpu
+        SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicpu/soc_frequency_aicpu.cpp
+                ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+                ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/cache_ops.cpp
+        INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/support/frequency)
+    foreach(_arch IN ITEMS a2a3 a5)
+        foreach(_rt IN ITEMS tmr hbg)
+            target_link_options(test_${_arch}_${_rt}_soc_frequency PRIVATE
+                -Wl,--wrap=sched_getcpu -Wl,--wrap=_Z17get_sys_cnt_aicpuv)
+        endforeach()
+    endforeach()
+else()
+    simpler_ut_exclude_case(test_soc_frequency.cpp)
+endif()
+
 # The runtime status header selects the error catalogue from the platform include tree.
 platform_cases(
     test_arena_replacement_transaction.cpp

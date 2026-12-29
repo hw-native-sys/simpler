@@ -222,7 +222,8 @@ bool ChipSwimlaneCollector::set_json_extension(
 int ChipSwimlaneCollector::initialize(
     int num_aicore, int aicpu_thread_num, int device_id, ChipSwimlaneLevel chip_swimlane_level,
     const ChipSwimlaneAllocCallback &alloc_cb, ChipSwimlaneRegisterCallback register_cb,
-    const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb
+    const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb,
+    std::function<simpler::dfx::FrequencyReader()> frequency
 ) try {
     if (register_cb != nullptr && unregister_cb == nullptr) {
         LOG_ERROR("ChipSwimlane collector registration requires an unregister callback");
@@ -609,6 +610,7 @@ int ChipSwimlaneCollector::initialize(
 
     LOG_INFO("Performance profiling initialized (dynamic buffer mode)");
     guard.commit();
+    frequency_export_.open = std::move(frequency);
     perf_shared_mem_dev_ = perf_dev_ptr;
     aicore_ring_addr_table_dev_ = rotation_table_dev;
     publish_shared_memory(perf_dev_ptr, perf_host_ptr, total_size);
@@ -2639,7 +2641,7 @@ int ChipSwimlaneCollector::export_swimlane_json() {
 // lookup, func_id resolution against deps.json). Moving the join into Python
 // makes the schema easy to evolve without round-tripping through C++ + a
 // rebuild, and shrinks this file to a pure dump.
-int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
+int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data, simpler::dfx::FrequencyExport *sampling) {
     auto extension = [&data](ChipSwimlaneExtensionSection section) -> const std::string * {
         const std::string &value = data.json_extensions[static_cast<size_t>(section)];
         return value.empty() ? nullptr : &value;
@@ -2934,6 +2936,8 @@ int ChipSwimlaneCollector::write_swimlane_json(const RunExport &data) {
     }
     outfile << "\n  },\n";
 
+    if (sampling && data.execution_end) sampling->write(outfile, *data.execution_end);
+
     // A file owns one execution. Within it (core_id, reg_task_id) joins
     // the compact task rows. Calendar appends block index and block count.
     {
@@ -3101,6 +3105,7 @@ int ChipSwimlaneCollector::finalize(
 
     // Only now: the readers whose storage this releases are joined.
     release_retained_run_resources();
+    frequency_export_.reset(device_id_);
 
     // `stop()` has joined every drain owner and every collector shard, so
     // storage a close could not prove safe to touch is now unreachable by any
@@ -3326,7 +3331,7 @@ size_t ChipSwimlaneCollector::retained_fixed_overhead() const {
     const size_t tombstones = simpler::dfx::runs::kMaxTombstones * sizeof(uint64_t);
     const size_t recording_metadata = recordings * retained_run_fixed_bytes();
     return skeleton + counters + views + buckets + tombstones + recording_metadata + sizeof(run_errors_) +
-           simpler::dfx::runs::kWriterScratchBytes;
+           sizeof(frequency_export_) + simpler::dfx::runs::kWriterScratchBytes;
 }
 
 bool ChipSwimlaneCollector::reserve_artifact_directory(const std::string &output_root, std::string *reserved_dir) {
@@ -4568,7 +4573,7 @@ void ChipSwimlaneCollector::release_run_slot(size_t slot) {
 int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &path) {
     if (data.direct_destination) {
         data.artifact_path = path;
-        return write_swimlane_json(data);
+        return write_swimlane_json(data, &frequency_export_);
     }
 
     const std::string tmp = path + ".tmp";
@@ -4584,7 +4589,7 @@ int ChipSwimlaneCollector::publish_run_file(RunExport &data, const std::string &
     // must come into existence only through the link below, or a reader could
     // see a half-written artifact under the name that means "complete".
     data.artifact_path = tmp;
-    const int rc = write_swimlane_json(data);
+    const int rc = write_swimlane_json(data, &frequency_export_);
     if (rc != 0) {
         ::unlink(tmp.c_str());
         return rc;

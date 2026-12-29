@@ -3502,6 +3502,10 @@ protected:
     bool credit_notifiers_installed_{false};
 
     ChipSwimlaneCollector chip_swimlane_collector_;
+    simpler::dfx::FrequencyReader frequency_reader(const simpler::dfx::FrequencyCpus &cpus) noexcept;
+    int release_frequency_ring(bool abandon_device_resources);
+    simpler::dfx::FrequencyRing *frequency_ring_{nullptr};
+    bool frequency_ring_ready_{false};
     std::mutex dfx_execution_setup_mu_;
     void *dfx_execution_gm_{nullptr};
     // Not a collector: the state the runtime's bind writes into, read by

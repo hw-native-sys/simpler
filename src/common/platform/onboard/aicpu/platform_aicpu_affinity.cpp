@@ -88,6 +88,7 @@ static bool filter_gate_impl(
     // record is thread-exclusive; the previously bound cell is left untouched.
     affinity_tls_key().invalidate();
 
+    constexpr int32_t kSampler = -2;
     const bool valid = allowed_cpus != nullptr && allowed_count > 0 && allowed_count <= MAX_GATE_THREADS &&
                        allowed_count <= total_launched;
     const bool legacy_valid = allowed_cpus != nullptr && allowed_count > 0 && allowed_count <= MAX_GATE_THREADS &&
@@ -190,6 +191,12 @@ static bool filter_gate_impl(
             const int32_t init_status = native->initialize(native->context);
             if (init_status != 0) s_filter_entry_status = init_status;
         }
+        if (native && native->select_sampler && s_filter_entry_status == 0) {
+            const int32_t slot =
+                native->select_sampler(s_filter_thread_cpu, s_filter_thread_exec_idx, total_launched, allowed_count);
+            if (slot >= 0 && slot < total_launched && s_filter_thread_exec_idx[slot] == -1)
+                s_filter_thread_exec_idx[slot] = kSampler;
+        }
     }
 
     simpler::AffinityTlsRecord *record = nullptr;
@@ -207,7 +214,8 @@ static bool filter_gate_impl(
         error == 0 && (native == nullptr || s_filter_entry_status == 0) && s_filter_thread_exec_idx[idx] >= 0;
     if (survive) record->attach(&s_filter_thread_exec_idx[idx]);
     else affinity_tls_key().invalidate();
-    if (result != nullptr) *result = {idx, error != 0 ? -1 : s_filter_entry_status, survive};
+    const bool sampler = error == 0 && s_filter_thread_exec_idx[idx] == kSampler;
+    if (result != nullptr) *result = {idx, error != 0 ? -1 : s_filter_entry_status, survive, sampler};
 
     // Reset gate state after the last thread has read its result.
     if (s_filter_cleanup.fetch_add(1, std::memory_order_acq_rel) + 1 == total_launched) {
@@ -223,6 +231,8 @@ static bool filter_gate_impl(
             "AICPU filter gate: thread idx=%d cpu=%d exec_idx=%d ACTIVE(%s)", idx, cpu,
             platform_aicpu_affinity_thread_idx(), role
         );
+    } else if (sampler) {
+        LOG_INFO("AICPU filter gate: thread idx=%d cpu=%d SAMPLER", idx, cpu);
     } else {
         LOG_INFO("AICPU filter gate: thread idx=%d cpu=%d DROPPED", idx, cpu);
     }

@@ -292,7 +292,8 @@ struct RetainedRunsFixture {
 
     RetainedRunsFixture(
         const char *name, int cores, int threads, size_t budget_bytes = 0,
-        ChipSwimlaneLevel collection_level = ChipSwimlaneLevel::TASK_TIMING, bool host_orchestrated = false
+        ChipSwimlaneLevel collection_level = ChipSwimlaneLevel::TASK_TIMING, bool host_orchestrated = false,
+        simpler::dfx::FrequencyReader frequency = {}
     ) :
         dir(name),
         num_aicore(cores),
@@ -304,8 +305,15 @@ struct RetainedRunsFixture {
         // it decides whether to size a device orch-phase pool.
         if (host_orchestrated) collector.set_host_orchestrated(true);
         EXPECT_EQ(
-            collector.initialize(cores, threads, /*device_id=*/0, level, retained_alloc, nullptr, retained_free), 0
+            collector.initialize(
+                cores, threads, /*device_id=*/0, level, retained_alloc, nullptr, retained_free, nullptr,
+                [frequency] {
+                    return frequency;
+                }
+            ),
+            0
         );
+        collector.bind_frequency();
         collector.start(retained_thread_factory);
     }
 
@@ -2681,8 +2689,16 @@ TEST(ChipSwimlaneRetainedRunsTest, IdleKernelRecordingReservesNoOutput) {
     EXPECT_TRUE(fs::is_empty(fx.dir.path()));
 }
 
-static void check_program_execution_output(bool retain) {
-    RetainedRunsFixture fx("program-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHED_PHASES);
+static int copy_frequency(void *dst, const void *src, size_t bytes) {
+    std::memcpy(dst, src, bytes);
+    return 0;
+}
+
+static void check_program_execution_output(bool retain, simpler::dfx::FrequencyRing *ring = nullptr) {
+    RetainedRunsFixture fx(
+        "program-device-ends", 1, 1, 0, ChipSwimlaneLevel::SCHED_PHASES, false, {ring, copy_frequency}
+    );
+    EXPECT_EQ(get_chip_swimlane_header(fx.shm())->frequency_ring, reinterpret_cast<uint64_t>(ring));
     fx.collector.configure_retained_runs(retain, simpler::dfx::runs::kDefaultBudgetBytes);
     std::vector<fs::path> recordings;
     constexpr simpler::dfx::HostInvocation kHostSpans[] = {{43, 67102}, {43, 67101}};
@@ -2732,6 +2748,11 @@ static void check_program_execution_output(bool retain) {
         chip_swimlane_aicpu_record_sched_phase(0, SchedPhaseKind::Dispatch, 800, 2200, 0, count);
         chip_swimlane_aicpu_flush_sched_phase_buffer(0);
         chip_swimlane_aicpu_flush(0, cores, 1);
+        if (ring) {
+            ring->samples[i] = {100 + i, 1850, 0};
+            ring->cursor = i + 1;
+            simpler::dfx::device_execution::set_feature_resource(DfxExecutionFeature::ChipSwimlane, ring->seal(i));
+        }
         aicpu_finish_dfx_execution(0);
     }
 
@@ -2750,6 +2771,9 @@ static void check_program_execution_output(bool retain) {
     for (size_t i = 0; i < std::size(keys); ++i) {
         const uint64_t sequence = i + 1;
         const auto body = read_file(execution_file(recordings[i], sequence));
+        if (ring) {
+            EXPECT_NE(body.find(R"("aicore_mhz": [[)" + std::to_string(100 + i) + ", 1850]]"), std::string::npos);
+        }
         EXPECT_EQ(task_rows(body), 2 * (i + 1));
         EXPECT_NE(body.find("\"execution_end\": {\"sequence\": " + std::to_string(sequence)), std::string::npos);
         EXPECT_NE(
@@ -2767,14 +2791,78 @@ TEST(ChipSwimlaneRetainedRunsTest, OneShotEndAndRowsFollowTheirOwnProgramOwner) 
     check_program_execution_output(true);
 }
 
+TEST(ChipSwimlaneRetainedRunsTest, DelayedExportUsesEachDeviceWindowOnce) {
+    for (bool retain : {false, true}) {
+        auto ring = std::make_unique<simpler::dfx::FrequencyRing>();
+        check_program_execution_output(retain, ring.get());
+    }
+}
+
 static void occupy_graph_budget(RetainedRunsFixture &fx, uint64_t key, size_t bytes) {
     ASSERT_GT(bytes, sizeof(std::string) + 3);
     std::string pad(bytes - sizeof(std::string) - 1, ' ');
-    pad.front() = '[';
+    constexpr std::string_view row = "[[0, 1, 1, 101, 102, 1]";
+    ASSERT_GT(pad.size(), row.size());
+    pad.replace(0, row.size(), row);
     pad.back() = ']';
     ASSERT_TRUE(
         fx.collector.set_json_extension(key, ChipSwimlaneExtensionSection::AicoreTasks, pad.data(), pad.size())
     );
+}
+
+TEST(ChipSwimlaneRetainedRunsTest, FrequencyExportLeavesReplayBudgetIntactAfterWriterRetry) {
+    using namespace simpler::dfx;
+    constexpr size_t budget = 20ull * 1024 * 1024;
+    constexpr size_t scratch = FrequencyRing::capacity * sizeof(FrequencyPoint);
+    auto ring = std::make_unique<FrequencyRing>();
+    ring->cursor = FrequencyRing::capacity;
+    for (uint64_t i = 0; i < ring->cursor; ++i)
+        ring->samples[i] = {100 + i, 1650, 0};
+    for (bool retry : {false, true}) {
+        ChipSwimlaneCollector *owner = nullptr;
+        size_t during_copy = 0;
+        auto copy = [&](void *dst, const void *src, size_t bytes) {
+            during_copy = owner->retained_run_stats_for_test().host_charged;
+            return copy_frequency(dst, src, bytes);
+        };
+        RetainedRunsFixture fx(
+            "frequency-full", 1, 1, budget, ChipSwimlaneLevel::TASK_TIMING, false, {ring.get(), copy}
+        );
+        ExecutionService keys;
+        const auto key = keys.allocate_recording_key();
+        const CoreType type = CoreType::AIC;
+        owner = &fx.collector;
+        if (retry) {
+            fx.collector.set_writer_thread_factory_for_test([](std::function<void()>) -> std::thread {
+                throw std::bad_alloc();
+            });
+            EXPECT_THROW(fx.admit(key), std::bad_alloc);
+            fx.collector.set_writer_thread_factory_for_test({});
+            ASSERT_EQ(fx.collector.initialize(1, 1, 0, fx.level, retained_alloc, nullptr, retained_free), 0);
+        }
+        fx.begin(key, &type);
+        const int cores[] = {0};
+        chip_swimlane_aicpu_flush(0, cores, 1);
+        const auto charged = [&] {
+            return fx.collector.retained_run_stats_for_test().host_charged;
+        };
+        const size_t leave = scratch - (retry ? 0 : 1);
+        occupy_graph_budget(fx, key, budget - charged() - leave);
+        DfxExecutionEndRecord end{
+            1, key, 100, 100 + FrequencyRing::capacity, 0, dfx_feature_bit(DfxExecutionFeature::ChipSwimlane), {}
+        };
+        dfx_feature_end(end, DfxExecutionFeature::ChipSwimlane).resource = ring->seal(0);
+        ASSERT_TRUE(fx.collector.accept_execution_end(end));
+        ASSERT_EQ(budget - charged(), leave);
+        fx.collector.run_close(key, true);
+        std::string error;
+        ASSERT_TRUE(fx.collector.flush_retained_runs(8000, &error)) << error;
+        const auto body = read_file(execution_file(fx.dir.path(), 1));
+        EXPECT_EQ(task_rows(body), 1u);
+        EXPECT_NE(body.find("[65635, 1650]"), std::string::npos);
+        EXPECT_EQ(during_copy, budget - leave);
+        EXPECT_EQ(charged(), fx.collector.retained_fixed_overhead_for_test());
+    }
 }
 
 static void check_graph_timing_budget(bool exact_fit) {

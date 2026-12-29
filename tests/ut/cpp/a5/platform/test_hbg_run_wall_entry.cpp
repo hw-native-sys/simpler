@@ -15,9 +15,12 @@
 #include <cstring>
 #include <thread>
 
+#include "aicpu/platform_aicpu_affinity.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/platform_entry_args.h"
+#include "aicpu/soc_frequency_aicpu.h"
+#include "common/frequency_ring.h"
 #include "common/kernel_args.h"
 #include "common/native_invocation_evidence.h"
 #include "runtime.h"
@@ -32,7 +35,31 @@ thread_local int cpu;
 thread_local int clock_reads;
 std::atomic<int> arrivals{0};
 std::atomic<int> executions{0};
+std::atomic<int> classifications{0};
+std::atomic<int> samplers{0};
 }  // namespace
+
+// Use the real entry gate and observe its placement before any executor starts.
+int32_t select_frequency_sampler(const int32_t *cpus, const int32_t *roles, int32_t count, int32_t active) {
+    EXPECT_EQ(count, kCallbacks);
+    EXPECT_EQ(active, 1);
+    simpler::dfx::FrequencyCpus pool{};
+    for (int i = 0; i < count; ++i) {
+        EXPECT_EQ(cpus[i], i);
+        EXPECT_EQ(roles[i], i == kAllowedCpu ? 0 : -1);
+        pool.add(i, i);
+    }
+    ++classifications;
+    return pool.sampler_index(cpus, roles, count);
+}
+void finish_frequency_role(const AicpuEntryGateResult &entry) {
+    EXPECT_EQ(entry.sampler, cpu == 0);
+    EXPECT_EQ(entry.execute, cpu == kAllowedCpu);
+    if (entry.sampler) {
+        EXPECT_EQ(platform_aicpu_affinity_thread_idx(), -1);
+        ++samplers;
+    }
+}
 
 // The gate queries the CPU after claiming a callback index. Each report admits
 // the next caller, so both the launch indices and CPU identities are fixed.
@@ -56,6 +83,7 @@ void aicpu_finish_rejected_calendar_launch(Runtime *, bool) { ADD_FAILURE() << "
 
 extern "C" void aicpu_reset_execution_entry() {}
 extern "C" int aicpu_execute(Runtime *) {
+    EXPECT_EQ(classifications.load(), 1);
     ++executions;
     EXPECT_EQ(cpu, kAllowedCpu);
     EXPECT_EQ(clock_reads, 2);
@@ -87,6 +115,8 @@ TEST(A5RunWallEntry, FilteredCallbacksDefineBothEndsOfTheLaunch) {
 
     arrivals = 0;
     executions = 0;
+    classifications = 0;
+    samplers = 0;
     std::thread workers[kCallbacks];
     for (int i = 0; i < kCallbacks; ++i) {
         workers[i] = std::thread([&, i] {
@@ -102,6 +132,8 @@ TEST(A5RunWallEntry, FilteredCallbacksDefineBothEndsOfTheLaunch) {
     set_platform_phase_base(0);
     set_platform_entry_args(0, {});
     EXPECT_EQ(executions.load(), 1);
+    EXPECT_EQ(classifications.load(), 1);
+    EXPECT_EQ(samplers.load(), 1);
     EXPECT_EQ(device_run_result_terminal(result.result).state, DeviceRunTerminalState::Succeeded);
     EXPECT_EQ(buffer.header.phase_generation, 7u);
     constexpr int wall = static_cast<int>(AicpuPhase::RunWall);

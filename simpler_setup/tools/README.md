@@ -405,7 +405,7 @@ A statistics summary grouped by function (printed to the console), including Exe
 - **Exec_%**: Exec / Latency percentage (kernel utilization)
 
 The table prints the source `chip_swimlane_level` recorded in
-`chip_swimlane_records.json`. At level 1, only AICore timing is captured, so
+`chip_swimlane_records.json`. At level 1 the task records lack scheduler timing, so
 Latency, Exec%, Head/Tail OH, and Propagation render as `-`, including total
 latency in the TOTAL row. Count, Exec, and Local Setup remain available. The
 `Total Test Time` line is omitted and replaced by an `AICore Observed Span`

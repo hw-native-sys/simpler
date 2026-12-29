@@ -362,3 +362,55 @@ TEST(ChipSwimlaneRunExportTest, HostClockDomainIdOmittedWithoutHostPhaseOrClock)
 
     collector.finalize(nullptr, fixture::fixture_free);
 }
+
+TEST(ChipSwimlaneRunExportTest, FrequencyUsesThePublishedExecutionAtEveryEnabledLevel) {
+    auto ring = std::make_unique<simpler::dfx::FrequencyRing>();
+    ring->cursor = 2;
+    ring->samples[0] = {125, 800, 0};
+    ring->samples[1] = {175, 1850, 0};
+
+    ScratchDir scratch("frequency");
+    ChipSwimlaneCollector collector;
+    ASSERT_EQ(init_collector(collector), 0);
+    fixture::PhaseBuffers buffers;
+    fixture::populate(collector, buffers, scratch.path);
+    auto data = collector.seal_run_export();
+    simpler::dfx::FrequencyExport sampling;
+    sampling.reader = {ring.get(), [](void *dst, const void *src, size_t bytes) {
+                           std::memcpy(dst, src, bytes);
+                           return 0;
+                       }};
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+    EXPECT_EQ(read_file(artifact_path(scratch.path)).find("\"soc_frequency\""), std::string::npos);
+    data.execution_end.emplace();
+    data.execution_end->start_cycle = 100;
+    data.execution_end->end_cycle = 200;
+    dfx_feature_end(*data.execution_end, DfxExecutionFeature::ChipSwimlane).resource = ring->seal(0);
+    for (auto level :
+         {ChipSwimlaneLevel::TASK_TIMING, ChipSwimlaneLevel::SCHEDULE_TIMING, ChipSwimlaneLevel::SCHED_PHASES,
+          ChipSwimlaneLevel::ORCH_PHASES}) {
+        data.level = level;
+        ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+        const auto json = read_file(artifact_path(scratch.path));
+        EXPECT_NE(json.find("\"period_ns\": 1000000,"), std::string::npos);
+        EXPECT_NE(json.find("\"aicore_mhz\": [[125, 800], [175, 1850]]"), std::string::npos);
+    }
+    // A delayed writer preserves the valid suffix and reports the lost point
+    // separately from task collection.
+    ring->cursor = simpler::dfx::FrequencyRing::capacity + 1;
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+    const auto delayed = read_file(artifact_path(scratch.path));
+    EXPECT_EQ(sampling.overwritten, 1u);
+    EXPECT_NE(delayed.find("\"aicore_mhz\": [[175, 1850]]"), std::string::npos);
+    sampling.reader.copy = [](void *, const void *, size_t) {
+        return -1;
+    };
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+    EXPECT_EQ(sampling.failed, 1u);
+    EXPECT_EQ(sampling.empty, 0u);
+    dfx_feature_end(*data.execution_end, DfxExecutionFeature::ChipSwimlane).resource = 0;
+    ASSERT_EQ(ChipSwimlaneCollector::write_swimlane_json(data, &sampling), 0);
+    EXPECT_EQ(sampling.failed, 1u);
+    EXPECT_EQ(sampling.empty, 1u);
+    collector.finalize(nullptr, fixture::fixture_free);
+}

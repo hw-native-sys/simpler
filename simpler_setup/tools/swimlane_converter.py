@@ -46,7 +46,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 
-from simpler_setup.tools import containment
+from simpler_setup.tools import containment, swimlane_frequency
 from simpler_setup.tools._runtime_dispatch import (
     CALENDAR_MODEL,
     HBG_RUNTIME,
@@ -410,7 +410,9 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
         append(
             host, "host_device_uploads", index, 0, record.get("start_host_ns"), record.get("end_host_ns"), dict(record)
         )
-    return {
+    frequency_rows = swimlane_frequency.rows(raw)
+    origin = swimlane_frequency.device_origin(min((row["start_raw"] for row in device), default=None), frequency_rows)
+    result = {
         "chip_swimlane_level": level,
         "runtime": runtime,
         "scheduler_model": scheduler_model,
@@ -421,16 +423,20 @@ def _decode_recorded_window(raw):  # noqa: PLR0912, PLR0915
             "recorded_window": True,
             "clock_domain": "device_syscnt_cycles",
             "clock_freq_hz": frequency,
-            "device_origin_cycles": min((row["start_raw"] for row in device), default=0),
+            "device_origin_cycles": origin,
             "host_origin_ns": min((row["start_raw"] for row in host), default=0),
             "cross_domain_latency_available": False,
             "clock_alignment": {"status": "unavailable", "reason": "recorded window has no replay-local Host anchors"},
             "collection": metadata.get("collection"),
         },
     }
+    points = swimlane_frequency.times(frequency_rows, lambda cycle: (cycle - origin) * 1_000_000 / frequency)
+    if points:
+        result["soc_frequency"] = points
+    return result
 
 
-def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata):
+def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata, soc_frequency=None):
     metadata = dict(timeline_metadata)
     domain = metadata.get("clock_domain")
     if domain not in ("device_syscnt_cycles", "host_monotonic_ns"):
@@ -442,6 +448,11 @@ def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata):
     if any(population.startswith("host_") != host for population in populations):
         raise ValueError("recorded Host and Device intervals need separate trace files")
     lanes = {name: index + 1 for index, name in enumerate(sorted(populations))}
+    frequency_pid = None
+    if not host and soc_frequency:
+        frequency_pid = lanes.get("aicore_tasks")
+        if frequency_pid is None:
+            frequency_pid = lanes["soc_frequency"] = len(lanes) + 1
     events = [
         {"ph": "M", "cat": "__metadata", "name": "process_name", "pid": pid, "args": {"name": f"{name} [{domain}]"}}
         for name, pid in lanes.items()
@@ -472,6 +483,8 @@ def _recorded_trace(tasks, output_path, runtime_name, timeline_metadata):
                 },
             }
         )
+    if frequency_pid is not None:
+        swimlane_frequency.append_track(events, soc_frequency, frequency_pid)
     metadata["runtime"] = resolve_runtime(runtime_name)
     trace = {"traceEvents": events, "metadata": metadata}
     if output_path is not None:
@@ -1221,8 +1234,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         for field in lifecycle_cycle_fields:
             _track(int(record.get(field, 0)))
 
-    if base_time_cycles is None:
-        base_time_cycles = 0
+    frequency_rows = swimlane_frequency.rows(data)
+    base_time_cycles = swimlane_frequency.device_origin(base_time_cycles, frequency_rows)
 
     source_host_origin_ns = host_origin_ns
     if placement is not None and host_origin_ns == 0:
@@ -1526,6 +1539,9 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             "source_timeline_origin_ns": source_host_origin_ns,
             "timeline_origin_ns": host_origin_ns,
         }
+    first_cycle = base_time_cycles if placement is None else 0
+    if points := swimlane_frequency.times(frequency_rows, _to_us, first_cycle=first_cycle):
+        out["soc_frequency"] = points
     if (saved_alignment is not None or metadata.get("collection")) and "timeline_metadata" not in out:
         out["timeline_metadata"] = {"layout": "device_relative", "cross_domain_latency_available": False}
     if "timeline_metadata" in out:
@@ -2150,7 +2166,7 @@ def print_task_statistics(tasks, func_id_to_name=None, chip_swimlane_level=None)
     print("\n" + "=" * 140)
     print("Task Statistics by Function")
     level_descriptions = {
-        1: "AICore timing only",
+        1: "AICore timing + optional frequency",
         2: "AICore + Scheduler task timing",
         3: "AICore + Scheduler task timing + scheduler phases",
         4: "full collection with orchestrator phases",
@@ -2446,6 +2462,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     graph_rank=0,
     graph_palette=None,
     graph_color_by="graph",
+    soc_frequency=None,
 ):
     """Generate Chrome Trace Event Format JSON from task data.
 
@@ -2480,7 +2497,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     if (timeline_metadata or {}).get("recorded_window"):
         if deps_edges is not None or emit_overhead:
             raise ValueError("recorded windows cannot derive dependency flows or invocation overhead")
-        return _recorded_trace(tasks, output_path, runtime_name, timeline_metadata)
+        return _recorded_trace(tasks, output_path, runtime_name, timeline_metadata, soc_frequency)
     if verbose:
         print("Generating Chrome Trace JSON...")
         print(f"  Tasks: {len(tasks)}")
@@ -4090,6 +4107,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             )
         )
 
+    swimlane_frequency.append_track(events, soc_frequency, 4)
     trace: dict[str, object] = {"traceEvents": events}
     metadata = dict(timeline_metadata) if timeline_metadata else {}
     # Downstream tools (critical_path) re-format task ids from this trace alone, so it
@@ -5804,6 +5822,7 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             runtime_name=data.get("runtime"),
             scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
+            soc_frequency=data.get("soc_frequency"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
@@ -5942,7 +5961,7 @@ def _convert_recorded_window(data, input_path, output_path):
         host_timeline = {**timeline, "clock_domain": "host_monotonic_ns", "preparation_only": True}
         _recorded_trace(data["host_preparation"], companion, data["runtime"], host_timeline)
     try:
-        _recorded_trace(data["tasks"], output_path, data["runtime"], timeline)
+        _recorded_trace(data["tasks"], output_path, data["runtime"], timeline, data.get("soc_frequency"))
     except BaseException:
         if data["host_preparation"]:
             companion.unlink(missing_ok=True)
@@ -6060,6 +6079,7 @@ def main():
             runtime_name=data.get("runtime"),
             scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
+            soc_frequency=data.get("soc_frequency"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
             host_context=_optional_host_context(companion_dir, data["runtime"]),

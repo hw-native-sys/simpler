@@ -32,8 +32,9 @@ from simpler_setup.runtime_builder import RuntimeBuilder
 from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
 
 if __name__ != "__main__":
-    # Pytest uses prepared inputs. The standalone CLI calls build_probe directly.
+    # The standalone CLI calls build_probe without importing the test package.
     from tests.st.common.kernel_capture.prepare_probes import probe_inputs
+    from tests.support.chip_frequency import check_frequency_trace, check_frequency_window, frequency_decisions
 
 _ROOT = Path(__file__).resolve().parents[4]
 _NATIVE = Path(__file__).with_name("native")
@@ -439,7 +440,7 @@ def check_retained_swimlane(tmp_path, request, replay, level):
     result = _run_capture_probe(
         [binaries[0], device, *binaries[1:], str(output), str(replay), "swimlane-l2" if level == 2 else "swimlane"],
         tmp_path,
-        dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(logs)),
+        dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(logs), ASCEND_GLOBAL_LOG_LEVEL="1"),
         timeout=240,
     )
     (tmp_path / "swimlane-native.log").write_text(result.stdout + result.stderr)
@@ -459,10 +460,12 @@ def check_retained_swimlane(tmp_path, request, replay, level):
     assert 0 < ordinary_end["start_cycle"] < ordinary_end["end_cycle"]
     assert (ordinary_end["status"], ordinary_end["dropped_records"]) == (0, 0)
     assert not (output / "unused").exists()
-    _check_swimlane_executions(output, replay, level, ordinary_end)
+    decisions = frequency_decisions(logs)
+    check_frequency_window(ordinary, decisions)
+    _check_swimlane_executions(output, replay, level, ordinary_end, decisions)
 
 
-def _check_swimlane_executions(output, replay, level, ordinary_end):
+def _check_swimlane_executions(output, replay, level, ordinary_end, decisions):
     executions = [(ordinary_end["sequence"], ordinary_end["start_cycle"], ordinary_end["end_cycle"], "eager")]
     recording_keys = {ordinary_end["recording_key"]}
     for leaf, rounds in (("a", 2), ("b", 4)):
@@ -490,6 +493,7 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
             metadata = raw["metadata"]
             collection = metadata["collection"]
             end = collection["execution_end"]
+            check_frequency_window(raw, decisions)
             assert raw["chip_swimlane_level"] == level
             assert "host_invocation" not in collection
             assert collection["recorded_window"] is True and collection["counts_unknown"] is True
@@ -524,10 +528,10 @@ def _check_swimlane_executions(output, replay, level, ordinary_end):
             recording_keys.add(key)
 
     executions.sort()
-    sequence, starts, finishes, leaves = zip(*executions, strict=True)
+    sequence, starts, finishes, leaves = zip(*executions)
     assert sequence == tuple(range(sequence[0], sequence[0] + len(sequence)))
     assert leaves == (("b", "a", "b", "a", "b", "eager", "b") if replay else ("eager",))
-    assert all(finish <= start for finish, start in zip(finishes[:-1], starts[1:], strict=True))
+    assert all(finish <= start for finish, start in zip(finishes, starts[1:]))
 
 
 def _convert_retained_swimlane(path):
@@ -553,7 +557,7 @@ def _convert_retained_swimlane(path):
     assert metadata["clock_alignment"]["status"] == "unavailable"
     assert metadata["collection"] == raw["metadata"]["collection"]
     events = trace["traceEvents"]
-    assert all(event["ph"] in ("M", "X") for event in events)
+    check_frequency_trace(raw, trace)
     observed = [event for event in events if event["ph"] == "X" and event["args"]["population"] == "aicore_tasks"]
     assert [event["args"]["record_index"] for event in observed] == list(range(len(raw["aicore_tasks"])))
     return raw, trace
@@ -562,6 +566,7 @@ def _convert_retained_swimlane(path):
 def _check_swimlane_preparation(path, raw, trace):
     host = json.loads((path.parent / trace["metadata"]["host_preparation_file"]).read_text())
     assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
+    assert all(event["ph"] in ("M", "X") for event in host["traceEvents"])
     preparation_count = sum(len(stream) for stream in raw.get("host_orchestrator_phases", [])) + len(
         raw.get("host_device_uploads", [])
     )
@@ -703,7 +708,7 @@ def check_mixed_capture_artifacts(output: Path, replay: bool) -> None:
         expected = sequences if replay else []
         assert len(executions) == len(expected), (leaf, executions)
         assert len({execution.parent for execution in executions}) == int(replay)
-        for directory, sequence in zip(executions, expected, strict=True):
+        for directory, sequence in zip(executions, expected):
             assert directory.name == f"execution_{sequence}"
             raw = json.loads((directory / "chip_swimlane_records.json").read_text())
             end = raw["metadata"]["collection"]["execution_end"]

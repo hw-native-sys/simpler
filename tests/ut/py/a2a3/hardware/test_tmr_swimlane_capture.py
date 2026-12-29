@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import subprocess
 import sys
 from collections import Counter
@@ -20,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from simpler_setup.tools.dfx_output import execution_directories, single_execution_directory
+from tests.support.chip_frequency import check_frequency_trace, check_frequency_window, frequency_decisions
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
 from tests.ut.py.hardware.test_kernel_mode_c_api import (
     CallConfig,
@@ -63,7 +65,7 @@ def _check_trace(path, raw):
     assert trace["metadata"]["clock_alignment"]["status"] == "unavailable"
     assert trace["metadata"]["collection"] == raw["metadata"]["collection"]
     events = [event for event in trace["traceEvents"] if event["ph"] == "X"]
-    assert all(event["ph"] in ("M", "X") for event in trace["traceEvents"])
+    check_frequency_trace(raw, trace)
     for population, records in (
         ("aicore_tasks", raw["aicore_tasks"]),
         ("scheduler_tasks", raw.get("scheduler_tasks", {}).get("records", [])),
@@ -145,8 +147,9 @@ def _run(device, root, replays):
     print(f"TMR_SWIMLANE_CAPTURE_PASS replays={replays}", flush=True)
 
 
-def _check_outputs(root, replays):
+def _check_outputs(root, replays, decisions):
     eager = json.loads((single_execution_directory(root / "eager") / "chip_swimlane_records.json").read_text())
+    check_frequency_window(eager, decisions)
     eager_collection = eager["metadata"]["collection"]
     eager_end = eager_collection["execution_end"]
     assert not eager_collection.get("recorded_window")
@@ -178,6 +181,7 @@ def _check_outputs(root, replays):
         rows = raw["aicore_tasks"]
         assert Counter(row[1] for row in rows) == expected_tasks, rows
         assert all(end["start_cycle"] <= row[3] <= row[4] <= end["end_cycle"] for row in rows), (path, end)
+        check_frequency_window(raw, decisions)
         _check_trace(path, raw)
     if replays:
         [key] = keys
@@ -189,6 +193,8 @@ def _check_outputs(root, replays):
 @pytest.mark.parametrize("replays", [0, 3])
 def test_tmr_swimlane_capture_exports_actual_replay_samples(replays, tmp_path, request):
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
+    logs = tmp_path / "ascend-swimlane"
+    logs.mkdir()
     result = subprocess.run(
         [
             sys.executable,
@@ -201,13 +207,14 @@ def test_tmr_swimlane_capture_exports_actual_replay_samples(replays, tmp_path, r
         cwd=_ROOT,
         capture_output=True,
         text=True,
+        env=dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(logs), ASCEND_GLOBAL_LOG_LEVEL="1"),
         timeout=240,
         check=False,
     )
     (tmp_path / "native.log").write_text(result.stdout + result.stderr)
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"TMR_SWIMLANE_CAPTURE_PASS replays={replays}" in result.stdout
-    _check_outputs(tmp_path, replays)
+    _check_outputs(tmp_path, replays, frequency_decisions(logs))
 
 
 if __name__ == "__main__":

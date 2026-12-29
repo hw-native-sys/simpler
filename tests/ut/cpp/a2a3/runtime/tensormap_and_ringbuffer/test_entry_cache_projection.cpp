@@ -12,12 +12,15 @@
 #include "common/kernel_args.h"
 #include "aicpu/device_phase_aicpu.h"
 #include "aicpu/platform_entry_args.h"
+#include "aicpu/soc_frequency_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "runtime.h"
 #include "task_interface/task_args.h"
 #include <cstring>
 
 extern "C" int simpler_aicpu_exec_abi2(void *);
+int32_t select_frequency_sampler(const int32_t *, const int32_t *, int32_t, int32_t) { return -1; }
+void finish_frequency_role(const AicpuEntryGateResult &) {}
 namespace {
 PlatformEntryArgs received;
 int calls = 0;

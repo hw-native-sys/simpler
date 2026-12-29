@@ -10,6 +10,7 @@
  */
 #include <cstring>
 #include "aicpu/native_invocation_entry.h"
+#include "aicpu/soc_frequency_aicpu.h"
 #include "aicpu/abort_aicore_startup.h"
 #include "aicpu_loader/finalize_args.h"
 #include "common/memory_barrier.h"
@@ -217,7 +218,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
         AicpuEntryGateInitializer{
-            PlatformEntry::initialize, &platform_entry, has_packet_calendar(runtime->dev), invocation.preflight_status
+            PlatformEntry::initialize, &platform_entry, has_packet_calendar(runtime->dev), invocation.preflight_status,
+            select_frequency_sampler
         }
     );
     const int status = invocation.complete(
@@ -231,7 +233,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_abi2(vo
                 if (has_packet_calendar(runtime->dev)) aicpu_finish_rejected_calendar_launch(runtime, rc == 0);
             }
         },
-        [] {
+        [&entry] {
+            finish_frequency_role(entry);
             return platform_aicpu_affinity_bind_thread(nullptr);
         }
     );

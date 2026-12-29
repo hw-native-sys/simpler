@@ -28,6 +28,11 @@ completion transitions, including deferred completion. The AICPU view
 shows range materialization and supervision. PGO training uses separate timing
 slots selected by the Host.
 
+On hardware, levels 1–4 also request
+[AI Core frequency samples](../../../../../docs/dfx/chip-swimlane-profiling.md#ai-core-frequency-sampling)
+every 1 ms when a spare callback runs on an idle physical AICPU core.
+A synchronous HAL query can delay END and cause a launch timeout.
+
 Each Program capture identifies the device execution in
 `metadata.collection.execution_end.sequence`. Within that execution, task ID,
 block, and role identify a kernel. A Graph child's task ID names the invocation
