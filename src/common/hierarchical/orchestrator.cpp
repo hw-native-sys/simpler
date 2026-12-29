@@ -311,14 +311,14 @@ void Orchestrator::set_program_input_pool(
         throw std::invalid_argument("Program input mapping already registered for worker");
 }
 
-// The builder is the only creator of leases. Once the pool is the sole owner,
-// a range can be reused unless an endpoint failed without proving last use.
-std::shared_ptr<ProgramInputLease> Orchestrator::ProgramInputPool::reserve(size_t bytes) {
+// The builder is the only creator of leases. Reuse requires an explicit
+// release from the task owner, paired with the range's acquire read.
+ProgramInputLease Orchestrator::ProgramInputPool::reserve(size_t bytes) {
     size_t start = 0;
     auto it = active.begin();
     while (it != active.end()) {
         const auto &occupied = *it;
-        if (occupied.use_count() == 1 && !occupied->quarantined.load(std::memory_order_acquire)) {
+        if (occupied->reusable()) {
             it = active.erase(it);
             continue;
         }
@@ -327,8 +327,9 @@ std::shared_ptr<ProgramInputLease> Orchestrator::ProgramInputPool::reserve(size_
         ++it;
     }
     if (bytes > descriptor.nbytes - start) return {};
-    auto lease = std::make_shared<ProgramInputLease>(start, start + bytes);
-    active.insert(it, lease);
+    auto range = std::make_shared<ProgramInputRange>(start, start + bytes);
+    ProgramInputLease lease(range);
+    active.insert(it, std::move(range));
     return lease;
 }
 
@@ -348,7 +349,7 @@ struct Orchestrator::HostSnapshot {
     };
     std::vector<Copy> copies;
     std::vector<Binding> bindings;
-    std::vector<std::shared_ptr<ProgramInputLease>> packs;
+    std::vector<ProgramInputLease> packs;
     uint64_t bytes{0};
 
     static TensorByteRange host_va_range(const Tensor &tensor) {
@@ -528,11 +529,11 @@ Orchestrator::plan_host_snapshot(const Inputs &inputs, const std::vector<int32_t
         }
 
         // A pending read reserves its offset even when L2 will fill the entire pack.
-        auto lease = pool && layout.count && layout.fits_shared() ? pool->reserve(layout.span()) : nullptr;
+        auto lease = pool && layout.count && layout.fits_shared() ? pool->reserve(layout.span()) : ProgramInputLease{};
         for (size_t j = first_binding; j < result.bindings.size(); ++j) {
             auto &binding = result.bindings[j];
             if (binding.pool && lease) {
-                binding.offset += lease->begin;
+                binding.offset += lease.begin();
                 continue;
             }
             binding.pool = nullptr;
@@ -2415,7 +2416,7 @@ SubmitResult Orchestrator::build_task_slot(
                     }
                     const auto packed_ranks =
                         std::count_if(snapshot.packs.begin(), snapshot.packs.end(), [](const auto &pack) {
-                            return pack != nullptr;
+                            return static_cast<bool>(pack);
                         });
                     attrs << "task_slot=" << slot << " group_blocks=" << stats.blocks
                           << " group_pool_bytes=" << stats.bytes << " group_created=" << stats.created

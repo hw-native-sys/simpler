@@ -185,11 +185,10 @@ void Scheduler::finish_member(WorkerCompletion completion) {
     if (!s.input_packs.empty()) {
         const auto member = static_cast<size_t>(completion.group_index);
         if (member >= s.input_packs.size()) {
-            for (const auto &lease : s.input_packs)
-                if (lease) lease->quarantined.store(true, std::memory_order_release);
+            for (auto &lease : s.input_packs)
+                lease.quarantine();
         } else if (failure_reported || completion.execution_unconfirmed) {
-            const auto &lease = s.input_packs[member];
-            if (lease) lease->quarantined.store(true, std::memory_order_release);
+            s.input_packs[member].quarantine();
         }
     }
     // A consumed slot retains its failure reason for late dependency registration.

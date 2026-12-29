@@ -292,6 +292,12 @@ The scheduler records each failed member before aggregating Group status.
 Its range stays reserved until Worker shutdown. If the remaining pool is
 full, subsequent submissions can still use synchronous staging.
 
+Each task owns a move-only input lease. Dropping it publishes a reusable
+state with release ordering, which the parent must observe with acquire
+ordering before allocating that range again. Failed ranges enter a terminal
+quarantined state that lease destruction cannot overwrite. Unpublished
+reservations use the same lease cleanup on cancellation or builder failure.
+
 At launch, the AICPU stream enqueues the uploads after any explicit execution
 gate and before a cross-run wait. A successor can therefore upload into its
 own device slots while a predecessor computes. Stream order protects the
