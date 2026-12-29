@@ -53,6 +53,7 @@
 class Ring;  // forward decl — owns the slot state pool
 class WorkerManager;
 struct GroupTaskArgs;
+struct GroupWireBindings;
 // A single builder stages Groups. Control threads may trim idle blocks
 // concurrently. A lease lasts through the last copy of the TaskSlot payload.
 // The owner clears the pool only after submissions stop.
@@ -67,7 +68,7 @@ public:
     bool trim_idle();
     std::shared_ptr<PosixShmHolder> stage(
         const GroupTaskArgs &plan, size_t count, const std::vector<std::vector<uint64_t>> &contexts,
-        const std::string &token, size_t bytes
+        const std::string &token, size_t bytes, const GroupWireBindings *bindings = nullptr
     );
     void clear() { std::atomic_store(&storage_, std::shared_ptr<Storage>{}); }
 

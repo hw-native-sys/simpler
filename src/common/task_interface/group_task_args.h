@@ -93,12 +93,25 @@ struct GroupTaskArgsEditor {
     }
 };
 
+// Submission-local addresses for snapshotted Host inputs. Empty columns use
+// the original template directly. A missing rank still reads its producer's view.
+struct GroupWireBindings {
+    struct Address {
+        BufferDescriptor buffer;
+        uint64_t byte_offset;
+    };
+    using Column = std::vector<std::optional<Address>>;
+    std::vector<Column> columns;
+};
+
 // All workers share one column image. The reader takes the exact image size and
 // the logical rank in submission order, independently of the physical worker ID.
-size_t group_wire_size(const GroupTaskArgs &plan, size_t count, size_t *descriptors = nullptr);
+size_t group_wire_size(
+    const GroupTaskArgs &plan, size_t count, size_t *descriptors = nullptr, const GroupWireBindings *bindings = nullptr
+);
 void write_group_wire(
     uint8_t *dst, size_t capacity, const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts,
-    uint64_t generation
+    uint64_t generation, const GroupWireBindings *bindings = nullptr
 );
 TaskArgs read_group_member(const uint8_t *src, size_t size, size_t rank, size_t count, uint64_t generation);
 
