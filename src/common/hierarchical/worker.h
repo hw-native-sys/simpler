@@ -214,13 +214,31 @@ public:
         return manager_.control_remote_domain(worker_id, control_name, command_bytes);
     }
 
-    void local_host_control(int worker_id, remote_l3::ControlName name, const std::vector<uint8_t> &data) {
+    void set_sub_host_socket(int worker_id, int fd) {
+        auto *target = manager_.get_worker_by_id(WorkerType::SUB, worker_id);
+        if (!target) throw std::invalid_argument("unknown SubWorker");
+        target->set_sub_host_socket(fd);
+    }
+
+    bool
+    local_host_control(int worker_id, remote_l3::ControlName name, const std::vector<uint8_t> &data, bool sub = false) {
+        if (sub) {
+            auto *target = manager_.get_worker_by_id(WorkerType::SUB, worker_id);
+            if (!target || !target->caps().local_host ||
+                (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::RELEASE_HOST_FD))
+                throw std::invalid_argument("expected a local MPI SubWorker connection");
+            const auto reply = target->control_remote_domain(name, data);
+            if (reply.empty()) return true;
+            if (name == remote_l3::ControlName::CONNECT_HOST_FD && reply.size() == 1 && reply[0] == 1) return false;
+            throw std::runtime_error("unexpected SubWorker FD connection reply");
+        }
         auto *target = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (!target || !target->caps().local_host || !target->caps().supports_host_stage_barrier ||
             (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::IMPORT_HOST_FD &&
              name != remote_l3::ControlName::RELEASE_HOST_FD))
             throw std::invalid_argument("local Host control requires a same-host Direct MPI endpoint");
         target->control_remote_domain(name, data);
+        return true;
     }
 
     std::vector<uint8_t> remote_l2_memory_control(

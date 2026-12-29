@@ -140,8 +140,9 @@ void MpiDirectTransportHub::cancel_route(int32_t worker_id, const std::string &m
     cv_.notify_all();
 }
 
+template <typename Frame>
 bool MpiDirectTransportHub::enqueue(
-    int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s, double staging_timeout_s,
+    int32_t worker_id, MpiDirectTag tag, Frame &&frame, double timeout_s, double staging_timeout_s,
     const std::function<void()> &send_fd
 ) {
     if (timeout_s < 0.0 || !std::isfinite(timeout_s)) {
@@ -174,7 +175,11 @@ bool MpiDirectTransportHub::enqueue(
     outbound.ticket = next_ticket_++;
     outbound.target_rank = route_it->second.mpi_rank;
     outbound.tag = tag;
-    outbound.frame = frame;
+    auto &spare = route_it->second.send_spare;
+    if (frame.size() > remote_l3::MAX_INLINE_PAYLOAD_BYTES && frame.size() <= spare.capacity()) {
+        spare_bytes_ -= spare.capacity();
+        outbound.frame.swap(spare);
+    }
     if (staging_timeout_s > 0.0) {
         const auto header = remote_l3::decode_frame_header(frame.data(), frame.size());
         // LAUNCH is ordered on the request lane. Its result travels with ACTIVATE.
@@ -187,6 +192,8 @@ bool MpiDirectTransportHub::enqueue(
                 raise_locked("invalid MPI staging request window");
         }
     }
+    // Only progress submissions transfer ownership. Borrowed frames still copy.
+    outbound.frame = std::forward<Frame>(frame);
     outbound_.push_back(std::move(outbound));
     // Publish the MPI request only after its nonblocking SCM_RIGHTS send.
     // No credit means no packet, so a retry cannot shift the socket FIFO.
@@ -194,12 +201,15 @@ bool MpiDirectTransportHub::enqueue(
         try {
             send_fd();
         } catch (...) {
+            const auto &queued = outbound_.back().frame;
+            route_it->second.staging_replies.erase(
+                remote_l3::decode_frame_header(queued.data(), queued.size()).sequence
+            );
             outbound_.pop_back();
-            route_it->second.staging_replies.erase(remote_l3::decode_frame_header(frame.data(), frame.size()).sequence);
             throw;
         }
     }
-    pending_frame_bytes_ += frame.size();
+    pending_frame_bytes_ += outbound_.back().frame.size();
     if (lifecycle) route_it->second.shutdown_enqueued = true;
     cv_.notify_all();
     return true;
@@ -221,25 +231,51 @@ std::optional<MpiDirectOutboundFrame> MpiDirectTransportHub::poll_outbound(doubl
     }
     MpiDirectOutboundFrame frame = std::move(outbound_.front());
     outbound_.pop_front();
-    in_flight_bytes_.emplace(frame.ticket, frame.frame.size());
+    in_flight_.emplace(frame.ticket, InFlight{frame.frame.size(), frame.target_rank});
     return frame;
 }
 
-void MpiDirectTransportHub::complete_outbound(uint64_t ticket) {
+void MpiDirectTransportHub::complete_outbound(uint64_t ticket) { complete_native_outbound(ticket, {}); }
+
+void MpiDirectTransportHub::complete_native_outbound(uint64_t ticket, std::vector<uint8_t> frame) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto it = in_flight_bytes_.find(ticket);
-    if (it == in_flight_bytes_.end()) {
+    auto it = in_flight_.find(ticket);
+    if (it == in_flight_.end()) {
         raise_locked("unknown or already completed outbound ticket");
     }
-    pending_frame_bytes_ -= it->second;
-    in_flight_bytes_.erase(it);
+    // Only completed native sends return storage. Idle capacity has its own hub-wide
+    // bound so it cannot consume progress credit or grow with every registered route.
+    // A full WRITE_HOST_STAGE includes the control header and token, index, offset and length.
+    constexpr size_t max_stage_frame = remote_l3::FRAME_HEADER_BYTES + 3 * sizeof(uint32_t) +
+                                       2 * (sizeof(uint64_t) + sizeof(uint32_t)) + remote_l3::STAGE_CHUNK_BYTES;
+    if (frame.capacity() > remote_l3::MAX_INLINE_PAYLOAD_BYTES && frame.capacity() <= max_stage_frame) {
+        auto &spare = routes_by_worker_.at(worker_by_rank_.at(it->second.target_rank)).send_spare;
+        if (spare.capacity() < frame.capacity() &&
+            frame.capacity() - spare.capacity() <= max_pending_frame_bytes_ - spare_bytes_) {
+            spare_bytes_ += frame.capacity() - spare.capacity();
+            frame.clear();
+            spare.swap(frame);
+        }
+    }
+    pending_frame_bytes_ -= it->second.bytes;
+    in_flight_.erase(it);
     cv_.notify_all();
 }
 
 void MpiDirectTransportHub::deliver(int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame) {
-    remote_l3::DecodedFrame decoded;
+    route_frame(source_rank, tag, frame, nullptr);
+}
+
+void MpiDirectTransportHub::deliver_native(int32_t source_rank, MpiDirectTag tag, std::vector<uint8_t> &frame) {
+    route_frame(source_rank, tag, frame, &frame);
+}
+
+void MpiDirectTransportHub::route_frame(
+    int32_t source_rank, MpiDirectTag tag, const std::vector<uint8_t> &frame, std::vector<uint8_t> *receive_slot
+) {
+    remote_l3::FrameHeader header;
     try {
-        decoded = remote_l3::decode_frame(frame);
+        header = remote_l3::decode_frame_header(frame.data(), frame.size());
     } catch (const std::exception &e) {
         fail(std::string("invalid inbound SLR3 frame: ") + e.what());
         throw;
@@ -253,12 +289,12 @@ void MpiDirectTransportHub::deliver(int32_t source_rank, MpiDirectTag tag, const
     }
     Route &route = routes_by_worker_.at(worker_it->second);
     if (!route.terminal_error.empty()) return;
-    if (decoded.header.worker_id != route.worker_id || decoded.header.session_id != route.session_id) {
+    if (header.worker_id != route.worker_id || header.session_id != route.session_id) {
         raise_locked("inbound frame identity does not match manifest route");
     }
     MpiDirectTag expected = MpiDirectTag::COMMAND_REPLY;
     try {
-        expected = inbound_tag(decoded.header.frame_type);
+        expected = inbound_tag(header.frame_type);
     } catch (const std::exception &e) {
         raise_locked(e.what());
     }
@@ -266,7 +302,7 @@ void MpiDirectTransportHub::deliver(int32_t source_rank, MpiDirectTag tag, const
         raise_locked("inbound MPI tag does not match SLR3 frame type");
     }
     if (tag == MpiDirectTag::HEALTH) {
-        if (!decoded.payload.empty()) {
+        if (header.payload_bytes != 0) {
             raise_locked("HEALTH frame payload must be empty");
         }
         route.last_health = std::chrono::steady_clock::now();
@@ -274,30 +310,38 @@ void MpiDirectTransportHub::deliver(int32_t source_rank, MpiDirectTag tag, const
         route.last_health = std::chrono::steady_clock::now();
         route.lifecycle.push_back(frame);
     } else {
-        if (decoded.header.frame_type == remote_l3::FrameType::CONTROL_REPLY &&
-            route.expired_control_replies.erase(decoded.header.sequence) != 0)
+        if (header.frame_type == remote_l3::FrameType::CONTROL_REPLY &&
+            route.expired_control_replies.erase(header.sequence) != 0)
             return;
-        if (decoded.header.frame_type == remote_l3::FrameType::TASK_STAGE_ACK) {
+        if (header.frame_type == remote_l3::FrameType::TASK_STAGE_ACK) {
             using Ack = remote_l3::StageAck;
-            if (decoded.header.flags || decoded.payload.size() != 1 ||
-                decoded.payload[0] < static_cast<uint8_t>(Ack::VALIDATED) ||
-                decoded.payload[0] > static_cast<uint8_t>(Ack::IMPORT_REJECTED))
+            if (header.flags || header.payload_bytes != 1 ||
+                frame[remote_l3::FRAME_HEADER_BYTES] < static_cast<uint8_t>(Ack::VALIDATED) ||
+                frame[remote_l3::FRAME_HEADER_BYTES] > static_cast<uint8_t>(Ack::IMPORT_REJECTED))
                 raise_locked("invalid MPI staging receipt");
-            auto it = route.staging_replies.find(decoded.header.sequence);
+            auto it = route.staging_replies.find(header.sequence);
             if (it == route.staging_replies.end() || it->second.disposition != 0)
                 raise_locked("unexpected MPI staging receipt");
             const auto request = it->second.request;
-            const auto disposition = static_cast<Ack>(decoded.payload[0]);
+            const auto disposition = static_cast<Ack>(frame[remote_l3::FRAME_HEADER_BYTES]);
             const bool import_reply = disposition == Ack::IMPORTED || disposition == Ack::IMPORT_REJECTED;
             if ((request == remote_l3::FrameType::TASK_IMPORT_FD) != import_reply ||
                 (request == remote_l3::FrameType::TASK_CANCEL) != (disposition == Ack::CANCELLED) ||
                 (request == remote_l3::FrameType::TASK_PREPARE && disposition == Ack::QUEUED))
                 raise_locked("MPI staging receipt does not match the request");
-            it->second.disposition = decoded.payload[0];
+            it->second.disposition = frame[remote_l3::FRAME_HEADER_BYTES];
             it->second.preceding_promotions = route.promotions_received;
         } else {
-            route.replies.push_back(frame);
-            if (decoded.header.frame_type == remote_l3::FrameType::TASK_PROGRESS && !decoded.payload.empty())
+            if (receive_slot && header.frame_type == remote_l3::FrameType::CONTROL_REPLY &&
+                frame.size() > remote_l3::MAX_INLINE_PAYLOAD_BYTES) {
+                // MPI_Test completed. Transfer the allocation, never a pointer into a slot
+                // that the next receive can overwrite while the endpoint is committing.
+                route.replies.emplace_back().swap(*receive_slot);
+                receive_slot->swap(receive_spare_);
+            } else {
+                route.replies.push_back(frame);
+            }
+            if (header.frame_type == remote_l3::FrameType::TASK_PROGRESS && header.payload_bytes != 0)
                 ++route.promotions_received;
         }
     }
@@ -344,14 +388,14 @@ std::optional<std::vector<uint8_t>> MpiDirectTransportHub::receive(
         }
         return std::nullopt;
     }
-    auto decoded = remote_l3::decode_frame(queue.front());
+    const auto header = remote_l3::decode_frame_header(queue.front().data(), queue.front().size());
     const bool progress = frame_type == remote_l3::FrameType::COMPLETION &&
-                          decoded.header.frame_type == remote_l3::FrameType::TASK_PROGRESS &&
-                          route.staging_limit > (decoded.payload.empty() ? 0U : 1U);
-    if ((!progress && decoded.header.frame_type != frame_type) || decoded.header.sequence != sequence) {
+                          header.frame_type == remote_l3::FrameType::TASK_PROGRESS &&
+                          route.staging_limit > (header.payload_bytes == 0 ? 0U : 1U);
+    if ((!progress && header.frame_type != frame_type) || header.sequence != sequence) {
         raise_locked("inbound frame type or sequence mismatch");
     }
-    if (progress && !decoded.payload.empty()) {
+    if (progress && header.payload_bytes != 0) {
         // An earlier ACK may have arrived since the endpoint's staging poll.
         for (const auto &entry : route.staging_replies) {
             const auto &receipt = entry.second;
@@ -567,7 +611,14 @@ void MpiDirectTransport::submit_progress_frame(const std::vector<uint8_t> &frame
     progress_active_.store(true, std::memory_order_release);
 }
 
-bool MpiDirectTransport::try_submit_progress_frame(const std::vector<uint8_t> &frame) {
+std::vector<uint8_t> MpiDirectTransport::take_stage_buffer() {
+    std::lock_guard<std::mutex> lk(hub_->mu_);
+    auto &spare = hub_->routes_by_worker_.at(worker_id_).send_spare;
+    hub_->spare_bytes_ -= spare.capacity();
+    return std::exchange(spare, {});
+}
+
+bool MpiDirectTransport::try_submit_progress_frame(std::vector<uint8_t> &&frame) {
     if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
     if (progress_active_.load(std::memory_order_acquire)) {
         throw std::logic_error("MpiDirectTransport: progress command is active");
@@ -576,7 +627,7 @@ bool MpiDirectTransport::try_submit_progress_frame(const std::vector<uint8_t> &f
         hub_->fail("MpiDirectTransport: send credit timed out");
         throw std::runtime_error("MpiDirectTransport: send credit timed out");
     }
-    if (!hub_->enqueue(worker_id_, MpiDirectTag::COMMAND_REQUEST, frame, 0.0)) {
+    if (!hub_->enqueue(worker_id_, MpiDirectTag::COMMAND_REQUEST, std::move(frame), 0.0)) {
         if (!credit_deadline_) credit_deadline_ = deadline_from_now(runtime_timeout_s_);
         return false;
     }
@@ -618,6 +669,16 @@ bool MpiDirectTransport::poll_progress_reply(
     progress_active_.store(false, std::memory_order_release);
     reply = std::move(*result);
     return true;
+}
+
+void MpiDirectTransport::recycle_stage_reply(std::vector<uint8_t> frame) {
+    if (frame.size() <= remote_l3::MAX_INLINE_PAYLOAD_BYTES ||
+        frame.capacity() > remote_l3::FRAME_HEADER_BYTES + remote_l3::MAX_FRAME_PAYLOAD_BYTES)
+        return;
+    // One spare across all routes. Keep its size so MPI can overwrite another
+    // full chunk without first zeroing it on the scheduler thread.
+    std::lock_guard lock(hub_->mu_);
+    if (frame.capacity() > hub_->receive_spare_.capacity()) hub_->receive_spare_.swap(frame);
 }
 
 void MpiDirectTransport::shutdown() {

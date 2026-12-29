@@ -440,6 +440,14 @@ struct DomainContextBinding {
     uint32_t scalar_index{0};
 };
 
+// Mixed SUB pools assign one endpoint per member at dispatch. Each cost
+// includes only staged copies, never the imported Host views.
+struct SubHostCost {
+    size_t member;
+    size_t local;
+    size_t copy;
+};
+
 struct RemoteTaskArgsSidecar {
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
@@ -450,6 +458,7 @@ struct RemoteTaskArgsSidecar {
     // The first member carries the whole group's reservation, consumed once by Scheduler.
     bool prepare_host{false};
     size_t stage_bytes{0};
+    std::vector<SubHostCost> sub_costs;
     static constexpr size_t STAGE_BUDGET = 2ULL * 1024 * 1024 * 1024;
 
     bool empty() const {
@@ -468,6 +477,7 @@ struct RemoteTaskArgsSidecar {
         host_fds.clear();
         prepare_host = false;
         stage_bytes = 0;
+        sub_costs.clear();
     }
 };
 
@@ -826,7 +836,8 @@ private:
 class DirectedSubReadyQueues {
 public:
     void push_single(int32_t worker_id, RunId run_id, TaskSlot slot);
-    bool try_pop_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out);
+    bool try_front_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out);
+    bool pop_single_if_front(int32_t worker_id, std::optional<RunId> run_id, TaskSlot expected);
     std::vector<int32_t> pending_worker_ids() const;
     void erase_run(RunId run_id);
 

@@ -239,14 +239,21 @@ public:
         const ProgramHostInputs &host = {}
     );
 
-    // Submit a SUB task by registered callable identity.
+    // Python calls this before pinning. Native admission repeats it with the pinned views.
+    void plan_sub_hosts(
+        const std::vector<TaskArgs> &members, std::optional<int32_t> worker_id,
+        std::vector<RemoteTaskArgsSidecar> &sidecars
+    ) const;
+
     SubmitResult submit_sub(
         const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id = std::nullopt,
-        std::shared_ptr<TaskCompletion> completion = {}
+        std::shared_ptr<TaskCompletion> completion = {}, std::vector<RemoteTaskArgsSidecar> sidecars = {}
     );
 
-    // Submit a group of SUB tasks: N args -> N workers, 1 DAG node.
-    SubmitResult submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list);
+    SubmitResult submit_sub_group(
+        const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+        std::vector<RemoteTaskArgsSidecar> sidecars = {}
+    );
 
     // Only the calling orchestration thread builds a run at a time. INVALID_RUN_ID
     // asks the caller to resolve the full FIFO's held head and retry admission.
@@ -645,7 +652,8 @@ private:
     ) const;
     void validate_remote_sidecars(
         const std::vector<TaskArgs> &args_list, std::vector<RemoteTaskArgsSidecar> &remote_sidecars,
-        const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
+        const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+        const std::vector<std::vector<uint64_t>> &snapshot_offsets = {}
     ) const;
 
     // Release one fanout reference on 'slot'.

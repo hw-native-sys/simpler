@@ -12,6 +12,7 @@
 
 #include <mpi.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -56,8 +57,18 @@ private:
     void drive_until(double timeout_s, const char *operation, const std::function<bool()> &complete);
     bool record_failure(const std::string &reason);
     void transport_failure(const char *message) noexcept;
-    void receive_one();
-    void handle_receive();
+    struct Receive {
+        MPI_Request request{MPI_REQUEST_NULL};
+        MPI_Status source{};
+        Bytes bytes;
+        Bytes small;
+        bool use_small{false};
+
+        Bytes &buffer() { return use_small ? small : bytes; }
+    };
+
+    void poll_receives();
+    void handle_receive(Receive &frame);
     void post_one();
     void post_parent_frame();
     void start_send(int rank, MpiDirectTag tag, const Bytes &bytes, MPI_Request &request);
@@ -70,9 +81,9 @@ private:
     std::atomic<bool> failed_{false};
     // Only the current MPI owner mutates request state. Send buffers remain alive until MPI_Test completes.
     std::list<Send> sends_;
-    MPI_Request receive_{MPI_REQUEST_NULL};
-    MPI_Status source_{};
-    Bytes incoming_;
+    // The active prefix is in probe order. Each slot owns at most one wire frame.
+    std::array<Receive, 4> receives_;
+    size_t receive_count_{0};
     std::unordered_set<int> children_ready_;
     std::unordered_map<int, Bytes> shutdown_pending_;
     int parent_rank_{-1};

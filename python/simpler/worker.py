@@ -7095,6 +7095,7 @@ class Worker:
         self._mpi_direct_worker_ids: list[int] = []
         self._mpi_direct_chip_ids: frozenset[int] = frozenset()
         self._mpi_host_links: dict[int, socket.socket] = {}
+        self._mpi_sub_links: dict[int, socket.socket] = {}
         self._mpi_host_leaf = False
         self._next_level_worker_id_count: int = 0
         # Fallback ownership for private helpers used outside Worker.submit.
@@ -16069,18 +16070,27 @@ class Worker:
 
         topology = session.topology
         assert self._worker is not None
-        for spec in self._mpi_direct_worker_specs:
+        for spec in (*self._mpi_direct_worker_specs, *self._mpi_subworker_specs):
             if topology.deployment_host(spec.rank) != topology.deployment_host(spec.parent_rank):
                 continue
-            if spec.level != 2 and not self._mpi_l3_stages_host(spec.worker_id):
+            if spec.level not in (0, 2) and not self._mpi_l3_stages_host(spec.worker_id):
                 continue
             # The address may be discoverable in /proc/net/unix. Only the child
             # on this MPI session receives the independent one-time challenge.
             address, challenge = os.urandom(20), os.urandom(32)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
-                listener.bind(b"\0" + address)
-                listener.listen(1)
-                self._worker.local_host_control(spec.worker_id, int(ControlName.CONNECT_HOST_FD), address + challenge)
+            with contextlib.ExitStack() as stack:
+                try:
+                    listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+                    listener.bind(b"\0" + address)
+                    listener.listen(1)
+                except OSError:
+                    if spec.level == 0:
+                        continue
+                    raise
+                if not self._worker.local_host_control(
+                    spec.worker_id, int(ControlName.CONNECT_HOST_FD), address + challenge, spec.level == 0
+                ):
+                    continue
                 listener.settimeout(self._remaining_until(deadline, "Host FD connect"))
                 link, _ = listener.accept()
                 try:
@@ -16088,7 +16098,11 @@ class Worker:
                     if link.recv(33) != challenge:
                         raise RuntimeError("Direct MPI Host FD peer mismatch")
                     link.setblocking(False)
-                    self._mpi_host_links[spec.worker_id] = link
+                    if spec.level == 0:
+                        self._mpi_sub_links[spec.worker_id] = link
+                        self._worker.set_sub_host_socket(spec.worker_id, link.fileno())
+                    else:
+                        self._mpi_host_links[spec.worker_id] = link
                 except BaseException:
                     link.close()
                     raise
@@ -16096,7 +16110,7 @@ class Worker:
     def _retire_mpi_host_fd(self, identity: CanonicalIdentity) -> None:
         # Explicit release waits for each actual importer. On whole-tree
         # teardown children own their duplicates until they drain and exit.
-        if not self._mpi_host_links or not self._initialized:
+        if not (self._mpi_host_links or self._mpi_sub_links) or not self._initialized:
             return
         from .remote_l3_protocol import ControlName, host_fd_key  # noqa: PLC0415
 
@@ -16105,6 +16119,8 @@ class Worker:
         assert native is not None
         for target in tuple(self._mpi_host_links):
             native.local_host_control(target, int(ControlName.RELEASE_HOST_FD), key)
+        for target in tuple(self._mpi_sub_links):
+            native.local_host_control(target, int(ControlName.RELEASE_HOST_FD), key, True)
 
     def _new_mpi_host_buffer(
         self, nbytes: int, access: AccessMode = AccessMode.READWRITE, fd: int | None = None
@@ -16113,7 +16129,7 @@ class Worker:
         # by their parent's full identity, not by a process-local FD number.
         identity = self._burn_buffer_identity()
         buffer = create_host_fd_buffer(identity, nbytes, access, fd)
-        if self._mpi_host_links:
+        if self._mpi_host_links or self._mpi_sub_links:
             owner = weakref.ref(self)
 
             def retire(key):
@@ -16392,6 +16408,10 @@ class Worker:
         *,
         pending: dict[CanonicalIdentity, memoryview] | None = None,
     ) -> TaskArgs:
+        args, has_shared = self._resolve_mpi_host_windows(args, fds)
+        return self._pin_mpi_host_buffers(args, pending) if has_shared else args
+
+    def _resolve_mpi_host_windows(self, args: TaskArgs, fds: list[int] | None = None) -> tuple[TaskArgs, bool]:
         shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
         origins = {}
         has_shared = False
@@ -16399,6 +16419,8 @@ class Worker:
             descriptor = args.tensor(index).buffer
             if descriptor.backend_kind in shared:
                 has_shared = True
+                if fds and descriptor.backend_kind == BackendKind.SHARED_FD_SLICE:
+                    fds[index] = int.from_bytes(descriptor.body[4:8], "little")
             elif descriptor.backend_kind == BackendKind.OWNER_HOST:
                 with self._registry_lock:
                     handle = self._fork_tensor_handles.get(int.from_bytes(descriptor.body, "little"))
@@ -16411,8 +16433,10 @@ class Worker:
                 origins[index] = window.origin
         if origins:
             args = args._with_storage_references(origins)
-        if not has_shared:
-            return args
+        return args, has_shared
+
+    def _pin_mpi_host_buffers(self, args, pending):
+        shared = (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE)
         # Caller-owned views keep their DAG identity. Staging loans bind to
         # the private backing only in the downstream submission.
         resources = self._building_run_resources
@@ -16426,8 +16450,6 @@ class Worker:
                 if descriptor.backend_kind in shared:
                     identity = descriptor.identity
                     view = self._pin_mpi_host_view_locked(descriptor, resources, pending)
-                    if fds and descriptor.backend_kind == BackendKind.SHARED_FD_SLICE:
-                        fds[index] = int.from_bytes(descriptor.body[4:8], "little")
                     entry = self._mpi_host_loans.get(identity)
                     # Present the same physical identity on every downstream path,
                     # including MAP and CPU tasks, only after validating the loan.
@@ -16439,16 +16461,7 @@ class Worker:
                                 tensor.shapes, tensor.dtype, tensor.strides, tensor.byte_offset
                             )
                         continue
-                    alias = wrap_fork_inherited(
-                        ctypes.addressof(ctypes.c_char.from_buffer(view)),
-                        descriptor.nbytes,
-                        bytes(identity.owner_instance_id),
-                        int(identity.buffer_id),
-                        generation=int(identity.generation),
-                        access=descriptor.access,
-                        backend_kind=BackendKind.FORK_SHM,
-                    )
-                    views[index] = alias.tensor(tensor.shapes, tensor.dtype, tensor.strides, tensor.byte_offset)
+                    views[index] = tensor._with_mpi_host_pin(view, identity)
         return args._with_tensor_views(views)
 
     def _close_host_group_mappings(self, retained_runs=()):
@@ -16757,16 +16770,27 @@ class Worker:
             handle = self._publish_fork_handle(base, nbytes, backing, backend, file)
         return handle.tensor(shapes=shapes, dtype=dtype, strides=strides, byte_offset=offset)
 
-    def _bind_mpi_subworker_buffers(self, members: list[TaskArgs]) -> list[TaskArgs]:
+    def _bind_mpi_subworker_buffers(
+        self, members: list[TaskArgs], orch, copy_only: list[list[int]], worker_id: int | None = None
+    ) -> tuple[list[TaskArgs], list[list[int]]]:
         if not self._mpi_subworker_specs:
-            return members
-        bound = []
+            return members, []
+        # First check the whole group's feasible placements. Pin only after
+        # validation, and pass the original FD alongside the pinned address.
+        resolved = []
+        fds = []
+        for index, args in enumerate(members):
+            row = [-1] * args.tensor_count() if self._mpi_sub_links else []
+            resolved.append(self._resolve_mpi_host_windows(args, row))
+            for tensor_index in copy_only[index]:
+                row[tensor_index] = -1
+            fds.append(row if any(fd >= 0 for fd in row) else [])
+        if not any(fds):
+            fds = []
+        orch._validate_sub_hosts([args for args, _ in resolved], fds, worker_id)
         with self._prepare_mpi_submission() as pending:
-            for args in members:
-                member = self._bind_mpi_host_buffers(args, pending=pending)
-                member._validate_mpi_subworker()
-                bound.append(member)
-        return bound
+            bound = [self._pin_mpi_host_buffers(args, pending) if shared else args for args, shared in resolved]
+        return bound, fds
 
     def _reexport(self, source: BufferDescriptor) -> Buffer:
         """Re-export a received backing for forwarding (per-backing, memoized, no map).
@@ -19854,9 +19878,10 @@ class Worker:
                         self._run_retirement_error = exc
                     self._worker = None
                     self._orch = None
-                for link in self._mpi_host_links.values():
-                    link.close()
-                self._mpi_host_links.clear()
+                for links in (self._mpi_host_links, self._mpi_sub_links):
+                    for link in links.values():
+                        link.close()
+                    links.clear()
 
             self._cleanup_journal.add_once(*_NATIVE_WORKER_CLOSE, _close_worker)
             journal_err = self._cleanup_journal.drive({_NATIVE_WORKER_CLOSE})

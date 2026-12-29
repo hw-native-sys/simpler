@@ -44,13 +44,15 @@ remote references to the Run. Even if native submission raises, the Run
 keeps them through cleanup. If completion is uncertain, they stay live
 until the Worker tree shuts down.
 
-Direct MPI chooses the transport separately on each hop.
+For NEXT_LEVEL and CPU SubWorkers, Direct MPI chooses the transport
+separately on each hop. The same task can mix shared and copied storage.
 
-- **Same Linux host.** The parent passes a file descriptor for the anonymous
+- **Same Linux host with an exportable backing and descriptor channel.** The parent passes a file descriptor for the anonymous
   backing over a Unix socket with `SCM_RIGHTS`. The receiving rank maps it
   once and reuses the mapping for subsequent views. A task carries the view
   offset, shape and strides. Writes can be visible even if a task fails.
-- **Across hosts.** Use contiguous views. The sender copies readable inputs
+- **Across hosts or when sharing is unavailable.** For NEXT_LEVEL, use
+  contiguous views. CPU SubWorkers also support strided copies. The sender copies readable inputs
   after dependencies retire. The receiver returns writable views on success.
   Transfers beyond the inline budget use ordered chunks. See the
   [task protocol](protocol.md#task-payload) for limits and staging.
@@ -160,7 +162,9 @@ an `OUTPUT` needs no upload and the callee can read its own results before
 writeback.
 
 When an L3 forwards overlapping read-only views to the same MPI SubWorker
-task, they share staged bytes. Each window retains its bounds and permissions.
+task, they share the underlying mapping or staged bytes. Each window retains
+its bounds and permissions. After failure, restore shared outputs before
+reuse or supply separate outputs to preserve inputs.
 
 For a chip task, each H2D argument has its own device copy. Overlapping
 H2D views of the same allocation are allowed only when both are read-only.

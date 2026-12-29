@@ -26,6 +26,7 @@
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
 #include "../utils/program_input_layout.h"
+#include "remote_endpoint.h"
 #include "remote_wire.h"
 #include "scheduler.h"
 #include "worker_manager.h"
@@ -566,7 +567,8 @@ void Orchestrator::collect_run_resources(
     if (run->declaration) throw std::logic_error("Orchestrator: run resources are sealed");
     // Group and transfer constraints apply even with an incomplete tensor footprint.
     if (worker_type == WorkerType::NEXT_LEVEL && worker_ids.size() > 1) run->has_next_level_group = true;
-    if (!remote_sidecars.empty() && remote_sidecars.front().stage_bytes) run->has_chunked_transfer = true;
+    if (!remote_sidecars.empty() && (remote_sidecars.front().stage_bytes || !remote_sidecars.front().sub_costs.empty()))
+        run->has_chunked_transfer = true;
     // Once a resident prefix has retired, this run cannot prove whole-run
     // disjointness. Same-run dependencies still use the live TensorMap.
     if (!run->retired.empty()) return;
@@ -2229,19 +2231,91 @@ SubmitResult Orchestrator::submit_next_level_group(
     );
 }
 
+void Orchestrator::plan_sub_hosts(
+    const std::vector<TaskArgs> &members, std::optional<int32_t> worker_id, std::vector<RemoteTaskArgsSidecar> &sidecars
+) const {
+    if (!manager_ || !manager_->mpi_sub_pool()) {
+        if (!sidecars.empty()) throw std::invalid_argument("Host FD arguments require an MPI SUB pool");
+        return;
+    }
+    if (members.empty() || members.size() > manager_->sub_count())
+        throw std::invalid_argument("Direct MPI SUB group size must fit the SubWorker pool");
+    const auto *target = worker_id ? manager_->get_worker_by_id(WorkerType::SUB, *worker_id) : nullptr;
+    if (worker_id && (!target || members.size() != 1)) throw std::invalid_argument("invalid SUB target");
+    if (!sidecars.empty() && sidecars.size() != members.size())
+        throw std::invalid_argument("invalid SUB sidecar count");
+    const auto fd_count = target ? static_cast<size_t>(target->supports_sub_host_fd()) : manager_->sub_host_fd_count();
+    const bool mixed = !target && fd_count && fd_count < manager_->sub_count() && !sidecars.empty();
+    RemoteTaskArgsSidecar empty;
+    const size_t budget = RemoteTaskArgsSidecar::STAGE_BUDGET;
+    size_t reservation = 0;
+    bool imports = false;
+    std::vector<SubHostCost> costs;
+    if (mixed) costs.reserve(members.size());
+    for (size_t i = 0; i < members.size(); ++i) {
+        const auto &args = members[i];
+        const auto &sidecar = sidecars.empty() ? empty : sidecars[i];
+        if (!sidecar.host_fds.empty() && sidecar.host_fds.size() != static_cast<size_t>(args.tensor_count()))
+            throw std::invalid_argument("invalid SUB Host FD count");
+        const bool share = fd_count && !sidecar.host_fds.empty();
+        imports |= share;
+        const auto bytes = RemoteL3Endpoint::sub_host_staging_bytes(args, sidecar, share);
+        if (!mixed) {
+            if (bytes > budget - reservation)
+                throw std::invalid_argument("Direct MPI group exceeds the Worker Host staging budget");
+            reservation += bytes;
+            continue;
+        }
+        size_t copy = bytes;
+        if (share) {
+            // The shared plan already checked every view. Its copy-only
+            // counterpart may exceed a per-task staging or writeback limit.
+            try {
+                copy = RemoteL3Endpoint::sub_host_staging_bytes(args, sidecar, false);
+            } catch (const remote_l3::HostStageLimit &) {
+                copy = budget + 1;
+            }
+        }
+        costs.push_back({i, bytes, copy});
+    }
+    // A local FD can only remove staging bytes. Allocate the available
+    // imports to mandatory members, then to the largest savings.
+    std::stable_sort(costs.begin(), costs.end(), [](const auto &a, const auto &b) {
+        return a.copy - a.local > b.copy - b.local;
+    });
+    for (size_t i = 0; i < costs.size(); ++i) {
+        const auto bytes = i < fd_count ? costs[i].local : costs[i].copy;
+        if (bytes > budget) throw std::invalid_argument("Direct MPI SUB exceeds 512 MiB on available targets");
+        if (bytes > budget - reservation)
+            throw std::invalid_argument("Direct MPI group exceeds the Worker Host staging budget");
+        reservation += bytes;
+    }
+    if (imports || reservation) {
+        sidecars.resize(members.size());
+        auto &plan = sidecars.front();
+        plan.prepare_host = true;
+        plan.stage_bytes = reservation;
+        plan.sub_costs = std::move(costs);
+    }
+}
+
 SubmitResult Orchestrator::submit_sub(
     const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
-    std::shared_ptr<TaskCompletion> completion
+    std::shared_ptr<TaskCompletion> completion, std::vector<RemoteTaskArgsSidecar> sidecars
 ) {
     std::vector<int32_t> targets;
     if (worker_id) targets.push_back(*worker_id);
     return submit_impl(
-        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, {}, std::move(completion)
+        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, std::move(sidecars),
+        std::move(completion)
     );
 }
 
-SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list) {
-    return submit_impl(WorkerType::SUB, callable, CallConfig{}, args_list);
+SubmitResult Orchestrator::submit_sub_group(
+    const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+    std::vector<RemoteTaskArgsSidecar> sidecars
+) {
+    return submit_impl(WorkerType::SUB, callable, CallConfig{}, args_list, {}, {}, std::move(sidecars));
 }
 
 // =============================================================================
@@ -2260,7 +2334,14 @@ SubmitResult Orchestrator::submit_impl(
     validate_worker_eligibility(
         worker_type, callable, args_list, target_worker_ids, eligible_worker_ids, group_template
     );
-    validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
+    if (worker_type == WorkerType::SUB) {
+        plan_sub_hosts(
+            args_list, target_worker_ids.empty() ? std::nullopt : std::optional{target_worker_ids.front()},
+            remote_sidecars
+        );
+    } else {
+        validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
+    }
     validate_explicit_deps(*run, args_list);
     validate_submit_access(
         args_list, worker_type == WorkerType::NEXT_LEVEL && callable.kind == CallableKind::CHIP_CALLABLE
@@ -2360,12 +2441,19 @@ SubmitResult Orchestrator::build_task_slot(
     if (!snapshot.bindings.empty() && !remote_sidecars.empty()) {
         // A local MPI FD names the caller's original mapping. Inline and
         // chunked staging both read the scheduler-owned copy instead.
+        // Program inputs share an exact snapshot, but distinct overlapping
+        // views can have disjoint heap slots. Reserve their post-bind layout
+        // before allocating the heap or publishing the group.
+        std::vector<std::vector<uint64_t>> offsets(count);
         for (const auto &binding : snapshot.bindings) {
+            auto &row = offsets[binding.rank];
+            if (row.empty()) row.resize(args_list[binding.rank].tensor_count(), UINT64_MAX);
+            row[binding.index] = snapshot.copies[binding.source].heap_offset;
             auto &fds = remote_sidecars[binding.rank].host_fds;
             if (!fds.empty()) fds.at(binding.index) = -1;
         }
         remote_sidecars.front().prepare_host = false;
-        validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids);
+        validate_remote_sidecars(args_list, remote_sidecars, target_worker_ids, eligible_worker_ids, offsets);
     }
     size_t stage_bytes = group_template ? group_template->wire_bytes : 0;
 #if SIMPLER_HOST_STRACE
@@ -2832,7 +2920,8 @@ void Orchestrator::validate_worker_eligibility(
 
 void Orchestrator::validate_remote_sidecars(
     const std::vector<TaskArgs> &args_list, std::vector<RemoteTaskArgsSidecar> &remote_sidecars,
-    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids
+    const std::vector<int32_t> &target_worker_ids, const std::vector<std::vector<int32_t>> &eligible_worker_ids,
+    const std::vector<std::vector<uint64_t>> &snapshot_offsets
 ) const {
     if (remote_sidecars.empty()) return;
     auto &reservation = remote_sidecars.front().stage_bytes;
@@ -2943,16 +3032,16 @@ void Orchestrator::validate_remote_sidecars(
         if (stages_host) {
             // The callable may be eligible on both hosts. Reserve for the exact dispatch target.
             const auto &caps = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, target_worker_ids[g])->caps();
-            const auto ranges = remote_l3::plan_host_staging(
-                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none, caps.local_host
+            const std::vector<uint64_t> no_offsets;
+            const auto layout = remote_l3::plan_host_staging(
+                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none, caps.local_host,
+                remote_l3::HostViewLayout::COMPACT, snapshot_offsets.empty() ? no_offsets : snapshot_offsets[g]
             );
-            for (const auto &range : ranges) {
+            for (const auto &range : layout.ranges)
                 if (range.fd >= 0) remote_sidecars.front().prepare_host = true;
-                if (!range.staged) continue;
-                if (range.size > RemoteTaskArgsSidecar::STAGE_BUDGET - reservation)
-                    throw std::invalid_argument("Direct MPI group exceeds the Worker Host staging budget");
-                reservation += range.size;
-            }
+            if (layout.stage_bytes > RemoteTaskArgsSidecar::STAGE_BUDGET - reservation)
+                throw std::invalid_argument("Direct MPI group exceeds the Worker Host staging budget");
+            reservation += layout.stage_bytes;
         }
     }
     if (reservation || remote_sidecars.front().prepare_host) {

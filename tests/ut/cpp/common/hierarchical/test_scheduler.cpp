@@ -1295,6 +1295,61 @@ static Tensor wire_tensor(uint64_t buffer_id) {
     return t;
 }
 
+TEST(SubHostDispatch, ReservesTheSelectedCopyCostAndReassignsOnlyWhenRequired) {
+    struct Endpoint final : WorkerEndpoint {
+        WorkerEndpointCaps cap;
+        explicit Endpoint(int id) {
+            cap.kind = WorkerEndpointKind::MPI_SUB;
+            cap.worker_id = id;
+            cap.local_host = id == 1;
+        }
+        const WorkerEndpointCaps &caps() const override { return cap; }
+        bool supports_sub_host_fd() const override { return cap.local_host; }
+    };
+    Ring ring;
+    ring.init(1ULL << 20);
+    WorkerManager manager;
+    manager.add_sub_endpoint(std::make_unique<Endpoint>(0));
+    manager.add_sub_endpoint(std::make_unique<Endpoint>(1));
+    manager.start(&ring, [](WorkerCompletion) {}, [](WorkerDispatch) {});
+    RemoteTaskArgsSidecar plan;
+    plan.sub_costs = {{0, 0, 9}, {1, 1, 2}};
+    std::vector<WorkerThread *> workers(2);
+    // When both assignments fit, preserve declaration order.
+    ASSERT_EQ(manager.select_sub_workers(plan, 10, workers), 10u);
+    EXPECT_EQ(workers[0]->worker_id(), 0);
+    EXPECT_EQ(workers[1]->worker_id(), 1);
+    // Only the first member can save enough bytes to fit the group.
+    ASSERT_EQ(manager.select_sub_workers(plan, 2, workers), 2u);
+    EXPECT_EQ(workers[0]->worker_id(), 1);
+    EXPECT_EQ(workers[1]->worker_id(), 0);
+    EXPECT_FALSE(manager.select_sub_workers(plan, 1, workers));
+
+    // Model a pinned Host view whose offset alone exceeds the copy limit.
+    // Admission must require the FD lane, without charging it any credit.
+    Orchestrator orch;
+    orch.init(nullptr, &ring, nullptr, nullptr, nullptr, &manager);
+    auto tensor = wire_tensor(1);
+    tensor.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
+    tensor.buffer.body_len = BACKEND_ADDRESS_BODY_BYTES;
+    tensor.buffer.nbytes = remote_l3::MAX_STAGE_BYTES + 1;
+    tensor.byte_offset = remote_l3::MAX_STAGE_BYTES;
+    TaskArgs args;
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    std::vector<RemoteTaskArgsSidecar> links(2);
+    links[0].host_fds = {42};
+    links[1].host_fds = {42};
+    EXPECT_THROW(orch.plan_sub_hosts({args, args}, std::nullopt, links), std::invalid_argument);
+    links.resize(1);
+    EXPECT_THROW(orch.plan_sub_hosts({args}, 0, links), std::invalid_argument);
+    orch.plan_sub_hosts({args}, std::nullopt, links);
+    EXPECT_TRUE(links.front().prepare_host);
+    workers.resize(1);
+    ASSERT_EQ(manager.select_sub_workers(links.front(), 0, workers), 0u);
+    EXPECT_EQ(workers.front()->worker_id(), 1);
+    manager.stop();
+}
+
 static TaskArgs single_tensor_args(uint64_t data_ptr, TensorArgType tag) {
     TaskArgs a;
     Tensor t = wire_tensor(data_ptr);
@@ -5830,6 +5885,7 @@ struct GroupSchedulerFixture : public ::testing::Test {
     Ring allocator;
     Scope scope;
     ReadyQueue rq_sub;
+    DirectedSubReadyQueues directed;
     NextLevelReadyQueues rq_next_level;
     Orchestrator orch;
     MockMailboxWorker worker_a;
@@ -5874,14 +5930,19 @@ struct GroupSchedulerFixture : public ::testing::Test {
             }
         );
         rq_next_level.reset(manager.next_level_worker_ids());
-        orch.init(&tm, &allocator, &scope, &rq_sub, &rq_next_level, &manager, [this] {
-            sched.notify_ready();
-        });
+        orch.init(
+            &tm, &allocator, &scope, &rq_sub, &rq_next_level, &manager,
+            [this] {
+                sched.notify_ready();
+            },
+            &directed
+        );
         run_id = orch.begin_run();
 
         Scheduler::Config c;
         c.ring = &allocator;
         c.ready_sub_queue = &rq_sub;
+        c.targeted_sub_queues = &directed;
         c.ready_next_level_queues = &rq_next_level;
         c.manager = &manager;
         c.enqueue_ready_cb = [this](TaskSlot slot) {
@@ -5936,6 +5997,41 @@ struct GroupSchedulerFixture : public ::testing::Test {
         FAIL() << "Timed out waiting for slot " << slot << " to be consumed";
     }
 };
+
+TEST_F(GroupSchedulerFixture, DirectedSubKeepsItsHeadWhenStagingCreditIsBusy) {
+    // Inject reservations without allocating a full budget of Host storage.
+    TaskSlot holder, first, second, peer;
+    sched.invoke([&] {
+        holder = orch.submit_next_level(C(1), TaskArgs{}, cfg, 2).task_slot;
+        S(holder).remote_sidecar.stage_bytes = RemoteTaskArgsSidecar::STAGE_BUDGET;
+    });
+    worker_c.wait_running();
+    ASSERT_TRUE(worker_c.is_running.load());
+    sched.invoke([&] {
+        first = orch.submit_sub(C(2), TaskArgs{}, 3).task_slot;
+        S(first).remote_sidecar.stage_bytes = 8;
+        second = orch.submit_sub(C(3), TaskArgs{}, 3).task_slot;
+        peer = orch.submit_sub(C(4), TaskArgs{}, 4).task_slot;
+    });
+    // Target 4 follows target 3 in the same pass and can run without credit.
+    sub_worker_b.wait_running();
+    ASSERT_TRUE(sub_worker_b.is_running.load());
+    sub_worker_b.complete();
+    wait_consumed(peer);
+    EXPECT_EQ(sub_worker_a.dispatched_count(), 0);
+    worker_c.complete();
+    wait_consumed(holder);
+    sub_worker_a.wait_running();
+    ASSERT_TRUE(sub_worker_a.is_running.load());
+    ASSERT_EQ(sub_worker_a.dispatched_records().front().callable_hash0, 2u);
+    sub_worker_a.complete();
+    wait_consumed(first);
+    sub_worker_a.wait_running();
+    ASSERT_TRUE(sub_worker_a.is_running.load());
+    EXPECT_EQ(sub_worker_a.dispatched_records().back().callable_hash0, 3u);
+    sub_worker_a.complete();
+    wait_consumed(second);
+}
 
 struct ReservationStallCapture {
     std::atomic<int> report_count{0};

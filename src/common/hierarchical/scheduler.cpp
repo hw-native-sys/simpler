@@ -818,20 +818,23 @@ void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
             throw std::runtime_error("Scheduler::dispatch_sub_ready: misrouted task slot");
         }
 
-        const int32_t group_size = s.group_size();
-        std::vector<WorkerThread *> workers;
-        workers.reserve(static_cast<size_t>(group_size));
-        for (int32_t i = 0; i < group_size; ++i) {
-            WorkerThread *worker = cfg_.manager->pick_idle_sub_excluding(workers);
-            if (worker == nullptr) {
-                // Through the same entry point as every other requeue: pushing
-                // straight onto the queue skips the check that this run is
-                // still live, and would rebuild a partition retire has erased.
-                cfg_.enqueue_ready_cb(slot);
-                return;
-            }
-            workers.push_back(worker);
+        const auto &plan = s.remote_sidecar_for(0);
+        if (stage_budget_busy(plan.stage_bytes)) {
+            cfg_.enqueue_ready_cb(slot);
+            return;
         }
+        const int32_t group_size = s.group_size();
+        std::vector<WorkerThread *> workers(static_cast<size_t>(group_size));
+        // A permanent capacity loss is reported after claim. Otherwise hold
+        // the task for an idle assignment that fits the remaining credit.
+        constexpr size_t limit = RemoteTaskArgsSidecar::STAGE_BUDGET;
+        const size_t available = std::max(plan.stage_bytes, limit - std::min(limit, staged_bytes_.load()));
+        const auto selected = cfg_.manager->select_sub_workers(plan, available, workers);
+        if (!selected) {
+            cfg_.enqueue_ready_cb(slot);
+            return;
+        }
+        const size_t bytes = *selected;
 
         if (s.is_group()) {
             // The expected path is allocation-free because submit prepared
@@ -849,10 +852,15 @@ void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
                 if (!claim_for_dispatch(s)) continue;
                 commit_group_vectors_locked(s, prepared);
                 reset_group_state_locked(s, GroupMemberState::NOT_DISPATCHED);
+                if (!plan.sub_costs.empty()) s.remote_sidecars.front().stage_bytes = bytes;
+                if (plan.prepare_host) s.pending_host_prepares = group_size;
+                if (bytes) staged_bytes_.fetch_add(bytes);
             }
         } else {
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
+            if (!plan.sub_costs.empty()) s.remote_sidecar.stage_bytes = bytes;
+            if (bytes) staged_bytes_.fetch_add(bytes);
         }
         for (int32_t i = 0; i < group_size; ++i) {
             if (s.is_group()) {
@@ -873,15 +881,19 @@ void Scheduler::dispatch_targeted_sub_ready(const std::optional<RunId> &run_snap
     for (int32_t worker_id : queues->pending_worker_ids()) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::SUB, worker_id);
         TaskSlot slot;
-        while (worker->idle() && queues->try_pop_single(worker_id, run_snapshot, slot)) {
+        while (worker->idle() && queues->try_front_single(worker_id, run_snapshot, slot)) {
             TaskSlotState &s = *cfg_.ring->slot_state(slot);
-            if (s.state.load(std::memory_order_acquire) != TaskState::READY) continue;
-            if (run_snapshot && s.run_id != *run_snapshot) {
-                cfg_.enqueue_ready_cb(slot);
-                break;
+            if (s.state.load(std::memory_order_acquire) != TaskState::READY) {
+                queues->pop_single_if_front(worker_id, run_snapshot, slot);
+                continue;
             }
+            if (run_snapshot && s.run_id != *run_snapshot) break;
+            // Leave a credit-blocked head in place so smaller tasks cannot overtake it.
+            const auto bytes = s.remote_sidecar_for(0).stage_bytes;
+            if (stage_budget_busy(bytes) || !queues->pop_single_if_front(worker_id, run_snapshot, slot)) break;
             if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
             if (!claim_for_dispatch(s)) continue;
+            if (bytes) staged_bytes_.fetch_add(bytes);
             dispatch_claimed(worker, WorkerDispatch{slot, 0}, DispatchLane::ACTIVE);
         }
     }

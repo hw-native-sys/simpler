@@ -57,8 +57,11 @@ def _stamp_host(args):
     data = args[0].buffer
     value, _ = _RESULT.unpack_from(data)
     _RESULT.pack_into(data, 0, value + 1, socket.gethostname().encode())
+    if len(data) > _RESULT.size:
+        tail = len(data) - 1
+        struct.pack_into("B", data, tail, struct.unpack_from("B", data, tail)[0] + 1)
     if args.scalar(0):
-        raise ValueError("injected SubWorker failure after private update")
+        raise ValueError("injected SubWorker failure after update")
 
 
 def _forward(orch, args, _config):
@@ -73,7 +76,10 @@ def _forward(orch, args, _config):
 @pytest.mark.coverage_runtime("common")
 @pytest.mark.direct_mpi
 @pytest.mark.parametrize("parent", ["standalone", "nested", "l4"])
-def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_network1_peer, network1_mpi, require_mpi):
+@pytest.mark.parametrize("size", [_RESULT.size, 16 << 20], ids=["inline", "chunked"])
+def test_directs_tasks_to_local_and_remote_subworkers(
+    parent, size, st_platform, st_network1_peer, network1_mpi, require_mpi
+):
     require_mpi(native=True, default_mpich=True)
     local, rank_python = network1_mpi
     remote = st_network1_peer.host
@@ -90,11 +96,11 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
         if nested:
             forward = scope.register(_forward, kind="orch")
         worker.init()
-        host = worker.create_buffer(_RESULT.size)
+        host = worker.create_buffer(size)
 
         def dispatch(target, fail=0):
             args = TaskArgs()
-            args.add_tensor(host.tensor((_RESULT.size,), DataType.UINT8), TensorArgType.INOUT)
+            args.add_tensor(host.tensor((size,), DataType.UINT8), TensorArgType.INOUT)
             if nested:
                 args.add_handle(stamp)
                 args.add_scalar(target)
@@ -115,6 +121,8 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
         try:
             with host.host_view() as data:
                 _RESULT.pack_into(data, 0, 41, b"")
+                if size > _RESULT.size:
+                    data[-1] = 73
             dispatch(0)
             with host.host_view() as data:
                 before = bytes(data)
@@ -124,10 +132,21 @@ def test_directs_tasks_to_local_and_remote_subworkers(parent, st_platform, st_ne
                 dispatch(1, fail=1)
             with host.host_view() as data:
                 assert bytes(data) == before
+            with pytest.raises(RuntimeError, match="injected SubWorker failure"):
+                dispatch(0, fail=1)
+            with host.host_view() as data:
+                # The nested case still crosses a copy boundary on the outer hop.
+                if nested:
+                    assert bytes(data) == before
+                else:
+                    assert _RESULT.unpack_from(data)[0] == 43
+                    data[:] = before
             dispatch(1)
             with host.host_view() as data:
                 value, second = _RESULT.unpack_from(data)
                 assert value == 43
+                if size > _RESULT.size:
+                    assert data[-1] == 75
             controller = socket.gethostname().encode()
             on_controller, on_peer = (second, first) if nested else (first, second)
             assert on_controller.rstrip(b"\0") == controller

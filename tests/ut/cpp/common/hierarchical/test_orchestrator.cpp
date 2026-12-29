@@ -3524,11 +3524,14 @@ TEST(DirectedSubReadyQueues, EnumeratesOnlyPendingTargetsAcrossRuns) {
     queues.push_single(2, 5, 12);
     EXPECT_EQ(queues.pending_worker_ids(), (std::vector<int32_t>{1, 2}));
     TaskSlot slot;
-    ASSERT_TRUE(queues.try_pop_single(1, 5, slot));
+    ASSERT_TRUE(queues.try_front_single(1, 5, slot));
     EXPECT_EQ(slot, 10);
+    EXPECT_FALSE(queues.pop_single_if_front(1, 5, 11));
+    EXPECT_TRUE(queues.pop_single_if_front(1, 5, slot));
     queues.erase_run(5);
     EXPECT_EQ(queues.pending_worker_ids(), (std::vector<int32_t>{1}));
-    ASSERT_TRUE(queues.try_pop_single(1, 6, slot));
+    ASSERT_TRUE(queues.try_front_single(1, std::nullopt, slot));
     EXPECT_EQ(slot, 11);
+    EXPECT_TRUE(queues.pop_single_if_front(1, std::nullopt, slot));
     EXPECT_TRUE(queues.pending_worker_ids().empty());
 }

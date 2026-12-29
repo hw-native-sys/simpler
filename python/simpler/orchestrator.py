@@ -355,7 +355,7 @@ class _HostBindings:
             raise ValueError("cannot write to an INPUT tensor")
         raise ValueError("Host access is outside the caller's declared views")
 
-    def check_child(self, args: TaskArgs, *, chip: bool) -> None:
+    def check_child(self, args: TaskArgs, *, chip: bool) -> _HostBindings | None:
         if self.views:
             for index in range(args.tensor_count()):
                 tensor = args.tensor(index)
@@ -364,7 +364,34 @@ class _HostBindings:
         # Chips have transfer-specific alias rules, including independent
         # device snapshots. Their writes still require a parent grant.
         if not chip and args.tensor_count() > 1:
-            _HostBindings(self.worker, args)
+            return _HostBindings(self.worker, args)
+        return None
+
+    def check_sub(self, args: TaskArgs) -> list[int]:
+        child = self.check_child(args, chip=False)
+        if not self.worker._mpi_sub_links or (child is None and not self.views):
+            return []
+        child = child or _HostBindings(self.worker, args)
+        copy_only = []
+        for owner, views in child.views.items():
+            inputs = [v.region for v in views if v.tag == TensorArgType.INPUT]
+            inputs.extend(v.region for v in self.views.get(owner, ()) if v.tag == TensorArgType.INPUT)
+            if not inputs:
+                continue
+            # MappedArg exposes a contiguous memoryview, including stride gaps.
+            # Exclude the FD only if that span could expose actual INPUT bytes.
+            for view in views:
+                if view.tag == TensorArgType.INPUT:
+                    continue
+                region = view.region
+                span = HostRegion.span(region.start, region.end - region.start)
+                try:
+                    if not any(source.overlaps(span) for source in inputs):
+                        continue
+                except HostRegionTooComplex:
+                    pass  # No proof of separation. Keep the write in a private copy.
+                copy_only.append(view.index)
+        return copy_only
 
 
 class _CallbackFrame:
@@ -1100,13 +1127,13 @@ class Orchestrator:
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
         _reject_device_args(args, kind="orch.submit_sub")
         frame = _callback_frame_for(self._worker)
-        if frame is not None:
-            frame.host.check_child(args, chip=False)
+        copy_only = frame.host.check_sub(args) if frame is not None else []
+        fds = []
         if self._worker is not None:
-            (args,) = self._worker._bind_mpi_subworker_buffers([args])
+            (args,), fds = self._worker._bind_mpi_subworker_buffers([args], self._o, [copy_only], worker)
             self._worker._record_submission_uses([args])
         _admit_task_submission(self._worker, callable_handle)
-        self._o.submit_sub(digest, kind, target_namespace, args, worker, completion)
+        self._o.submit_sub(digest, kind, target_namespace, args, worker, completion, fds)
 
     def submit_sub_group(self, callable_handle: Any, args_list: list):
         """Submit a group of SUB tasks (N TaskArgs → N workers, 1 DAG node)."""
@@ -1118,16 +1145,17 @@ class Orchestrator:
             expected_namespace="LOCAL_PYTHON",
         )
         frame = _callback_frame_for(self._worker)
+        copy_only = []
         for args in args_list:
             _reject_remote_sidecar_args(args, kind="orch.submit_sub_group")
             _reject_device_args(args, kind="orch.submit_sub_group")
-            if frame is not None:
-                frame.host.check_child(args, chip=False)
+            copy_only.append(frame.host.check_sub(args) if frame is not None else [])
+        fds = []
         if self._worker is not None:
-            args_list = self._worker._bind_mpi_subworker_buffers(args_list)
+            args_list, fds = self._worker._bind_mpi_subworker_buffers(args_list, self._o, copy_only)
             self._worker._record_submission_uses(args_list)
         _admit_task_submission(self._worker, callable_handle)
-        self._o.submit_sub_group(digest, kind, target_namespace, args_list)
+        self._o.submit_sub_group(digest, kind, target_namespace, args_list, fds)
 
     # ------------------------------------------------------------------
     # Dynamic CommDomain allocation (collective; blocks orch_fn for the
