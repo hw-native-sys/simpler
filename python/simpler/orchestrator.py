@@ -1707,9 +1707,6 @@ class Orchestrator:
             # The handle can cache a native error and its traceback.
             del task
 
-    def _wait_run_accepted(self, task: _RootTask) -> None:
-        self._o._wait_run_accepted(task)
-
     def _run_accepted(self, run_id: int) -> bool:
         return bool(self._o._run_accepted(run_id))
 

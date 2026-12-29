@@ -720,6 +720,7 @@ void Orchestrator::note_endpoint_capacity(int32_t worker_id, uint32_t sets) {
     if (sets == 0) return;
     std::lock_guard<std::mutex> lk(runs_mu_);
     endpoint_capacity_[worker_id] = sets;
+    endpoint_capacity_pending_ = true;
 }
 
 uint32_t Orchestrator::folded_endpoint_capacity_locked() const {
@@ -838,44 +839,38 @@ void Orchestrator::clear_run_ready_queues(RunId run_id) {
 }
 
 void Orchestrator::retire_terminal_run(const std::shared_ptr<RunState> &run, std::unique_lock<std::mutex> registry) {
-    bool leased_a_successor = false;
-    bool authorized_early_launch = false;
-    bool fifo_advanced = false;
     if (cancel_cleanup_failed_) return;
-    if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
-    auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
-    if (pos != run_fifo_.end()) {
-        fifo_advanced = pos == run_fifo_.begin();
-        run_fifo_.erase(pos);
-    }
-    // The lease goes back under runs_mu_, not after it. The FIFO entry this
-    // erase frees is what begin_run's wait predicate tests, so a release or
-    // an erase that lands outside this mutex can fall between that
-    // evaluation and the waiter registering on the condition variable — the
-    // notify finds nobody and the capacity is stranded for good. The pool
-    // takes its own mutex under this one, the order acquisition uses too.
-    //
-    // Only a lease this run holds is returned; a run that never reached an
-    // active or preparable role has the invalid encoding.
-    if (!run->lease_released) {
-        run->lease_released = true;
+    const bool retiring = !run->execution_retired;
+    bool fifo_advanced = false;
+    if (retiring) {
+        // FIFO space and its leases become available together under runs_mu_.
+        run->execution_retired = true;
+        if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
+        auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
+        if (pos != run_fifo_.end()) {
+            fifo_advanced = pos == run_fifo_.begin();
+            run_fifo_.erase(pos);
+        }
         if (run->lease.generation != 0) run_resources_.release(run->lease);
         if (run->group_lease.generation != 0) run_resources_.release(run->group_lease);
     }
-    // Every endpoint task has reported before terminal retirement. Apply
-    // the fold under the same lock as FIFO removal, before leasing or
-    // waking a submitter; a smaller capacity must not admit on old proof.
-    const uint32_t folded_capacity = folded_endpoint_capacity_locked();
-    if (folded_capacity != 0) apply_admissible_depth_locked(folded_capacity);
-    leased_a_successor = refresh_leases_locked();
-    authorized_early_launch = refresh_early_launch_locked();
+    // A final result can carry a different capacity from the physical END.
+    bool widened = false;
+    if (endpoint_capacity_pending_) {
+        widened = apply_admissible_depth_locked(folded_endpoint_capacity_locked());
+        endpoint_capacity_pending_ = false;
+    }
+    const bool refresh = retiring || widened;
+    const bool leased_a_successor = refresh && refresh_leases_locked();
+    const bool authorized_early_launch = refresh && refresh_early_launch_locked();
     registry.unlock();
-    clear_run_ready_queues(run->id);
+    if (retiring) clear_run_ready_queues(run->id);
+    // wait_any observes the result even when execution already retired.
     runs_cv_.notify_all();
     // A new head gains preparation-order proof even if it already had a lease
     // and remains activation-held. Physical END need not enqueue completion.
     if ((fifo_advanced || leased_a_successor || authorized_early_launch) && ready_notify_cb_) ready_notify_cb_();
-    activate_fifo_head();
+    if (refresh) activate_fifo_head();
 }
 
 void Orchestrator::activate_fifo_head() {
@@ -1934,7 +1929,8 @@ void Orchestrator::retire_execution_if_ready(const std::shared_ptr<RunState> &ru
         const auto phase = run->phase.load(std::memory_order_acquire);
         if (phase != RunPhase::EXECUTING && !run->submission_failed) return;
     }
-    retire_terminal_run(run, std::unique_lock<std::mutex>(runs_mu_));
+    std::unique_lock<std::mutex> registry(runs_mu_);
+    if (!run->execution_retired) retire_terminal_run(run, std::move(registry));
 }
 
 void Orchestrator::mark_task_ended(TaskSlot slot, int32_t group_index) {
@@ -2699,15 +2695,11 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
     if (s.worker_type == WorkerType::NEXT_LEVEL && ready_next_level_queues_ == nullptr) {
         throw std::runtime_error("Orchestrator::enqueue_ready: NEXT_LEVEL queues are not initialized");
     }
-    // retire_terminal_run erases this run's partitions. A push that lands
-    // after the erase builds a partition nothing will drain. Holding
-    // runs_mu_ across both the test and the push is what makes them one
-    // decision: releasing it in between lets retire erase the partition we
-    // just decided was live. Every requeue route comes through here for the
-    // same reason.
+    // Physical END can close the partition before the result is terminal.
+    // Hold runs_mu_ across the check and push so a late requeue cannot reopen it.
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto it = runs_.find(s.run_id);
-    if (it == runs_.end() || is_terminal(it->second->phase.load(std::memory_order_acquire))) return;
+    if (it == runs_.end() || it->second->execution_retired) return;
     if (s.worker_type == WorkerType::NEXT_LEVEL) {
         if (s.is_group()) {
             ready_next_level_queues_->push_group(s.run_id, slot);

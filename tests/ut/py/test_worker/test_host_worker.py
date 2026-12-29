@@ -5505,44 +5505,47 @@ class TestRunHandle:
         waits = [] if timeout == 0 else ["worker.wait_result"]
         assert events == [*waits, "worker.finalize_result"]
 
-    def test_acceptance_wait_does_not_block_completion_waiter(self):
-        task = object()
-        acceptance_entered = threading.Event()
-        acceptance_release = threading.Event()
-        completion_entered = threading.Event()
-        completion_release = threading.Event()
+    @pytest.mark.parametrize("fail_callback", [False, True])
+    def test_concurrent_result_poll_during_completion_callback(self, fail_callback):
+        entered = threading.Event()
+        release = threading.Event()
+        callbacks = []
+        failure = RuntimeError("callback failed")
 
-        class FakeWorker:
-            def _wait_run_handle_accepted(self, completion):
-                assert completion is task
-                acceptance_entered.set()
-                assert acceptance_release.wait(5.0)
+        def completion(error):
+            callbacks.append(error)
+            entered.set()
+            assert release.wait(5)
+            if fail_callback:
+                raise failure
 
-            def _wait_run_handle(self, completion, timeout):
-                assert completion is task
-                completion_entered.set()
-                assert completion_release.wait(5.0)
-                return True
+        with Worker(WorkerSpec(3)) as worker, ThreadPoolExecutor(max_workers=1) as pool:
+            worker.init()
+            entry = worker.register(lambda *_: None, kind="orch")
+            handle = worker.submit(entry, completion_callback=completion)
+            owner = pool.submit(handle.result)
+            try:
+                assert entered.wait(5)
+                assert handle.done
+                assert not handle.finalized
+                with pytest.raises(TimeoutError):
+                    handle.wait(0)
+                assert handle in worker._accepted_run_handles
+            finally:
+                release.set()
 
-            def _finalize_run_handle(self, handle, run_id, error):
-                return error
-
-        handle = RunHandle(cast(Worker, FakeWorker.__new__(FakeWorker)), 1, (), completion=task)
-        completion_thread = threading.Thread(target=handle.wait)
-        acceptance_thread = threading.Thread(target=handle._wait_for_acceptance)
-        completion_thread.start()
-        assert completion_entered.wait(3.0)
-        acceptance_thread.start()
-        try:
-            assert acceptance_entered.wait(3.0)
-        finally:
-            acceptance_release.set()
-            completion_release.set()
-            acceptance_thread.join(5.0)
-            completion_thread.join(5.0)
-        assert not acceptance_thread.is_alive()
-        assert not completion_thread.is_alive()
-        assert handle._completion is None
+            if fail_callback:
+                assert owner.exception(timeout=5) is failure
+                with pytest.raises(RuntimeError) as caught:
+                    handle.result()
+                assert caught.value is failure
+            else:
+                owner.result(timeout=5)
+                handle.result()
+            assert handle.finalized
+            assert handle._completion is None
+            assert handle not in worker._accepted_run_handles
+            assert callbacks == [None]
 
     def test_done_query_cannot_race_native_run_release(self):
         done_entered = threading.Event()
@@ -6086,62 +6089,6 @@ class TestRunHandle:
         worker.close()
         assert handle._keepalive is None
 
-    def test_wait_timeout_includes_acceptance_owner_handoff(self):
-        native_waits: list[tuple[str, Any]] = []
-        released_runs: list[int] = []
-
-        class NativeOrchestrator:
-            def _cancel_wait_any(self):
-                pass
-
-            def _wait_run_for(self, run_id, timeout):
-                assert run_id == 1
-                native_waits.append(("timed", timeout))
-                return True
-
-            def _wait_run(self, run_id):
-                assert run_id == 1
-                native_waits.append(("untimed", None))
-
-            def _release_run(self, run_id):
-                released_runs.append(run_id)
-
-        worker = Worker(WorkerSpec(3))
-        worker._orch = cast(Any, NativeOrchestrator())
-        handle = RunHandle(worker, 1, (), completion=1)
-        handle._accept_wait_in_progress = True
-        worker._accepted_run_handles.add(handle)
-        finished = threading.Event()
-        errors: list[BaseException] = []
-
-        def wait_with_expired_deadline() -> None:
-            try:
-                handle.wait(0)
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-            finally:
-                finished.set()
-
-        waiter = threading.Thread(target=wait_with_expired_deadline)
-        waiter.start()
-        try:
-            assert finished.wait(0.5), "RunHandle.wait(0) ignored its deadline during acceptance handoff"
-            assert len(errors) == 1
-            assert isinstance(errors[0], TimeoutError)
-            assert handle._accept_wait_in_progress
-            assert not handle._wait_in_progress
-            assert handle in worker._accepted_run_handles
-            assert released_runs == []
-        finally:
-            handle._clear_acceptance_owner()
-            waiter.join(5.0)
-
-        handle.wait()
-        assert native_waits[0][0] == "timed"
-        assert native_waits[1] == ("untimed", None)
-        assert released_runs == [1]
-        worker.close()
-
     def test_finalizer_escape_after_retirement_preserves_cleanup_error(self):
         cleanup_error = RuntimeError("cleanup failed")
         boundary_error = KeyboardInterrupt("return boundary")
@@ -6188,91 +6135,6 @@ class TestRunHandle:
         with pytest.raises(RuntimeError) as repeated:
             handle.wait()
         assert repeated.value is cleanup_error
-
-    def test_acceptance_wait_interrupted_after_election_is_re_electable(self):
-        interrupt = KeyboardInterrupt("after acceptance election")
-        nested_interrupt = SystemExit("while clearing acceptance election")
-        native_waits: list[int] = []
-
-        class InterruptingHandle(RunHandle):
-            interrupt_clear = False
-
-            def __setattr__(self, name, value):
-                if name == "_accept_wait_in_progress" and value is False and self.interrupt_clear:
-                    self.interrupt_clear = False
-                    raise nested_interrupt
-                return super().__setattr__(name, value)
-
-        class FakeWorker:
-            def _wait_run_handle_accepted(self, run_id):
-                native_waits.append(run_id)
-
-        handle = InterruptingHandle(cast(Worker, FakeWorker()), 1, (), completion=1)
-        interrupted = False
-
-        def interrupt_after_election(phase: str) -> None:
-            nonlocal interrupted
-            if phase == "after_acceptance_election" and not interrupted:
-                interrupted = True
-                raise interrupt
-
-        handle._wait_boundary_hook = interrupt_after_election
-        handle.interrupt_clear = True
-
-        with pytest.raises(KeyboardInterrupt) as caught:
-            handle._wait_for_acceptance()
-
-        assert caught.value is interrupt
-        assert not handle._accept_wait_in_progress
-        assert not handle._launch_accepted
-        assert native_waits == []
-
-        handle._wait_for_acceptance()
-
-        assert native_waits == [1]
-        assert handle._launch_accepted
-        assert not handle._accept_wait_in_progress
-
-    def test_acceptance_wait_interrupted_after_native_wait_stays_published(self):
-        interrupt = KeyboardInterrupt("after acceptance wait")
-        nested_interrupt = SystemExit("while publishing acceptance")
-        native_waits: list[int] = []
-
-        class InterruptingHandle(RunHandle):
-            interrupt_publish = False
-
-            def __setattr__(self, name, value):
-                if name == "_accept_wait_in_progress" and value is False and self.interrupt_publish:
-                    self.interrupt_publish = False
-                    raise nested_interrupt
-                return super().__setattr__(name, value)
-
-        class FakeWorker:
-            def _wait_run_handle_accepted(self, run_id):
-                native_waits.append(run_id)
-
-        handle = InterruptingHandle(cast(Worker, FakeWorker()), 1, (), completion=1)
-        interrupted = False
-
-        def interrupt_after_wait(phase: str) -> None:
-            nonlocal interrupted
-            if phase == "after_acceptance_wait" and not interrupted:
-                interrupted = True
-                raise interrupt
-
-        handle._wait_boundary_hook = interrupt_after_wait
-        handle.interrupt_publish = True
-
-        with pytest.raises(KeyboardInterrupt) as caught:
-            handle._wait_for_acceptance()
-
-        assert caught.value is interrupt
-        assert native_waits == [1]
-        assert handle._launch_accepted
-        assert not handle._accept_wait_in_progress
-
-        handle._wait_for_acceptance()
-        assert native_waits == [1]
 
     def test_interrupted_cleanup_is_abandoned_until_tree_teardown(self, monkeypatch):
         interrupt = KeyboardInterrupt("ambiguous step boundary")
@@ -6489,7 +6351,6 @@ class TestRunHandle:
 
         assert handle._terminal
         assert not handle._wait_in_progress
-        assert not handle._accept_wait_in_progress
         assert isinstance(handle._error, RuntimeError)
         assert str(handle._error) == str(cancellation_error)
         assert handle._error.__cause__ is cancellation_error

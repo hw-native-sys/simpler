@@ -412,6 +412,73 @@ TEST(EarlyLaunchAdmission, SustainedRefillAuthorizesEachSuccessorInTurn) {
     h.complete(r);
 }
 
+TEST(EarlyLaunchAdmission, PhysicalEndClosesReadyQueueBeforeResultDelivery) {
+    EarlyLaunchHarness h(2);
+    const auto run = h.build_closed_run(101);
+    h.accept(run);
+    const auto slot = run.task.task_slot;
+    h.orch.mark_task_ended(slot);
+    ASSERT_FALSE(h.orch.run_done(run.id));
+    EXPECT_FALSE(h.orch.can_dispatch_run(run.id));
+    // A late requeue must not recreate a partition that has no execution slot.
+    h.orch.enqueue_ready(slot);
+    TaskSlot queued{};
+    EXPECT_FALSE(h.rq_next_level.try_pop_single(0, run.id, queued));
+
+    std::promise<void> blocked;
+    h.orch.set_test_hook([&](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::RUN_WAIT_BLOCK) blocked.set_value();
+    });
+    auto waiting = std::async(std::launch::async, [&] {
+        return h.orch.wait_any_run({run.id}, -1);
+    });
+    const auto limit = std::chrono::seconds(5);
+    EXPECT_EQ(blocked.get_future().wait_for(limit), std::future_status::ready);
+    EXPECT_EQ(h.orch.wait_any_run({run.id}, 0.0), INVALID_RUN_ID);
+    h.complete(run);
+    if (waiting.wait_for(limit) != std::future_status::ready) {
+        h.orch.cancel_wait_any();
+        ADD_FAILURE() << "Result publication did not wake wait_any after execution retired";
+    }
+    EXPECT_EQ(waiting.get(), run.id);
+    h.orch.set_test_hook({});
+}
+
+TEST(EarlyLaunchAdmission, ResultDeliveryDoesNotReplayAnOldCapacityReport) {
+    EarlyLaunchHarness h(2);
+    const auto run = h.build_closed_run(101);
+    h.accept(run);
+    h.orch.note_endpoint_capacity(0, 2);
+    h.orch.mark_task_ended(run.task.task_slot);
+    ASSERT_EQ(h.orch.admissible_depth(), 2u);
+    h.orch.update_admissible_depth(1);
+    h.complete(run);
+    EXPECT_EQ(h.orch.admissible_depth(), 1u);
+
+    // A fresh endpoint report can repeat its previous value.
+    const auto next = h.build_closed_run(102);
+    h.accept(next);
+    h.orch.note_endpoint_capacity(0, 2);
+    h.orch.mark_task_ended(next.task.task_slot);
+    EXPECT_EQ(h.orch.admissible_depth(), 2u);
+    h.complete(next);
+}
+
+TEST(EarlyLaunchAdmission, FinalCapacityCanChangeAfterPhysicalEnd) {
+    EarlyLaunchHarness h(3);
+    const auto run = h.build_closed_run(101);
+    h.accept(run);
+    h.orch.note_endpoint_capacity(0, 1);
+    h.orch.note_endpoint_capacity(1, 2);
+    h.orch.mark_task_ended(run.task.task_slot);
+    ASSERT_EQ(h.orch.admissible_depth(), 1u);
+    h.orch.note_endpoint_capacity(0, 3);
+    EXPECT_EQ(h.orch.admissible_depth(), 1u);
+    h.complete(run);
+    EXPECT_EQ(h.orch.admissible_depth(), 2u);
+    EXPECT_TRUE(h.orch.run_done(run.id));
+}
+
 TEST(EarlyLaunchAdmission, AdmissionCannotOutgrowTheGrantOrReplaceLiveLeases) {
     EarlyLaunchHarness h(2);
     h.orch.update_admissible_depth(8);

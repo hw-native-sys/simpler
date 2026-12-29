@@ -689,11 +689,6 @@ inline void bind_worker(nb::module_ &m) {
             "_wait_run", &Orchestrator::wait_root, nb::arg("task"), nb::call_guard<nb::gil_scoped_release>(),
             "Block until one run is terminal and raise only that run's error."
         )
-        .def(
-            "_wait_run_accepted", &Orchestrator::wait_root_accepted, nb::arg("task"),
-            nb::call_guard<nb::gil_scoped_release>(),
-            "Block until every dispatch in one closed run has crossed its endpoint acceptance boundary."
-        )
         .def("_run_accepted", &Orchestrator::run_accepted, nb::arg("run_id"))
         .def(
             "_wait_run_for", &Orchestrator::wait_root_for, nb::arg("task"), nb::arg("timeout_seconds"),

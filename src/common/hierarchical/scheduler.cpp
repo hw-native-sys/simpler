@@ -295,7 +295,8 @@ void Scheduler::post_completion(WorkerCompletion result, CompletionKind kind) {
         std::lock_guard<std::mutex> lk(completion_mu_);
         completion_queue_.push({std::move(result), kind});
     }
-    completion_cv_.notify_one();
+    // The scheduler is the sole waiter. Its own events still enter the FIFO.
+    if (!on_scheduler_thread()) completion_cv_.notify_one();
 }
 
 uint64_t Scheduler::drain_completions() {
@@ -329,7 +330,7 @@ void Scheduler::post(std::function<void()> command) {
         if (!accepting_commands_) throw std::logic_error("Scheduler: command after shutdown");
         commands_.push_back(std::move(command));
     }
-    completion_cv_.notify_one();
+    if (!on_scheduler_thread()) completion_cv_.notify_one();
 }
 
 void Scheduler::invoke(std::function<void()> command) {
@@ -347,7 +348,7 @@ void Scheduler::notify_ready() {
         std::lock_guard<std::mutex> lk(completion_mu_);
         ++wake_generation_;
     }
-    completion_cv_.notify_one();
+    if (!on_scheduler_thread()) completion_cv_.notify_one();
 }
 
 // =============================================================================
