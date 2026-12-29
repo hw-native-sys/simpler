@@ -1107,6 +1107,54 @@ class TestGroupTaskArgs:
                 assert (a.tensor(i), a.tag(i), a.transfer(i)) == (b.tensor(i), b.tag(i), b.transfer(i))
             assert [a.scalar(i) for i in range(a.scalar_count())] == [b.scalar(i) for i in range(3)]
 
+    def test_tensor_snapshots_outlive_builder_and_each_other(self):
+        from _task_interface import _GroupArgsExpander
+
+        ranks = [_dev_ref(addr, (160, 1), DataType.INT32) for addr in (0x1000, 0x2000)]
+        template = GroupTaskArgs()
+        for index in range(160):
+            template.add_tensor([rank[index] for rank in ranks], name=f"distributed_weight_column_{index}")
+        first = template._snapshot()
+        extra = _fork_ref(0x3000, (4,), DataType.INT32)
+        template.add_tensor(extra, name="additional_shared_input")
+        second = template._snapshot()
+        del template
+
+        expander = _GroupArgsExpander()
+
+        def check_snapshot(snapshot, tail):
+            members = expander.expand(snapshot, [2, 0], [])
+            assert len(members) == len(ranks)
+            for rank, member in zip(ranks, members):
+                actual = [member.tensor(i) for i in range(member.tensor_count())]
+                assert actual == [rank[i] for i in range(160)] + tail
+            assert snapshot._tensor_name(159) == "distributed_weight_column_159"
+
+        check_snapshot(first, [])
+        del first
+        check_snapshot(second, [extra])
+        assert second._tensor_name(160) == "additional_shared_input"
+
+    @pytest.mark.parametrize("container", [list, tuple])
+    def test_bad_member_does_not_append_partial_column(self, container):
+        template = GroupTaskArgs()
+        source = _dev_ref(0x1000, (4,), DataType.INT32)
+        template.add_tensor(source)
+        with pytest.raises(TypeError, match="sequence of Tensor views"):
+            template.add_tensor(container((source, None)), name="invalid_per_rank_input")
+        uninitialized = Tensor.__new__(Tensor)
+        with pytest.raises(TypeError, match="sequence of Tensor views"):
+            template.add_tensor(container((source, uninitialized)), name="invalid_uninitialized_column")
+        with pytest.raises(TypeError, match="expects a Tensor"):
+            template.add_tensor(uninitialized)
+        valid = _dev_ref(0x2000, (4,), DataType.INT32)
+        template.add_tensor([valid, valid])
+        _, members = Orchestrator(_GroupSink()).submit_next_level_group(self.handle, template, workers=[1, 0])
+        assert len(members) == 2
+        for member in members:
+            assert member.tensor_count() == 2
+            assert (member.tensor(0), member.tensor(1)) == (source, valid)
+
     @pytest.mark.parametrize("container", [list, tuple])
     def test_scalar_sequences_snapshot_one_slot_in_worker_order(self, container):
         sink = _GroupSink()

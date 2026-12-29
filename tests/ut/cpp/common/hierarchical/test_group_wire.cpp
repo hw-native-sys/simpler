@@ -32,6 +32,65 @@ Tensor host_view(uint64_t id) {
     return t;
 }
 
+TEST(GroupTaskArgsEditor, TensorAndScalarEditsCopyColumnsIntoTheNewArena) {
+    GroupTaskArgsEditor builder;
+    const auto add_tensor = [&](uint64_t id) {
+        builder.add_tensor(
+            true, TensorArgType::INOUT, TensorTransfer::NONE, 8, -4, "distributed_weight_column", true,
+            [&](auto &sources) {
+                sources = {host_view(id), host_view(id + 1)};
+            }
+        );
+    };
+    const auto check_columns = [&] {
+        ASSERT_EQ(builder.plan().tensors.size(), 2u);
+        for (const auto &column : builder.plan().tensors) {
+            EXPECT_EQ(column.sources.get_allocator().resource(), &builder.storage->arena);
+            EXPECT_EQ(column.name.get_allocator().resource(), &builder.storage->arena);
+            EXPECT_EQ(column.name, "distributed_weight_column");
+            EXPECT_TRUE(column.per_rank);
+            EXPECT_EQ(column.tag, TensorArgType::INOUT);
+            EXPECT_EQ(column.transfer, TensorTransfer::NONE);
+            EXPECT_EQ(column.offset_bytes, 8);
+            EXPECT_EQ(column.rank_stride_bytes, -4);
+            EXPECT_TRUE(column.no_dep);
+        }
+        EXPECT_EQ(builder.plan().tensors[0].sources.at(1).buffer.identity.buffer_id, 5u);
+        EXPECT_EQ(builder.plan().tensors[1].sources.at(1).buffer.identity.buffer_id, 9u);
+    };
+    add_tensor(4);
+    builder.edit().dependencies.add_dep_wait(TaskHandle{19, 6});
+    auto first = builder.snapshot();
+    add_tensor(8);
+    ASSERT_EQ(first->tensors.size(), 1u);
+    EXPECT_NE(first->tensors[0].sources.get_allocator().resource(), &builder.storage->arena);
+    first.reset();
+    check_columns();
+
+    builder.edit().scalars.emplace_back(uint64_t{17});
+    auto second = builder.snapshot();
+    builder.edit().scalars.emplace_back(uint64_t{18});
+    ASSERT_EQ(second->scalars.size(), 1u);
+    EXPECT_NE(second->tensors[0].sources.get_allocator().resource(), &builder.storage->arena);
+    second.reset();
+    check_columns();
+    ASSERT_EQ(builder.plan().scalars.size(), 2u);
+    EXPECT_EQ(std::get<uint64_t>(builder.plan().scalars[0]), 17u);
+    ASSERT_EQ(builder.plan().dependencies.explicit_dep_count(), 1);
+    EXPECT_EQ(builder.plan().dependencies.explicit_dep(0).task_slot, 6);
+    EXPECT_FALSE(builder.plan().dependencies.explicit_dep_retain(0));
+}
+
+TEST(GroupTaskArgsEditor, RejectedTensorAfterScalarKeepsTheSnapshotStorage) {
+    GroupTaskArgsEditor builder;
+    builder.edit().scalars.emplace_back(uint64_t{17});
+    const auto saved = builder.snapshot();
+    EXPECT_THROW(
+        builder.add_tensor(false, TensorArgType::INPUT, std::nullopt, 0, 0, "", false, [](auto &) {}), std::logic_error
+    );
+    EXPECT_EQ(&builder.plan(), saved.get());
+}
+
 TEST(GroupWire, LogicalRankSelectsItsOwnSourcesAndContext) {
     GroupTaskArgs plan;
     plan.tensors.push_back({{host_view(4)}, false, TensorArgType::INPUT, std::nullopt, 32, -8, "in"});

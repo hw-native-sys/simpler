@@ -100,6 +100,18 @@ T consume(const uint8_t *&src, size_t &remaining, size_t width = 1, size_t index
 
 }  // namespace
 
+GroupTaskArgsEditor::Storage::Storage(const Storage &other) :
+    plan{{}, other.plan.scalars, other.plan.dependencies} {
+    // PMR containers select the default resource on an allocator-less copy.
+    plan.tensors.reserve(other.plan.tensors.size());
+    for (const auto &column : other.plan.tensors) {
+        plan.tensors.push_back(
+            {std::pmr::vector<Tensor>(column.sources, &arena), column.per_rank, column.tag, column.transfer,
+             column.offset_bytes, column.rank_stride_bytes, std::pmr::string(column.name, &arena), column.no_dep}
+        );
+    }
+}
+
 Tensor GroupTaskArgs::TensorSlot::view(size_t rank, size_t count, TensorTransfer *request) const {
     if (rank >= count || sources.size() != (per_rank ? count : 1)) {
         throw std::invalid_argument(
@@ -126,7 +138,7 @@ GroupTaskArgs::checked_tensor(size_t index, size_t rank, int32_t worker, size_t 
     try {
         return slot.view(rank, count, request);
     } catch (const std::invalid_argument &error) {
-        const auto label = slot.name.empty() ? "" : " (" + slot.name + ")";
+        const auto label = slot.name.empty() ? "" : " (" + std::string(slot.name) + ")";
         throw std::invalid_argument(
             "GroupTaskArgs rank " + std::to_string(rank) + ", worker " + std::to_string(worker) + ", arg " +
             std::to_string(index) + label + ": " + error.what()
