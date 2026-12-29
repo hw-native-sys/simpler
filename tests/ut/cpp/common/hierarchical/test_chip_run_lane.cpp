@@ -504,6 +504,9 @@ void enable_framework_transfer(ChipWorker &worker) {
     framework_transfer_rc = 0;
     framework_destroy = true;
     worker.transfer_completed_run_fn_ = transfer_completed_run;
+    worker.validate_kernel_operator_fn_ = [](void *, void *) {
+        return 0;
+    };
 }
 }  // namespace
 
@@ -535,6 +538,128 @@ TEST(ChipRunLaneTest, FrameworkRequiredOwnWaitNeverBecomesAWholeStreamObserver) 
     EXPECT_EQ(g_completion_wait_count, 1u);
     EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "transfer0"}));
     lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, DrainAndCloseRetirePendingFrameworkWorkWithoutStrongObservation) {
+    for (bool drain : {false, true}) {
+        SCOPED_TRACE(drain);
+        ChipWorker worker;
+        prime_worker(worker);
+        enable_framework_transfer(worker);
+        ChipRunLane lane(worker);
+        auto run = submit_framework(lane);
+        if (drain) lane.drain();
+        lane.close();
+        EXPECT_TRUE(run.framework_transferred());
+        EXPECT_FALSE(run.owner_recovery_required());
+        EXPECT_TRUE(worker.native_runs_.empty());
+        EXPECT_EQ(g_completion_wait_count, 1u);
+        EXPECT_TRUE(g_observation_slots.empty());
+        EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "transfer0"}));
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, CloseRetriesOnlyIntactFrameworkTransfersWithoutObservingStreams) {
+    for (bool destroyed : {false, true}) {
+        SCOPED_TRACE(destroyed);
+        ChipWorker worker;
+        prime_worker(worker);
+        enable_framework_transfer(worker);
+        ChipRunLane lane(worker);
+        auto run = submit_framework(lane);
+        framework_transfer_rc = -909;
+        framework_destroy = destroyed;
+        EXPECT_THROW(lane.close(), std::runtime_error);
+        EXPECT_EQ(run.framework_transferred(), destroyed);
+        EXPECT_EQ(run.owner_recovery_required(), !destroyed);
+        EXPECT_EQ(worker.native_runs_.size(), destroyed ? 0u : 1u);
+        framework_transfer_rc = 0;
+        framework_destroy = true;
+        try {
+            lane.close();
+            ADD_FAILURE() << "close lost the first transfer error";
+        } catch (const std::runtime_error &error) {
+            EXPECT_NE(std::string(error.what()).find("-909"), std::string::npos);
+        }
+        EXPECT_TRUE(run.framework_transferred());
+        EXPECT_FALSE(run.owner_recovery_required());
+        EXPECT_TRUE(worker.native_runs_.empty());
+        EXPECT_EQ(g_completion_wait_count, 1u);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "transfer0"), destroyed ? 1 : 2);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 0);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 0);
+        worker.finalize();
+    }
+}
+
+TEST(ChipRunLaneTest, WorkerTeardownLeavesFailedFrameworkRecoveryWithTheLaneUntilRetry) {
+    for (bool transfer_failure : {false, true}) {
+        SCOPED_TRACE(transfer_failure);
+        ChipWorker worker;
+        prime_capture_worker(worker, 1);
+        enable_framework_transfer(worker);
+        auto run = submit_framework(*worker.run_lane_);
+        if (transfer_failure) {
+            framework_transfer_rc = -909;
+            framework_destroy = false;
+        } else {
+            g_completion_wait_rc = -912;
+        }
+        EXPECT_THROW(worker.finalize(), std::runtime_error);
+        EXPECT_TRUE(run.owner_recovery_required());
+        EXPECT_EQ(worker.native_runs_.size(), 1u);
+        EXPECT_FALSE(worker.finalized_);
+
+        framework_transfer_rc = g_completion_wait_rc = 0;
+        framework_destroy = true;
+        worker.finalize();
+        EXPECT_TRUE(run.framework_transferred());
+        EXPECT_FALSE(run.owner_recovery_required());
+        EXPECT_TRUE(worker.native_runs_.empty());
+        EXPECT_EQ(g_completion_wait_count, transfer_failure ? 1u : 2u);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "transfer0"), transfer_failure ? 2 : 1);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 0);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 0);
+    }
+}
+
+TEST(ChipRunLaneTest, WorkerSweepKeepsTheFrameworkVerdictWithAnOrphanedRun) {
+    ChipWorker worker;
+    prime_worker(worker, 1);
+    enable_framework_transfer(worker);
+    int context = 0;
+    worker.device_ctx_ = &context;
+    worker.destroy_device_context_fn_ = [](void *) {};
+    {
+        ChipRunLane lane(worker);
+        auto run = submit_framework(lane);
+        framework_transfer_rc = -909;
+        framework_destroy = false;
+    }
+    ASSERT_EQ(worker.native_runs_.size(), 1u);
+    worker.finalize_run_fn_ = finalize_with_transient_failure;
+    worker.finalize();
+    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_EQ(g_completion_wait_count, 1u);
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "transfer0", "finalize0"}));
+}
+
+TEST(ChipRunLaneTest, FrameworkTransferWithUnknownDestructionStaysIsolatedForOwnerTeardown) {
+    ChipWorker worker;
+    prime_capture_worker(worker, 1);
+    enable_framework_transfer(worker);
+    auto run = submit_framework(*worker.run_lane_);
+    framework_destroy = false;  // A successful return with a live tag is noncanonical.
+    EXPECT_NO_THROW(worker.run_lane_->close(false));
+    EXPECT_THROW(worker.run_lane_->close(), std::runtime_error);
+    EXPECT_TRUE(worker.has_isolated_native_run());
+    EXPECT_TRUE(run.owner_recovery_required());
+    EXPECT_FALSE(run.framework_transferred());
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "transfer0"}));
+    // The fake runtime has no device generation to abandon.
+    worker.native_runs_.clear();
     worker.finalize();
 }
 
@@ -673,7 +798,10 @@ TEST(ChipRunLaneTest, FrameworkPollFailureCannotImplicitlyStrongFinalize) {
     EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0"}));
     EXPECT_FALSE(worker.native_runs_.empty());
     g_poll_rc[0] = 0;
-    EXPECT_THROW(lane.close(), std::runtime_error);  // explicit recovery alone may observe/finalize
+    EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_TRUE(run.framework_transferred());
+    EXPECT_EQ(g_completion_wait_count, 1u);
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "transfer0"}));
     EXPECT_TRUE(worker.native_runs_.empty());
     worker.finalize();
 }
@@ -731,6 +859,9 @@ TEST(ChipRunLaneTest, BlockingSuccessorCannotObserveFrameworkPredecessorAfterCom
 
     g_completion_wait_rc = 0;
     EXPECT_THROW(lane.close(), std::runtime_error);
+    EXPECT_TRUE(framework.framework_transferred());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 0);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "transfer0"), 1);
     EXPECT_TRUE(worker.native_runs_.empty());
     worker.finalize();
 }
@@ -2407,10 +2538,6 @@ protected:
     void SetUp() override {
         prime_capture_worker(*worker);
         enable_framework_transfer(*worker);
-        worker->observe_framework_submissions_fn_ = [](void *, int *observed) {
-            *observed = 1;
-            return 0;
-        };
         worker->supports_joined_native_launch_fn_ = supports_successor;
         first = worker->submit_chip_run(1, device_args(), CallConfig{}, nullptr, 0, reinterpret_cast<void *>(1));
         second = capture_origin(worker, CallArgumentSnapshot(device_args()));
@@ -2540,25 +2667,141 @@ TEST_F(JoinedFrameworkRetirementTest, ExplicitWaitPublishesReleaseBeforePredeces
     EXPECT_TRUE(g_span_borrows.empty());
 }
 
+TEST(ChipRunLaneTest, KernelOperatorRequiresConfirmedStreamFailureModeBeforeQueueOwnership) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    enable_framework_transfer(*worker);
+    worker->validate_kernel_operator_fn_ = [](void *, void *stream) -> int {
+        EXPECT_EQ(stream, reinterpret_cast<void *>(1));
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    };
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    EXPECT_THROW(state->claim_framework(), RunPreparationRefused);
+    EXPECT_FALSE(state->framework_claimed());
+    EXPECT_TRUE(g_events.empty());
+    EXPECT_TRUE(state->cancel(std::make_exception_ptr(RunPreparationRefused("refused"))));
+    state->retire();
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, FrameworkSubmitWithoutAPublishedRunCanRecoverItsPartialLaunchAtLaneClose) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker, 1);
+    enable_framework_transfer(*worker);
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    state->claim_framework();
+    EXPECT_FALSE(state->framework_submit_failed());
+    g_launch_rc[0] = -6;
+    EXPECT_THROW(origin_ref(state).submit(), std::runtime_error);
+    ASSERT_TRUE(state->framework_submit_failed());
+    EXPECT_THROW(state->retire_framework(true, ChipRun::Clock::now()), std::runtime_error);
+    EXPECT_EQ(worker->native_runs_.size(), 1u);
+    EXPECT_EQ(g_span_borrows.size(), 1u);
+
+    g_launch_rc[0] = 0;
+    worker->close_chip_run_lane(false);
+    EXPECT_TRUE(worker->native_runs_.empty());
+    EXPECT_TRUE(g_span_borrows.empty());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+    state->retire();
+    EXPECT_FALSE(state->framework_submit_failed());
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, WorkerTeardownDoesNotObserveAFrameworkLaunchFailureWithCompletionProof) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker, 1);
+    enable_framework_transfer(*worker);
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    state->claim_framework();
+    g_launch_rc[0] = -6;
+    g_poll_completes_after = 1;
+    EXPECT_THROW(origin_ref(state).submit(), std::runtime_error);
+    ASSERT_TRUE(state->framework_submit_failed());
+    ASSERT_EQ(g_poll_count, 1u);
+    worker->finalize_run_fn_ = finalize_with_transient_failure;
+    g_finalize_rc[0] = -99;
+    EXPECT_THROW(worker->finalize(), std::runtime_error);
+    EXPECT_EQ(worker->native_runs_.size(), 1u);
+    EXPECT_EQ(g_span_borrows.size(), 1u);
+    worker->finalize();
+    EXPECT_TRUE(worker->native_runs_.empty());
+    EXPECT_TRUE(g_span_borrows.empty());
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 0);
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 2);
+}
+
+TEST(ChipRunLaneTest, FrameworkCallbackPreflightRefusalNeedsNoLaneRecovery) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    enable_framework_transfer(*worker);
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    state->claim_framework();
+    worker->validate_kernel_operator_fn_ = [](void *, void *) -> int {
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    };
+    EXPECT_THROW(state->submit(), RunPreparationRefused);
+    EXPECT_FALSE(state->framework_submit_failed());
+    EXPECT_FALSE(state->framework_cancelled());
+    EXPECT_THROW(state->retire_framework(true, ChipRun::Clock::now()), RunPreparationRefused);
+    EXPECT_TRUE(g_events.empty());
+    state->retire();
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, DroppingTheLastQueueReferenceCancelsOnlyAnUnsubmittedFrameworkToken) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    enable_framework_transfer(*worker);
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    state->claim_framework();
+    {
+        auto reference = origin_ref(state);
+        EXPECT_THROW(origin_ref(state), std::logic_error);
+        { auto transient = reference; }
+        EXPECT_FALSE(state->retire_framework(true, ChipRun::Clock::now()));
+        std::thread queue([](NativeSubmissionRef) {}, std::move(reference));
+        queue.join();
+    }
+    EXPECT_THROW(state->retire_framework(true, ChipRun::Clock::now()), RunPreparationRefused);
+    EXPECT_THROW(state->wait_framework_until(ChipRun::Clock::now()), RunPreparationRefused);
+    EXPECT_THROW(state->submit(), std::logic_error);
+    EXPECT_FALSE(state->framework_submit_failed());
+    EXPECT_TRUE(state->framework_cancelled());
+    EXPECT_FALSE(state->framework_transferred());
+    EXPECT_TRUE(g_events.empty());
+    state->retire();
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, DroppingPublicCapsulesLeavesTheOriginalSubmissionAvailable) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    enable_framework_transfer(*worker);
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    origin_ref(state);
+    origin_ref(state);
+    EXPECT_FALSE(state->done());
+    EXPECT_TRUE(state->cancel(std::make_exception_ptr(RunPreparationRefused("cancelled"))));
+    EXPECT_FALSE(state->framework_cancelled());
+    state->retire();
+    worker->finalize();
+}
+
 TEST(ChipRunLaneTest, SharedOriginFrameworkClaimUsesTheSameQueueAndPhysicalTransfer) {
     auto worker = std::make_shared<ChipWorker>();
     prime_capture_worker(*worker);
     enable_framework_transfer(*worker);
-    worker->observe_framework_submissions_fn_ = [](void *, int *observed) {
-        *observed = 1;
-        return 0;
-    };
     auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     state->claim_framework();
     EXPECT_TRUE(state->framework_claimed());
-    state->note_export();
-    auto reference = origin_ref(state);
     int started = 1;
     EXPECT_THROW(state->register_model_destroy_notice(started), std::runtime_error);
     EXPECT_FALSE(started);
     EXPECT_TRUE(g_events.empty());
-    reference.submit();
+    origin_ref(state).submit();
     EXPECT_THROW(state->done(), std::logic_error);
+    EXPECT_FALSE(state->framework_submit_failed());
     EXPECT_FALSE(state->retire_framework(false, ChipRun::Clock::now()));
     g_complete[0] = true;
     EXPECT_TRUE(state->retire_framework(false, ChipRun::Clock::now()));
@@ -2568,6 +2811,8 @@ TEST(ChipRunLaneTest, SharedOriginFrameworkClaimUsesTheSameQueueAndPhysicalTrans
     EXPECT_EQ(g_events.back(), "transfer0");
     state->retire();
     worker->finalize();
+    EXPECT_EQ(g_completion_wait_count, 0);
+    EXPECT_TRUE(g_observation_slots.empty());
 }
 
 TEST(ChipRunLaneTest, SharedOriginCaptureRegistrationCannotBeClaimedByTheEagerObserver) {
@@ -2577,10 +2822,6 @@ TEST(ChipRunLaneTest, SharedOriginCaptureRegistrationCannotBeClaimedByTheEagerOb
     AclNoticeTransport notice{&model};
     bind_acl_notice_transport(*worker, notice);
     enable_framework_transfer(*worker);
-    worker->observe_framework_submissions_fn_ = [](void *, int *observed) {
-        *observed = 1;
-        return 0;
-    };
     auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
     int started = 0;
     state->register_model_destroy_notice(started);
@@ -2728,11 +2969,70 @@ TEST(ChipRunLaneTest, OriginModelQueryRefusalConsumesTheTokenAndStillAllowsCheck
     notice.capture_status = 1;
     EXPECT_THROW(reference.submit(), std::runtime_error);
     EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "stream_launch0"), 0);
+    EXPECT_FALSE(state->done());
+    EXPECT_FALSE(state->wait_until(ChipRun::Clock::now()));
     ASSERT_EQ(notice.registrations.size(), 1u);
     notice.registrations.front().notify();
+    EXPECT_FALSE(state->wait_until(ChipRun::Clock::now()));
     state->release_model_resources();
+    EXPECT_TRUE(state->done());
+    EXPECT_THROW(state->wait_until(ChipRun::Clock::now()), RunPreparationRefused);
     EXPECT_TRUE(worker->native_runs_.empty());
     EXPECT_TRUE(g_span_borrows.empty());
+    state->retire();
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, ModelSubmitContextRefusalIsTerminalAfterCheckedRelease) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    int model;
+    AclNoticeTransport notice{&model};
+    bind_acl_notice_transport(*worker, notice);
+    worker->device_ctx_ = &model;
+    worker->validate_execution_context_fn_ = validate_context;
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    int started = 0;
+    state->register_model_destroy_notice(started);
+    ASSERT_EQ(notice.registrations.size(), 1u);
+
+    // Registration succeeded on the owner. The queue callback runs in the
+    // wrong context, before any device work can be published.
+    g_context_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+    EXPECT_THROW(state->submit(), RunPreparationRefused);
+    g_context_rc = 0;
+    EXPECT_TRUE(g_events.empty());
+    EXPECT_FALSE(state->wait_until(ChipRun::Clock::now()));
+    notice.registrations.front().notify();
+    EXPECT_FALSE(state->done());
+    EXPECT_FALSE(state->release_model_resources());
+    EXPECT_TRUE(state->done());
+    EXPECT_THROW(state->wait_until(ChipRun::Clock::now()), RunPreparationRefused);
+    EXPECT_FALSE(state->owner_recovery_required());
+    state->retire();
+    worker->device_ctx_ = nullptr;
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, OnlyCheckedModelReleaseMayCancelAnUnsubmittedCaptureToken) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    int model;
+    AclNoticeTransport notice{&model};
+    bind_acl_notice_transport(*worker, notice);
+    auto state = capture_origin(worker, CallArgumentSnapshot(device_args()));
+    int started = 0;
+    state->register_model_destroy_notice(started);
+    ASSERT_EQ(notice.registrations.size(), 1u);
+    EXPECT_FALSE(state->cancel(std::make_exception_ptr(RunPreparationRefused("premature cancellation"))));
+    EXPECT_FALSE(state->done());
+    EXPECT_THROW(state->release_model_resources(), RunPreparationRefused);
+    notice.registrations.front().notify();
+    EXPECT_FALSE(state->cancel(std::make_exception_ptr(RunPreparationRefused("unchecked cancellation"))));
+    ASSERT_TRUE(state->release_model_resources());
+    EXPECT_TRUE(state->done());
+    EXPECT_THROW(state->wait_until(ChipRun::Clock::now()), RunPreparationRefused);
+    EXPECT_TRUE(g_events.empty());
     state->retire();
     worker->finalize();
 }
@@ -3526,6 +3826,7 @@ TEST(ChipRunLaneTest, CallerOwnedSurvivingHandleWakesAndRefusesAfterLaneDestruct
 
 void prime_program_stream_worker(ChipWorker &worker, size_t depth) {
     prime_capture_worker(worker, depth);
+    enable_framework_transfer(worker);
     worker.execution_environment_->borrowed = false;
 }
 
@@ -3556,7 +3857,9 @@ TEST(ChipRunLaneTest, CallerStreamSubmitRollsBackAfterPredecessorFailure) {
 
             g_completion_wait_rc = 0;
             worker.run_lane_->close(false);
-            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1u - retained);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "transfer0"), retained);
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "wait0"), 1u - retained);
             EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize1"), depth - 1);
             EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "stream_launch1"), 0);
             EXPECT_TRUE(g_span_borrows.empty());
@@ -3747,7 +4050,7 @@ TEST(ChipRunLaneTest, CallerStreamPartialLaunchMissingProofStaysPoisonedNotPrepa
 }
 
 TEST(ChipRunLaneTest, FrameworkHandlesSurviveLaneDestructionWithoutNullWorkerDereference) {
-    // Subcase A: retire_framework(false) after close finalized a framework run without transferring it.
+    // Close transfers a completed framework run even if the adapter has not polled it yet.
     {
         ChipWorker worker;
         prime_worker(worker, 1);
@@ -3756,8 +4059,8 @@ TEST(ChipRunLaneTest, FrameworkHandlesSurviveLaneDestructionWithoutNullWorkerDer
         auto run = submit_framework(*lane);
         g_complete[0] = true;
         lane.reset();
-        EXPECT_FALSE(run.framework_transferred());
-        EXPECT_THROW((void)run.retire_framework(false), std::runtime_error);
+        EXPECT_TRUE(run.framework_transferred());
+        EXPECT_TRUE(run.retire_framework(false));
         worker.finalize();
     }
 

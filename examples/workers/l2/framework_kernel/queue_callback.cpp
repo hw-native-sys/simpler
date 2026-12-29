@@ -111,8 +111,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
         // A non-zero return is the framework's operator-failure channel: with the
         // host queue enabled, torch_npu discards every later queued operation and
         // reports the error at its next synchronization, so no successor reads an
-        // unwritten output. Discarded callbacks never submit; their tickets remain
-        // pending until the producer cancels them.
+        // unwritten output. Releasing a discarded callback's last reference
+        // cancels an eager operator. Explicit tickets remain producer-owned.
         auto invoke = [call]() noexcept -> int {
             try {
                 call->submission.submit();

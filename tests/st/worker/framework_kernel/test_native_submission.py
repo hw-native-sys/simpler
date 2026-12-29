@@ -49,9 +49,7 @@ def native_submit_probe(tmp_path_factory):
     return path
 
 
-@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
-@pytest.mark.parametrize("queue", ["0", "1"])
-def test_native_submission(runtime, queue, framework_module, tmp_path, request):
+def _run_example(runtime, queue, framework_module, tmp_path, request, command, prefix):
     platform = request.config.getoption("--platform")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     logs = tmp_path / "ascend"
@@ -61,7 +59,7 @@ def test_native_submission(runtime, queue, framework_module, tmp_path, request):
         [
             sys.executable,
             "-u",
-            str(_EXAMPLE),
+            *command,
             "--runtime",
             runtime,
             "--platform",
@@ -83,16 +81,41 @@ def test_native_submission(runtime, queue, framework_module, tmp_path, request):
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    reports = [
-        line.removeprefix("NATIVE_SUBMISSION_PASS ")
-        for line in result.stdout.splitlines()
-        if line.startswith("NATIVE_SUBMISSION_PASS ")
-    ]
+    reports = [line.removeprefix(prefix) for line in result.stdout.splitlines() if line.startswith(prefix)]
     assert len(reports) == 1, result.stdout
-    report = json.loads(reports[0])
+    return json.loads(reports[0])
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+@pytest.mark.parametrize("queue", ["0", "1"])
+def test_enqueue_kernel(runtime, queue, framework_module, tmp_path, request):
+    report = _run_example(
+        runtime,
+        queue,
+        framework_module,
+        tmp_path,
+        request,
+        [str(_EXAMPLE.with_name("main.py")), "--enqueue-kernel"],
+        "KERNEL_OPERATOR_PASS ",
+    )
     assert report == {
         "runtime": runtime,
-        "platform": platform,
+        "platform": request.config.getoption("--platform"),
+        "task_queue": queue,
+        "calls": 3,
+        "expected": [7, 13, 19],
+    }
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+@pytest.mark.parametrize("queue", ["0", "1"])
+def test_native_submission(runtime, queue, framework_module, tmp_path, request):
+    report = _run_example(
+        runtime, queue, framework_module, tmp_path, request, [str(_EXAMPLE)], "NATIVE_SUBMISSION_PASS "
+    )
+    assert report == {
+        "runtime": runtime,
+        "platform": request.config.getoption("--platform"),
         "task_queue": queue,
         "calls": 3,
         "expected": [8, 22, 50],

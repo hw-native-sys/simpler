@@ -262,6 +262,12 @@ int aclrtResetDevice(int32_t device) { return rtDeviceReset(device); }
 int aclrtResetDeviceForce(int32_t device) { return rtDeviceReset(device); }
 int aclrtSynchronizeDeviceWithTimeout(int32_t) { return 0; }
 int aclrtStreamAbort(aclrtStream) { return 0; }
+int aclrtGetStreamAttribute(aclrtStream, aclrtStreamAttr attr, aclrtStreamAttrValue *result) {
+    if (attr != ACL_STREAM_ATTR_FAILURE_MODE) return -1;
+    auto &c = native_admission_transport::control();
+    result->failureMode = c.failure_mode;
+    return c.failure_mode_rc;
+}
 int aclrtGetThreadLastTaskId(uint32_t *task) {
     *task = 1;
     return 0;

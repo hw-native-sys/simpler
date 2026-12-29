@@ -1098,6 +1098,7 @@ int simpler_prepare_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (descriptor->framework_operator) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (!is_valid_calendar_pgo_mode(config->calendar_pgo_mode)) {
         LOG_ERROR("simpler_prepare_run: invalid calendar_pgo_mode=%d", config->calendar_pgo_mode);
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;

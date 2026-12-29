@@ -158,6 +158,8 @@ struct Control {
     size_t fail_event_create{0};
     int event_destroy_rc{0};
     int capture_info_rc{0};
+    uint64_t failure_mode{1};
+    int failure_mode_rc{0};
     size_t capture_queries{0};
     void *recording_stream{nullptr};
     bool recording_invalidated{false};

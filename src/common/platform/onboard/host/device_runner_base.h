@@ -277,11 +277,7 @@ public:
     bool owns_native_run_observation(const void *owner) const;
     bool native_runs_outstanding(bool include_caller_owners = true) const;
     bool has_retirable_predecessor(uint32_t preparing_slot) const;
-    struct RunStreams;
-    // Only fresh callable additions may ignore already-retired observer debt.
     bool fresh_callable_addition_allowed() const;
-    void retain_framework_observation(const RunStreams &streams);
-    int observe_framework_submissions(int *all_observed);
 
     /**
      * Whether a live reservation other than `owner`'s holds `arena_bank`.
@@ -3045,26 +3041,8 @@ protected:
     const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
-    struct NativeRunObservation {
-        enum class Kind { RunOwner, FrameworkBinding };
-        Kind kind{Kind::RunOwner};
-        const void *owner{nullptr};
-        RunStreams streams{};
-        bool caller_owned{false};  // Payload, not part of the observation identity.
-        bool operator==(const NativeRunObservation &other) const {
-            return kind == other.kind && owner == other.owner && streams.aicpu == other.streams.aicpu &&
-                   streams.aicore == other.streams.aicore;
-        }
-    };
-    struct NativeRunObservationHash {
-        size_t operator()(const NativeRunObservation &value) const {
-            const auto first = std::hash<const void *>{}(value.owner);
-            const auto cpu = std::hash<const void *>{}(value.streams.aicpu);
-            const auto core = std::hash<const void *>{}(value.streams.aicore);
-            return first ^ (cpu << 1) ^ (core << 2) ^ static_cast<size_t>(value.kind);
-        }
-    };
-    std::unordered_set<NativeRunObservation, NativeRunObservationHash> native_run_observations_;
+    // A run owner can outlive its reservation. The value marks caller-owned capture leases.
+    std::unordered_map<const void *, bool> native_run_observations_;
     std::optional<uint64_t> terminal_close_generation_;
     struct NativeRunClaim {
         const void *owner{nullptr};

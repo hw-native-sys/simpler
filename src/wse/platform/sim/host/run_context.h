@@ -83,9 +83,6 @@ struct NativeRunContext {
     int completion_rc{-1};
     bool physical_complete{false};
     bool execution_retired{false};
-    // Captured while the actual arguments exist, before physical retirement
-    // releases their Runtime. HOST views never acquire this entitlement.
-    bool framework_transfer_eligible{false};
     // Detached unmanaged HOST staging, owned until output delivery/release.
     void *retired_host_staging{nullptr};
     std::atomic<NativeRunPhase> phase{NativeRunPhase::Prepared};

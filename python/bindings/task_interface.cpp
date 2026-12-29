@@ -5164,10 +5164,6 @@ NB_MODULE(_task_interface, m) {
             "copied into the POD under the GIL, which the submission itself then releases."
         )
         .def(
-            "_observe_framework_submissions", &ChipWorker::observe_framework_submissions,
-            nb::call_guard<nb::gil_scoped_release>()
-        )
-        .def(
             "_close_chip_run_lane", &ChipWorker::close_chip_run_lane, nb::arg("report_run_error") = true,
             nb::call_guard<nb::gil_scoped_release>(),
             "Drain active native ownership, abandon unlaunched work, and close the chip run lane."

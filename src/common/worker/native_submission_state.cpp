@@ -100,14 +100,15 @@ struct NativeSubmissionState::Backing {
                 }
                 try {
                     this->worker->validate_execution_context();
-                    this->worker->validate_caller_stream(this->caller_stream);
+                    // Capture may have started while the callback was queued.
+                    if (framework) validate_kernel_operator();
+                    else this->worker->validate_caller_stream(this->caller_stream);
                 } catch (const std::exception &error) {
                     throw RunPreparationRefused(error.what());
                 }
                 if (framework) {
                     if (!this->worker->execution_environment_ || !this->worker->execution_environment_->borrowed ||
-                        this->config.diagnostics_any() || this->worker->transfer_completed_run_fn_ == nullptr ||
-                        this->worker->observe_framework_submissions_fn_ == nullptr)
+                        this->config.diagnostics_any() || this->worker->transfer_completed_run_fn_ == nullptr)
                         throw RunPreparationRefused(
                             "framework observation transfer requires matched eager Kernel runtime"
                         );
@@ -126,6 +127,17 @@ struct NativeSubmissionState::Backing {
             },
             framework_eligible
         ) {}
+
+    void validate_kernel_operator() const {
+        auto validate = worker->validate_kernel_operator_fn_;
+        if (!validate) throw RunPreparationRefused("runtime does not support framework Kernel operators");
+        const int rc = validate(worker->device_ctx_, caller_stream);
+        if (rc != 0)
+            throw RunPreparationRefused(
+                "Kernel operator requires an eager caller stream with ACL_STOP_ON_FAILURE, validation code " +
+                std::to_string(rc)
+            );
+    }
 
     const pid_t process = getpid();
     ChipWorker *worker;
@@ -198,7 +210,13 @@ void NativeSubmissionState::submit() {
 
 void *NativeSubmissionState::active_acl_model() const {
     const auto &state = *backing_;
-    state.owner->validate_execution_context();
+    try {
+        state.owner->validate_execution_context();
+    } catch (const ExecutionContextRefused &error) {
+        // The token records this preflight failure before any launch. A
+        // later wait on the owner thread must deliver it as a terminal error.
+        throw RunPreparationRefused(error.what());
+    }
     const auto query = state.owner->acl_capture_info_fn_;
     if (query == nullptr || state.caller_stream == nullptr)
         throw RunPreparationRefused("ACL model capture query is unavailable");
@@ -279,7 +297,9 @@ void NativeSubmissionState::register_model_destroy_notice(
         finish_operation();
         throw;
     }
-    finish_operation();
+    std::lock_guard<std::mutex> lock(state.submission.mutex_);
+    state.submission.model_release_pending_ = true;
+    state.operation_in_progress = false;
 }
 
 bool NativeSubmissionState::model_destroyed() const {
@@ -307,7 +327,6 @@ bool NativeSubmissionState::release_model_resources() {
             if (!reason)
                 reason = std::make_exception_ptr(RunPreparationRefused("native submission cancelled before submit"));
             state.submission.cancel_locked(reason);
-            state.submission.changed_.notify_all();
         }
         cancelled = state.submission.phase_ == Phase::Cancelled;
         state.operation_in_progress = true;
@@ -319,7 +338,12 @@ bool NativeSubmissionState::release_model_resources() {
         finish_operation();
         throw;
     }
-    finish_operation();
+    {
+        std::lock_guard<std::mutex> lock(state.submission.mutex_);
+        state.submission.model_release_pending_ = false;
+        state.operation_in_progress = false;
+    }
+    state.submission.changed_.notify_all();
     return cancelled;
 }
 
@@ -329,7 +353,7 @@ bool NativeSubmissionState::cancel(std::exception_ptr reason) {
     bool cancelled;
     {
         std::lock_guard<std::mutex> lock(backing_->submission.mutex_);
-        if (backing_->operation_in_progress) return false;
+        if (backing_->operation_in_progress || backing_->submission.model_release_pending_) return false;
         cancelled = backing_->submission.cancel_locked(reason);
     }
     if (cancelled) backing_->submission.changed_.notify_all();
@@ -342,10 +366,28 @@ void NativeSubmissionState::claim_framework() {
     state.submission.claim_framework([&] {
         if (state.operation_in_progress || state.registration_claimed)
             throw RunPreparationRefused("framework eager ownership cannot take a capture token");
+        state.validate_kernel_operator();
     });
 }
-void NativeSubmissionState::note_export() { backing_->submission.note_export(); }
 bool NativeSubmissionState::framework_claimed() { return backing_->submission.framework_claimed(); }
+bool NativeSubmissionState::framework_cancelled() {
+    validate_process();
+    auto &submission = backing_->submission;
+    std::lock_guard<std::mutex> lock(submission.mutex_);
+    return submission.framework_claimed_ && submission.phase_ == QueuedSubmission<ChipRun>::Phase::Cancelled;
+}
+bool NativeSubmissionState::framework_submit_failed() {
+    const auto error = backing_->submission.framework_submit_error();
+    if (!error) return false;
+    try {
+        std::rethrow_exception(error);
+    } catch (const RunPreparationRefused &) {
+        return false;  // No device use remains. The normal cancellation path can release the owners.
+    } catch (...) {
+        // The lane may hold a partially launched carrier with no published handle.
+        return true;
+    }
+}
 bool NativeSubmissionState::framework_transferred() { return backing_->submission.framework_transferred(); }
 bool NativeSubmissionState::wait_framework_until(ChipRun::Deadline deadline) {
     return backing_->submission.wait_framework_until(deadline);
@@ -372,7 +414,7 @@ bool NativeSubmissionState::owner_recovery_required() {
     validate_process();
     {
         std::lock_guard<std::mutex> lock(backing_->submission.mutex_);
-        if (backing_->operation_in_progress ||
+        if (backing_->operation_in_progress || backing_->submission.model_release_pending_ ||
             backing_->submission.phase_ == QueuedSubmission<ChipRun>::Phase::Submitting)
             return true;
         if (backing_->registration_claimed)
@@ -385,6 +427,8 @@ void NativeSubmissionState::retire() {
     auto &state = *backing_;
     {
         std::lock_guard<std::mutex> lock(state.submission.mutex_);
+        if (state.submission.model_release_pending_)
+            throw RunPreparationRefused("cannot retire a model's token before checked model release");
         if (state.operation_in_progress || state.submission.phase_ == QueuedSubmission<ChipRun>::Phase::Submitting)
             throw RunPreparationRefused("native submission or resource operation is in progress");
         state.operation_in_progress = true;
@@ -418,8 +462,22 @@ int native_result(char *message, size_t capacity, Action action) noexcept {
 }  // namespace
 
 NativeSubmissionCapsule::NativeSubmissionCapsule(std::shared_ptr<NativeSubmissionState> state) :
-    state(std::move(state)) {
+    state(std::move(state)),
+    framework_owned(this->state->backing_->submission.note_export()) {
     api = {this, retain, release, submit};
+}
+NativeSubmissionCapsule::~NativeSubmissionCapsule() noexcept {
+    if (!framework_owned) return;
+    // Only the last reference can prove a queued callback was dropped. Cancellation
+    // is host-only and loses atomically to a callback that has begun submitting.
+    try {
+        static const auto dropped = std::make_exception_ptr(
+            RunPreparationRefused("framework queue dropped kernel submission before native submit")
+        );
+        state->backing_->submission.cancel(dropped);
+    } catch (...) {
+        // A forked process cannot touch the originating process's queue.
+    }
 }
 void NativeSubmissionCapsule::retain(void *context) noexcept {
     static_cast<NativeSubmissionCapsule *>(context)->references.fetch_add(1, std::memory_order_relaxed);

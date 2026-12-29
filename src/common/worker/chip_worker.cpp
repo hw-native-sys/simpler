@@ -413,6 +413,7 @@ void ChipWorker::init(
             module->optional<ValidateExecutionContextFn>("simpler_validate_execution_context");
         // Older runtime modules have neither entry; ordinary submissions need neither.
         validate_caller_stream_fn_ = module->optional<ValidateCallerStreamFn>("simpler_validate_caller_stream");
+        validate_kernel_operator_fn_ = module->optional<ValidateCallerStreamFn>("simpler_validate_kernel_operator");
         launch_run_on_stream_fn_ = module->optional<CallerStreamLaunchFn>("simpler_launch_run_on_stream");
         submit_run_on_stream_fn_ = module->optional<CallerStreamSubmitFn>("simpler_submit_run_on_stream");
         launch_run_joined_fn_ = module->required<SimplerJoinedLaunchFn>("simpler_launch_run_joined");
@@ -433,8 +434,6 @@ void ChipWorker::init(
         // A backend without stream observation cannot accept this private owner
         // transfer. It never falls back to ordinary strong finalization.
         transfer_completed_run_fn_ = module->optional<SimplerNativeRunFn>("simpler_transfer_completed_kernel_run");
-        observe_framework_submissions_fn_ =
-            module->optional<ObserveFrameworkSubmissionsFn>("simpler_observe_framework_submissions");
         acl_capture_info_fn_ = module->optional<AclCaptureInfoFn>("aclmdlRICaptureGetInfo");
         acl_model_destroy_register_fn_ = module->optional<AclModelDestroyRegisterFn>("aclmdlRIDestroyRegisterCallback");
         // Absent on every simulated and stand-in module by construction, so a
@@ -881,11 +880,9 @@ std::exception_ptr ChipWorker::stop_and_cleanup_native_runs() {
     std::exception_ptr lane_error;
     if (run_lane_ != nullptr) {
         run_lane_->stop_admission_for_close();
-        try {
-            run_lane_->close();
-        } catch (...) {
-            lane_error = std::current_exception();
-        }
+        // Only sweep orphaned entries after the lane has released its own.
+        // A refused transfer must remain retryable through the original handle.
+        lane_error = run_lane_->close(/*report_run_error=*/false);
         comm_reclamation_unconfirmed_ |= run_lane_->poisoned() && !ccu_terminal_reclaimed_;
     }
     {
@@ -1073,6 +1070,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     launch_run_fn_ = nullptr;
     validate_execution_context_fn_ = nullptr;
     validate_caller_stream_fn_ = nullptr;
+    validate_kernel_operator_fn_ = nullptr;
     acl_capture_info_fn_ = nullptr;
     acl_model_destroy_register_fn_ = nullptr;
     launch_run_on_stream_fn_ = nullptr;
@@ -1090,7 +1088,6 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     progress_run_observation_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
-    observe_framework_submissions_fn_ = nullptr;
     probe_run_retention_fn_ = nullptr;
     get_teardown_report_fn_ = nullptr;
     // Reached only past the throw a failed teardown takes, which keeps the
@@ -1313,7 +1310,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run(
     }
     return prepare_native_run_on_slot(
         callable_id, std::move(snapshot), config, lease, run_id, dispatch_id, accepted_state, accepted_value, true,
-        provenance, prepare_run_fn_
+        provenance, ChipRunOwner::Lane
     );
 }
 
@@ -1446,7 +1443,7 @@ const char *ChipWorker::NativeRunEntry::phase_name() const noexcept {
 ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     int32_t callable_id, std::shared_ptr<const NativeCallArguments> call, const CallConfig &config,
     PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
-    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, SimplerPrepareRunFn prepare,
+    int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, ChipRunOwner owner,
     ChipWorkerNativeRun *waiting_attempt
 ) {
     validate_execution_process();
@@ -1480,6 +1477,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
             }
             const auto &entry = run.entry_;
             entry->call = std::move(call);
+            entry->framework_operator = owner == ChipRunOwner::FrameworkObserver;
             auto &cache = runtime_bufs_[slot_id];
             entry->storage = cache.data() != nullptr ?
                                  std::move(cache) :
@@ -1554,6 +1552,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
         pipeline_depth() > 1 ? 1u : 0u,
         provenance,
         prepared->call->args.storage_bytes,
+        prepared->framework_operator ? 1u : 0u,
         ccu_workspace,
         waiting_attempt ? prepared.get() : nullptr,
         prepared->call->program_inputs()
@@ -1561,6 +1560,7 @@ ChipWorkerNativeRun ChipWorker::prepare_native_run_on_slot(
     if (!reset_native_run_storage(run_storage, prepared->storage.size())) {
         throw std::runtime_error("native prepare requires reusable storage " + format_native_run_identity(run));
     }
+    const auto prepare = owner == ChipRunOwner::Caller ? prepare_caller_run_fn_ : prepare_run_fn_;
     const int rc =
         prepare(device_ctx_, run_storage, callable_id, prepared->call->args.storage.get(), &config, &descriptor);
     if (rc != 0) {
@@ -1694,8 +1694,7 @@ std::shared_ptr<NativeSubmissionState> ChipWorker::prepare_chip_submission(
     validate_execution_context();
     if (caller_stream == nullptr) throw RunPreparationRefused("native submission requires a caller stream");
     config.validate();
-    const bool framework_eligible = is_device_kernel(values.args(), config) && transfer_completed_run_fn_ != nullptr &&
-                                    observe_framework_submissions_fn_ != nullptr;
+    const bool framework_eligible = is_device_kernel(values.args(), config) && transfer_completed_run_fn_ != nullptr;
     return std::make_shared<NativeSubmissionState>(
         *this, weak_from_this().lock(), callable_id, values, config, caller_stream, framework_eligible
     );
@@ -1722,12 +1721,6 @@ void ChipWorker::release_standalone_ccu_fence() noexcept {
         return;
     terminal_reclamation_fenced_ = false;
     if (run_lane_ != nullptr) run_lane_->release_terminal_fence();
-}
-
-std::pair<int, bool> ChipWorker::observe_framework_submissions() {
-    if (!run_lane_ || observe_framework_submissions_fn_ == nullptr)
-        throw UnsupportedRuntimeOperation("runtime has no framework observation owner");
-    return run_lane_->observe_framework_submissions();
 }
 
 bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *context_destroyed) {
@@ -2190,12 +2183,12 @@ void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
 void ChipWorker::finalize_native_run(const ChipWorkerNativeRun &run) { finalize_native_run_impl(run, nullptr); }
 
 void ChipWorker::finalize_native_run_impl(
-    const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed
+    const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed, FinalizeMode mode
 ) {
     if (no_submission_released != nullptr) *no_submission_released = false;
     if (context_destroyed != nullptr) *context_destroyed = false;
     validate_execution_process();
-    const NativeRunFinalizeOutcome outcome = finalize_native_run_entry(run.entry_, FinalizeMode::Caller);
+    const NativeRunFinalizeOutcome outcome = finalize_native_run_entry(run.entry_, mode);
     if (context_destroyed != nullptr) *context_destroyed = outcome.context_destroyed;
     if (no_submission_released != nullptr && outcome.captured == nullptr &&
         (outcome.fault == FinalizeFault::None || outcome.fault == FinalizeFault::Failed)) {
@@ -2292,7 +2285,8 @@ ChipWorker::finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &run
     int persisted_rc = entry.pending_rc;
     bool persisted = entry.pending_rc_set;
     const bool result_observed = entry.result_observed;
-    const bool needs_wait = !transfer && !result_observed &&
+    const bool observe = !entry.framework_operator || mode == FinalizeMode::ExplicitWait;
+    const bool needs_wait = observe && !transfer && !result_observed &&
                             (phase == NativeRunPhase::LAUNCHED || phase == NativeRunPhase::REAPED) &&
                             wait_run_fn_ != nullptr;
 
@@ -2494,6 +2488,11 @@ bool ChipWorker::has_isolated_native_run() const noexcept {
     return std::any_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
         return item->phase == NativeRunPhase::ISOLATED;
     });
+}
+
+bool ChipWorker::native_run_isolated(const ChipWorkerNativeRun &run) const noexcept {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    return run.entry_ && run.entry_->phase == NativeRunPhase::ISOLATED;
 }
 
 size_t ChipWorker::count_unobserved_completed_locked() const noexcept {

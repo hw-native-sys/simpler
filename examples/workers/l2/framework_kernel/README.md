@@ -339,7 +339,26 @@ apply to both runtimes and architectures.
 
 ## Native submission reference
 
-`native_submission.py` uses `Worker.prepare_submission` and the native capsule
+### Eager Kernel operator
+
+Add `--enqueue-kernel` to the `main.py` queue command above to run
+`native_submission.py`'s `run_kernel`. Pass `--bridge` with the path printed by
+`--compile-only` to reuse the compiled extension. The Worker borrows the
+framework context and accepts an eager `ACL_STOP_ON_FAILURE` stream with
+DEVICE/NONE arguments and diagnostics disabled.
+
+Each `Worker.enqueue_kernel` adds three to a PyTorch input. A dependent
+PyTorch add contributes another three, and the next Kernel reads this
+result. The example queues asynchronous copies into pinned Host tensors,
+calls `torch.npu.synchronize(device)` once, then checks every element against
+`7, 13, 19` before closing the Worker. There is no application ticket.
+The framework handles asynchronous device errors. Simpler keeps the stream,
+buffers and tensors in `keepalive` until it can retire each call safely.
+Later enqueues and Worker close also report native submission failures.
+
+### Explicit submission and capture
+
+Running `native_submission.py` directly uses `Worker.prepare_submission` and the native capsule
 same-build interface to submit from the Torch NPU queue without acquiring GIL. It retains tensor
 and stream owners until completion, verifies three dependent results
 `8, 22, 50`, and checks duplicate/cancelled token refusal. With task queue enabled,
@@ -349,8 +368,9 @@ A failed native submission fails its framework operator, as a failing Torch
 operator does. With the task queue enabled, the callback returns non-zero and
 torch_npu discards every later queued operation, including later Simpler
 callbacks, and raises at its next synchronization; the queue stays failed for the
-rest of the process. Discarded callbacks never submit, so their tickets stay
-pending until the producer cancels them. With the task queue disabled,
+rest of the process. A discarded eager Kernel callback is cancelled when
+the queue releases its last native reference. Explicit tickets stay pending
+until the producer cancels them. With the task queue disabled,
 `enqueue_native` raises the Simpler error directly. `submit_native` submits on the
 caller thread outside the framework queue; the reference uses it to show
 duplicate refusal without failing the queue. This numerical consumer

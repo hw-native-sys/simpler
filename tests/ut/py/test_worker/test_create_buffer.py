@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import sys
 import threading
+from collections import OrderedDict
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
@@ -40,6 +41,7 @@ from simpler.worker import Worker, _Lifecycle, _NoBufferConsumerError, _SharedEx
 def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0) -> Worker:
     w = Worker.__new__(Worker)
     w.level = level
+    w._lifecycle = _Lifecycle.READY
     w._chip_shms = [object()] * chip
     w._sub_shms = [object()] * sub
     w._next_level_shms = [object()] * next_level
@@ -57,6 +59,7 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._hierarchical_start_mu = threading.Lock()
     w._hierarchical_start_cv = threading.Condition(w._hierarchical_start_mu)
     w._accepted_run_handles = set()
+    w._pending_kernels = OrderedDict()
     w._abandoned_run_handles = []
     # Run admission is shared/exclusive now, not a plain Lock: production code calls
     # `.exclusive()` / `.shared()` on it, so the stand-in has to be the real type.

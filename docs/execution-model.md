@@ -69,6 +69,17 @@ The caller decides when to wait and whether repeating Host orchestration
 is safe. Program calls, HOST controls and diagnostic transitions can
 [wait for a predecessor](design/run-completion-fence.md#borrowed-caller-ordering).
 
+For a framework operator, [`Worker.enqueue_kernel()`](user/reference/python-api.md#native-framework-queue-submission)
+queues work on the caller's eager stream and returns without a run handle.
+The runtime orders internal AICore work back onto that stream. It retains
+owners until device access ends. The framework checks asynchronous errors at
+its own boundaries. Once the call's Events prove completion, cleanup and
+close reuse that proof even if resource transfer fails. A partial launch
+can still require a drain when it failed to record a boundary. Program
+results and explicit tickets retain their stream error checks. A captured
+graph keeps its invocation until the model has been destroyed and its last
+use is confirmed.
+
 For a hierarchical submission, the Host callback finishes before
 `submit()` returns. A successful return alone does not establish device
 completion.

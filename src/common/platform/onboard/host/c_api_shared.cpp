@@ -1917,6 +1917,17 @@ static int prepare_native_run(
         }
     }
 
+    if (descriptor->framework_operator) {
+        if (!runner->execution_mode_latch().is_kernel() || independent_preparation || args == nullptr ||
+            config->diagnostics_any())
+            return PTO_RUNTIME_ERR_UNSUPPORTED;
+        const auto &call_args = *static_cast<const ChipStorageTaskArgs *>(args);
+        for (int i = 0; i < call_args.tensor_count(); ++i) {
+            const auto &tensor = call_args.tensor(i);
+            if (tensor.address_space != AddressSpace::DEVICE || tensor.transfer != TensorTransfer::NONE)
+                return PTO_RUNTIME_ERR_UNSUPPORTED;
+        }
+    }
     if (!runner->has_callable(callable_id)) {
         LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1980,17 +1991,6 @@ static int prepare_native_run(
                 return static_cast<DeviceRunnerBase *>(ctx)->retain_program_input(src, bytes);
             });
         }
-        state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
-                                             !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
-        if (state->framework_transfer_eligible) {
-            const auto &call_args = *static_cast<const ChipStorageTaskArgs *>(args);
-            for (int i = 0; state->framework_transfer_eligible && i < call_args.tensor_count(); ++i) {
-                const auto &tensor = call_args.tensor(i);
-                state->framework_transfer_eligible =
-                    tensor.address_space == AddressSpace::DEVICE && tensor.transfer == TensorTransfer::NONE;
-            }
-        }
-
         std::snprintf(
             state->trace_attrs, sizeof(state->trace_attrs),
             "run_id=%llu dispatch_id=%llu slot_id=%u generation=%llu ctx=%p",
@@ -2292,6 +2292,22 @@ int simpler_validate_caller_stream(DeviceContextHandle ctx, void *caller_stream)
     }
 }
 
+int simpler_validate_kernel_operator(DeviceContextHandle ctx, void *caller_stream) {
+    if (ctx == nullptr || caller_stream == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    try {
+        auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+        if (!runner->execution_mode_latch().is_kernel()) return PTO_RUNTIME_ERR_UNSUPPORTED;
+        const int rc = runner->validate_caller_stream(caller_stream, /*reject_capture=*/true);
+        if (rc != 0) return rc;
+        aclrtStreamAttrValue mode{};
+        const int result = aclrtGetStreamAttribute(caller_stream, ACL_STREAM_ATTR_FAILURE_MODE, &mode);
+        if (result != 0) return result;
+        return mode.failureMode == ACL_STOP_ON_FAILURE ? 0 : PTO_RUNTIME_ERR_UNSUPPORTED;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 int simpler_launch_run_on_stream(
     DeviceContextHandle ctx, RuntimeHandle runtime, void *caller_stream, RuntimeHandle predecessor
 ) {
@@ -2299,10 +2315,9 @@ int simpler_launch_run_on_stream(
     if (state == nullptr || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
         state->prepared_execution == nullptr)
         return PTO_RUNTIME_ERR_INVALID_STATE;
-    const bool reject_capture = !state->host_api.urma.domains.empty();
-    const int rc = state->runner->validate_caller_stream(caller_stream, reject_capture);
-    if (rc != 0) return rc;
     if (state->caller_prepared) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    const int rc = state->runner->validate_caller_stream(caller_stream, !state->host_api.urma.domains.empty());
+    if (rc != 0) return rc;
     state->prepared_execution->caller_stream = caller_stream;
     return predecessor == nullptr ? launch_prepared_run(state, nullptr) :
                                     simpler_launch_run_joined(ctx, runtime, predecessor);
@@ -2554,6 +2569,12 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     const bool kernel_mode = state->runner->execution_mode_latch().is_kernel();
     if (kernel_mode && (state->prepared_execution == nullptr || state->prepared_execution->caller_stream == nullptr)) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    // Every launch entry, including a retry of a declined join, checks the
+    // operator's current caller policy before publishing any device work.
+    if (state->descriptor.framework_operator) {
+        const int rc = simpler_validate_kernel_operator(state->runner, state->prepared_execution->caller_stream);
+        if (rc != 0) return rc;
     }
 
     if (!state->runner->accepts_new_run() || !state->runner_reserved) return PTO_RUNTIME_ERR_INTERNAL;
@@ -3036,6 +3057,9 @@ int simpler_probe_run_retention(
     if (config == nullptr || report == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_probe_run_retention");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    // The probe takes ownership of predecessor observation and directly
+    // launches its successor. Both runs must have explicit result owners.
+    if (state->descriptor.framework_operator) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (state->phase.load(std::memory_order_acquire) != NativeRunPhase::Running || state->active_execution == nullptr) {
         LOG_ERROR("simpler_probe_run_retention: the predecessor must be launched and still own device work");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -3048,6 +3072,7 @@ int simpler_probe_run_retention(
             LOG_ERROR("simpler_probe_run_retention: the successor must be a second prepared run");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (successor->descriptor.framework_operator) return PTO_RUNTIME_ERR_UNSUPPORTED;
         if (successor->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
             successor->prepared_execution == nullptr) {
             LOG_ERROR("simpler_probe_run_retention: the successor must be prepared and not launched");
@@ -3126,10 +3151,10 @@ int simpler_probe_run_retention(
     return rc;
 }
 
-enum class NativeFinalizeMode { StrongObserve, FrameworkTransfer };
+enum class NativeFinalizeMode { Cleanup, FrameworkTransfer };
 
 static int finalize_native_run(
-    DeviceContextHandle ctx, RuntimeHandle runtime, NativeFinalizeMode mode = NativeFinalizeMode::StrongObserve,
+    DeviceContextHandle ctx, RuntimeHandle runtime, NativeFinalizeMode mode = NativeFinalizeMode::Cleanup,
     char *detail = nullptr, size_t capacity = 0
 ) try {
     OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
@@ -3137,15 +3162,28 @@ static int finalize_native_run(
     // A refused environment leaves the run owned for a retry on its context.
     const int context_rc = state->runner->validate_current_context();
     if (context_rc != 0) return context_rc;
-    const bool transfer = mode == NativeFinalizeMode::FrameworkTransfer;
+    const bool transfer_requested = mode == NativeFinalizeMode::FrameworkTransfer;
+    const bool framework_execution = state->descriptor.framework_operator && !state->caller_owns_submission &&
+                                     !state->result_observed && state->active_execution != nullptr;
+    // A failed launch or an orphaned carrier can reach ordinary cleanup
+    // without going through the lane's transfer. Recover the same per-call
+    // proofs here. Only an unfenced partial launch can need a first drain.
+    if (framework_execution && !transfer_requested && !state->execution_retired) {
+        const int rc = simpler_wait_run_completion(ctx, runtime);
+        if (rc != 0) {
+            const auto &active = *state->active_execution;
+            if (active.progress != LaunchProgress::Partial || !active.prepared || active.prepared->physical_complete ||
+                active.prepared->boundary_completion != RunCompletionFence::Completion::Unfenced)
+                return rc;
+        }
+    }
+    const bool transfer = transfer_requested || (framework_execution && state->execution_retired);
     if (transfer) {
-        if (!state->framework_transfer_eligible || state->caller_owns_submission || state->result_observed ||
-            !state->execution_retired || !state->physical_complete || !state->bindings_released ||
-            native_run_completion_with_urma(*state) != 0 || state->active_execution == nullptr ||
-            state->active_execution->prepared == nullptr)
+        if (!framework_execution || !state->execution_retired || !state->physical_complete ||
+            !state->bindings_released || state->host_api.urma.needs_drain() ||
+            state->host_api.urma.verification_failed() || (transfer_requested && state->completion_rc != 0) ||
+            state->active_execution->prepared == nullptr || state->active_execution->prepared->caller_stream == nullptr)
             return PTO_RUNTIME_ERR_INVALID_STATE;
-        // Allocate the owed pair before the first destructive cleanup step.
-        state->runner->retain_framework_observation(state->active_execution->prepared->streams);
     }
     const NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     const uint64_t trace_inv = state->trace_inv;
@@ -3436,19 +3474,8 @@ int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle
     return rc;
 }
 
-int simpler_observe_framework_submissions(DeviceContextHandle ctx, int *all_observed) {
-    if (all_observed == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    *all_observed = 0;
-    if (ctx == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    try {
-        return static_cast<DeviceRunnerBase *>(ctx)->observe_framework_submissions(all_observed);
-    } catch (...) {
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-}
-
 int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity) {
-    return finalize_native_run(ctx, runtime, NativeFinalizeMode::StrongObserve, detail, capacity);
+    return finalize_native_run(ctx, runtime, NativeFinalizeMode::Cleanup, detail, capacity);
 }
 
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {

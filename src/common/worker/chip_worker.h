@@ -54,6 +54,7 @@ struct NativeCallArguments;
 
 class ChipRun;
 class ChipRunLane;
+enum class ChipRunOwner;
 struct ChipRunCancelFlag;
 class RuntimeModule;
 struct ChipRunLaneState;
@@ -335,7 +336,6 @@ public:
         int32_t callable_id, const CallArgumentSnapshot &values, const CallConfig &config, void *caller_stream
     );
 
-    std::pair<int, bool> observe_framework_submissions();
     bool transfer_native_run(const ChipWorkerNativeRun &run, bool *context_destroyed);
 
     void close_chip_run_lane(bool report_run_error = true);
@@ -679,7 +679,6 @@ private:
     using SimplerPrepareRunFn = decltype(&simpler_prepare_run);
     using SimplerNativeRunFn = decltype(&simpler_launch_run);
     using SimplerFinalizeRunFn = decltype(&simpler_finalize_run_with_detail);
-    using ObserveFrameworkSubmissionsFn = decltype(&simpler_observe_framework_submissions);
     using SimplerJoinedLaunchFn = decltype(&simpler_launch_run_joined);
     using ValidateExecutionContextFn = decltype(&simpler_validate_execution_context);
     using ValidateCallerStreamFn = decltype(&simpler_validate_caller_stream);
@@ -821,6 +820,7 @@ private:
     SimplerNativeRunFn launch_run_fn_ = nullptr;
     ValidateExecutionContextFn validate_execution_context_fn_ = nullptr;
     ValidateCallerStreamFn validate_caller_stream_fn_ = nullptr;
+    ValidateCallerStreamFn validate_kernel_operator_fn_ = nullptr;
     AclCaptureInfoFn acl_capture_info_fn_ = nullptr;
     AclModelDestroyRegisterFn acl_model_destroy_register_fn_ = nullptr;
     CallerStreamLaunchFn launch_run_on_stream_fn_ = nullptr;
@@ -839,7 +839,6 @@ private:
     decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
-    ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
     SimplerProbeRunRetentionFn probe_run_retention_fn_ = nullptr;
     GetTeardownReportFn get_teardown_report_fn_ = nullptr;
     // The first captured teardown observation, kept by value so it outlives
@@ -1077,6 +1076,8 @@ private:
         bool finalize_reserved{false};
         // PREPARED can survive a partially submitted launch failure.
         bool launch_attempted{false};
+        // The framework keeps the stream verdict even if the lane disappears.
+        bool framework_operator{false};
         // Physical stop observed without retiring the runtime's execution owners.
         bool producer_stop_confirmed{false};
         /** First writer wins: an established error is never replaced by a later one. */
@@ -1119,8 +1120,8 @@ private:
     ChipWorkerNativeRun prepare_native_run_on_slot(
         int32_t callable_id, std::shared_ptr<const NativeCallArguments> call, const CallConfig &config,
         PipelineSlotLease lease, uint64_t run_id, uint64_t dispatch_id, volatile int32_t *accepted_state,
-        int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance,
-        SimplerPrepareRunFn prepare, ChipWorkerNativeRun *waiting_attempt = nullptr
+        int32_t accepted_value, bool admit_pipeline_generation, NativeRunProvenance provenance, ChipRunOwner owner,
+        ChipWorkerNativeRun *waiting_attempt = nullptr
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
     bool supports_execution_gate() const;
@@ -1138,6 +1139,7 @@ private:
     /** How many runs remain tracked and not proved destroyed, including live runs. */
     size_t unproven_native_run_count() const noexcept;
     bool has_isolated_native_run() const noexcept;
+    bool native_run_isolated(const ChipWorkerNativeRun &run) const noexcept;
     /**
      * Detach the run storage of every run not proved destroyed.
      *
@@ -1217,7 +1219,7 @@ private:
     void drop_preparing_native_run(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     void retire_native_run_locked(const std::shared_ptr<NativeRunEntry> &entry) noexcept;
     /** Whether a finalization reports to a caller or is closing this worker down. */
-    enum class FinalizeMode : uint8_t { Caller, Teardown, FrameworkTransfer };
+    enum class FinalizeMode : uint8_t { Caller, ExplicitWait, Teardown, FrameworkTransfer };
     /** Why a finalization has something to report; the message belongs to whoever raises it. */
     enum class FinalizeFault : uint8_t {
         None,
@@ -1250,7 +1252,8 @@ private:
     };
     // Cleanup facts survive a persisted run error; its code establishes neither.
     void finalize_native_run_impl(
-        const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed = nullptr
+        const ChipWorkerNativeRun &run, bool *no_submission_released, bool *context_destroyed = nullptr,
+        FinalizeMode mode = FinalizeMode::Caller
     );
     NativeRunFinalizeOutcome
     finalize_native_run_entry(const std::shared_ptr<NativeRunEntry> &entry, FinalizeMode mode) noexcept;

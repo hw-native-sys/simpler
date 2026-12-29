@@ -336,6 +336,7 @@ public:
     bool publish_success{true};
     int published_error{0};
     int aicpu_submission_error{0};
+    int caller_exit_error{0};
     bool refuse_retirement_owner{false};
     enum class ProgressException { None, Allocation, Other };
     ProgressException progress_exception{ProgressException::None};
@@ -416,6 +417,7 @@ public:
                 const int copy_rc = queue_program_outputs(prepared, prepared.streams.aicpu);
                 if (copy_rc != 0) return copy_rc;
                 const int rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu);
+                if (rc == 0 && caller_exit_error != 0) return caller_exit_error;
                 return rc == 0 ? queue_caller_exit(prepared) : rc;
             }
         );
@@ -457,8 +459,10 @@ public:
         const bool already_retired = !prepared.resources_owned && prepared.physical_complete;
         const int rc = wait_run_fence(prepared);
         if (prepared.physical_complete && !already_retired) {
-            const int waits = poll_boundary_waits(prepared);
-            if (waits != SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+            const bool discharged = active.progress == LaunchProgress::Partial ?
+                                        discharge_boundary_waits(prepared, /*boundaries_complete=*/true) == 0 :
+                                        poll_boundary_waits(prepared) == SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+            if (!discharged) {
                 return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL, prepared.physical_complete);
             }
             retire_run_fence(prepared);
@@ -6767,25 +6771,72 @@ TEST_F(NativeAdmissionTest, FinalizePrefixAllocationFailureKeepsLaunchedOwnerRet
 namespace native_admission_test {
 class FrameworkCompletionRunner : public FencedCompletionRunner {
 public:
-    void add_host_control_signature() { callables_.at(1).signature.push_back(ArgDirection::IN); }
     void qualify_registration_transport() {
         aicpu_runtime_registered_ = true;
         aicpu_initialized_ = true;
         control().allow_registration = true;
     }
-    LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
-        auto result = FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
-        if (result.rc == 0) result.rc = queue_caller_exit(prepared);
-        return result;
-    }
 };
 
-TEST_F(NativeAdmissionTest, FrameworkTransferEndsOnlyThePhysicalCarrierWithoutObservingItsStreams) {
+TEST_F(NativeAdmissionTest, KernelOperatorRequiresEagerStopOnFailureWithoutChangingTheCaller) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    int caller;
+    EXPECT_EQ(simpler_validate_kernel_operator(&runner, &caller), 0);
+    control().recording_stream = &caller;
+    EXPECT_EQ(simpler_validate_kernel_operator(&runner, &caller), PTO_RUNTIME_ERR_UNSUPPORTED);
+    control().recording_stream = nullptr;
+    control().failure_mode_rc = -37;
+    EXPECT_EQ(simpler_validate_kernel_operator(&runner, &caller), -37);
+    control().failure_mode_rc = 0;
+    control().failure_mode = 0;
+    EXPECT_EQ(simpler_validate_kernel_operator(&runner, &caller), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(control().failure_mode, 0u);
+
+    Attempt attempt(runner, 0, 10104);
+    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(attempt.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    control().failure_mode = 1;
+    EXPECT_EQ(simpler_transfer_completed_kernel_run(&runner, attempt.storage), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_FALSE(attempt.empty());
+    ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ExplicitKernelWaitReportsCoreOnlyErrorAfterSuccessfulEvents) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    Attempt attempt(runner, 0, 10105);
+    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(attempt.prepare(), 0);
+    int caller;
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    auto core = state->active_execution->prepared->streams.aicore;
+    ASSERT_NE(core, &caller);
+    ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    control().observed_streams.clear();
+    control().stream_sync_hook = [core] {
+        control().stream_sync_rc = control().observed_streams.back() == core ? -735 : 0;
+    };
+    EXPECT_EQ(simpler_wait_run(&runner, attempt.storage), -735);
+    control().stream_sync_hook = {};
+    control().stream_sync_rc = 0;
+    EXPECT_EQ(control().observed_streams, (std::vector<void *>{&caller, core}));
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -735);
+    EXPECT_TRUE(attempt.empty());
+}
+
+TEST_F(NativeAdmissionTest, FrameworkTransferReleasesTheCarrierWithoutAnyDeferredStreamSync) {
     FrameworkCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);
     Attempt attempt(runner, 0, 10100);
     attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
     attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    attempt.descriptor.framework_operator = 1;
     ASSERT_EQ(attempt.prepare(), 0);
     int caller;
     ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
@@ -6799,24 +6850,87 @@ TEST_F(NativeAdmissionTest, FrameworkTransferEndsOnlyThePhysicalCarrierWithoutOb
     EXPECT_TRUE(attempt.empty());
     EXPECT_TRUE(control().observed_streams.empty());
     EXPECT_EQ(runner.reservations(), 0u);
-    EXPECT_TRUE(runner.native_runs_outstanding());
+    EXPECT_FALSE(runner.native_runs_outstanding());
     EXPECT_TRUE(runner.fresh_callable_addition_allowed());
-    EXPECT_NE(simpler_unregister_callable(&runner, 1), 0);
-    int all = 77;
-    EXPECT_EQ(simpler_observe_framework_submissions(&runner, &all), -901);
-    EXPECT_EQ(all, 0);
-    EXPECT_EQ(control().observed_streams.size(), 1u);  // original pair helper short-circuits
-    EXPECT_TRUE(runner.native_runs_outstanding());
-    EXPECT_FALSE(runner.fresh_callable_addition_allowed());  // original context is poisoned
+    EXPECT_EQ(simpler_unregister_callable(&runner, 1), 0);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(control().observed_streams.empty());
     control().stream_sync_rc = 0;
+}
+
+TEST_F(NativeAdmissionTest, FrameworkCleanupRetriesPhysicalRetirementWithoutTakingAStreamVerdict) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    for (bool retired : {true, false}) {
+        SCOPED_TRACE(retired);
+        Attempt attempt(runner, 0, retired ? 10108 : 10109);
+        attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+        attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+        attempt.descriptor.framework_operator = 1;
+        ASSERT_EQ(attempt.prepare(), 0);
+        int caller;
+        ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
+        if (retired) {
+            ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        } else {
+            runner.progress_exception = FencedCompletionRunner::ProgressException::Other;
+            ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_ERROR);
+        }
+        control().observed_streams.clear();
+        control().stream_sync_rc = -901;
+        EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+        control().stream_sync_rc = 0;
+        EXPECT_TRUE(control().observed_streams.empty());
+        ASSERT_TRUE(attempt.empty());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+        EXPECT_EQ(runner.reservations(), 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, FailedFrameworkExitOnlyDrainsTheUnfencedCallerAndKeepsTheLaunchError) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    Attempt attempt(runner, 0, 10110);
+    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    attempt.descriptor.framework_operator = 1;
+    ASSERT_EQ(attempt.prepare(), 0);
+    int caller;
+    runner.caller_exit_error = -903;
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), -903);
     control().observed_streams.clear();
-    EXPECT_EQ(simpler_observe_framework_submissions(&runner, &all), -901);
-    EXPECT_EQ(all, 1);  // cleanup fact does not replace the first semantic error
-    EXPECT_EQ(control().observed_streams.size(), 2u);
+    control().stream_sync_rc = -904;
+    EXPECT_NE(simpler_finalize_run(&runner, attempt.storage), 0);
+    control().stream_sync_rc = 0;
+    ASSERT_FALSE(attempt.empty());
+    EXPECT_EQ(control().observed_streams, (std::vector<void *>{&caller}));
+    control().observed_streams.clear();
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -903);
+    EXPECT_EQ(control().observed_streams, (std::vector<void *>{&caller}));
+    EXPECT_TRUE(attempt.empty());
     EXPECT_FALSE(runner.native_runs_outstanding());
 }
 
-TEST_F(NativeAdmissionTest, FrameworkDebtPermitsAllThreeFreshCallableEntriesWithoutObservingTheOldPair) {
+TEST_F(NativeAdmissionTest, UnfencedFrameworkLaunchDrainsEachStreamOnlyOnce) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    Attempt attempt(runner, 0, 10111);
+    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    attempt.descriptor.framework_operator = 1;
+    ASSERT_EQ(attempt.prepare(), 0);
+    int caller;
+    runner.aicpu_submission_error = -905;
+    ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), -905);
+    control().observed_streams.clear();
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -905);
+    EXPECT_EQ(control().observed_streams.size(), 2u);
+    EXPECT_EQ(std::count(control().observed_streams.begin(), control().observed_streams.end(), &caller), 1);
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_FALSE(runner.native_runs_outstanding());
+}
+
+TEST_F(NativeAdmissionTest, AllThreeFreshCallableEntriesAfterTransferUseOnlyTheirControlStream) {
     FrameworkCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);
     runner.qualify_registration_transport();
@@ -6837,6 +6951,7 @@ TEST_F(NativeAdmissionTest, FrameworkDebtPermitsAllThreeFreshCallableEntriesWith
     Attempt attempt(runner, 0, 10103);
     attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
     attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    attempt.descriptor.framework_operator = 1;
     ASSERT_EQ(attempt.prepare(), 0);
     int caller;
     ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
@@ -6851,17 +6966,13 @@ TEST_F(NativeAdmissionTest, FrameworkDebtPermitsAllThreeFreshCallableEntriesWith
     EXPECT_EQ(simpler_register_callable_v2(&runner, image.data(), image.size(), &auto_id), 0);
     EXPECT_GE(auto_id, 0);
     EXPECT_TRUE(runner.has_callable(auto_id));
-    EXPECT_TRUE(runner.native_runs_outstanding());
+    EXPECT_FALSE(runner.native_runs_outstanding());
     for (void *stream : control().observed_streams)
         EXPECT_EQ(stream, runner.kernel_execution_state().hidden_stream(KernelStreamKind::Aicpu));
     EXPECT_EQ(control().registered_ids.size() - initial_registrations, primary_entry_points() == nullptr ? 3u : 0u);
     EXPECT_EQ(runner.callable_hash(1), original_hash);
-    EXPECT_NE(simpler_unregister_callable(&runner, 1), 0);
-    EXPECT_NE(simpler_register_callable(&runner, 1, image.data()), 0);  // no reuse relaxation
-    int all = 0;
-    EXPECT_EQ(simpler_observe_framework_submissions(&runner, &all), 0);
-    EXPECT_EQ(all, 1);
-    EXPECT_FALSE(runner.native_runs_outstanding());
+    EXPECT_NE(simpler_register_callable(&runner, 1, image.data()), 0);
+    EXPECT_EQ(simpler_unregister_callable(&runner, 1), 0);
 }
 
 TEST_F(NativeAdmissionTest, FrameworkTransferRefusesBeforePhysicalProofAndPreservesTheOriginalOwner) {
@@ -6870,6 +6981,7 @@ TEST_F(NativeAdmissionTest, FrameworkTransferRefusesBeforePhysicalProofAndPreser
     Attempt attempt(runner, 0, 10101);
     attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
     attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    attempt.descriptor.framework_operator = 1;
     ASSERT_EQ(attempt.prepare(), 0);
     EXPECT_NE(simpler_transfer_completed_kernel_run(&runner, attempt.storage), 0);
     EXPECT_FALSE(attempt.empty());
@@ -6879,73 +6991,136 @@ TEST_F(NativeAdmissionTest, FrameworkTransferRefusesBeforePhysicalProofAndPreser
     EXPECT_FALSE(runner.native_runs_outstanding());
 }
 
-TEST_F(NativeAdmissionTest, FrameworkTransferRefusesHostInputAtItsRuntimeBoundary) {
+TEST_F(NativeAdmissionTest, KernelOperatorRefusesHostInputBeforePreparation) {
     FrameworkCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);
     Attempt attempt(runner, 0, 10102);
+    attempt.descriptor.framework_operator = 1;
     attempt.args.tensor(0).transfer = TensorTransfer::NONE;
-    if (std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer") {
-        EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);
-        EXPECT_TRUE(attempt.consume_release());
-        EXPECT_TRUE(attempt.empty());
-        EXPECT_FALSE(runner.native_runs_outstanding());
-        return;
-    }
-
-    const auto host_control = attempt.args.tensor(0);
-    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
-    attempt.args.add_tensor(host_control);
-    runner.add_host_control_signature();
-    ASSERT_EQ(attempt.prepare(), 0);
-    int caller;
-    ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
-    ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
-    const auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
-    ASSERT_TRUE(state->physical_complete);
-    ASSERT_TRUE(state->execution_retired);
-    ASSERT_TRUE(state->bindings_released);
-    ASSERT_FALSE(state->result_observed);
-    ASSERT_EQ(state->completion_rc, 0);
-    control().observed_streams.clear();
-
-    EXPECT_EQ(simpler_transfer_completed_kernel_run(&runner, attempt.storage), PTO_RUNTIME_ERR_INVALID_STATE);
-    EXPECT_FALSE(attempt.empty());
-    EXPECT_TRUE(runner.native_runs_outstanding());
-    EXPECT_FALSE(runner.fresh_callable_addition_allowed());
-    int all = 0;
-    EXPECT_EQ(simpler_observe_framework_submissions(&runner, &all), PTO_RUNTIME_ERR_INVALID_STATE);
-    EXPECT_EQ(all, 1);
-    EXPECT_TRUE(control().observed_streams.empty());
-    ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+    EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_TRUE(attempt.empty());
     EXPECT_FALSE(runner.native_runs_outstanding());
 }
 
-TEST_F(NativeAdmissionTest, FrameworkBindingDebtDeduplicatesAndDoesNotHideAnotherRunOwner) {
+TEST_F(NativeAdmissionTest, KernelOperatorRefusesDiagnosticsWithoutAllocatingAnOutputPath) {
     FrameworkCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);
+    Attempt attempt(runner, 0, 10107);
+    attempt.descriptor.framework_operator = 1;
+    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    attempt.config.enable_scope_stats = 1;
+    std::memset(attempt.config.output_prefix, 'p', sizeof(attempt.config.output_prefix) - 1);
+    int rc = 0;
+    bool escaped = false;
+    refuse_next_host_allocation = true;
+    try {
+        rc = attempt.prepare();
+    } catch (const std::bad_alloc &) {
+        escaped = true;
+    }
+    const bool nothing_allocated = std::exchange(refuse_next_host_allocation, false);
+    EXPECT_TRUE(nothing_allocated);
+    EXPECT_FALSE(escaped);
+    EXPECT_EQ(rc, PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_FALSE(runner.native_runs_outstanding());
+}
+
+TEST_F(NativeAdmissionTest, KernelOperatorRechecksStreamPolicyBeforePublishingAnyDeviceWork) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    int caller;
+    ASSERT_EQ(simpler_validate_kernel_operator(&runner, &caller), 0);
+    Attempt attempt(runner, 0, 10106);
+    attempt.descriptor.framework_operator = 1;
+    attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
+    attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(attempt.prepare(), 0);
+    control().recording_stream = &caller;
+    EXPECT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), PTO_RUNTIME_ERR_UNSUPPORTED);
+    control().recording_stream = nullptr;
+    control().failure_mode = 0;
+    EXPECT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(simpler_launch_run(&runner, attempt.storage), PTO_RUNTIME_ERR_UNSUPPORTED);
+    control().failure_mode_rc = -37;
+    EXPECT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), -37);
+    EXPECT_EQ(runner.launch_calls, 0);
+    control().failure_mode_rc = 0;
+    control().failure_mode = 1;
+    control().recording_stream = &caller;
+    EXPECT_EQ(simpler_launch_run(&runner, attempt.storage), PTO_RUNTIME_ERR_UNSUPPORTED);
+    control().recording_stream = nullptr;
+    ASSERT_EQ(simpler_launch_run(&runner, attempt.storage), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(simpler_transfer_completed_kernel_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, RetentionProbeRefusesFrameworkOperatorInEitherPositionWithoutChangingOwnership) {
+    for (bool operator_first : {false, true}) {
+        SCOPED_TRACE(operator_first);
+        FrameworkCompletionRunner runner;
+        ASSERT_EQ(initialize_capture_runner(runner), 0);
+        Attempt first(runner, 0, 10108);
+        Attempt second(runner, 1, 10109);
+        for (auto *attempt : {&first, &second}) {
+            attempt->args.tensor(0).address_space = AddressSpace::DEVICE;
+            attempt->args.tensor(0).transfer = TensorTransfer::NONE;
+        }
+        first.descriptor.framework_operator = operator_first;
+        second.descriptor.framework_operator = !operator_first;
+        int caller;
+        ASSERT_EQ(first.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run_on_stream(&runner, first.storage, &caller, nullptr), 0);
+        ASSERT_EQ(second.prepare(), 0);
+        const auto launches = runner.launch_calls;
+        control().observed_streams.clear();
+        RunRetentionProbeConfig config{};
+        RunRetentionProbeReport report{};
+        int64_t gate[17]{1};
+        config.launch_successor = 1;
+        config.successor_gate_addr = reinterpret_cast<uint64_t>(gate);
+        EXPECT_EQ(
+            simpler_probe_run_retention(&runner, first.storage, second.storage, &config, &report),
+            PTO_RUNTIME_ERR_UNSUPPORTED
+        );
+        EXPECT_EQ(runner.launch_calls, launches);
+        EXPECT_TRUE(control().observed_streams.empty());
+        ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+        ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        if (operator_first) ASSERT_EQ(simpler_transfer_completed_kernel_run(&runner, first.storage), 0);
+        else ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+        EXPECT_FALSE(runner.native_runs_outstanding());
+    }
+}
+
+TEST_F(NativeAdmissionTest, RepeatedFrameworkTransfersLeaveOnlyTheLiveRunOwner) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    control().observed_streams.clear();
     for (uint64_t epoch = 10110; epoch != 10114; ++epoch) {
         Attempt attempt(runner, 0, epoch);
         attempt.args.tensor(0).address_space = AddressSpace::DEVICE;
         attempt.args.tensor(0).transfer = TensorTransfer::NONE;
+        attempt.descriptor.framework_operator = 1;
         ASSERT_EQ(attempt.prepare(), 0);
         int caller;
         ASSERT_EQ(simpler_launch_run_on_stream(&runner, attempt.storage, &caller, nullptr), 0);
         ASSERT_EQ(simpler_poll_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
         ASSERT_EQ(simpler_transfer_completed_kernel_run(&runner, attempt.storage), 0);
         EXPECT_TRUE(runner.fresh_callable_addition_allowed());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+        EXPECT_TRUE(control().observed_streams.empty());
     }
     Attempt live(runner, 1, 10120);
     live.args.tensor(0).address_space = AddressSpace::DEVICE;
     live.args.tensor(0).transfer = TensorTransfer::NONE;
     ASSERT_EQ(live.prepare(), 0);
+    EXPECT_TRUE(runner.native_runs_outstanding());
     EXPECT_FALSE(runner.fresh_callable_addition_allowed());
     ASSERT_EQ(simpler_finalize_run(&runner, live.storage), 0);
     EXPECT_TRUE(runner.fresh_callable_addition_allowed());
-    control().observed_streams.clear();
-    int all = 0;
-    EXPECT_EQ(simpler_observe_framework_submissions(&runner, &all), 0);
-    EXPECT_EQ(all, 1);
-    EXPECT_EQ(control().observed_streams.size(), 2u);
+    EXPECT_TRUE(control().observed_streams.empty());
     EXPECT_FALSE(runner.native_runs_outstanding());
 }
 

@@ -644,9 +644,8 @@ int DeviceRunner::prepare_execution(
                     }
                     sole_owner = res.owner;
                 }
-                const auto &obs = *native_run_observations_.begin();
-                idle_sole_owner = reservations_ok && sole_owner != nullptr && !obs.caller_owned &&
-                                  obs.kind == NativeRunObservation::Kind::RunOwner && obs.owner == sole_owner;
+                const auto &[owner, caller_owned] = *native_run_observations_.begin();
+                idle_sole_owner = reservations_ok && sole_owner != nullptr && !caller_owned && owner == sole_owner;
             }
         }
         if (idle_sole_owner) {

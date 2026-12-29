@@ -803,6 +803,7 @@ int simpler_prepare_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (ctx == nullptr || config == nullptr || descriptor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (descriptor->framework_operator) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (args == nullptr || descriptor->chip_args_size != sizeof(wse::ChipArgs)) {
         LOG_ERROR(
             "simpler_prepare_run: WSE requires a %zu-byte chip argument snapshot, got %u bytes", sizeof(wse::ChipArgs),

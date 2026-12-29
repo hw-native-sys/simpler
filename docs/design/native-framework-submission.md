@@ -34,7 +34,20 @@ Design inputs:
 
 Delivery includes the native entry, Python handoff helpers, a runnable framework reference adapter, lifetime/error regressions, documentation and current-revision CI. Native execution remains independent of Python and Torch; torch_npu queue integration belongs in the adapter.
 
-Program and Kernel use the common execution API; differences in environment and IO management do not require separate execution engines. Kernel ordinary submission and graph recording share the native token and preparation/launch machinery. The [common execution contract](native-capture-common-contract.md) describes graph recording, replay and model-owned lifetime. L3 native submission, reusable prepared calls, automatic preparation caches and full-model/vLLM qualification are outside this document's scope. Existing capacity backpressure remains valid.
+Program and Kernel share native admission, preparation and launch. The entry
+point determines who observes execution errors and when owners can retire.
+
+| Use | Entry point | Who observes execution and releases resources |
+| --- | ----------- | --------------------------------------------- |
+| Program | `Worker.submit(...).wait()` or `Worker.run(...)` | Simpler checks the bound streams and completes required Host transfers before delivering a successful result. |
+| Eager Kernel operator | `Worker.enqueue_kernel(...)` | The framework observes asynchronous execution errors. Simpler retires each call after proving last use. |
+| Kernel with an explicit result | `Worker.submit(...).wait()` or a queued `Worker.prepare_submission(...)` ticket followed by `ticket.wait()` | Simpler checks the actual caller and AICore streams. The adapter retains an explicit ticket until retirement. |
+| Kernel recorded in a graph | `Worker.prepare_submission(...)` with model registration | The framework owns replay and error observation. Simpler retains the run until the model destroy notice and final stream use. |
+
+The [common execution contract](native-capture-common-contract.md) describes
+graph recording, replay and model-owned lifetime. L3 native submission, reusable
+prepared calls, automatic preparation caches and full-model/vLLM qualification
+are outside this document's scope.
 
 [PyPTO #3209](https://github.com/hw-native-sys/pypto/issues/3209) owns downstream adapter migration and qualification. That separate migration does not excuse an unused interface here, and a passing reference consumer does not prove that PyPTO has migrated.
 
@@ -48,8 +61,8 @@ Framework C++ adapter
 Existing Simpler native execution, without Python/GIL
   ChipRunLane admission -> common prepare -> stream launch
                   |
-Existing result observation and cleanup
-  establish retirement proof
+Native completion and cleanup
+  establish last use, observe results for explicit tickets
                   |
 Python-safe boundary
   release Python owners and remove retired tickets
@@ -60,11 +73,61 @@ Python-safe boundary
 | Python Worker | Public entry, original identity checks, owner retention, wait/close integration | No independent device-completion decision |
 | Python bindings | Convert and hand off to the common native entry | No binding-only execution engine |
 | Submission envelope | One-shot consumption, cancellation, native references and association with the real run | No device queue, executor or reusable preparation cache |
-| Existing run/lane | Admission, preparation, launch, completion, error observation and cleanup | No Python owner destruction on the queue thread |
-| Framework adapter | Host emission ordering, native references and callback error channel | No private RTS bypass |
-| PyPTO adapter | Pending-ticket tracking, periodic retirement and explicit drain/close | No per-operator wait/cancel burden for end users |
+| Existing run/lane | Admission, preparation, launch, completion, explicit result observation and cleanup | No Python owner destruction on the queue thread |
+| Framework adapter | Host emission ordering, native references, callback errors and eager operator synchronization | No private RTS bypass |
+| Adapter using explicit tickets | Pending-ticket tracking, periodic retirement and explicit drain/close | Keep each ticket reachable until cleanup succeeds |
 
 ## Design contracts
+
+### Eager Kernel operators
+
+`Worker.enqueue_kernel` submits one asynchronous operator on a direct L2
+Worker initialized with a borrowed context. It returns `None`. The adapter
+passes a function that either submits the capsule immediately or retains a
+native reference in the framework queue. It must use the same stream for
+framework emission and `caller_stream`. Keep the stream, tensor owners and
+external buffers alive with `keepalive`.
+
+In this example, `args` binds the two inputs and output of a registered
+vector-add kernel. The [Torch NPU reference adapter](../../examples/workers/l2/framework_kernel/README.md#native-submission-reference)
+enqueues the addition between Torch operations. The multiplication reads
+the output on the same stream without a Host wait.
+
+```python
+with torch.npu.stream(stream):
+    a, b, output = tensors
+    a.fill_(1)
+    b.fill_(3)
+    worker.enqueue_kernel(
+        kernel,
+        args,
+        caller_stream=stream.npu_stream,
+        enqueue=lambda capsule: bridge.enqueue_native(capsule, tensors),
+        keepalive=(stream, *tensors, *buffers),
+    )
+    result = output * 2
+```
+
+This path requires DEVICE tensors with transfer NONE, diagnostics disabled
+and an eager caller stream reporting `ACL_STOP_ON_FAILURE`. Simpler checks
+the stream before handoff and again when the queue executes the callback.
+Capture may have started during the delay. An unreadable policy or a caller
+reporting CONTINUE disqualifies the operator even if another stream has
+enabled STOP for the context. Simpler leaves the borrowed failure policy
+unchanged. Use an explicit ticket for diagnostics or an explicit stream
+verdict, and register a model ticket for capture.
+
+The framework chooses when to synchronize and handles both host queue errors
+and asynchronous device errors. CANN documents that STOP applies to all
+streams in the same context. A3 tests of internal AICore exceptions and
+execution timeouts reached the framework's Event or caller-stream checks.
+These tests do not establish that an Event alone reports every error. In
+particular, a host queue can reject a callback before it emits device work.
+An all-CONTINUE context also permits a failing internal stream while an
+independent stream remains usable, so this entry rejects that policy before
+launch. For an explicit verdict from Simpler on the bound stream pair,
+select the result path before submission. See
+[borrowed caller ordering](run-completion-fence.md#borrowed-caller-ordering).
 
 ### Preparation and native handoff
 
@@ -111,17 +174,65 @@ Preparation success, enqueue return, native callback success, device completion 
 
 Consumption and cancellation compete atomically. Once consumption starts, cancellation returns false; duplicate submission is rejected without changing the original invocation. Device state remains authoritative in the real run, not another envelope state machine.
 
-Register a pending ticket before any step that could lose it. An enqueue exception does not prove that the callback was never queued: attempt cancellation, and keep tracking the ticket if it was consumed or cancellation is uncertain.
+For `enqueue_kernel`, the Worker registers the call before invoking the
+adapter. An exception or a nonzero integer return rejects enqueue. The
+Worker attempts cancellation and retains ownership if submission has
+already started or cleanup is uncertain. If a queue discards a pending
+operator, releasing the last capsule reference cancels the unconsumed
+submission and records the failure. The native destructor needs no GIL.
 
-A true cancellation result proves cancellation, not successful cleanup. Check `safe_to_release` before dropping owners. Cleanup failure can leave a cancelled ticket retained until successful owner close. An exception does not prove that cancellation failed to take effect.
+For explicit `prepare_submission` tickets, the adapter registers a pending
+ticket before enqueue. On an exception, attempt cancellation and keep
+tracking the ticket if it was consumed or cancellation is uncertain.
+Once a graph owns the ticket, `cancel()` returns false. The model owner
+must obtain the ACL model destroy notice and complete checked resource
+release before `done` or `wait()` can report a terminal result. This also
+applies to unused tokens and submissions refused before launch.
 
-Dropping a Python ticket does not cancel it. There is no public lookup API to recover a lost ticket. An unconsumed, uncancelled ticket can prevent close from draining; close does not implicitly cancel it. Keep tickets accessible until retirement. A wait without a timeout can remain blocked until another thread submits or cancels the ticket.
+A true cancellation result confirms cancellation. Check `safe_to_release`
+before dropping owners. Cleanup failure can leave a cancelled ticket
+retained until successful owner close.
+
+Dropping an explicit Python ticket does not cancel a pending submission.
+Keep tickets accessible until retirement. For ordinary tickets, cancel
+discarded queue entries. Close can time out on an unconsumed ticket.
+A wait without a timeout on an ordinary ticket can
+remain blocked until another thread submits or cancels the ticket.
 
 Global roots, when used, retain Python owners only. They must have verified removal paths and must not become another device-resource authority.
 
 ### Error observation and safe retirement
 
-The native callback reports success/failure and a message through the adapter. The reference adapter maps a failed submission to the framework's operator-failure channel: with the torch_npu host queue enabled, the callback returns non-zero, torch_npu discards later queued operations and raises at its next synchronization, so no successor consumes an unwritten output. Tickets of discarded callbacks remain pending until cancelled. Python retains the original error and exposes a programmatic retirement predicate; error-string parsing is not a release protocol.
+The native callback reports submission failures through the adapter. With
+the torch_npu host queue enabled, the reference callback returns nonzero,
+torch_npu discards later queued operations and raises at synchronization.
+An Event can still complete successfully after a Host queue rejection.
+With the queue disabled, the reference adapter raises directly.
+
+For `enqueue_kernel`, later enqueues poll a rotating batch of up to eight
+calls. On error, the worker checks the remaining calls so a discarded
+callback cannot hide an earlier submission failure. Registration,
+unregistration and buffer release poll all pending kernels. Close waits
+for outstanding native retirement. A keepalive finalizer that calls
+`close()` on the closing thread gets a `RuntimeError`. Other threads can
+still join the close attempt and receive its outcome.
+
+These operations can report deferred submission and cleanup failures. A failed
+completion check leaves the call live. Close retries the call's own Events.
+Once execution retires, a transfer failure leaves only cleanup to retry.
+The lane preserves the first error and never checks the stream pair again.
+If the backend already destroyed the call, the lane publishes release even
+when the backend returned an error. If destruction is uncertain, the worker
+isolates the storage for owner teardown.
+
+A partial launch can fail before it records all boundaries. Recovery needs
+physical proof for any outstanding device references. If both execution
+boundaries completed and only the caller's tail is missing, recovery waits
+only on the caller. The framework still owns asynchronous device errors.
+
+For explicit tickets, the adapter periodically checks completed calls for
+bounded observation and retirement. `done` only identifies candidates.
+Observation can still block and a timeout leaves the ticket retained.
 
 `safe_to_release` projects existing cleanup results. It starts false and becomes true only when this invocation's external-owner uses are discharged. It is not a new completion event, does not mean success, and does not release another invocation's uses of the same object.
 
@@ -135,8 +246,6 @@ The native callback reports success/failure and a message through the adapter. T
 | Retryable observation-context refusal | Preserve context refusal | Keep result unconsumed for retry in the correct context |
 
 A native submit error without a returned run supplies no run cleanup proof and can require successful Worker close. Proven pre-launch refusal and safely cleaned execution failure must remain distinguishable from unknown completion. Neither releasing on every error nor retaining forever on every error is correct.
-
-The adapter periodically considers completed tickets for bounded observation and retirement. `done` is only a candidate filter; observation can still block. An observation timeout leaves the ticket retained. Explicit drain/close handles remaining obligations, and errors remain observable after retirement.
 
 ### Unregister and integration
 
