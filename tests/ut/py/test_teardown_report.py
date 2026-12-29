@@ -21,6 +21,7 @@ real teardown needs hardware, which these do not use.
 
 from __future__ import annotations
 
+import mmap
 import os
 import struct
 import subprocess
@@ -353,6 +354,27 @@ def test_the_record_costs_the_args_blob_forty_eight_bytes():
     # The user-visible cost of the trailer: an args blob within this much of
     # the old limit is now rejected by the existing capacity check.
     assert worker_module._OFF_SHUTDOWN - worker_module._OFF_TEARDOWN_REPORT == 48
+
+
+def test_isolated_program_exit_reports_original_error_and_no_reset():
+    with mmap.mmap(-1, worker_module.MAILBOX_FRAME_SIZE) as region:
+        with memoryview(region) as buf:
+            child = os.fork()
+            if child == 0:
+                try:
+                    worker_module._exit_isolated_program(buf, 2, 3, 507018)
+                finally:
+                    os._exit(1)
+            assert os.waitpid(child, 0) == (child, 0)
+            assert struct.unpack_from("=Q", buf, worker_module._OFF_PROGRAM_FATAL) == (3,)
+            off = worker_module._OFF_TEARDOWN_REPORT
+            report = decode_teardown_report(bytes(buf[off : off + SIMPLER_TEARDOWN_REPORT_BYTES]), expected_pid=child)
+            assert report.committed
+            assert report.device_id == 3
+            assert report.path is TeardownPath.FATAL
+            assert report.reset_stage is TeardownResetStage.NOT_ATTEMPTED
+            assert report.reset_api is TeardownResetApi.NONE
+            assert report.teardown_rc == 507018
 
 
 # --------------------------------------------------------------------------

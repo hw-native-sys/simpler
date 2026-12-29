@@ -2388,6 +2388,95 @@ TEST(WorkerManagerTest, StaleActivationObservationCannotOverwriteTerminalState) 
     EXPECT_EQ(static_cast<MailboxState>(__atomic_load_n(state, __ATOMIC_ACQUIRE)), MailboxState::TASK_DONE);
 }
 
+TEST(WorkerManagerTest, InlineEndAndTerminalFallbackReturnCreditWithoutReusingAnOwnedEntry) {
+    for (const bool consume_end : {false, true}) {
+        for (const bool late_failure : {false, true}) {
+            SCOPED_TRACE(consume_end);
+            SCOPED_TRACE(late_failure);
+            alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+            Ring allocator;
+            allocator.init(/*heap_bytes=*/0);
+            std::array<TaskSlot, 3> slots{};
+            for (size_t i = 0; i < slots.size(); ++i)
+                slots[i] = make_progress_slot(allocator, 201 + i, i % 2, 1 + i);
+            WorkerThread worker;
+            std::vector<WorkerCompletion> results;
+            size_t ended = 0;
+            worker.start(
+                &allocator,
+                [&](WorkerCompletion result) {
+                    results.push_back(std::move(result));
+                },
+                [](WorkerDispatch) {}, std::make_unique<LocalMailboxEndpoint>(0, mailbox.data(), mailbox.size(), -1, 2)
+            );
+            worker.set_on_ended([&](WorkerCompletion) {
+                ++ended;
+            });
+            auto drain = [&] {
+                for (int i = 0; i < 16; ++i) {
+                    if (!worker.progress()) return;
+                }
+                ADD_FAILURE() << "mailbox progress did not settle";
+            };
+            auto dispatch = [&](size_t slot) {
+                EXPECT_TRUE(worker.dispatch(WorkerDispatch{slots[slot], 0}));
+                const auto index = test_frame_entry_index(mailbox, 0);
+                EXPECT_TRUE(test_child_consume_and_return_frame(mailbox.data(), 0, mailbox_run_entry_count(2)));
+                auto *entry = test_entry(mailbox, index);
+                set_test_entry_accepted(entry);
+                return entry;
+            };
+            auto *first = dispatch(0);
+            const auto generation = first->entry_generation;
+            const auto identity = test_entry_dispatch_id(first);
+            set_test_entry_state(first, MailboxState::TASK_ENDED);
+            MailboxRunEntry *second = nullptr;
+            if (consume_end) {
+                drain();
+                EXPECT_EQ(ended, 1u);
+                EXPECT_TRUE(results.empty());
+                EXPECT_TRUE(worker.busy());
+                EXPECT_TRUE(worker.can_dispatch());
+                EXPECT_EQ(first->entry_generation, generation);
+                second = dispatch(1);
+                EXPECT_NE(second, first);
+                EXPECT_EQ(test_entry_dispatch_id(first), identity);
+                EXPECT_EQ(test_entry_state(first), MailboxState::TASK_ENDED);
+            }
+            if (late_failure) set_test_entry_error(first, 7, "late hook failure");
+            set_test_entry_state(first, late_failure ? MailboxState::TASK_FAILED : MailboxState::TASK_DONE);
+            drain();
+            ASSERT_EQ(results.size(), 1u);
+            EXPECT_EQ(results[0].task_slot, slots[0]);
+            EXPECT_EQ(results[0].outcome, late_failure ? EndpointOutcome::TASK_FAILURE : EndpointOutcome::SUCCESS);
+            if (late_failure) EXPECT_NE(results[0].error_message.find("late hook failure"), std::string::npos);
+            EXPECT_EQ(ended, consume_end ? 1u : 0u);
+            EXPECT_EQ(first->entry_generation, generation + 1);
+            if (!second) second = dispatch(1);
+            set_test_entry_state(second, MailboxState::TASK_DONE);
+            drain();
+            ASSERT_EQ(results.size(), 2u);
+            EXPECT_EQ(results[1].task_slot, slots[1]);
+            EXPECT_FALSE(worker.busy());
+            EXPECT_TRUE(worker.can_stage()) << "execution credit was returned twice or lost";
+            auto *reused = dispatch(2);
+            EXPECT_TRUE(worker.can_stage()) << "terminal fallback lost an execution credit";
+            EXPECT_EQ(reused, first);
+            EXPECT_NE(reused->entry_generation, generation);
+            worker.request_observation(201);
+            EXPECT_EQ(reused->observation_requested, 0u);
+            set_test_entry_state(reused, MailboxState::TASK_DONE);
+            drain();
+            ASSERT_EQ(results.size(), 3u);
+            EXPECT_EQ(results[2].task_slot, slots[2]);
+            EXPECT_FALSE(worker.busy());
+            EXPECT_TRUE(worker.can_stage());
+            worker.stop();
+            allocator.shutdown();
+        }
+    }
+}
+
 TEST(WorkerManagerTest, ThirdDispatchCannotMutateTwoOccupiedFrames) {
     alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
     Ring allocator;
@@ -2548,6 +2637,113 @@ TEST(WorkerManagerTest, TransportSaturationResumesOnTheAcknowledgedFrame) {
     }
     EXPECT_EQ(completed, std::set<TaskSlot>(slots.begin(), slots.end()))
         << "a run admitted across the saturation did not reach its own completion";
+    allocator.shutdown();
+}
+
+TEST(WorkerManagerTest, ProgramFatalPreservesAnEarlierTaskAfterTheFaultInPollOrder) {
+    // Publish both outcomes between scheduler polls. Acceptance of the first
+    // dispatch moves the cursor to the successor that reports the fatal error.
+    struct Child final : SchedulerTransportProgress {
+        alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+        MailboxRunEntry *first{nullptr};
+        bool exited{false};
+
+        void scheduler_started() noexcept override {}
+        void scheduler_stopped() noexcept override {}
+        void post() noexcept override {}
+        void poll() noexcept override {
+            if (exited) return;
+            for (size_t i = 0; i < MAILBOX_REQUEST_FRAMES; ++i) {
+                const auto state = mailbox_state_of(test_task_frame(mailbox, i));
+                if (state != MailboxState::TASK_READY && state != MailboxState::PREPARE_READY) continue;
+                const auto index = test_frame_entry_index(mailbox, i);
+                if (!test_child_consume_and_return_frame(mailbox.data(), i, mailbox_run_entry_count(2))) return;
+                auto *entry = test_entry(mailbox, index);
+                if (!first) {
+                    first = entry;
+                    set_test_entry_accepted(first);
+                    set_test_entry_state(first, MailboxState::TASK_ENDED);
+                    return;
+                }
+                set_test_entry_state(first, MailboxState::TASK_DONE);
+                set_test_entry_error(entry, 507015, "AICore exception");
+                __atomic_store_n(
+                    reinterpret_cast<uint64_t *>(mailbox.data() + MAILBOX_OFF_PROGRAM_FATAL), index + 1,
+                    __ATOMIC_RELEASE
+                );
+                exited = true;
+                return;
+            }
+        }
+    };
+    auto child = std::make_shared<Child>();
+    Worker worker(3, 1ULL << 20);
+    worker.configure_pipeline_depth(2);
+    worker.set_transport_progress(child);
+    worker.add_next_level_worker(0, child->mailbox.data(), child->mailbox.size(), -1, 2);
+    worker.init();
+    auto &orch = worker.get_orchestrator();
+    CallableIdentity callable;
+    callable.digest.fill(31);
+    auto result = std::make_shared<TaskCompletion>();
+    const auto first = orch.begin_run();
+    orch.submit_next_level(callable, TaskArgs{}, CallConfig{}, 0, {}, {}, result);
+    orch.close_run_submission(first);
+    const auto second = orch.begin_run();
+    orch.submit_next_level(callable, TaskArgs{}, CallConfig{}, 0);
+    orch.close_run_submission(second);
+    EXPECT_THROW(orch.wait_run_for(second, 5.0), ParentCancelCleanupFailed);
+    EXPECT_TRUE(result->wait(0.0));
+    EXPECT_TRUE(orch.wait_run_for(first, 0.0));
+    worker.close();
+}
+
+TEST(WorkerManagerTest, ProgramFatalHandsBackAllLiveEntriesWithoutReturningExecutionCredit) {
+    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/0);
+    constexpr uint32_t kGrantedSets = 2;
+    const size_t entry_count = mailbox_run_entry_count(kGrantedSets);
+    std::vector<TaskSlot> slots;
+    for (size_t index = 0; index < entry_count; ++index) {
+        slots.push_back(make_progress_slot(allocator, 301 + index, index % kGrantedSets, 5));
+    }
+    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1, kGrantedSets);
+    const auto entries = test_fill_every_entry(endpoint, allocator, mailbox, slots, kGrantedSets, 901);
+    ASSERT_EQ(entries.size(), entry_count);
+    set_test_entry_state(test_entry(mailbox, entries[0]), MailboxState::TASK_DONE);
+    set_test_entry_error(test_entry(mailbox, entries[2]), 507015, "AICore exception");
+    set_test_entry_error(test_entry(mailbox, entries.back()), -7, "published failure");
+    set_test_entry_state(test_entry(mailbox, entries.back()), MailboxState::TASK_FAILED);
+    __atomic_store_n(
+        reinterpret_cast<uint64_t *>(mailbox.data() + MAILBOX_OFF_PROGRAM_FATAL), entries[2] + 1, __ATOMIC_RELEASE
+    );
+
+    std::set<TaskSlot> abandoned;
+    for (size_t count = 0; count < entry_count; ++count) {
+        WorkerEndpointProgress progress;
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        ASSERT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
+        const auto &result = progress.completion;
+        if (result.task_slot == slots[0]) {
+            EXPECT_TRUE(abandoned.empty());
+            EXPECT_EQ(result.outcome, EndpointOutcome::SUCCESS);
+            EXPECT_FALSE(result.execution_unconfirmed);
+        } else if (result.task_slot == slots.back()) {
+            EXPECT_TRUE(abandoned.empty());
+            EXPECT_EQ(result.outcome, EndpointOutcome::TASK_FAILURE);
+            EXPECT_FALSE(result.execution_unconfirmed);
+            EXPECT_NE(result.error_message.find("published failure"), std::string::npos);
+        } else {
+            EXPECT_EQ(result.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+            EXPECT_TRUE(result.execution_unconfirmed);
+            EXPECT_NE(result.error_message.find("507015"), std::string::npos);
+            EXPECT_NE(result.error_message.find("AICore exception"), std::string::npos);
+            EXPECT_TRUE(abandoned.insert(result.task_slot).second);
+        }
+        EXPECT_EQ(endpoint.available_request_transport(), 0u);
+    }
+    EXPECT_EQ(abandoned, std::set<TaskSlot>(slots.begin() + 1, slots.end() - 1));
     allocator.shutdown();
 }
 

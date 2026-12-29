@@ -1242,7 +1242,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
             manifest["staging_grant"] = min(2, depth, budget)
             kwargs["poll_staging"] = True
         if spec.level == 2 and supports_direct_mpi(spec.platform, spec.runtime):
-            if spec.platform == "a2a3" and failure is not None:
+            if failure is not None and spec.device_cleanup_timeout_s is not None:
                 # Device recovery can outlast the controller's command deadline.
                 kwargs["before_fatal_close"] = request_failure
             if _supports_l2_staging(topology, spec):

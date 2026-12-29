@@ -51,6 +51,7 @@ Function next_symbol(const char *name) {
 void note_submission() {
     if (armed && result.fired) ++result.submissions_after_failure;
 }
+
 }  // namespace
 
 namespace simpler::capture_test {
@@ -110,8 +111,9 @@ extern "C" rtError_t rtsLaunchCpuKernel(
     note_submission();
     if (armed) ++result.cpu_calls;
     if (observe_publications) {
-        const auto packet = capture_test::observe_inline_cpu_packet(args);
         auto &cpu = captured_submission.cpu_launches.emplace_back();
+        cpu.device_packet = args && args->baseArgs.isNoNeedH2DCopy;
+        const auto packet = capture_test::observe_inline_cpu_packet(args);
         cpu.inline_runtime = packet.valid;
         cpu.graph_bytes = packet.graph_bytes;
         cpu.image_bytes = packet.image.bytes;
@@ -134,7 +136,7 @@ extern "C" rtError_t rtsLaunchCpuKernel(
                 cpu.relocated_words.push_back((offset - first_word) / sizeof(uint64_t));
             }
         }
-        if (packet.valid && packet.image_section &&
+        if (!cpu.device_packet && packet.valid && packet.image_section &&
             capture_test::record_boot_fault_prefix(packet.image_section, stream)) {
             const auto *start = static_cast<const unsigned char *>(args->baseArgs.args);
             std::vector<unsigned char> copy(start, start + args->baseArgs.argsSize);

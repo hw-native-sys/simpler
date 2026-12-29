@@ -23,11 +23,13 @@
 #include <utility>
 #include <vector>
 
+#include "host/queued_stream_waits.h"
 #include "host/run_completion_fence.h"
 
 namespace {
 
 using Completion = RunCompletionFence::Completion;
+using Shape = QueuedStreamWaits::Shape;
 using StreamRole = RunCompletionFence::StreamRole;
 using WaitReference = RunCompletionFence::WaitReference;
 
@@ -210,6 +212,164 @@ void launch(RunCompletionFence &fence, FakeDevice &device, const NativeRunIdenti
     device.submit_work(device.aicpu_stream(), "aicpu_kernel");
     fence.note_kernel_submitted(identity, StreamRole::Aicpu);
     ASSERT_EQ(fence.record(identity, StreamRole::Aicpu, device.aicpu_stream()), 0);
+}
+
+TEST(RunCompletionFenceTest, ReadyRetirementBelongsToTheOwnerAndIsCachedPerBoundary) {
+    FakeDevice device;
+    auto ops = device.ops();
+    std::vector<void *> retired;
+    ops.retire_ready = [&](void *event) {
+        retired.push_back(event);
+        return 0;
+    };
+    RunCompletionFence fence(std::move(ops));
+    launch(fence, device, kRunA);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Pending);
+    EXPECT_TRUE(retired.empty());
+    device.complete_next(device.aicore_stream(), 2);
+    device.complete_next(device.aicpu_stream(), 2);
+    device.submit_work(device.aicpu_stream(), "successor");
+    bool complete = false;
+    ASSERT_EQ(fence.query_boundary(kRunA, StreamRole::Aicpu, &complete), 0);
+    EXPECT_TRUE(complete);
+    EXPECT_TRUE(retired.empty());
+    ASSERT_EQ(fence.poll(kRunA), Completion::Complete);
+    ASSERT_EQ(retired.size(), 2U);
+    EXPECT_NE(retired[0], retired[1]);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
+    EXPECT_EQ(fence.progress_wait(kRunA, 6000, EventObservationBudget::TimePoint{}), std::optional<int>(0));
+    EXPECT_EQ(fence.wait(kRunA, 6000), 0);
+    EXPECT_EQ(retired.size(), 2U);
+    EXPECT_EQ(device.waits(), 0);
+    EXPECT_EQ(device.queued(device.aicpu_stream()), 1U);
+    ASSERT_EQ(fence.retire(kRunA), 0);
+    launch(fence, device, kRunB);
+    device.complete_next(device.aicore_stream(), 2);
+    device.complete_next(device.aicpu_stream(), 3);
+    EXPECT_EQ(fence.poll(kRunB), Completion::Complete);
+    EXPECT_EQ(retired.size(), 4U);
+    EXPECT_EQ(device.live_events(), 2U);
+}
+
+TEST(RunCompletionFenceTest, CooperativeReadyRetirementSharesTheOwnerCacheWithPoll) {
+    FakeDevice device;
+    auto ops = device.ops();
+    int retired = 0;
+    ops.retire_ready = [&](void *) {
+        ++retired;
+        return 0;
+    };
+    RunCompletionFence fence(std::move(ops));
+    launch(fence, device, kRunA);
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(fence.progress_wait(kRunA, 6000, start).has_value());
+    EXPECT_EQ(retired, 0);
+    device.complete_next(device.aicpu_stream(), 2);
+    EXPECT_FALSE(fence.progress_wait(kRunA, 6000, start).has_value());
+    EXPECT_EQ(retired, 1);
+    EXPECT_FALSE(fence.progress_wait(kRunA, 6000, start).has_value());
+    EXPECT_EQ(retired, 1);
+    device.complete_next(device.aicore_stream(), 2);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
+    EXPECT_EQ(fence.progress_wait(kRunA, 6000, start), std::optional<int>(0));
+    EXPECT_EQ(retired, 2);
+    EXPECT_EQ(device.waits(), 0);
+}
+
+TEST(RunCompletionFenceTest, SuccessfulPendingWaitDoesNotRetireTheSameBoundaryAgain) {
+    FakeDevice device;
+    auto ops = device.ops();
+    int retired = 0;
+    ops.retire_ready = [&](void *) {
+        ++retired;
+        return 0;
+    };
+    RunCompletionFence fence(std::move(ops));
+    launch(fence, device, kRunA);
+    ASSERT_EQ(fence.wait(kRunA, 6000), 0);
+    EXPECT_EQ(device.waits(), 2);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 6000);
+    EXPECT_EQ(retired, 0);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
+    EXPECT_EQ(fence.progress_wait(kRunA, 6000, EventObservationBudget::TimePoint{}), std::optional<int>(0));
+    EXPECT_EQ(retired, 0);
+    EXPECT_EQ(device.waits(), 2);
+}
+
+TEST(RunCompletionFenceTest, ReadyRetirementFailureRemainsAnOwnerError) {
+    FakeDevice device;
+    auto ops = device.ops();
+    int retired = 0;
+    int retirement_error = 507015;
+    ops.retire_ready = [&](void *) {
+        ++retired;
+        return retirement_error;
+    };
+    RunCompletionFence fence(std::move(ops));
+    launch(fence, device, kRunA);
+    device.complete_next(device.aicore_stream(), 2);
+    device.complete_next(device.aicpu_stream(), 2);
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_EQ(fence.progress_wait(kRunA, 6000, start), std::optional<int>(507015));
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 507015);
+    retirement_error = 507018;
+    EXPECT_EQ(fence.progress_wait(kRunA, 6000, start), std::optional<int>(507015));
+    EXPECT_EQ(fence.poll(kRunA), Completion::Error);
+    EXPECT_EQ(retired, 1);
+    bool complete = false;
+    EXPECT_EQ(fence.query_boundary(kRunA, StreamRole::Aicpu, &complete), 0);
+    EXPECT_TRUE(complete);
+    EXPECT_EQ(retired, 1);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Error);
+}
+
+TEST(RunCompletionFenceTest, FailedQueryNeverStartsReadyRetirement) {
+    FakeDevice device;
+    auto ops = device.ops();
+    int retired = 0;
+    ops.retire_ready = [&](void *) {
+        ++retired;
+        return 0;
+    };
+    RunCompletionFence fence(std::move(ops));
+    launch(fence, device, kRunA);
+    device.complete_next(device.aicore_stream(), 2);
+    device.complete_next(device.aicpu_stream(), 2);
+    device.fail_next_queries(1);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Error);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Error);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicore), -103);
+    EXPECT_EQ(retired, 0);
+}
+
+TEST(RunCompletionFenceTest, CrossRunProofRetiresItsReferenceWithoutRetiringSdkEvents) {
+    FakeDevice device;
+    auto ops = device.ops();
+    int retired = 0;
+    ops.retire_ready = [&](void *) {
+        ++retired;
+        return 0;
+    };
+    RunCompletionFence fence(ops);
+    QueuedStreamWaits waits(std::move(ops));
+    launch(fence, device, kRunA);
+    void *event = nullptr;
+    ASSERT_EQ(waits.open(Shape::CrossRun, kRunB, kRunA, fence, StreamRole::Aicpu, StreamRole::Aicore, &event), 0);
+    ASSERT_NE(event, nullptr);
+    ASSERT_EQ(waits.commit(Shape::CrossRun, kRunB), 0);
+    ASSERT_EQ(waits.record_proof(kRunB, device.aicore_stream()), 0);
+    device.submit_work(device.aicore_stream(), "successor");
+    EXPECT_EQ(waits.discharge(kRunA, false, 6000, false), 0);
+    EXPECT_EQ(fence.committed_wait_count(StreamRole::Aicpu), 1U);
+    device.complete_next(device.aicpu_stream(), 2);
+    device.complete_next(device.aicore_stream(), 3);
+    EXPECT_EQ(waits.discharge(kRunA, false, 6000, false), 0);
+    EXPECT_EQ(fence.committed_wait_count(StreamRole::Aicpu), 0U);
+    EXPECT_EQ(retired, 0);
+    EXPECT_EQ(device.waits(), 0);
+    EXPECT_EQ(device.queued(device.aicore_stream()), 1U);
+    EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
+    EXPECT_EQ(retired, 2);
 }
 
 TEST(RunCompletionFenceTest, ReusingTheSameEventAndMetadataRequiresANewWholeOperatorRecord) {

@@ -14,6 +14,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "host/run_caller_order.h"
@@ -28,6 +29,7 @@ protected:
     int tokens[16]{};
     int created = 0, destroyed = 0, operation = 0, fail_at = 0;
     int sync_error = 0;
+    int query_error = 0;
     int fail_create_at = -1;
     bool fail_destroy = false;
     bool completed = false;
@@ -45,7 +47,7 @@ protected:
             },
             [this](void *, bool *out) {
                 *out = completed;
-                return 0;
+                return query_error;
             },
             [this](void *, int) {
                 trace.push_back("event_wait");
@@ -84,7 +86,130 @@ protected:
         fence.note_kernel_submitted(kRun, Role::Aicpu);
         ASSERT_EQ(fence.record(kRun, Role::Aicpu, cpu), 0);
     }
+
+    RunCallerOrder ready_order(int &retirements, int &error) {
+        auto events = ops();
+        events.retire_ready = [&](void *) {
+            ++retirements;
+            return error;
+        };
+        return RunCallerOrder(
+            std::move(events),
+            [this](void *stream, void *) {
+                return submit("wait", stream);
+            },
+            [this](void *stream, int) {
+                trace.push_back(stream == caller ? "sync caller" : "sync private");
+                return sync_error;
+            }
+        );
+    }
+
+    void launch_caller(RunCallerOrder &target) {
+        ASSERT_EQ(fence.arm(kRun), 0);
+        ASSERT_EQ(target.arm(kRun, caller, cpu, core), 0);
+        LaunchProgressSink sink;
+        ASSERT_EQ(
+            target.fork(
+                kRun, sink,
+                [] {
+                    return 0;
+                }
+            ),
+            0
+        );
+        publish_whole_boundary();
+        ASSERT_EQ(target.join(kRun, fence), 0);
+    }
 };
+
+TEST_F(CallerOrderTest, ReadyCallerTailIsRetiredOnlyByDischarge) {
+    int retirements = 0, error = 0;
+    auto target = ready_order(retirements, error);
+    launch_caller(target);
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Pending);
+    EXPECT_EQ(target.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_EQ(retirements, 0);
+    completed = true;
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+        EXPECT_EQ(retirements, 0);
+        EXPECT_NE(fence.retire(kRun), 0);
+        EXPECT_NE(target.retire(kRun), 0);
+    }
+    ASSERT_EQ(target.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(retirements, 1);
+    const auto discharged_trace = trace;
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+    EXPECT_EQ(target.progress_discharge(kRun, 6000, EventObservationBudget::TimePoint{}), std::optional<int>(0));
+    EXPECT_EQ(target.discharge(kRun, 6000, true, false), 0);
+    EXPECT_EQ(retirements, 1);
+    EXPECT_EQ(trace, discharged_trace);
+    EXPECT_EQ(target.retire(kRun), 0);
+    EXPECT_EQ(fence.retire(kRun), 0);
+}
+
+TEST_F(CallerOrderTest, ReadyCallerTailFailureKeepsItsBoundaryReference) {
+    int retirements = 0, error = 507015;
+    auto target = ready_order(retirements, error);
+    launch_caller(target);
+    completed = true;
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+    EXPECT_EQ(retirements, 0);
+    EXPECT_EQ(target.progress_discharge(kRun, 6000, EventObservationBudget::TimePoint{}), std::optional<int>(507015));
+    EXPECT_EQ(retirements, 1);
+    EXPECT_NE(fence.retire(kRun), 0);
+    EXPECT_NE(target.retire(kRun), 0);
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+    EXPECT_EQ(retirements, 1);
+    error = 0;
+    EXPECT_EQ(target.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(retirements, 2);
+    EXPECT_EQ(target.retire(kRun), 0);
+    EXPECT_EQ(fence.retire(kRun), 0);
+}
+
+TEST_F(CallerOrderTest, CallerTailQueryFailureDoesNotRetireOrReleaseTheBoundary) {
+    int retirements = 0, error = 0;
+    auto target = ready_order(retirements, error);
+    launch_caller(target);
+    completed = true;
+    query_error = 507018;
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Error);
+    EXPECT_EQ(target.progress_discharge(kRun, 6000, EventObservationBudget::TimePoint{}), std::optional<int>(507018));
+    EXPECT_EQ(retirements, 0);
+    EXPECT_NE(target.retire(kRun), 0);
+    EXPECT_NE(fence.retire(kRun), 0);
+    query_error = 0;
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+    EXPECT_EQ(retirements, 0);
+    EXPECT_EQ(target.poll_discharge(kRun, true), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(retirements, 1);
+    EXPECT_EQ(target.retire(kRun), 0);
+    EXPECT_EQ(fence.retire(kRun), 0);
+}
+
+TEST_F(CallerOrderTest, SuccessfulCallerTailWaitDoesNotRepeatReadyRetirement) {
+    int retirements = 0, error = 0;
+    auto target = ready_order(retirements, error);
+    launch_caller(target);
+    completed = true;
+    ASSERT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+    EXPECT_EQ(retirements, 0);
+    const auto before_wait = trace.size();
+    ASSERT_EQ(target.discharge(kRun, 6000, true, false), 0);
+    EXPECT_EQ(trace.size(), before_wait + 1);
+    EXPECT_EQ(retirements, 0);
+    EXPECT_EQ(trace.back(), "event_wait");
+    const auto waited_trace = trace;
+    EXPECT_EQ(target.poll(kRun), RunCompletionFence::Completion::Complete);
+    EXPECT_EQ(target.progress_discharge(kRun, 6000, EventObservationBudget::TimePoint{}), std::optional<int>(0));
+    EXPECT_EQ(target.discharge(kRun, 6000, true, false), 0);
+    EXPECT_EQ(retirements, 0);
+    EXPECT_EQ(trace, waited_trace);
+    EXPECT_EQ(target.retire(kRun), 0);
+    EXPECT_EQ(fence.retire(kRun), 0);
+}
 
 TEST_F(CallerOrderTest, ColdPreparationCreatesAllEdgesWithoutBindingOrSubmitting) {
     ASSERT_EQ(order.prepare_resources(), 0);

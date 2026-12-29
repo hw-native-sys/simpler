@@ -523,7 +523,8 @@ uint32_t simpler_a5_calendar_host_contract_version(void);
  * An already-fatal Program owner may close with retained unknown runs only
  * after a reset and its probes confirm generation end. That exceptional zero
  * return is terminal environment teardown, not successful execution; old run
- * carriers remain abandoned and subsequent run operations are rejected.
+ * carriers remain abandoned. Confirmed reset rejects further run operations
+ * even if the owner still has to retry the last steps of finalize_device.
  * @return Opaque handle on success, NULL on failure.
  */
 DeviceContextHandle create_device_context(void);
@@ -834,6 +835,10 @@ int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx);
  */
 uint32_t simpler_admissible_run_resource_sets_ctx(DeviceContextHandle ctx);
 
+/** Negative for other execution contracts, zero for healthy Event-based Program
+ * completion, or the first positive fatal device code for this context. */
+int simpler_program_event_status_ctx(DeviceContextHandle ctx);
+
 /**
  * Cancel only a parked prepare for the supplied non-null wait_owner.
  * A retry takes over its saved plan and disarms the previous cancellation.
@@ -1099,7 +1104,8 @@ int simpler_register_callable_v2(
  * keep the context, runtime storage, staged argument snapshot and borrowed
  * buffers alive while retrying simpler_finalize_run(). On
  * SIMPLER_RUNTIME_ERR_RESOURCE_WAIT the retry contract of simpler_prepare_run()
- * applies.
+ * applies. Event-completed Program reports the SDK observation status;
+ * a signed code in its diagnostic record cannot request either retry.
  */
 int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
@@ -1295,7 +1301,7 @@ int simpler_enqueue_run_held(DeviceContextHandle ctx, RuntimeHandle runtime, Run
 int simpler_release_execution_gate(DeviceContextHandle ctx, RuntimeHandle runtime, uint32_t decision);
 
 /**
- * Query this run's completion without waiting and retire it when ready.
+ * Query pending device work without waiting. Ready Program Events require bounded SDK retirement.
  * Retirement may perform synchronous Program output D2H. Returns POLL_*.
  * COMPLETE proves physical retirement. Wait/finalize must still establish
  * success before reading HOST outputs, which may already have changed.
@@ -1331,15 +1337,17 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
 int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete);
 
 /**
- * Observe the actual run streams once; may include later queued work.
+ * Observe the run result. Event-completed Program reuses last-use proof and
+ * retained SDK status; normal success requires no private-record read.
  * For a valid launched run, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE means the
  * operation failed before observation; retain the run for retry. Every other
  * return records the observer result, not proof of physical completion; use
  * poll or wait_run_completion to establish that separate fact.
  * On A5 onboard HBG, a failed bind while retrying URMA drain verification
  * preserves an observed execution error and leaves the queue claim held.
- * The reserved incomplete code is never a terminal run result. Host consumers
- * and runtime modules must be rebuilt together for this contract.
+ * Event-completed Program does not return a signed diagnostic code as a Host
+ * control status. The SDK observation supplies the error; committed device
+ * detail remains available to the invocation's failure diagnostics.
  */
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 

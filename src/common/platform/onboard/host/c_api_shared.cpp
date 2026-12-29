@@ -271,7 +271,12 @@ static void device_free(void *runner_ctx, void *dev_ptr) {
 static int copy_to_device(void *runner_ctx, void *dev_ptr, const void *host_ptr, size_t size) {
     if (runner_ctx == nullptr || dev_ptr == nullptr || host_ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<DeviceRunnerBase *>(runner_ctx)->copy_to_device(dev_ptr, host_ptr, size);
+        auto *runner = static_cast<DeviceRunnerBase *>(runner_ctx);
+        const int rc = runner->copy_to_device(dev_ptr, host_ptr, size);
+        // Preserve the SDK code before input binding can translate it and
+        // roll back without reaching prepare_execution.
+        if (rc != 0) runner->note_program_sdk_error(rc);
+        return rc;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -280,7 +285,12 @@ static int copy_to_device(void *runner_ctx, void *dev_ptr, const void *host_ptr,
 static int copy_from_device(void *runner_ctx, void *host_ptr, const void *dev_ptr, size_t size) {
     if (runner_ctx == nullptr || host_ptr == nullptr || dev_ptr == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<DeviceRunnerBase *>(runner_ctx)->copy_from_device(host_ptr, dev_ptr, size);
+        auto *runner = static_cast<DeviceRunnerBase *>(runner_ctx);
+        const int rc = runner->copy_from_device(host_ptr, dev_ptr, size);
+        // Direct output delivery continues after a failed tensor. Observe each
+        // SDK result before the runtime combines the copy statuses.
+        if (rc != 0) runner->note_program_sdk_error(rc);
+        return rc;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -740,32 +750,23 @@ static const HostApiOps g_host_api_ops = {
  * `DeviceRunnerBase *`.
  * =========================================================================== */
 
-void destroy_device_context(DeviceContextHandle ctx) {
-    DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
-    if (runner != nullptr && runner->external_buffer_borrows_live()) {
-        LOG_ERROR("destroy_device_context: external buffer consumers still hold this context");
-        return;
-    }
-    if (runner != nullptr && runner->caller_storage_requires_close()) {
-        LOG_ERROR("destroy_device_context: caller storage requires owner close; leaving context alive");
-        return;
-    }
-    if (runner != nullptr && runner->prepared_storage_in_use()) {
-        LOG_ERROR("destroy_device_context: prepared resources still reference this context");
-        return;
-    }
-    if (runner != nullptr && runner->native_runs_outstanding()) {
-        LOG_ERROR("destroy_device_context: refusing to destroy a context with an unfinalized native run");
-        return;
-    }
+static const char *context_retention_reason(DeviceRunnerBase *runner) {
+    if (runner->external_buffer_borrows_live()) return "external buffer consumers still hold this context";
+    if (runner->caller_storage_requires_close()) return "caller storage requires owner close";
+    if (runner->prepared_storage_in_use()) return "prepared resources still reference this context";
+    if (runner->native_runs_outstanding()) return "refusing to destroy a context with an unfinalized native run";
     // A failed close can leave any subset of the stream, event, and argument
     // handles live. Keep their owner until the caller finishes closing it.
-    if (runner != nullptr && runner->kernel_resources_live()) {
-        LOG_ERROR("destroy_device_context: refusing to destroy an unclosed kernel context; leaving it alive");
-        return;
-    }
-    if (runner != nullptr && runner->terminal_backing_retained()) {
-        LOG_ERROR("destroy_device_context: terminal backing requires close retry; leaving context alive");
+    if (runner->kernel_resources_live()) return "refusing to destroy an unclosed kernel context";
+    if (runner->terminal_backing_retained()) return "terminal backing requires close retry";
+    return nullptr;
+}
+
+void destroy_device_context(DeviceContextHandle ctx) {
+    auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+    if (runner == nullptr) return;
+    if (const char *reason = context_retention_reason(runner)) {
+        LOG_ERROR("destroy_device_context: %s", reason);
         return;
     }
     delete runner;
@@ -1016,6 +1017,15 @@ int finalize_device(DeviceContextHandle ctx) {
     if (runner->execution_mode_latch().is_kernel() && runner->native_runs_outstanding())
         return PTO_RUNTIME_ERR_INVALID_STATE;
     runner->clear_program_initialized();
+    // A reset can succeed while SDK shutdown still fails. Only a complete
+    // owner close may return the device reservation to a different Worker.
+    const auto finish_close = [runner](int rc) {
+        if (rc == 0 && runner->execution_mode_latch().latched_mode() == SIMPLER_MODE_PROGRAM &&
+            runner->terminal_reset_confirmed() && runner->device_id() < 0) {
+            runner->set_teardown_proof(TeardownProof::RetiredAfterReset);
+        }
+        return rc;
+    };
     if (runner->native_runs_outstanding() && runner->execution_mode_latch().latched_mode() == SIMPLER_MODE_PROGRAM &&
         (!runner->can_accept_run() || runner->terminal_reset_confirmed())) {
         runner->set_teardown_proof(TeardownProof::Unresolved);
@@ -1026,7 +1036,7 @@ int finalize_device(DeviceContextHandle ctx) {
             // Carrier storage is caller-owned and terminally retained. Reset
             // invalidates device readers, not an unknown C++ object lifetime.
             runner->abandon_native_run_owners_after_reset();
-            return 0;
+            return finish_close(0);
         } catch (...) {
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1047,7 +1057,7 @@ int finalize_device(DeviceContextHandle ctx) {
     steps.cleanup = [](void *c) {
         return static_cast<DeviceRunnerBase *>(c)->finalize();
     };
-    return run_context_teardown(steps, proof_slot(runner));
+    return finish_close(run_context_teardown(steps, proof_slot(runner)));
 }
 
 // Private native admission proof. A terminal teardown can return zero while
@@ -1057,6 +1067,8 @@ int simpler_execution_environment_releasable_ctx(DeviceContextHandle ctx) {
     try {
         auto *runner = static_cast<DeviceRunnerBase *>(ctx);
         std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
+        if (runner->teardown_proof() == TeardownProof::RetiredAfterReset)
+            return runner->device_id() < 0 && context_retention_reason(runner) == nullptr ? 1 : 0;
         return may_initialize_context(
                    runner->teardown_proof(), runner->native_runs_outstanding(), runner->device_id() >= 0
                ) ?
@@ -1482,7 +1494,9 @@ static OnboardNativeRunContext *
 native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *operation) {
     if (ctx == nullptr || runtime == nullptr) return nullptr;
     auto *runner = static_cast<DeviceRunnerBase *>(ctx);
-    if (!runner->owns_native_run_observation(runtime)) return nullptr;
+    // Owner close can still fail after reset invalidated the run's backing.
+    // Only close itself may retry in that interval.
+    if (runner->terminal_reset_confirmed() || !runner->owns_native_run_observation(runtime)) return nullptr;
     uint64_t magic = 0;
     std::memcpy(&magic, runtime, sizeof(magic));
     if (!is_live_native_run_magic(magic)) {
@@ -1499,7 +1513,7 @@ native_run_context(DeviceContextHandle ctx, RuntimeHandle runtime, const char *o
 
 static void
 emit_native_run_host_wall(uint64_t trace_inv, uint64_t trace_hid, long long trace_start_ns, const char *trace_attrs) {
-    if (!simpler::host_trace::enabled()) return;
+    if (trace_start_ns == 0 || !simpler::host_trace::enabled()) return;
     const long long end_ns = STRACE_NOW_NS();
     STRACE_CONTEXT(trace_inv, trace_hid, 0);
     // A call can outlive its submitting thread. Its lifetime must never
@@ -2206,7 +2220,10 @@ static int prepare_native_run(
                 &state->prepared_execution
             );
         }
-        if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+        if (rc != 0) {
+            runner->note_program_sdk_error(rc);
+            return cleanup_failed_prepare(state, rc, thread_attached);
+        }
         state->host_api.swap_program_uploads(state->prepared_execution->program_uploads);
         if (const auto &result = state->prepared_execution->kernel_args.run_result)
             state->host_api.bind_run_result(result->region);
@@ -2637,7 +2654,11 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
             // completion; a read taken earlier leaves the window between it and
             // the submission returning, which is exactly the window in doubt.
             if (rc == 0 && !gated && join != nullptr && launch.progress == LaunchProgress::Complete) {
-                emit_joined_launch_span(state->runner->note_joined_launch(*join, state->identity()), predecessor_inv);
+                const auto record = state->runner->note_joined_launch(*join, state->identity());
+                emit_joined_launch_span(record, predecessor_inv);
+                // The successor owns a complete launch even when this final
+                // query exposes a fatal Context error. Keep it live for cleanup.
+                if (record.query_rc != 0) rc = state->runner->program_fatal_code();
             }
         }
     } catch (...) {
@@ -3153,6 +3174,20 @@ int simpler_probe_run_retention(
 
 enum class NativeFinalizeMode { Cleanup, FrameworkTransfer };
 
+// On a stopped Context only the committed, invocation-owned error snapshot
+// is readable. Reporting it must not release bindings or copy tensor outputs.
+static void report_run_failure(OnboardNativeRunContext *state, int rc, bool launched, char *detail, size_t capacity) {
+    if (rc != 0) {
+        const auto terminal = state->runner->device_run_terminal(execution_result(*state));
+        state->host_api.set_observed_run_status(terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0);
+        if (launched && !execution_gate_cancelled(state) && !state->failure_reported) {
+            (void)copy_back_run_outputs_impl(nullptr, &state->host_api, rc, 1);
+            state->failure_reported = true;
+        }
+    }
+    state->host_api.copy_orch_error(detail, capacity);
+}
+
 static int finalize_native_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, NativeFinalizeMode mode = NativeFinalizeMode::Cleanup,
     char *detail = nullptr, size_t capacity = 0
@@ -3283,6 +3318,13 @@ static int finalize_native_run(
     if (launched && !state->physical_complete) {
         // A cached error is not permission to release a live or unknown reader.
         // Keep the carrier, IO, actual streams and all unresolved cleanup debt.
+        if (state->runner->program_fatal_code() && execution_rc != 0) {
+            report_run_failure(state, execution_rc, true, detail, capacity);
+            // The call has an error to deliver even if its device readers are
+            // unresolved. Publish its identity once before a possible child exit.
+            emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
+            state->trace_start_ns = 0;
+        }
         return execution_rc != 0 ? execution_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
     // Cleanup has begun, including for an unlaunched preparation. A failed
@@ -3323,17 +3365,7 @@ static int finalize_native_run(
             }
             {
                 STRACE("chip.run.validate");
-                const DeviceRunTerminal terminal = state->runner->device_run_terminal(execution_result(*state));
-                if (execution_rc != 0) {
-                    state->host_api.set_observed_run_status(
-                        terminal.state == DeviceRunTerminalState::Failed ? terminal.code : 0
-                    );
-                }
-                if (launched && execution_rc != 0 && !execution_gate_cancelled(state) && !state->failure_reported) {
-                    (void)copy_back_run_outputs_impl(nullptr, &state->host_api, execution_rc, 1);
-                    state->failure_reported = true;
-                }
-                state->host_api.copy_orch_error(detail, capacity);
+                report_run_failure(state, execution_rc, launched, detail, capacity);
                 validation_rc = finish_run_bindings(state);
                 if (validation_rc != 0) return validation_rc;
                 if (execution_rc == 0 && state->active_execution)
@@ -3424,12 +3456,11 @@ static int finalize_native_run(
         state->runner->release_native_run_reservation(state);
         state->runner_reserved = false;
     }
-    // A completed event alone says nothing about errors reported by the stream observer.
-    const bool observed_success = launched && !transfer && state->result_observed && state->physical_complete &&
-                                  execution_rc == 0 && validation_rc == 0 && reclaim_rc == 0 &&
-                                  state->core_swimlane_capture_rc == 0;
     const int result_release_rc = state->runner->release_device_run_result(
-        execution_result(*state), !launched || state->physical_complete, observed_success
+        execution_result(*state), !launched || state->physical_complete,
+        state->runner->uses_program_event_completion() && launched && state->result_observed &&
+            state->completion_rc == 0 && state->active_execution != nullptr &&
+            state->active_execution->progress == LaunchProgress::Complete && !execution_gate_cancelled(state)
     );
     if (caller_owned || state->caller_prepared) {
         if (result_release_rc != 0) return result_release_rc;
@@ -3653,6 +3684,11 @@ int simpler_enable_automatic_admission_ctx(DeviceContextHandle ctx) {
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int simpler_program_event_status_ctx(DeviceContextHandle ctx) {
+    auto *runner = static_cast<DeviceRunnerBase *>(ctx);
+    return runner && runner->uses_program_event_completion() ? runner->program_fatal_code() : -1;
 }
 
 uint32_t simpler_admissible_run_resource_sets_ctx(DeviceContextHandle ctx) {

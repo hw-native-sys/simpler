@@ -137,10 +137,10 @@ struct OnboardRunResult {
 
     const uint32_t pipeline_slot;
     ReportedPool::Lease lease;
+    // The slot can be rearmed before the owner observes this invocation.
     DeviceRunResultRegion region{};
     RunRecordRead read{RunRecordRead::NotAttempted};
     int transfer_rc{0};
-    bool errors_only{false};
     bool retain_evidence{false};
     bool cancel_attempted{false};
     bool evidence_observed{false};
@@ -1214,14 +1214,13 @@ public:
      * record through last use. A live fault probe can retry an inconclusive
      * read and caches only a failure published by this execution.
      *
+     * A live probe must pass failure_only and reads device memory directly.
      * The observer or recovery pin protects the allocation during the copy.
      * Missing backing records no attempt and returns zero. A transfer failure
      * remains distinct from missing or unpublished detail.
      */
     int read_device_run_result(const OnboardRunResultHandle &result, bool failure_only = false);
-    int release_device_run_result(
-        const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success = false
-    );
+    int release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved, bool succeeded = false);
     DeviceRunTerminal device_run_terminal(const OnboardRunResultHandle &result) const;
     RunRecordRead device_run_result_read_status(const OnboardRunResultHandle &result) const;
     int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
@@ -1496,6 +1495,11 @@ public:
      */
     virtual bool can_accept_run() const = 0;
     virtual bool can_accept_caller_memory() const { return can_accept_run(); }
+    virtual bool uses_program_event_completion() const {
+        return execution_mode_latch().latched_mode() == SIMPLER_MODE_PROGRAM;
+    }
+    int program_fatal_code() const { return program_fatal_code_.load(std::memory_order_acquire); }
+    void note_program_sdk_error(int rc);
 
     const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
 
@@ -1748,7 +1752,7 @@ public:
 
         std::unique_ptr<PreparedExecution> prepared;
         LaunchProgress progress{LaunchProgress::NotStarted};
-        // Direct D2H can fail before the SDK observer runs. Keep its error separate.
+        // Keep the first direct D2H error separate from the execution verdict.
         int direct_output_rc{0};
         RunStreamPair::RetirementReceipt stream_retirement;
     };
@@ -1933,11 +1937,11 @@ public:
     virtual void abandon_prepared_execution(PreparedExecution &prepared) noexcept = 0;
 
     /**
-     * Query the active run without waiting. Returns one of the
+     * Observe the active run without waiting for pending device work. Returns one of the
      * SIMPLER_NATIVE_RUN_POLL_* values.
      */
     virtual int poll_execution(const ActiveExecution &active) = 0;
-    // Releases execution resources only after a nonblocking last-use proof.
+    // Releases execution resources only after the original last-use boundary is confirmed.
     // The live call retains its original streams and result storage for wait.
     virtual int retire_completed_execution(ActiveExecution &active) { return poll_execution(active); }
     // Called only after wait_execution_proofs succeeds.
@@ -2194,6 +2198,7 @@ public:
     const std::string &output_prefix() const { return output_prefix_; }
 
 protected:
+    int create_program_stream(rtStream_t *out);
     // No value means one physical synchronization still needs progress.
     std::optional<int> advance_execution_proofs(ActiveExecution &active, bool cooperative);
 
@@ -2454,8 +2459,7 @@ protected:
      * backing before recording. Reuse preserves any existing replay evidence.
      */
     int ensure_device_run_result_region(
-        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx,
-        bool errors_only = false
+        const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
     );
 
     /**
@@ -2502,8 +2506,7 @@ protected:
      *
      * Waits for everything queued on the pair, so a run's own completion is
      * established by `wait_run_fence` below instead. This stays the bounded
-     * wait for work no boundary covers, and the call `wait_run_fence` reads the
-     * device's verdict with once completion is settled.
+     * wait for partial launches and explicit stream observations.
      */
     int sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream);
 
@@ -2528,7 +2531,7 @@ protected:
      */
     int arm_run_fence(const PreparedExecution &prepared);
     int queue_program_inputs(const PreparedExecution &prepared, LaunchProgressSink &sink);
-    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish = {});
+    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink);
     int queue_caller_exit(const PreparedExecution &prepared);
     RunStreams borrowed_run_streams() const;
 
@@ -2543,7 +2546,7 @@ protected:
     );
 
     /**
-     * Query this run's boundaries without waiting, as one of the
+     * Observe this run's boundaries without waiting for pending device work, as one of the
      * SIMPLER_NATIVE_RUN_POLL_* values.
      *
      * A run holding submitted work that no boundary covers cannot be decided
@@ -2555,6 +2558,10 @@ protected:
      * result or reads a private terminal record.
      */
     int poll_run_fence(PreparedExecution &prepared);
+
+    // A signed failure preserves the independent proof of last use.
+    int wait_execution_boundary(ActiveExecution &active);
+    int program_result(const ActiveExecution &active);
 
     /**
      * Observe this call's original stream pair under the resolved timeout.
@@ -2571,7 +2578,7 @@ protected:
     void retire_run_fence(const PreparedExecution &prepared) noexcept;
 
     int reserve_program_outputs(PreparedExecution &prepared);
-    int queue_program_outputs(PreparedExecution &prepared, rtStream_t stream);
+    int queue_program_tensors(PreparedExecution &prepared, rtStream_t stream);
 
     // ---- Queued waits on this run's boundaries ---------------------------
     //
@@ -3092,6 +3099,7 @@ protected:
     // and is never published.
     TeardownProof teardown_proof_{TeardownProof::NotAttempted};
     ExecutionModeLatch execution_mode_latch_;
+    std::atomic<int> program_fatal_code_{0};
     WorkerLayoutPtr worker_layout_;
     PipelineContract kernel_contract_{};
     bool program_initialized_{false};
@@ -3233,7 +3241,10 @@ protected:
     );
     RunResourceSlots<HostTransferStagingSlot> host_transfer_staging_;
     // Admission precedes slot selection. Each pending call leases one distinct block.
-    std::vector<std::shared_ptr<AlignedImageStorage>> program_input_storage_;
+    using ProgramTransferStorage = std::vector<std::shared_ptr<AlignedImageStorage>>;
+    int
+    allocate_program_transfer(ProgramTransferStorage &pool, size_t bytes, size_t alignment, std::shared_ptr<void> &out);
+    ProgramTransferStorage program_input_storage_;
     std::shared_ptr<void> program_input_pool_;
     size_t program_input_pool_bytes_{0};
     int (*unregister_program_pool_)(void *){nullptr};
@@ -3316,7 +3327,7 @@ protected:
     std::vector<std::shared_ptr<PreparedSubmissionStorage>> retired_submission_storage_;
     // Unused generations have no model owner and may be consumed by any slot.
     std::vector<std::shared_ptr<PreparedSubmissionStorage>> spare_submission_storage_;
-    static std::shared_ptr<PreparedSubmissionStorage> make_submission_storage();
+    std::shared_ptr<PreparedSubmissionStorage> make_submission_storage();
     int release_submission_storage(PreparedSubmissionStorage &storage, bool abandon);
 
     /**

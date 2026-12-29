@@ -92,7 +92,7 @@ private:
     Snapshot saved_{};
 };
 
-// KernelArgs binds the result prefix. Only its verdict is reset on lease reuse.
+// KernelArgs binds the result prefix. Host reinitialization of a reused lease resets only its verdict.
 // The tail must never be included in a replayed initialization upload.
 struct NativeInvocationResultStorage {
     DeviceRunResultRegion result{};

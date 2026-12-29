@@ -63,17 +63,22 @@ inherit the same settings.
 | `mpi_python_executable` | Direct MPI | Absolute path to the rank interpreter or wrapper on every host |
 | `session_timeout_s` | Direct MPI | Session timeout in seconds (default 30). After a fatal L2 failure, the supervisor allows at least this long for cleanup reports. |
 
-On physical A2/A3, local parents and the Direct MPI supervisor allow one
-stream sync timeout for the device drain and 30 seconds for reset, probe
-and reporting. The default stream sync timeout is 50 seconds, giving an
-80-second cleanup budget. If the [timeout ordering](../../troubleshooting/local-timeout-defaults.md)
-is invalid, the device and parent both use the default timeout.
+For coordinated cleanup on physical A2/A3 and A5, local parents and the
+Direct MPI supervisor allow one stream sync timeout for the device drain
+and 30 seconds for reset, probe and reporting. The default stream sync
+timeout is 50 seconds, giving an 80-second cleanup budget. If the
+[timeout ordering](../../troubleshooting/local-timeout-defaults.md) is
+invalid, the device and parent both use the default timeout.
 
-Local mailbox parents allow at least 60 seconds. Direct MPI uses the longer
-of the cleanup budget and `session_timeout_s`. An A2/A3 rank that
-must close immediately after a fatal command notifies the supervisor before
-starting device teardown. The supervisor stops waiting when all ranks have
-reported. The budget limits the wait for reports and cannot guarantee recovery.
+Local mailbox parents allow at least 60 seconds for normal shutdown. A child
+that reports using Core swimlane profiling with serial cleanup gets at least
+120 seconds. Nested schedulers pass this requirement up the tree.
+
+Direct MPI uses the longer of the largest device cleanup budget and
+`session_timeout_s`. A device rank that must close immediately after a fatal
+command notifies the supervisor before starting teardown. The supervisor
+stops waiting when all ranks have reported. The budget limits the wait for
+reports and cannot guarantee recovery.
 
 On A5 and A5Sim, each Direct MPI rank checks its own host when MPI first
 initializes. If the host has `ipourma*` interfaces and `UCX_NET_DEVICES` is
@@ -150,6 +155,13 @@ handle to the L3 through `TaskArgs.add_handle(chip)`. The L3 reads it with
 | `init(runtime_env=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
+A fatal SDK device error can terminate an
+[isolated Program child](../../design/run-completion-fence.md#isolated-program-worker-recovery).
+The child exits without resetting the device. Stop submitting to that Worker.
+Once `close()` has reaped the child, create a new Worker, register its
+callables, initialize it and check a known result. The application decides
+whether a failed request is safe to retry.
+
 Register child programs before `init()` to install them at startup, or
 register them after initialization to install them on live targets before
 `register()` returns. A root-only orchestration stays in the application process
@@ -193,6 +205,10 @@ evidence retains its references and stops further native admission.
 `worker.submit(handle, args, caller_stream=stream)` uses a nonzero integer RTS
 stream handle for this invocation; `run` accepts the same keyword. The stream is
 required for borrowed execution and may also be supplied to owned L2 execution.
+An owned L2 Program keeps its original bound-stream observation when given a
+caller stream. Its AICPU callbacks report runtime failures through their actual
+SDK return, as on owned streams. Completion also checks required output delivery
+and cleanup. There is no additional result-record transfer or second stream wait.
 L3+/Remote do not accept these process-local context/stream values. Registration,
 TaskArgs, Buffer/Tensor and RunHandle remain the same public interfaces.
 

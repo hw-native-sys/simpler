@@ -549,9 +549,14 @@ int LoadAicpuOp::Init(const std::vector<std::string> &extra_symbols) {
 }
 
 int LoadAicpuOp::AicpuKernelLaunch(
-    rtFuncHandle func_handle, rtStream_t stream, void *args, size_t args_size, int aicpu_num,
+    const std::string &func_name, rtStream_t stream, void *args, size_t args_size, int aicpu_num,
     const std::vector<rtHostInputInfo_t> &relocations
 ) {
+    auto it = func_handles_.find(func_name);
+    if (it == func_handles_.end()) {
+        LOG_ERROR("Function not found: %s", func_name.c_str());
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
     if (args == nullptr || args_size == 0 || args_size > UINT32_MAX || relocations.size() > UINT16_MAX) {
         LOG_ERROR("AicpuKernelLaunch: invalid packet or relocation count");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -559,6 +564,7 @@ int LoadAicpuOp::AicpuKernelLaunch(
     rtCpuKernelArgs_t cpu_args = {};
     cpu_args.baseArgs.args = args;
     cpu_args.baseArgs.argsSize = static_cast<uint32_t>(args_size);
+    cpu_args.baseArgs.isNoNeedH2DCopy = false;
     if (!relocations.empty()) {
         // RTS reads this table synchronously and writes the pointer slots in args.
         cpu_args.baseArgs.hostInputInfoPtr = const_cast<rtHostInputInfo_t *>(relocations.data());
@@ -570,7 +576,7 @@ int LoadAicpuOp::AicpuKernelLaunch(
     kernelLaunchCfg.attrs = launchKernelAttr.get();
 
     rtError_t rc =
-        rtsLaunchCpuKernel(func_handle, static_cast<uint32_t>(aicpu_num), stream, &kernelLaunchCfg, &cpu_args);
+        rtsLaunchCpuKernel(it->second, static_cast<uint32_t>(aicpu_num), stream, &kernelLaunchCfg, &cpu_args);
     if (rc != RT_ERROR_NONE) {
         LOG_ERROR("rtsLaunchCpuKernel failed: %d", rc);
         return rc;
@@ -582,12 +588,7 @@ int LoadAicpuOp::LaunchBuiltInOp(
     rtStream_t stream, void *args, size_t args_size, int aicpu_num, const std::string &func_name,
     const std::vector<rtHostInputInfo_t> &relocations
 ) {
-    auto it = func_handles_.find(func_name);
-    if (it == func_handles_.end()) {
-        LOG_ERROR("Function not found: %s", func_name.c_str());
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    return AicpuKernelLaunch(it->second, stream, args, args_size, aicpu_num, relocations);
+    return AicpuKernelLaunch(func_name, stream, args, args_size, aicpu_num, relocations);
 }
 
 }  // namespace host

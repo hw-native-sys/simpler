@@ -147,7 +147,7 @@ simpler_register_callable(ctx, cid, callable);        // one-time per callable
 // launch-acceptance target published at the kernel-launch marker.
 simpler_prepare_run(ctx, runtime, cid, args, config, &descriptor); // bind, no device launch
 simpler_launch_run(ctx, runtime);  // publishes descriptor acceptance and returns after launch fence
-simpler_wait_run(ctx, runtime);                                    // observe the stream verdict
+simpler_wait_run(ctx, runtime);                                    // observe this run's result
 simpler_finalize_run(ctx, runtime);                                // validate and release
 
 simpler_unregister_callable(ctx, cid);

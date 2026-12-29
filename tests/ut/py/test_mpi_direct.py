@@ -99,8 +99,8 @@ def _cpu_stage(worker_id=0):
     return WorkerSpec(3, children=[WorkerSpec(kind="sub", worker_id=worker_id)])
 
 
-def _launch(platform="a2a3"):
-    tree = _chips(0)
+def _launch(platform="a2a3", *, cpu_only=False):
+    tree = _cpu_stage() if cpu_only else _chips(0)
     launch = Worker(tree, platform=platform, transport="mpi")._owned_mpi_launch
     assert launch is not None
     return launch
@@ -972,6 +972,7 @@ def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu
         worker.close()
 
 
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
 @pytest.mark.parametrize(
     ("scheduler_ms", "op_us", "sync_ms", "session_s", "expected"),
     [
@@ -991,23 +992,54 @@ def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch, cpu
         ("2000", "\u00a03000000", "6000", 30, 80),
     ],
 )
-def test_supervisor_reserves_device_cleanup_time(monkeypatch, scheduler_ms, op_us, sync_ms, session_s, expected):
-    data = _topology_dict()
-    data["session_timeout_s"] = session_s
-    for spec in data["executor_ranks"]:
-        spec.update(platform="a2a3", comm_profile="a3-fabric-v1")
+def test_supervisor_reserves_device_cleanup_time(
+    monkeypatch, platform, scheduler_ms, op_us, sync_ms, session_s, expected
+):
+    topology = replace(_launch(platform).topology, session_timeout_s=session_s)
     if scheduler_ms is None:
         monkeypatch.delenv("SIMPLER_SCHEDULER_TIMEOUT_MS", raising=False)
     else:
         monkeypatch.setenv("SIMPLER_SCHEDULER_TIMEOUT_MS", scheduler_ms)
     monkeypatch.setenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", op_us)
     monkeypatch.setenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", sync_ms)
-    assert MpiDirectTopology.from_dict(data).failure_cleanup_timeout_s == pytest.approx(expected)
+    assert topology.failure_cleanup_timeout_s == pytest.approx(expected)
 
 
-@pytest.mark.parametrize("platform", ["a2a3", "a2a3sim", "a5"])
+@pytest.mark.parametrize(
+    ("platform", "cpu_only", "uses_device"),
+    [
+        ("a2a3", False, True),
+        ("a5", False, True),
+        ("a2a3", True, False),
+        ("a5", True, False),
+        ("a2a3sim", False, False),
+        ("a5sim", False, False),
+    ],
+)
+def test_supervisor_exports_timeouts_only_for_device_owners(platform, cpu_only, uses_device, monkeypatch):
+    topology = _launch(platform, cpu_only=cpu_only).topology
+    profile = {
+        "SIMPLER_SCHEDULER_TIMEOUT_MS": "2000",
+        "SIMPLER_OP_EXECUTE_TIMEOUT_US": "3000000",
+        "SIMPLER_STREAM_SYNC_TIMEOUT_MS": "6000",
+    }
+    for key, value in profile.items():
+        monkeypatch.setenv(key, value)
+    args = supervisor_mod._launcher_args(topology, "hosts")
+    for key, value in profile.items():
+        if uses_device:
+            assert args[args.index(key) + 1] == value
+        else:
+            assert key not in args
+    if not uses_device:
+        assert topology.failure_cleanup_timeout_s == topology.session_timeout_s
+
+
+@pytest.mark.parametrize(
+    ("platform", "uses_device"), [("a2a3", True), ("a5", True), ("a2a3sim", False), ("a5sim", False)]
+)
 @pytest.mark.parametrize("admitted", [True, False])
-def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, platform, monkeypatch):
+def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, platform, uses_device, monkeypatch):
     monkeypatch.delenv("SIMPLER_OP_EXECUTE_TIMEOUT_US", raising=False)
     monkeypatch.delenv("SIMPLER_STREAM_SYNC_TIMEOUT_MS", raising=False)
     launch = _launch(platform)
@@ -1032,7 +1064,7 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted, p
     timeout = waits[0]
     if admitted:
         assert timeout is not None
-        if platform == "a2a3":
+        if uses_device:
             assert 80 < timeout <= 80 + worker_launch_mod.SUPERVISOR_EXIT_GRACE_S
         else:
             assert 0 < timeout <= launch.topology.session_timeout_s

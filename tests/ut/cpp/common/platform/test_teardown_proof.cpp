@@ -61,6 +61,12 @@ TEST(TeardownProofGate, AnOutstandingRunRefusesEveryState) {
     EXPECT_FALSE(may_initialize_context(TeardownProof::NotAttempted, kRunsOutstanding, kNoDeviceBound));
     EXPECT_FALSE(may_initialize_context(TeardownProof::SweptClean, kRunsOutstanding, kNoDeviceBound));
     EXPECT_FALSE(may_initialize_context(TeardownProof::Unresolved, kRunsOutstanding, kNoDeviceBound));
+    EXPECT_FALSE(may_initialize_context(TeardownProof::RetiredAfterReset, kRunsOutstanding, kNoDeviceBound));
+}
+
+TEST(TeardownProofGate, AResetRetiresTheOldHandleEvenAfterTheDeviceIsUnbound) {
+    EXPECT_FALSE(may_initialize_context(TeardownProof::RetiredAfterReset, kNoRunsOutstanding, kNoDeviceBound));
+    EXPECT_FALSE(may_initialize_context(TeardownProof::RetiredAfterReset, kNoRunsOutstanding, kDeviceBound));
 }
 
 TEST(TeardownProofGate, ACleanlyClosedHandleIsAdmittedWhateverTheDeviceIdSays) {
@@ -73,7 +79,7 @@ TEST(TeardownProofGate, ACleanlyClosedHandleIsAdmittedWhateverTheDeviceIdSays) {
 TEST(TeardownProofGate, AnUnresolvedOrHalfProvedHandleIsRefused) {
     // `Unresolved` is every teardown that did not prove it completed: a
     // refused close, a throwing one, a failed attach, a failed sweep, a failed
-    // reset, the fatal path, and an initialization that failed after the
+    // reset, an incomplete fatal close, and an initialization that failed after the
     // consume. `SweptClean` alone is a cleanup whose outer teardown never
     // reported, which is no more admissible.
     EXPECT_FALSE(may_initialize_context(TeardownProof::Unresolved, kNoRunsOutstanding, kNoDeviceBound));
@@ -85,11 +91,9 @@ TEST(TeardownProofResolution, OnlyASweptCleanupWithAZeroReturnIsProven) {
     EXPECT_EQ(resolve_teardown_proof(TeardownProof::SweptClean, 0), TeardownProof::Proven);
 }
 
-TEST(TeardownProofResolution, AFatalTeardownReturningZeroEarnsNothing) {
-    // The case the whole shape exists for: the fatal path abandons resources
-    // instead of sweeping, so it never writes `SweptClean`, and on a5 it can
-    // still return zero after a probe-confirmed reset. Promotion is only ever
-    // from the cleanup's own fact, so that zero proves nothing.
+TEST(TeardownProofResolution, AZeroReturnAloneCannotAuthorizeHandleReuseAfterFatalClose) {
+    // A fatal close never records SweptClean. Confirmed retirement allows
+    // a different Worker to claim the device while this handle stays closed.
     EXPECT_EQ(resolve_teardown_proof(TeardownProof::Unresolved, 0), TeardownProof::Unresolved);
     EXPECT_EQ(resolve_teardown_proof(TeardownProof::NotAttempted, 0), TeardownProof::Unresolved);
 }

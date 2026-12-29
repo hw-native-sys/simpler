@@ -556,6 +556,10 @@ public:
      */
     uint32_t admissible_run_resource_sets() const;
 
+    int program_event_status() const {
+        return initialized_ && program_event_status_fn_ ? program_event_status_fn_(device_ctx_) : -1;
+    }
+
     /**
      * Give up every resource a waiting plan on this slot still holds.
      *
@@ -867,6 +871,7 @@ private:
     using SimplerGetWorkspaceReportFn = decltype(&simpler_get_workspace_report_ctx);
     SimplerSetWorkspaceBudgetFn set_workspace_budget_fn_ = nullptr;
     SimplerAdmissibleRunResourceSetsFn admissible_run_resource_sets_fn_ = nullptr;
+    decltype(&simpler_program_event_status_ctx) program_event_status_fn_ = nullptr;
     SimplerAbortRunPlanFn abort_run_plan_fn_ = nullptr;
     bool automatic_admission_ = false;
     // Resolved for the retained compatibility entry, which a direct C caller

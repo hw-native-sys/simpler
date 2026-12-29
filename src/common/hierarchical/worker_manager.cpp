@@ -531,6 +531,7 @@ LocalMailboxEndpoint::LocalMailboxEndpoint(
     // publishes, and the run it names waits for a set without holding a frame.
     entries_.resize(mailbox_run_entry_count(granted_sets));
     request_frames_.resize(MAILBOX_REQUEST_FRAMES);
+    std::memset(mbox() + MAILBOX_OFF_PROGRAM_FATAL, 0, sizeof(uint64_t));
     // Every entry starts free and at an even generation, so a reference from a
     // previous mapping of this region is refused rather than matched.
     for (size_t index = 0; index < entries_.size(); ++index) {
@@ -1354,6 +1355,7 @@ size_t LocalMailboxEndpoint::available_request_transport() {
     std::lock_guard<std::mutex> lk(progress_mu_);
     // A poisoned endpoint publishes nothing more, and reporting transport it
     // will refuse would make the caller claim a task to fail it.
+    observe_program_exit();
     if (endpoint_poisoned_) return 0;
     reclaim_consumed_request_frames_locked();
     size_t free_frames = 0;
@@ -1412,6 +1414,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     // the Scheduler progresses every endpoint, that delay affects all lanes.
     std::lock_guard<std::mutex> mailbox_lk(mailbox_mu_);
     std::lock_guard<std::mutex> lk(progress_mu_);
+    observe_program_exit();
     if (endpoint_poisoned_) {
         throw std::runtime_error("endpoint is poisoned: " + endpoint_poison_reason_);
     }
@@ -1562,13 +1565,42 @@ void LocalMailboxEndpoint::poison_progress(const std::string &reason) {
     endpoint_poison_reason_ = reason;
 }
 
+void LocalMailboxEndpoint::observe_program_exit() {
+    if (program_abandoned_) return;
+    const auto source = load_entry_u64(reinterpret_cast<const uint64_t *>(mbox() + MAILBOX_OFF_PROGRAM_FATAL));
+    if (source == 0) return;
+    // This sticky publication is the child's last access to every run entry.
+    // Capture the first diagnostic before the source entry itself is retired.
+    program_abandoned_ = true;
+    endpoint_poisoned_ = true;
+    preserve_terminal_results_on_exit_ = true;
+    endpoint_poison_reason_ = "Program child abandoned its device generation without a matching run";
+    if (source > entries_.size()) return;
+    const auto &record = entries_[source - 1];
+    const auto *entry = run_entry(source - 1);
+    if (!record.occupied || !entry_identity_matches(record, entry)) return;
+    const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
+    if (state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED) return;
+    endpoint_poison_reason_ =
+        "Program child abandoned device generation (worker_id=" + std::to_string(caps_.worker_id) +
+        ", code=" + std::to_string(entry->error) +
+        "): " + std::string(entry->error_text, ::strnlen(entry->error_text, MAILBOX_ERROR_MSG_SIZE));
+}
+
 bool LocalMailboxEndpoint::poisoned_progress_quiesced() {
+    // The parent can report loss immediately. Only Worker.close() reclaims
+    // the abandoned run's storage after reaping the child.
+    if (program_abandoned_) return true;
     // SHUTDOWN is deliberately repeated. A child already inside a control
     // handler may publish CONTROL_DONE after the first store; the next store
     // restores the stop request and prevents a live native run from being
     // mistaken for a terminal parent completion.
     shutdown_child();
-    if (child_pid_ > 0) return !check_child_death().empty();
+    if (child_pid_ > 0) {
+        if (check_child_death().empty()) return false;
+        observe_program_exit();
+        return true;
+    }
     for (size_t index = 0; index < entries_.size(); ++index) {
         if (!entries_[index].occupied) continue;
         const auto state = static_cast<MailboxState>(load_entry_i32(&run_entry(index)->state));
@@ -1578,10 +1610,12 @@ bool LocalMailboxEndpoint::poisoned_progress_quiesced() {
 }
 
 WorkerCompletion LocalMailboxEndpoint::poisoned_completion(const EntryRecord &record) const {
-    return WorkerCompletion{
+    WorkerCompletion completion{
         record.dispatch.task_slot, record.dispatch.group_index, EndpointOutcome::ENDPOINT_FAILURE,
         "LocalMailboxEndpoint progress failed: " + endpoint_poison_reason_
     };
+    completion.execution_unconfirmed = program_abandoned_;
+    return completion;
 }
 
 WorkerCompletion LocalMailboxEndpoint::terminal_completion(
@@ -1722,32 +1756,40 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
         }
     }
 
+    // A fatal publication can race the liveness check. Acquire it after
+    // observing exit so a generic child-death diagnostic cannot displace it.
+    observe_program_exit();
     const size_t entry_count = entries_.size();
-    if (endpoint_poisoned_) {
+    const auto complete = [&](size_t index, WorkerCompletion completion) {
+        progress.kind = WorkerProgressKind::COMPLETED;
+        progress.dispatch = entries_[index].dispatch;
+        progress.completion = std::move(completion);
+        release_entry_locked(index);
+        poll_cursor_ = (index + 1) % entry_count;
+        return true;
+    };
+    const auto poll_poisoned = [&] {
         if (!poisoned_progress_quiesced()) return false;
+        // The first unconfirmed completion fails every pending run. Publish
+        // the child's committed results first, regardless of the poll cursor.
+        size_t pending = entry_count;
         for (size_t offset = 0; offset < entry_count; ++offset) {
-            size_t index = (poll_cursor_ + offset) % entry_count;
-            EntryRecord &record = entries_[index];
+            const size_t index = (poll_cursor_ + offset) % entry_count;
+            const EntryRecord &record = entries_[index];
             if (!record.occupied) continue;
-            progress.kind = WorkerProgressKind::COMPLETED;
-            progress.dispatch = record.dispatch;
-            progress.completion = poisoned_completion(record);
-            if (preserve_terminal_results_on_exit_) {
-                // The child can publish between an earlier entry read and waitpid observing exit.
-                // This acquire read follows confirmed exit; identity still belongs to this dispatch.
-                MailboxRunEntry *entry = run_entry(index);
-                const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
-                if ((state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED) &&
-                    entry_identity_matches(record, entry)) {
-                    progress.completion = terminal_completion(record, entry, state);
-                }
-            }
-            release_entry_locked(index);
-            poll_cursor_ = (index + 1) % entry_count;
-            return true;
+            if (pending == entry_count) pending = index;
+            if (!preserve_terminal_results_on_exit_) break;
+            const auto *entry = run_entry(index);
+            const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
+            if ((state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED) &&
+                entry_identity_matches(record, entry))
+                return complete(index, terminal_completion(record, entry, state));
+            // An ordinary child exit fails only this entry and preserves cursor order.
+            if (!program_abandoned_) break;
         }
-        return false;
-    }
+        return pending != entry_count && complete(pending, poisoned_completion(entries_[pending]));
+    };
+    if (endpoint_poisoned_) return poll_poisoned();
 
     for (size_t offset = 0; offset < entry_count; ++offset) {
         size_t index = (poll_cursor_ + offset) % entry_count;
@@ -1842,12 +1884,7 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
                 poison_progress("stale run-state entry identity at terminal completion");
                 break;
             }
-            progress.kind = WorkerProgressKind::COMPLETED;
-            progress.dispatch = record.dispatch;
-            progress.completion = terminal_completion(record, entry, state);
-            release_entry_locked(index);
-            poll_cursor_ = (index + 1) % entry_count;
-            return true;
+            return complete(index, terminal_completion(record, entry, state));
         }
 
         if (state != MailboxState::IDLE && state != MailboxState::TASK_READY && state != MailboxState::PREPARE_READY &&
@@ -1858,19 +1895,7 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
         }
     }
 
-    if (!endpoint_poisoned_) return false;
-    if (!poisoned_progress_quiesced()) return false;
-    for (size_t index = 0; index < entry_count; ++index) {
-        EntryRecord &record = entries_[index];
-        if (!record.occupied) continue;
-        progress.kind = WorkerProgressKind::COMPLETED;
-        progress.dispatch = record.dispatch;
-        progress.completion = poisoned_completion(record);
-        release_entry_locked(index);
-        poll_cursor_ = (index + 1) % entry_count;
-        return true;
-    }
-    return false;
+    return endpoint_poisoned_ && poll_poisoned();
 }
 
 void LocalMailboxEndpoint::release_entry_locked(size_t index) {

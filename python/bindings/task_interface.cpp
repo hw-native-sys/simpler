@@ -4996,7 +4996,11 @@ NB_MODULE(_task_interface, m) {
                 }
                 nb::list results;
                 for (const auto &item : batch)
-                    results.append(nb::make_tuple(item.native_prepared, item.launched, item.ended, item.terminal));
+                    results.append(
+                        nb::make_tuple(
+                            item.native_prepared, item.launched, item.ended, item.terminal, item.completed_capacity
+                        )
+                    );
                 return results;
             }
         )
@@ -5059,6 +5063,12 @@ NB_MODULE(_task_interface, m) {
         .def("release", &StorageReceipt::release);
 
     nb::class_<ChipWorker>(m, "_ChipWorker")
+        .def(
+            "_program_fatal_code",
+            [](const ChipWorker &worker) {
+                return std::max(0, worker.program_event_status());
+            }
+        )
         .def_prop_ro("_wse_runtime", &ChipWorker::is_wse_runtime)
         .def(nb::new_([] {
             return std::make_shared<ChipWorker>();

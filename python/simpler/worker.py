@@ -134,7 +134,7 @@ from ._registration_scope import (
     select_targets,
     validate_child_orchestration,
 )
-from ._runtime_env import a2a3_cleanup_timeout_s
+from ._runtime_env import chip_capabilities, device_cleanup_timeout_s
 from ._scoped_registration import REGISTER_SUBTREE, UNREGISTER_SUBTREE, Registration
 from ._shared_memory import SharedMemoryAttachment
 from ._worker_tree import LaunchMode, WorkerPlan, resolve_launch_plan
@@ -352,6 +352,7 @@ from .task_interface import (
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
+    MAILBOX_OFF_PROGRAM_FATAL,
     MAILBOX_OFF_TEARDOWN_REPORT,
     MAILBOX_PREPARATION_DISPOSITION_VALUES,
     MAILBOX_REQUEST_FRAME_OFFSETS,
@@ -405,8 +406,11 @@ from .task_interface import (
     mailbox_size,
 )
 from .teardown_report import (
+    TeardownPath,
     TeardownReport,
+    TeardownResetStage,
     decode_teardown_report,
+    encode_program_exit_payload,
     encode_teardown_report_payload,
 )
 from .worker_chip_orch_comm import (
@@ -558,14 +562,15 @@ _HELD_ENQUEUED = 2  # Child acknowledgement on the separate enqueue grant word.
 # terminating parent writes this word, 0 -> 1, and nothing clears it. The word
 # is reserved on every frame so a task-args blob can never reach it.
 _OFF_SHUTDOWN = MAILBOX_FRAME_SIZE - MAILBOX_ERROR_MSG_SIZE - 80
+# Child release-stores the one-based source entry as its final mailbox access.
+_OFF_PROGRAM_FATAL = _OFF_SHUTDOWN + 8
 _SHUTDOWN_REQUESTED = 1
 # In the reserved gap after the teardown report. Published once by the
 # parent after every chip has confirmed its missions stopped, for this mailbox lifetime.
 _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
 # The other reserved word in this gap is a sticky child-to-parent signal.
-# An A5 chip that used Core Swimlane must close its HAL channels serially.
-_OFF_A5_CORE_SWIMLANE_USED = _OFF_SHUTDOWN - 8
-_A5_CORE_SWIMLANE_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
+# Some backends close active Core Swimlane HAL channels serially.
+_OFF_CORE_SWIMLANE_USED = _OFF_SHUTDOWN - 8
 # The chip child's teardown observation. Like the shutdown word it is reserved
 # on every frame so a task-args blob can never reach it, and it is a record
 # rather than a state word because its fields only mean anything together.
@@ -666,6 +671,7 @@ def _assert_mailbox_wire_constants() -> None:
     # misplaced read in one process rather than a compile error.
     layout = {
         "MAILBOX_OFF_TEARDOWN_REPORT": (_OFF_TEARDOWN_REPORT, MAILBOX_OFF_TEARDOWN_REPORT),
+        "MAILBOX_OFF_PROGRAM_FATAL": (_OFF_PROGRAM_FATAL, MAILBOX_OFF_PROGRAM_FATAL),
         "MAILBOX_ARGS_CAPACITY": (_MAILBOX_ARGS_CAPACITY, MAILBOX_ARGS_CAPACITY),
         # The run-state entry's fields, against `offsetof` on the C++ struct.
         # These are the words this child writes into the parent's address
@@ -765,7 +771,7 @@ _ROLLBACK_GRACEFUL_TIMEOUT_S = 10.0
 # gets its own, larger budget. Rollback stays at the tighter value above: its
 # wait guards an unlink-only graceful path that is stuck when it exceeds it.
 _CLOSE_CHILD_REAP_TIMEOUT_S = 60.0
-_CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S = 120.0
+_CLOSE_CORE_SWIMLANE_REAP_TIMEOUT_S = 120.0
 
 
 def _adopt_canonical_collect_across_runs(config: dict) -> dict:
@@ -917,7 +923,6 @@ _CTRL_OP_NAMES[_CTRL_DEVICE_MEMORY_INFO] = "device_memory_info"
 _CTRL_HOST_DDR = 29
 _CTRL_OP_NAMES[_CTRL_HOST_DDR] = "host_ddr"
 _CALENDAR_PGO_PLATFORMS = ("a5", "a5sim", "a6")
-_L3_HOST_MAP_PLATFORMS = ("a2a3", "a5")
 
 # Publish every diagnostic run this chip child has closed. 26 is the delegated
 # region control; 27 mirrors worker_manager.h::CTRL_DFX_FLUSH.
@@ -2438,9 +2443,9 @@ def _buffer_field_addr(buf, offset: int) -> int:
     return ctypes.addressof(ctypes.c_char.from_buffer(buf)) + offset
 
 
-def _child_used_a5_core_swimlane(shm: SharedMemory) -> bool:
+def _child_used_core_swimlane(shm: SharedMemory) -> bool:
     buf = shm.buf
-    return buf is not None and bool(_mailbox_load_i32(_buffer_field_addr(buf, _OFF_A5_CORE_SWIMLANE_USED)))
+    return buf is not None and bool(_mailbox_load_i32(_buffer_field_addr(buf, _OFF_CORE_SWIMLANE_USED)))
 
 
 def _request_child_shutdown(buf) -> None:
@@ -3450,6 +3455,19 @@ def _finalize_chip_worker_and_publish(buf: memoryview, cw: _ChipWorker) -> None:
         _publish_teardown_report(buf, cw)
 
 
+def _commit_teardown_report(buf: memoryview, payload: bytes) -> None:
+    buf[_OFF_TEARDOWN_REPORT + 4 : _OFF_TEARDOWN_REPORT + SIMPLER_TEARDOWN_REPORT_BYTES] = payload[4:]
+    _mailbox_store_i32(_buffer_field_addr(buf, _OFF_TEARDOWN_REPORT), TEARDOWN_REPORT_SCHEMA)
+
+
+def _exit_isolated_program(buf: memoryview, index: int, device_id: int, code: int) -> NoReturn:
+    """Give up every entry and leave all native owners to process teardown."""
+    payload = encode_program_exit_payload(child_pid=os.getpid(), device_id=device_id, fatal_code=code)
+    _commit_teardown_report(buf, payload)
+    _mailbox_store_u64(_buffer_field_addr(buf, _OFF_PROGRAM_FATAL), index + 1)
+    _exit_after_host_log_flush(0)
+
+
 def _publish_teardown_report(buf: memoryview, cw: _ChipWorker) -> None:
     """Publish this child's teardown observation on the control frame, payload first.
 
@@ -3464,8 +3482,7 @@ def _publish_teardown_report(buf: memoryview, cw: _ChipWorker) -> None:
         if raw is None:
             return
         payload = encode_teardown_report_payload(raw, child_pid=os.getpid())
-        buf[_OFF_TEARDOWN_REPORT + 4 : _OFF_TEARDOWN_REPORT + SIMPLER_TEARDOWN_REPORT_BYTES] = payload[4:]
-        _mailbox_store_i32(_buffer_field_addr(buf, _OFF_TEARDOWN_REPORT), TEARDOWN_REPORT_SCHEMA)
+        _commit_teardown_report(buf, payload)
     except BaseException:  # noqa: BLE001
         return
 
@@ -3551,7 +3568,7 @@ def _ensure_prepared(cw, registry, prepared, cid: int, *, device_id: int) -> Non
 
 
 def _supports_local_host_mappings(platform: str | None, runtime: str | None) -> bool:
-    return platform in _L3_HOST_MAP_PLATFORMS and runtime == "tensormap_and_ringbuffer"
+    return chip_capabilities(platform, runtime).local_host_mappings
 
 
 def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives explicit handler dependencies and carries one control branch per sub-command
@@ -3568,6 +3585,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     chip_platform: str,
     chip_runtime: str = "",
     domain_imports=None,
+    isolated_program: bool = False,
     on_task_done_success=None,
     prepared: set[int] | None = None,
     granted_sets: int = 1,
@@ -3613,7 +3631,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             mailbox=True,
         ),
     )
-    if chip_count >= 1 and chip_rank is not None and _supports_local_host_mappings(chip_platform, chip_runtime):
+    capabilities = chip_capabilities(chip_platform, chip_runtime)
+    if chip_count >= 1 and chip_rank is not None and capabilities.local_host_mappings:
         import_registry.host_mappings = ChildHostMappings(
             cw,
             import_registry,
@@ -3685,7 +3704,19 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         *,
         terminal: bool = False,
     ) -> tuple[int, str]:
-        nonlocal base_comm_handle, ccu_terminal_requested
+        nonlocal base_comm_handle, ccu_terminal_requested, isolated_program
+        # These operations can give another owner a live device reference or
+        # require an explicit quiesce acknowledgement, even on partial failure.
+        if sub_cmd in (
+            _CTRL_BUFFER_EXPORT,
+            _CTRL_COMM_INIT,
+            _CTRL_ALLOC_DOMAIN,
+            _CTRL_CCU_DOMAIN,
+            _CTRL_DELEGATED_REGION,
+            CTRL_GLOBAL_DOMAIN_PREPARE,
+            CTRL_GLOBAL_DOMAIN_IMPORT,
+        ):
+            isolated_program = False
         code = 0
         msg = ""
         try:
@@ -4121,7 +4152,31 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             _write_entry_error(staged.entry_buf, code, message)
             return code
 
+        def exit_on_program_fatal(staged: _StagedRun, message: str) -> None:
+            if not isolated_program:
+                return
+            # MAP and failed MAP setup require coordinated deregistration.
+            # Ordinary Host staging also sends Host cleanup controls, but
+            # never acquires a device mapping on the child.
+            mappings = import_registry.host_mappings
+            if isinstance(mappings, ChildHostMappings) and mappings.holds_resources:
+                return
+            # Only the runtime can classify a context failure. A cancellation,
+            # Python exception or a poisoned lane alone cannot justify exit.
+            code = cw._program_fatal_code()
+            if not code or _mailbox_load_u64(staged.entry_addr + _OFF_ENTRY_GENERATION) != staged.entry_generation:
+                return
+            if not staged.identity.matches(staged.entry_buf) or _mailbox_load_i32(
+                staged.entry_addr + _OFF_ENTRY_STATE
+            ) in (_TASK_DONE, _TASK_FAILED):
+                return
+            # Leave the source occupied. A normal terminal publication would
+            # let the parent recycle it before seeing the generation failure.
+            _write_entry_error(staged.entry_buf, code, message)
+            _exit_isolated_program(buf, staged.index, device_id, code)
+
         def fail_run(staged: _StagedRun, message: str) -> None:
+            exit_on_program_fatal(staged, message)
             code = write_result(staged, 1, message)
             publish_terminal(staged, code)
 
@@ -4254,7 +4309,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     digest=digest,
                     input_pack_offset=(
                         _mailbox_load_i32(entry_addr + _OFF_ENTRY_INPUT_PACK_OFFSET)
-                        if chip_platform == "a5" and chip_runtime == "host_build_graph"
+                        if capabilities.input_pack_plan
                         else None
                     ),
                 )
@@ -4338,12 +4393,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if settle_before_launch(staged, error):
                     return
                 raise
-            if (
-                staged.config.enable_core_swimlane
-                and chip_platform == "a5"
-                and chip_runtime in _A5_CORE_SWIMLANE_RUNTIMES
-            ):
-                _mailbox_store_i32(mailbox_addr + _OFF_A5_CORE_SWIMLANE_USED, 1)
+            if staged.config.enable_core_swimlane and capabilities.serial_swimlane_close:
+                _mailbox_store_i32(mailbox_addr + _OFF_CORE_SWIMLANE_USED, 1)
             raw_disposition = staged.chip_run.preparation_disposition
             disposition = int(getattr(raw_disposition, "value", raw_disposition))
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
@@ -4498,24 +4549,29 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             republish_native_preparation(staged)
             return True
 
-        def publish_completed_run(staged: _StagedRun, ccu_error: Exception | None = None) -> tuple[int, str]:
+        def publish_completed_run(
+            staged: _StagedRun, ccu_error: Exception | None = None, *, completed_capacity: int | None = None
+        ) -> tuple[int, str]:
             trace_start = time.monotonic_ns() if _host_spans_active() else 0
             try:
-                return finish_and_publish(staged, ccu_error)
+                return finish_and_publish(staged, ccu_error, completed_capacity)
             finally:
                 if trace_start:
                     _trace_work("chip.deliver_result", trace_start, staged)
 
-        def finish_and_publish(staged: _StagedRun, ccu_error: Exception | None) -> tuple[int, str]:
+        def finish_and_publish(  # noqa: PLR0912 -- native, CCU and mailbox ownership share one terminal publication
+            staged: _StagedRun, ccu_error: Exception | None, completed_capacity: int | None
+        ) -> tuple[int, str]:
             code = 0
             msg = ""
             try:
-                trace_start = time.monotonic_ns() if _host_spans_active() else 0
-                try:
-                    staged.chip_run._raise_if_failed()
-                finally:
-                    if trace_start:
-                        _trace_work("chip.observe_result", trace_start, staged)
+                if completed_capacity is None:
+                    trace_start = time.monotonic_ns() if _host_spans_active() else 0
+                    try:
+                        staged.chip_run._raise_if_failed()
+                    finally:
+                        if trace_start:
+                            _trace_work("chip.observe_result", trace_start, staged)
                 if ccu_error is not None:
                     raise ccu_error
                 finish_ccu_run(staged)
@@ -4535,7 +4591,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     terminal_staged_runs.append(staged)
                 code = 1
                 msg = _format_exc(f"chip_process dev={device_id}: chip run", e)
+                exit_on_program_fatal(staged, msg)
             else:
+                # END returns execution credit after native and CCU retirement.
+                # The entry and semantic result remain owned until terminal publication.
+                if completed_capacity is not None and not staged.ended_published:
+                    _write_entry_admissible_sets(
+                        staged.entry_addr, completed_capacity if reports_admissible_sets else 0
+                    )
+                    _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_ENDED)
+                    staged.ended_published = True
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
             if code == 0 and on_task_done_success is not None:
@@ -4557,9 +4622,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # `Orchestrator::note_endpoint_capacity` reads as "no report" — so
             # an endpoint that measures nothing folds into nothing rather than
             # republishing the grant it was given.
-            _write_entry_admissible_sets(
-                staged.entry_addr, cw._admissible_run_resource_sets if reports_admissible_sets else 0
-            )
+            if completed_capacity is None:
+                completed_capacity = cw._admissible_run_resource_sets if reports_admissible_sets else 0
+            _write_entry_admissible_sets(staged.entry_addr, completed_capacity if reports_admissible_sets else 0)
             publish_terminal(staged, code)
             staged_runs.pop(staged.index, None)
             return code, msg
@@ -4813,7 +4878,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if len(requests) != len(ordered):
                     break
                 try:
-                    progress: list[tuple[bool, bool, bool, bool]] = (
+                    progress: list[tuple[bool, bool, bool, bool, int | None]] = (
                         ordered[0].chip_run._progress_mailbox(requests) if ordered else []
                     )
                     if len(progress) != len(ordered):
@@ -4823,7 +4888,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     break
 
                 stop_progress = False
-                for staged, (native_prepared, launched, ended, terminal) in zip(ordered, progress):
+                for staged, (native_prepared, launched, ended, terminal, capacity) in zip(ordered, progress):
                     try:
                         republish_native_preparation(staged, native_prepared)
                         if launched and not staged.launched_published:
@@ -4833,8 +4898,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         if not ended and not terminal:
                             continue
                         if terminal:
-                            # Failed rollback gives no proof of physical END.
-                            code, msg = publish_completed_run(staged)
+                            if not staged.identity.matches(staged.entry_buf):
+                                raise RuntimeError("stale terminal result identity")
+                            code, msg = publish_completed_run(staged, completed_capacity=capacity)
                             if code != 0 and (ccu_terminal_requested or staged.chip_run.lane_poisoned):
                                 shutdown_message = msg
                                 stop_progress = True
@@ -4940,6 +5006,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         shutdown_message = f"chip_process dev={device_id}: parent exited"
                         break
         finally:
+            if staged_runs and isolated_program:
+                # Progress or activation can fail before a terminal is available.
+                exit_on_program_fatal(next(iter(staged_runs.values())), shutdown_message)
             if ccu_terminal_requested or any(staged.uses_ccu for staged in staged_runs.values()):
                 ccu_terminal_requested = True
                 # A local CCU failure can arrive before the parent checks producer completion.
@@ -5036,6 +5105,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     device_group: tuple[str, Sequence[int]] | None = None,
     input_pool: mmap.mmap | None = None,
+    isolated_program: bool = False,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -5146,6 +5216,9 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             chip_platform=platform,
             chip_runtime=runtime,
             domain_imports=domain_imports,
+            isolated_program=(
+                isolated_program and chip_count == 1 and device_group is None and not collect_across_runs
+            ),
             granted_sets=granted_sets,
             chip_rank=chip_rank,
             chip_count=chip_count,
@@ -5348,16 +5421,11 @@ def _child_worker_loop(
     parent_cancel = MailboxCancellation(_mailbox_load_i32)
     # A nested orchestration can change both target and config. Relay evidence
     # from its own children before publishing its result, at every tree level.
-    core_swimlane_children = list(inner_worker._next_level_shms)
-    if (
-        inner_worker._config.get("platform") == "a5"
-        and inner_worker._config.get("runtime") in _A5_CORE_SWIMLANE_RUNTIMES
-    ):
-        core_swimlane_children.extend(inner_worker._chip_shms)
+    core_swimlane_children = [*inner_worker._next_level_shms, *inner_worker._chip_shms]
 
     def relay_swimlane() -> None:
-        if core_swimlane_children and any(_child_used_a5_core_swimlane(shm) for shm in core_swimlane_children):
-            _mailbox_store_i32(state_addr + _OFF_A5_CORE_SWIMLANE_USED, 1)
+        if core_swimlane_children and any(_child_used_core_swimlane(shm) for shm in core_swimlane_children):
+            _mailbox_store_i32(state_addr + _OFF_CORE_SWIMLANE_USED, 1)
             core_swimlane_children.clear()
 
     def handle_task(task_buf, _entry_buf) -> tuple[int, str] | _NestedMailboxRun:
@@ -5483,8 +5551,24 @@ def _child_worker_loop(
         parent_cancel.close()
 
 
+def _record_child_exit(errors: list[str], pid: int, status: int) -> None:
+    if os.WIFSIGNALED(status):
+        errors.append(f"pid {pid} killed by signal {os.WTERMSIG(status)}")
+    elif os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
+        errors.append(f"pid {pid} exited with code {os.WEXITSTATUS(status)}")
+
+
 def _journal_child_survivors(  # noqa: PLR0913 -- one (shms, pids) pair per child kind, plus the report sink
-    journal, sub_shms, sub_pids, chip_shms, chip_pids, next_shms, next_pids, reaped, reports=None
+    journal,
+    sub_shms,
+    sub_pids,
+    chip_shms,
+    chip_pids,
+    next_shms,
+    next_pids,
+    reaped,
+    reports=None,
+    child_exit_errors=None,
 ):
     """Register unreaped child processes and their paired shms in the cleanup
     journal so a subsequent close() can retry.
@@ -5511,15 +5595,21 @@ def _journal_child_survivors(  # noqa: PLR0913 -- one (shms, pids) pair per chil
             shm = shms[i]
 
             def _make_cleanup(_shm=shm, _pid=pid, _kind=kind, _reports=kind_reports):
+                reaped_child = False
+
                 def _cleanup_child():
-                    try:
-                        wpid, _status = os.waitpid(_pid, os.WNOHANG)
-                    except ChildProcessError:
-                        wpid = _pid
-                    except OSError:
-                        wpid = 0
-                    if wpid == 0:
-                        raise RuntimeError(f"child {_kind} pid {_pid} still alive; shm not freed")
+                    nonlocal reaped_child
+                    if not reaped_child:
+                        try:
+                            wpid, status = os.waitpid(_pid, os.WNOHANG)
+                        except ChildProcessError:
+                            pass
+                        else:
+                            if wpid == 0:
+                                raise RuntimeError(f"child {_kind} pid {_pid} still alive; shm not freed")
+                            if child_exit_errors is not None:
+                                _record_child_exit(child_exit_errors, _pid, status)
+                        reaped_child = True
                     # Reaped, so nothing can still be writing the record, and
                     # the shm is about to go. Read once: a journal retry after
                     # a close failure must not replace what the first read
@@ -5598,6 +5688,9 @@ class CleanupJournal:
     def __init__(self):
         self._entries = []
         self._errors = []
+        # A child can fail independently of a sibling timeout or failed shm
+        # cleanup. Reaping consumes its one status, so retries retain it here.
+        self.child_exit_errors: list[str] = []
 
     def add(self, kind, identity, cleanup_fn):
         self._entries.append((kind, identity, cleanup_fn))
@@ -6099,9 +6192,9 @@ class RunHandle:
     def done(self) -> bool:
         """True after this run's native completion or a terminal error is cached.
 
-        A direct L2 query reports physical execution completion. An explicit
-        wait checks stream errors and can include later work on the same
-        streams. Hierarchical runs report semantic terminal completion.
+        A direct L2 query reports physical completion. Event-completed Program
+        waits reuse per-run SDK status; caller-bound Stream observation may cover
+        later queued work. Hierarchical runs report semantic terminal completion.
         Wait for success before reading Program Host outputs. This property
         alone does not grant permission to reclaim resources.
         """
@@ -6590,8 +6683,10 @@ class PreparedSubmission(RunHandle):
 
 def _exit_after_host_log_flush(status: int) -> NoReturn:
     """Boundedly preserve accepted records before a fork child uses os._exit()."""
-    _flush_host_log_or_warn("fork-child os._exit()")
-    os._exit(status)
+    try:
+        _flush_host_log_or_warn("fork-child os._exit()")
+    finally:
+        os._exit(status)
 
 
 def _forked_child_main(buf: memoryview, label: str, setup, serve, make_group_leader: bool = False) -> None:
@@ -6800,7 +6895,7 @@ def _nonzero_uint64(value: Any, name: str) -> int:
     return result
 
 
-_a5_l2_initialized = False
+_initialized_chip_backends: set[str] = set()
 
 
 class Worker:
@@ -7096,6 +7191,7 @@ class Worker:
         # keyed by that child's pid. Absent means the child never reaped, which
         # is a different answer from an uncommitted record.
         self._teardown_reports: dict[int, TeardownReport] = {}
+        self._isolated_program_exit_pid: int | None = None
         self._sub_shms: list[SharedMemory] = []
         self._sub_pids: list[int] = []
 
@@ -8530,8 +8626,8 @@ class Worker:
                     raise RuntimeError(f"Worker.{api}: direct MPI job is closing after a remote L2 failure")
             if self._ordered_cleanup_error is not None and not (retiring_export or completion_observation):
                 raise RuntimeError(
-                    f"Worker.{api}: a prior run's ordered cleanup failed, so this worker's device state is "
-                    "unreclaimed and no further work is admitted. "
+                    f"Worker.{api}: a prior run's ordered cleanup failed, so this worker is poisoned. "
+                    "Device state is unreclaimed and no further work is admitted. "
                     "Retire any live buffer exports, then close() this worker"
                 ) from self._ordered_cleanup_error
             if self._delegated_session_fatal is not None and not (retiring_export or completion_observation):
@@ -9544,12 +9640,10 @@ class Worker:
         workspace_budget = self._validated_workspace_budget(platform)
         self._chip_worker = _ChipWorker()
         assert self._chip_worker is not None
-        if platform == "a5":
-            device_id = int(device_id)
-            # The binding accepts a C++ int, and native init rejects negatives before loading CANN.
-            if 0 <= device_id < (1 << 31):
-                global _a5_l2_initialized  # noqa: PLW0603 -- CANN state persists across Worker lifetimes
-                _a5_l2_initialized = True
+        # Native state may survive a failed init and subsequent Worker lifetimes.
+        # The binding rejects invalid device ids before loading the runtime.
+        if 0 <= int(device_id) < (1 << 31):
+            _initialized_chip_backends.add(platform)
         _initialize_chip_runtime(
             self._chip_worker,
             device_id,
@@ -9557,7 +9651,7 @@ class Worker:
             runtime_env=self._runtime_env,
             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
             workspace_budget_bytes=workspace_budget,
-            automatic_admission=platform in ("a2a3", "a5", "a6"),
+            automatic_admission=chip_capabilities(platform, runtime).direct_admission,
             borrowed_context_generation=borrowed_context_generation,
             disable_pgo=self._disable_pgo,
         )
@@ -9570,12 +9664,22 @@ class Worker:
                 self._chip_worker.register_callable(cid, target)
 
     def _uses_exec_chip(self) -> bool:
+        platform = self._config.get("platform")
         return (
-            _a5_l2_initialized
-            and self._is_startup_root
-            and self._config.get("platform") == "a5"
-            and self._config.get("runtime") == "tensormap_and_ringbuffer"
+            self._is_startup_root
             and bool(self._config.get("device_ids"))
+            and platform in _initialized_chip_backends
+            and chip_capabilities(platform, self._config.get("runtime")).needs_clean_interpreter
+        )
+
+    def _chip_process_options(self) -> dict[str, Any]:
+        """Keep device ownership and execution options identical across fork and exec."""
+        return dict(
+            chip_count=len(self._config["device_ids"]),
+            isolated_program=self._is_startup_root and self._mpi_direct_session is None,
+            collect_across_runs=bool(self._config.get("collect_across_runs", False)),
+            disable_pgo=self._disable_pgo,
+            automatic_admission=self._automatic_admission_requested,
         )
 
     def _init_hierarchical(self) -> None:
@@ -9681,22 +9785,22 @@ class Worker:
     def _record_chip_pid(self, pid: int) -> None:
         if pid not in self._chip_pids:
             self._chip_pids.append(pid)
-            if self._config.get("platform") == "a2a3":
-                self._child_reap_timeouts[pid] = a2a3_cleanup_timeout_s()
+            timeout = device_cleanup_timeout_s(self._config.get("platform"))
+            if timeout is not None:
+                self._child_reap_timeouts[pid] = timeout
         if self._is_startup_root:
             self._startup_group_leader_pids.add(pid)
 
-    def _has_local_a2a3_chip(self) -> bool:
-        if self._config.get("platform") == "a2a3" and self._config.get("device_ids"):
-            return True
-        return any(child._has_local_a2a3_chip() for child in self._next_level_workers)
+    def _subtree_cleanup_timeout_s(self) -> float:
+        timeout = device_cleanup_timeout_s(self._config.get("platform")) if self._config.get("device_ids") else None
+        return max([timeout or 0.0, *(child._subtree_cleanup_timeout_s() for child in self._next_level_workers)])
 
     def _launch_chip_process(self, idx, dev_id, chip_log_level, deadline) -> int:
         if self._exec_chip:
             from .chip_process import launch_chip  # noqa: PLC0415
 
             return launch_chip(self, idx, dev_id, chip_log_level, deadline)
-        if self._config["platform"] == "a5" and self._config["runtime"] == "host_build_graph":
+        if chip_capabilities(self._config["platform"], self._config["runtime"]).input_pack_plan:
             # The child pins its inherited mapping. Without a pool, this rank uses ordinary staging.
             with contextlib.suppress(OSError):
                 self._chip_input_pools[idx] = mmap.mmap(-1, _CHIP_INPUT_POOL_BYTES, flags=mmap.MAP_SHARED)
@@ -9815,12 +9919,9 @@ class Worker:
                             runtime_env=self._runtime_env,
                             device_group=device_group,
                             chip_rank=idx,
-                            chip_count=len(device_ids),
                             shared_heap_files=self._shared_heap_files,
                             input_pool=self._chip_input_pools.get(idx),
-                            collect_across_runs=bool(self._config.get("collect_across_runs", False)),
-                            disable_pgo=self._disable_pgo,
-                            automatic_admission=self._automatic_admission_requested,
+                            **self._chip_process_options(),
                         )
                     except BaseException as e:  # noqa: BLE001
                         import traceback as _tb  # noqa: PLC0415
@@ -9902,8 +10003,8 @@ class Worker:
             else:
                 self._next_level_pids.append(pid)
                 # A forked L3 must reap its own chip children before it can exit.
-                if inner_worker._has_local_a2a3_chip():
-                    self._child_reap_timeouts[pid] = a2a3_cleanup_timeout_s()
+                if timeout := inner_worker._subtree_cleanup_timeout_s():
+                    self._child_reap_timeouts[pid] = timeout
                 if self._is_startup_root:
                     self._startup_group_leader_pids.add(pid)
 
@@ -12161,6 +12262,37 @@ class Worker:
     def _domain_free_reclaimed(results: dict[int, BaseException | None], key: int) -> bool:
         return key in results and (results[key] is None or isinstance(results[key], _DomainReleaseMarkerCleanupError))
 
+    def _retain_unconfirmed_local_domains(self, resources: _RunResources) -> None:
+        """Keep local windows whose last device use has no completion proof."""
+        if self.level != 3 or self._mpi_direct_session is not None:
+            return
+        # A scope exit moves a transient domain from live to pending. A retained
+        # window may already have left both tables on a different run.
+        with resources.domain_lock:
+            claims = {
+                domain.allocation_id: domain
+                for domain in (
+                    *resources.live_domains.values(),
+                    *resources.pending_release_domains,
+                    *resources.retained_domain_uses.values(),
+                )
+                if not domain._global and domain._backend_release is None and not domain.freed
+            }
+            # Transient domains also need their parent mappings and
+            # references retired after the last child has been reaped.
+            resources.retained_domain_uses.update(claims.items())
+        for key, domain in claims.items():
+            # A child reporting unknown execution also wakes sibling waiters.
+            # No rank may start freeing windows under another rank's device use.
+            # Serialize with any earlier release and preserve its actual verdict.
+            with self._domain_free_mu:
+                self._domain_free_results.setdefault(
+                    key, RuntimeError(f"domain {domain.name!r}: execution unconfirmed, window release withheld")
+                )
+            with domain._run_use_lock:
+                domain._released = True
+            self._defer_domain_retirement(domain)
+
     def _mark_domain_freed(self, handle: CommDomainHandle) -> None:
         if not handle._global and (pins := self._domain_buffer_pins.get(handle.allocation_id)):
             # A rollback of only the confirmed subset cannot retire the whole loan.
@@ -13760,7 +13892,12 @@ class Worker:
         return decode_copy_result(reply)
 
     def _seal_domain_cpu_exports(self, *, seal: bool = True) -> None:
-        mappings = (mapping for handle in list(self._live_domains.values()) for mapping in handle._host_mappings)
+        # A withheld release removes the name while the parent still owns the
+        # mappings. Check its exports before teardown can reach the children.
+        domains = list(self._live_domains.values())
+        for run in self._abandoned_run_handles:
+            domains.extend(run._resources.retained_domain_uses.values())
+        mappings = (mapping for handle in domains for mapping in handle._host_mappings)
         seal_host_mappings(mappings, seal=seal)
 
     def _release_all_live_domains(
@@ -13973,13 +14110,13 @@ class Worker:
     def register_device_storage(
         self, owner: object, *, address: int, nbytes: int, access: AccessMode = AccessMode.READWRITE
     ) -> Buffer:
-        """Retain a native allocation owner on a borrowed A2/A3 direct L2 Worker.
+        """Retain a native allocation owner on a borrowed direct L2 Worker.
 
         Pass a simpler.NativeStorage capsule for the entire allocation, not a
         Tensor view. Close the returned source after the last proven use.
         """
-        if self._config.get("platform") == "a5":
-            raise NotImplementedError("register_device_storage requires A2/A3 onboard")
+        if not chip_capabilities(self._config.get("platform"), self._config.get("runtime")).native_storage:
+            raise NotImplementedError("the backend does not support native device storage registration")
         source = self.device_location._source
         registration = _NativeRegistration(self, owner)
         try:
@@ -17730,8 +17867,8 @@ class Worker:
                 ) from self._ccu_terminal_error
             if self._ordered_cleanup_error is not None:
                 raise RuntimeError(
-                    f"Worker.{api}: a prior run's ordered cleanup failed, so this worker's device state is "
-                    "unreclaimed and no further work is admitted; close() it"
+                    f"Worker.{api}: a prior run's ordered cleanup failed, so this worker is poisoned. "
+                    "Device state is unreclaimed and no further work is admitted. Call close()"
                 ) from self._ordered_cleanup_error
 
     def _require_region_control_context(self, api: str) -> None:
@@ -17801,8 +17938,8 @@ class Worker:
             with self._hierarchical_start_cv:
                 if self._ordered_cleanup_error is not None and not retiring_export:
                     raise RuntimeError(
-                        f"{api}: a prior run's ordered cleanup failed, so this worker's device state is "
-                        "unreclaimed and no further work is admitted; close() it"
+                        f"{api}: a prior run's ordered cleanup failed, so this worker is poisoned. "
+                        "Device state is unreclaimed and no further work is admitted. Call close()"
                     ) from self._ordered_cleanup_error
                 if self._delegated_session_fatal is not None and not retiring_export:
                     raise RuntimeError(
@@ -17853,7 +17990,7 @@ class Worker:
             and self._is_startup_root
             and self._owned_mpi_launch is None
             and bool(self._config.get("device_ids"))
-            and self._config.get("platform") in ("a2a3", "a5")
+            and chip_capabilities(self._config.get("platform"), self._config.get("runtime")).child_admission
         )
 
     @property
@@ -17867,7 +18004,9 @@ class Worker:
         """
         # MPI L2 ranks own their slot directories. Their negotiated grant can
         # exceed the L3 bootstrap count without enlarging any local mailbox.
-        if self.level == 3 and any(spec.platform in ("a2a3", "a5") for spec in self._mpi_direct_worker_specs):
+        if self.level == 3 and any(
+            chip_capabilities(spec.platform, spec.runtime).child_admission for spec in self._mpi_direct_worker_specs
+        ):
             return _AUTOMATIC_IDENTITY_DIRECTORY_SETS
         return self._chip_directory_size()
 
@@ -18672,6 +18811,7 @@ class Worker:
             # Constructing the native diagnostic can itself fail. Its type cannot
             # establish that this run has retired or that its mappings can be freed.
             if native_error is not None and orch is not None and orch._run_cancel_cleanup_failed(run_id):
+                self._retain_unconfirmed_local_domains(resources)
                 handle._cache_finalization_error(native_error)
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
@@ -19482,6 +19622,7 @@ class Worker:
         reports: dict[int, TeardownReport] | None = None,
         core_swimlane_deadline: float | None = None,
         child_deadlines: dict[int, float] | None = None,
+        child_exit_errors: list[str] | None = None,
     ) -> None:
         """Reap all groups together, allowing extra time for device-specific teardown.
 
@@ -19525,10 +19666,7 @@ class Worker:
                     continue  # leave un-reaped (kept below)
                 if wpid != 0:
                     reaped.add((g, i))
-                    if os.WIFSIGNALED(status):
-                        bad_exits.append(f"pid {pids[i]} killed by signal {os.WTERMSIG(status)}")
-                    elif os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
-                        bad_exits.append(f"pid {pids[i]} exited with code {os.WEXITSTATUS(status)}")
+                    _record_child_exit(bad_exits, pids[i], status)
                 else:
                     still.append((g, i))
             pending = still
@@ -19541,7 +19679,7 @@ class Worker:
                     or (
                         core_swimlane_deadline is not None
                         and now <= core_swimlane_deadline
-                        and _child_used_a5_core_swimlane(groups[g][0][i])
+                        and _child_used_core_swimlane(groups[g][0][i])
                     )
                 ]
             if pending:
@@ -19570,8 +19708,11 @@ class Worker:
                     keep_shms.append(shms[i])  # shm survives; its pid is already gone
             pids[:] = keep_pids + pids[n:]
             shms[:] = keep_shms + shms[n:]
+        if child_exit_errors is not None:
+            child_exit_errors.extend(bad_exits)
         if survivors:
-            errors.append(TimeoutError(f"child process(es) {survivors} did not exit within the close budget"))
+            detail = f"; child teardown: {', '.join(bad_exits)}" if bad_exits else ""
+            errors.append(TimeoutError(f"child process(es) {survivors} did not exit within the close budget{detail}"))
         for msg in bad_exits:
             errors.append(RuntimeError(f"child teardown: {msg}"))
         if errors:
@@ -19717,12 +19858,15 @@ class Worker:
 
     def _reclaim_child_groups(self, deadline: float | None) -> None:
         """Use the rollback deadline if supplied, or start the normal shutdown grace."""
+        # Startup rollback sends signals itself and reports the startup
+        # failure. Only normal teardown carries exit errors across retries.
+        exit_errors = self._cleanup_journal.child_exit_errors if deadline is None else None
         core_swimlane_deadline = None
         child_deadlines = None
         if deadline is None:
             shutdown_at = _monotonic()
             deadline = shutdown_at + _CLOSE_CHILD_REAP_TIMEOUT_S
-            core_swimlane_deadline = shutdown_at + _CLOSE_A5_CORE_SWIMLANE_REAP_TIMEOUT_S
+            core_swimlane_deadline = shutdown_at + _CLOSE_CORE_SWIMLANE_REAP_TIMEOUT_S
             child_deadlines = {pid: shutdown_at + grace for pid, grace in self._child_reap_timeouts.items()}
         groups = [
             (self._sub_shms, self._sub_pids),
@@ -19734,7 +19878,13 @@ class Worker:
             # Only chip children run a device teardown, so only their mailboxes
             # carry a record to collect.
             self._reap_child_groups(
-                groups, deadline, set(self._chip_pids), self._teardown_reports, core_swimlane_deadline, child_deadlines
+                groups,
+                deadline,
+                set(self._chip_pids),
+                self._teardown_reports,
+                core_swimlane_deadline,
+                child_deadlines,
+                exit_errors,
             )
         except BaseException as exc:  # noqa: BLE001
             reap_error = exc
@@ -19752,6 +19902,7 @@ class Worker:
             self._next_level_pids,
             set(),
             self._teardown_reports,
+            exit_errors,
         )
         self._sub_pids.clear()
         self._chip_pids.clear()
@@ -19891,20 +20042,51 @@ class Worker:
             if self.level == 3 and self._host_group_mappings is not None
             else set()
         )
-        defer_host_buffers = bool(retained_host_runs or self._mpi_host_windows) or any(
+        # Only the explicit child handoff guarantees that no MAP or shared
+        # device owners need a cleanup RPC. An ordinary child death does not.
+        # Remember it across journal retries while the mailbox is handed off.
+        if self._host_group_mappings is not None and len(self._chip_pids) == len(self._chip_shms) == 1:
+            buf = self._chip_shms[0].buf
+            if buf is not None and _mailbox_load_u64(_buffer_field_addr(buf, _OFF_PROGRAM_FATAL)):
+                self._isolated_program_exit_pid = self._chip_pids[0]
+        isolated_pid = self._isolated_program_exit_pid
+        # A failed or withheld local window release can leave communication threads live.
+        # Device recovery cannot retire those threads. Keep ordinary Host
+        # backing until the children exit, preserving the window release error.
+        local_window_unconfirmed = (
+            isolated_pid is None
+            and not startup_abort
+            and self._mpi_direct_session is None
+            and any(
+                not self._domain_free_reclaimed(self._domain_free_results, key)
+                and ("domain-retirement", f"True:{key}") in self._cleanup_journal
+                for key in self._domain_free_results
+            )
+        )
+        defer_domain_staging = (
+            local_window_unconfirmed
+            and self._host_group_mappings is not None
+            and self._host_group_mappings.staging_only(retained_host_runs)
+        )
+        defer_host_buffers = bool(
+            isolated_pid or defer_domain_staging or retained_host_runs or self._mpi_host_windows
+        ) or any(
             h._resources.mpi_host_views or not h._resources.touched_identities.isdisjoint(self._buffers)
             for h in self._abandoned_run_handles
         )
-        self._cleanup_journal.add_once(
-            "native",
-            "Host DDR mappings",
-            (lambda: self._close_host_group_mappings(retained_host_runs))
-            if retained_host_runs
-            else self._close_host_group_mappings,
-        )
-        host_gate_error = self._cleanup_journal.drive({("native", "Host DDR mappings")})
-        if host_gate_error is not None:
-            raise host_gate_error
+        if defer_domain_staging and retained_host_runs and self._worker is not None:
+            self._worker.stop_dispatch_for_close()
+        if isolated_pid is None and not defer_domain_staging:
+            self._cleanup_journal.add_once(
+                "native",
+                "Host DDR mappings",
+                (lambda: self._close_host_group_mappings(retained_host_runs))
+                if retained_host_runs
+                else self._close_host_group_mappings,
+            )
+            host_gate_error = self._cleanup_journal.drive({("native", "Host DDR mappings")})
+            if host_gate_error is not None:
+                raise host_gate_error
 
         # Register the whole pre-transport ownership set before driving it. The
         # journal attempts every independent action and removes only successful
@@ -20071,9 +20253,32 @@ class Worker:
                 self._next_level_workers.clear()
                 self._next_level_worker_ids.clear()
 
-        if errors and (self._has_native_tree() or defer_host_buffers):
+        if local_window_unconfirmed and (
+            self._chip_pids or self._sub_pids or self._next_level_pids or self._cleanup_journal.has_kind("child")
+        ):
+            raise errors[0] if errors else RuntimeError("Host staging still has live child owners")
+        # An abnormal exit is still a reap. Keep its error as context for the
+        # unconfirmed domain release below, after retiring the staging buffers.
+        failed_child_reaped = local_window_unconfirmed and bool(self._cleanup_journal.child_exit_errors)
+        if errors and (self._has_native_tree() or (defer_host_buffers and not failed_child_reaped)):
             raise errors[0]
 
+        if isolated_pid is not None:
+            # Reaping copies the PID-bound report before closing the mailbox.
+            # Neither an uncommitted record nor the marker alone permits release.
+            report = self._teardown_reports.get(isolated_pid)
+            if (
+                report is None
+                or not report.committed
+                or report.path != TeardownPath.FATAL
+                or report.reset_stage != TeardownResetStage.NOT_ATTEMPTED
+                or report.reset_api_invoked
+                or self._cleanup_journal.has_kind("child")
+            ):
+                raise RuntimeError(f"unconfirmed Program child retirement for pid {isolated_pid}")
+        if isolated_pid is not None or defer_domain_staging:
+            assert self._host_group_mappings is not None
+            self._host_group_mappings.retire_after_child_exit(retained_host_runs, isolated=isolated_pid is not None)
         if retained_host_runs:
             assert self._host_group_mappings is not None
             for run_id in retained_host_runs:
@@ -20098,6 +20303,15 @@ class Worker:
             if generation_error is not None:
                 errors.append(generation_error)
 
+        # Retire parent uses after reap, even if the window verdict below will
+        # keep close incomplete. Window reclamation still needs its own proof.
+        if self._abandoned_run_handles and not startup_abort and (not errors or failed_child_reaped):
+            key = ("domain-keepalive", "abandoned run domains")
+            self._cleanup_journal.add_once(*key, self._retire_abandoned_domain_uses)
+            error = self._cleanup_journal.drive({key})
+            if error is not None:
+                raise error
+
         # Domain retirement reads the recorded release verdict. A failed child
         # exit must not hide that debt after the native owner has closed.
         retirement_error = self._cleanup_journal.drive_kinds({"domain-retirement", "domain-marker-cleanup"})
@@ -20118,6 +20332,8 @@ class Worker:
         self._pending_device_frees.clear()
         self._unpublished_mpi_allocations.clear()
         self._last_mpi_allocation_id.clear()
+        if self._cleanup_journal.child_exit_errors and exit_error is None:
+            exit_error = RuntimeError("child teardown: " + ", ".join(self._cleanup_journal.child_exit_errors))
         return exit_error
 
     def _retire_abandoned_domain_uses(self) -> None:
@@ -20127,13 +20343,13 @@ class Worker:
             resources = run._resources
 
             def retire_domain(handle: CommDomainHandle) -> None:
-                # Tree exit retires parent mappings and uses. Only the
-                # coordinated release verdict proves global window reclamation.
+                # Tree exit retires parent mappings and uses. It cannot
+                # supersede a failed or withheld window release.
                 _raise_first(lambda mapping: mapping.close(), handle._host_mappings)
                 handle._host_mappings.clear()
                 with handle._run_use_lock:
                     handle._released = True
-                    if not handle._global:
+                    if not handle._global and handle.allocation_id not in self._domain_free_results:
                         self._mark_domain_freed(handle)
                     handle._run_uses.pop(id(resources), None)
                 if handle._global:
@@ -20163,14 +20379,6 @@ class Worker:
         if directory is not None:
             directory.cleanup()
             self._device_group_directory = None
-        if self._abandoned_run_handles:
-            key = ("domain-keepalive", "abandoned run domains")
-            self._cleanup_journal.add_once(*key, self._retire_abandoned_domain_uses)
-            error = self._cleanup_journal.drive({key})
-            if error is not None:
-                raise error
-            if exit_error is None:
-                exit_error = self._cleanup_journal.drive_kinds({"domain-retirement"})
         return exit_error or self._run_retirement_error
 
     def __enter__(self) -> Worker:

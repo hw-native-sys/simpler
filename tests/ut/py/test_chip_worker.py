@@ -2393,7 +2393,7 @@ class TestWorkerNativeChip:
         host = kernel_symbol_runtime(borrowed=True, memory=True, progress=grant == 2)
         bins = SimpleNamespace(host_path=host, aicpu_path=os.devnull, aicore_path=os.devnull)
         monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
-        monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
+        monkeypatch.setattr(worker_module, "_initialized_chip_backends", set())
         worker = Worker(WorkerSpec(2, device_id=0), platform=platform, runtime=runtime)
         try:
             worker.init(borrowed_context_generation=generation)
@@ -2725,9 +2725,9 @@ class TestPublicWorkerBorrowed:
         return register
 
     @pytest.mark.parametrize("owner", [{"storage": True, "platform": "a5"}], indirect=True)
-    def test_a5_rejects_external_native_storage(self, owner, register_storage):
+    def test_unsupported_native_storage_rejects_before_adoption(self, owner, register_storage):
         _, _, observer = owner
-        with pytest.raises(NotImplementedError, match="A2/A3"):
+        with pytest.raises(NotImplementedError, match="native device storage registration"):
             register_storage()
         assert observer.test_references() == 0
 

@@ -244,7 +244,7 @@ A complete `Worker::run()` call traverses all three tiers:
 5. Program output and retirement
    - With pinned staging, the AICPU stream waits for AICore then queues output D2H
    - After proof of completion, Host copies from staging or reads directly if pinned memory ran out
-   - Host checks the stream verdict before reporting success
+   - Host checks the original completion proofs and retained SDK status, and finishes required output handling and cleanup before reporting success
 ```
 
 The detailed wire formats and queue shapes are documented in

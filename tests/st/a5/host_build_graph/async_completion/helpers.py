@@ -386,16 +386,30 @@ class CounterRunner:
             self.worker.close()
             self.closed = True
 
-    def close_after_expected_error(self):
+    def close_after_expected_error(self, capfd):
         """Verify terminal isolation without treating an unconfirmed free as success."""
         domain = self.domain
         assert domain is not None, "the successful support probe must allocate the domain"
+        pids = tuple(self.worker._chip_pids)
         try:
             self.worker.close()
         except RuntimeError as error:
-            if str(error) != f"domain {domain.name!r}: window reclamation is unconfirmed":
+            expected = f"domain {domain.name!r}: window reclamation is unconfirmed"
+            if error.__cause__ is not None:
+                # Only a reaped owner explicitly refusing unsafe communication
+                # teardown can account for this secondary exit status.
+                (pid,) = pids
+                cause = f"child teardown: pid {pid} exited with code 1"
+                assert str(error.__cause__) == cause
+                assert "RuntimeError: communication cleanup is unconfirmed; keeping communication owners" in (
+                    capfd.readouterr().err
+                )
+                expected += f"; {cause}"
+            if str(error) != expected:
                 raise
             assert domain.released and not domain.freed, "unconfirmed backing must remain retained"
+            assert not self.worker._chip_pids and not self.worker._chip_shms
+            assert set(pids) == self.worker.teardown_reports().keys()
             outcome = f"retained: {error}\n"
         else:
             assert domain.freed, "successful close must confirm domain reclamation"

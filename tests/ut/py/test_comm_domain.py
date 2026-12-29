@@ -959,7 +959,12 @@ def test_rejected_group_preserves_domain_uses(group_worker, domain_group_callabl
 @pytest.fixture
 def local_tmr_worker(monkeypatch):
     # Exercise the onboard parent and child ownership protocol with ordinary Host inputs.
-    monkeypatch.setattr(worker_mod, "_L3_HOST_MAP_PLATFORMS", (*worker_mod._L3_HOST_MAP_PLATFORMS, "a2a3sim"))
+    capabilities = worker_mod.chip_capabilities
+
+    def with_host_mappings(platform, runtime):
+        return replace(capabilities(platform, runtime), local_host_mappings=True)
+
+    monkeypatch.setattr(worker_mod, "chip_capabilities", with_host_mappings)
     with _domain_worker(3) as state:
         yield state
 

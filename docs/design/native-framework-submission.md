@@ -39,7 +39,7 @@ point determines who observes execution errors and when owners can retire.
 
 | Use | Entry point | Who observes execution and releases resources |
 | --- | ----------- | --------------------------------------------- |
-| Program | `Worker.submit(...).wait()` or `Worker.run(...)` | Simpler checks the bound streams and completes required Host transfers before delivering a successful result. |
+| Program | `Worker.submit(...).wait()` or `Worker.run(...)` | Simpler checks the [Program result](run-completion-fence.md#program-completion) and finishes required Host transfers. |
 | Eager Kernel operator | `Worker.enqueue_kernel(...)` | The framework observes asynchronous execution errors. Simpler retires each call after proving last use. |
 | Kernel with an explicit result | `Worker.submit(...).wait()` or a queued `Worker.prepare_submission(...)` ticket followed by `ticket.wait()` | Simpler checks the actual caller and AICore streams. The adapter retains an explicit ticket until retirement. |
 | Kernel recorded in a graph | `Worker.prepare_submission(...)` with model registration | The framework owns replay and error observation. Simpler retains the run until the model destroy notice and final stream use. |

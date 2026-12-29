@@ -16,6 +16,7 @@
 #include <exception>
 #include <memory>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <functional>
 #include <utility>
@@ -128,6 +129,8 @@ struct ChipRun::MailboxItem {
     bool launched{false};
     bool ended{false};
     bool terminal{false};
+    // A successful inline finalization includes the capacity measured after release.
+    std::optional<uint32_t> completed_capacity{};
 };
 
 class ChipRunLane {

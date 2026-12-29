@@ -172,6 +172,8 @@ int rtMemcpyAsync(
     void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t stream
 ) {
     auto &c = native_admission_transport::control();
+    if (c.trace_stream_events && kind == RT_MEMCPY_HOST_TO_DEVICE)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Upload, stream, dst});
     if (c.defer_downloads && kind == RT_MEMCPY_DEVICE_TO_HOST) {
         if (bytes > capacity || !dst || !src || !stream) return -2;
         if (src == c.failed_download_source) return c.async_copy_rc;
@@ -201,6 +203,10 @@ int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMe
     }
     if (control.copy_rc != 0 && (control.copy_error_bytes == 0 || control.copy_error_bytes == bytes))
         return control.copy_rc;
+    if (kind == RT_MEMCPY_DEVICE_TO_HOST && control.download_hook) {
+        const int rc = control.download_hook(src);
+        if (rc != 0) return rc;
+    }
     if (bytes > capacity || (bytes && (!dst || !src))) return -2;
     std::memcpy(dst, src, bytes);
     return 0;
@@ -241,7 +247,10 @@ int rtStreamDestroy(rtStream_t p) {
     std::free(p);
     return 0;
 }
-int rtStreamQuery(rtStream_t) { return 0; }
+int rtStreamQuery(rtStream_t stream) {
+    const auto &query = native_admission_transport::control().stream_query_hook;
+    return query ? query(stream) : 0;
+}
 int rtStreamSynchronize(rtStream_t stream) {
     auto &control = native_admission_transport::control();
     // Observe the one-shot control command separately from run completion.
@@ -273,9 +282,22 @@ int aclFinalize() { return 0; }
 int aclFinalizeReference(uint64_t *) { return 0; }
 int aclrtSetDevice(int32_t device) { return rtSetDevice(device); }
 int aclrtResetDevice(int32_t device) { return rtDeviceReset(device); }
-int aclrtResetDeviceForce(int32_t device) { return rtDeviceReset(device); }
-int aclrtSynchronizeDeviceWithTimeout(int32_t) { return 0; }
+int aclrtResetDeviceForce(int32_t device) {
+    auto &c = native_admission_transport::control();
+    return c.force_reset_hook ? c.force_reset_hook() : rtDeviceReset(device);
+}
+int aclrtSynchronizeDeviceWithTimeout(int32_t timeout) {
+    auto &c = native_admission_transport::control();
+    ++c.device_waits;
+    return c.device_wait_hook ? c.device_wait_hook(timeout) : 0;
+}
 int aclrtStreamAbort(aclrtStream) { return 0; }
+int aclrtSetStreamFailureMode(aclrtStream stream, uint64_t mode) {
+    if (mode != ACL_STOP_ON_FAILURE) return -1;
+    auto &c = native_admission_transport::control();
+    c.stop_streams.push_back(stream);
+    return c.set_failure_mode_rc;
+}
 int aclrtGetStreamAttribute(aclrtStream, aclrtStreamAttr attr, aclrtStreamAttrValue *result) {
     if (attr != ACL_STREAM_ATTR_FAILURE_MODE) return -1;
     auto &c = native_admission_transport::control();
@@ -355,7 +377,8 @@ int aclrtCreateEventExWithFlag(aclrtEvent *out, uint32_t) {
 int aclrtDestroyEvent(aclrtEvent p) {
     auto &c = native_admission_transport::control();
     ++c.event_destroy_calls;
-    if (c.event_destroy_rc != 0) return c.event_destroy_rc;
+    const int rc = c.event_destroy_hook ? c.event_destroy_hook(p) : c.event_destroy_rc;
+    if (rc != 0) return rc;
     if (c.cnt_notify_shared_with_stream_events) {
         std::lock_guard<std::mutex> lock(cnt_notify_mutex);
         release_event_counter(c.event_cnt_notify_events, p);
@@ -366,6 +389,7 @@ int aclrtDestroyEvent(aclrtEvent p) {
 }
 int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
     auto &c = native_admission_transport::control();
+    if (c.event_record_rc != 0) return c.event_record_rc;
     if (c.cnt_notify_shared_with_stream_events) {
         std::lock_guard<std::mutex> lock(cnt_notify_mutex);
         if (!c.event_cnt_notify_streams.count(stream)) {
@@ -390,14 +414,17 @@ int aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
 }
 int aclrtResetEvent(aclrtEvent, aclrtStream) { return 0; }
 int aclrtQueryEventStatus(aclrtEvent event, aclrtEventRecordedStatus *out) {
+    if (const int rc = native_admission_transport::control().query_event_rc) return rc;
     if (native_admission_transport::control().events_complete) complete_downloads(event, nullptr);
     *out = native_admission_transport::control().events_complete ? ACL_EVENT_RECORDED_STATUS_COMPLETE :
                                                                    ACL_EVENT_RECORDED_STATUS_NOT_READY;
     return 0;
 }
-int aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t) {
-    if (native_admission_transport::control().event_wait_rc == 0) complete_downloads(event, nullptr);
-    return native_admission_transport::control().event_wait_rc;
+int aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t timeout_ms) {
+    auto &c = native_admission_transport::control();
+    const int rc = c.event_wait_hook ? c.event_wait_hook(event, timeout_ms) : c.event_wait_rc;
+    if (rc == 0) complete_downloads(event, nullptr);
+    return rc;
 }
 int aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     auto &c = native_admission_transport::control();
@@ -416,8 +443,10 @@ int aclrtMemset(void *p, size_t capacity, int32_t value, size_t bytes) {
     std::memset(p, value, bytes);
     return 0;
 }
-int aclrtMemsetAsync(void *p, size_t capacity, int32_t value, size_t bytes, aclrtStream) {
+int aclrtMemsetAsync(void *p, size_t capacity, int32_t value, size_t bytes, aclrtStream stream) {
     auto &c = native_admission_transport::control();
+    if (c.trace_stream_events)
+        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Memset, stream, p, bytes});
     if (++c.async_memset_calls == c.fail_async_memset) return -872;
     return aclrtMemset(p, capacity, value, bytes);
 }
@@ -429,8 +458,6 @@ int aclrtMemcpyAsync(
     if (kind != ACL_MEMCPY_HOST_TO_DEVICE) return -2;
     auto &c = native_admission_transport::control();
     c.private_upload_streams.push_back(stream);
-    if (c.trace_stream_events)
-        c.stream_events.push_back({native_admission_transport::StreamEvent::Op::Upload, stream, dst});
     const int rc = rtMemcpyAsync(dst, capacity, src, bytes, RT_MEMCPY_HOST_TO_DEVICE, stream);
     return rc != 0 ? rc : c.private_upload_rc;
 }

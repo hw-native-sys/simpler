@@ -274,7 +274,7 @@ private:
     RunStreamPairPool run_streams_{
         run_stream_ids_,
         [this](void **out) {
-            return create_run_stream(out);
+            return create_program_stream(out);
         },
         [](void *stream) {
             return rtStreamDestroy(static_cast<rtStream_t>(stream));
@@ -296,7 +296,6 @@ protected:
 private:
     int retire_stream_execution(ActiveExecution &active, bool after_wait);
     void collect_retirement_diagnostics(PreparedExecution &prepared);
-    int create_run_stream(void **out);
     int ensure_run_streams();
     // Retires the run pair on behalf of `owner`, the PreparedExecution that
     // submitted it. Returns the driver's error and KEEPS the handle when an
@@ -344,7 +343,7 @@ private:
      * device: a non-zero here takes the unproven-completion cleanup path and
      * can retire a proven-complete stream as unproven.
      */
-    int reap_run(PreparedExecution &prepared, int *diagnostics_rc);
+    int reap_run(ActiveExecution &active, int *diagnostics_rc);
 
     // Queue this run's own AICore boundary into its AICPU stream, ahead of the
     // AICPU boundary record that then covers the whole operator. The reservation
@@ -378,6 +377,8 @@ private:
     // Both keep admission closed until owner recovery or terminal quarantine.
     void mark_device_unusable(int runtime_rc) override;
     void recover_device_or_mark_unusable(int aicore_rc) override;
+
+    void drain_before_force_reset();
 
     // Force-reset the card via aclrtResetDeviceForce to clear an op-timeout
     // sticky-error that the soft rtDeviceReset cannot (a soft reset + fresh

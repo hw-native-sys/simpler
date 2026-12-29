@@ -65,7 +65,8 @@ inline void observe_inline_payload(
 
 inline InlineCpuPacket observe_inline_cpu_packet(const rtCpuKernelArgs_t *args) {
     InlineCpuPacket result{};
-    if (!args || !args->baseArgs.args || args->baseArgs.argsSize < sizeof(KernelArgs) ||
+    if (!args || args->baseArgs.isNoNeedH2DCopy || !args->baseArgs.args ||
+        args->baseArgs.argsSize < sizeof(KernelArgs) ||
         (args->baseArgs.hostInputInfoNum == 0) != (args->baseArgs.hostInputInfoPtr == nullptr))
         return result;
     const auto *packet = static_cast<const unsigned char *>(args->baseArgs.args);

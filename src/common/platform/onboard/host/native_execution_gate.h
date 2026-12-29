@@ -13,6 +13,7 @@
 #include <acl/acl.h>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -82,7 +83,7 @@ public:
         return 0;
     }
 
-    int release(ExecutionGateDecision decision) {
+    int release(ExecutionGateDecision decision, const std::function<void(int)> &on_error = {}) {
         std::lock_guard<std::mutex> lock(mu_);
         if (decision != ExecutionGateDecision::Go && decision != ExecutionGateDecision::Cancel)
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
@@ -99,11 +100,13 @@ public:
             device_, sizeof(ExecutionGateHeader), &host_->header, sizeof(ExecutionGateHeader),
             ACL_MEMCPY_HOST_TO_DEVICE, release_stream_
         );
+        if (rc != 0 && on_error) on_error(rc);
         // Even a failed publication must unblock every possibly queued waiter.
         // Its entry rejects a still-pending/invalid header without user work.
         for (auto notify : notifications_) {
             if (notify == nullptr) continue;
             const int notify_rc = aclrtRecordNotify(notify, release_stream_);
+            if (notify_rc != 0 && on_error) on_error(notify_rc);
             if (rc == 0) rc = notify_rc;
         }
         release_rc_ = rc;

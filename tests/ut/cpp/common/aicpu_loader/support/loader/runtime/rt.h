@@ -37,6 +37,7 @@ struct rtCpuKernelArgs_t {
         uint32_t argsSize{};
         rtHostInputInfo_t *hostInputInfoPtr{};
         uint16_t hostInputInfoNum{};
+        bool isNoNeedH2DCopy{};
     } baseArgs;
 };
 enum rtLoadBinaryOption { RT_LOAD_BINARY_OPT_CPU_KERNEL_MODE };

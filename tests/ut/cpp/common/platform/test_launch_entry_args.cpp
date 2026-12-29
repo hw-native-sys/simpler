@@ -38,8 +38,7 @@ CaptureAnswer capture;
 using namespace launch_entry_args_test;
 
 extern "C" rtError_t rtMalloc(void **ptr, uint64_t bytes, uint32_t, uint16_t) {
-    *ptr = std::malloc(bytes);
-    if (*ptr == nullptr) return -1;
+    if (posix_memalign(ptr, 64, bytes) != 0) return -1;
     std::memset(*ptr, kDeviceMark, bytes);
     return 0;
 }
@@ -65,15 +64,15 @@ extern "C" rtError_t rtMemcpy(void *dst, uint64_t capacity, const void *src, uin
     return 0;
 }
 extern "C" rtError_t
-rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t) {
+rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind, rtStream_t stream) {
     ++rts.copies;
     rts.last_copy_bytes = bytes;
     if (kind == RT_MEMCPY_DEVICE_TO_DEVICE) {
         EXPECT_TRUE(rts.recording);
-        rts.device_copies.push_back({dst, src, bytes});
     } else {
         EXPECT_EQ(kind, RT_MEMCPY_HOST_TO_DEVICE);
     }
+    if (rts.recording) rts.device_copies.push_back({dst, src, bytes, stream});
     EXPECT_EQ(capacity, bytes);
     if (rts.copy_rc != 0) {
         if (rts.partial_bytes_before_failure > 0) {
@@ -101,8 +100,7 @@ extern "C" aclError aclmdlRICaptureGetInfo(aclrtStream stream, aclmdlRICaptureSt
     return ACL_SUCCESS;
 }
 
-// A launch entry must admit a prepared run, because publication is the first
-// thing the launch does; only a kernel submission needs Published.
+// A prepared run may enter launch. Both kernels require publication.
 TEST_F(LaunchEntryArgs, AStagedSectionNoDescriptorNamesIsNotPublished) {
     std::array<unsigned char, 96> section{};
     section.fill(0x7c);

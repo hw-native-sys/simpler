@@ -51,7 +51,7 @@ _EXPORTED_ENV_VARS = (
     "ASCEND_OPP_PATH",
     MPI_DIRECT_STARTUP_TOKEN_ENV,
 )
-_A2A3_TIMEOUT_ENV_VARS = (
+_DEVICE_TIMEOUT_ENV_VARS = (
     "SIMPLER_OP_EXECUTE_TIMEOUT_US",
     "SIMPLER_STREAM_SYNC_TIMEOUT_MS",
     "SIMPLER_SCHEDULER_TIMEOUT_MS",
@@ -146,7 +146,7 @@ def _launcher_hostfile(topology: MpiDirectTopology):
 
 def _launcher_args(topology: MpiDirectTopology, hostfile_path: str) -> list[str]:
     # Use the same timeout profile for the supervisor's budget and remote device ranks.
-    exported = _EXPORTED_ENV_VARS + (_A2A3_TIMEOUT_ENV_VARS if topology.has_a2a3_devices else ())
+    exported = _EXPORTED_ENV_VARS + (_DEVICE_TIMEOUT_ENV_VARS if topology.device_cleanup_timeout_s is not None else ())
     args = ["-f", hostfile_path]
     for name in exported:
         if name == MPI_DIRECT_STARTUP_TOKEN_ENV:

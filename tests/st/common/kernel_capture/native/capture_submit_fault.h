@@ -51,6 +51,7 @@ struct CapturedLaunch {
 
 struct CapturedCpuLaunch {
     bool inline_runtime = false;
+    bool device_packet = false;
     uint32_t graph_bytes = 0;
     uint64_t image_bytes = 0;
     uint64_t working_address = 0;

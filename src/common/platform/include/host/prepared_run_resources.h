@@ -321,6 +321,9 @@ public:
     bool host_ended() const { return host_ended_; }
 
 private:
+    friend class DeviceRunnerBase;
+    void abandon_after_device_reset() { resources_.reset(); }
+
     std::shared_ptr<const PreparedRunResources> resources_;
     bool launched_{false};
     bool not_submitted_{false};

@@ -82,6 +82,8 @@ that ...".
 
 ## Index
 
+- [Program completion with Query alone](2026-12-program-query-only-retirement.md) retained an alternating 7 ms RTS launch stall despite removing status transfers. Same-boundary SDK retirement removed the stall but required further Host-latency work; zero-timeout Event synchronization was rejected by the tested SDKs.
+
 - [A5 HBG recorder polling on EP8](2026-12-hbg-recorder-polling.md) improved one device trial but increased mean orchestration time and slowest-rank latency across the paired trials. The pool keeps its condition variable.
 
 - [A5 HBG ordinary entry with a MIX completion proof](2026-11-a5-hbg-ordinary-entry-floor.md) increased the seven-case L0 sum by 0.528%.

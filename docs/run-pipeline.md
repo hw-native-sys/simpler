@@ -127,8 +127,8 @@ know those buffers exist.
    normally enqueue D2H on the AICPU stream after both kernels.
 3. At physical retirement the host copies from pinned storage into the borrowed
    destinations, or reads the device slices directly if pinned memory was
-   exhausted. Result observation checks the original streams and finalization
-   releases the remaining resources.
+   exhausted. Simpler checks the [Program result](design/run-completion-fence.md#program-completion)
+   and releases the remaining resources at finalization.
 
 The host owns state across these phases. An execution slot may return to
 the pool before its caller receives the result. The retained handle keeps

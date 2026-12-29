@@ -25,8 +25,11 @@
 
 #include <dlfcn.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <string>
+#include <thread>
 #include <vector>
 #include "acl/acl.h"
 #include "acl/error_codes/rt_error_codes.h"
@@ -196,6 +199,7 @@ DeviceRunner::~DeviceRunner() { finalize(); }
 // `src/common/platform/onboard/host/device_runner_base.cpp`.
 
 int DeviceRunner::ensure_acl_ready(int device_id) {
+    if (terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (device_id < 0) {
         LOG_ERROR("ensure_acl_ready: invalid device_id %d", device_id);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -574,12 +578,14 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (active.prepared == nullptr) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     PreparedExecution &prepared = *active.prepared;
     if (!prepared.resources_owned) {
-        const int rc = wait_run_fence(prepared);
+        const int rc = wait_execution_boundary(active);
         if (rc != 0) {
             log_run_failure(prepared, rc);
             recover_device_or_mark_unusable(rc);
         }
-        return DrainOutcome{rc, prepared.retirement_diagnostics_rc, prepared.physical_complete};
+        return DrainOutcome{
+            rc != 0 ? rc : program_result(active), prepared.retirement_diagnostics_rc, prepared.physical_complete
+        };
     }
     auto drain_cleanup = RAIIScopeGuard([this, &prepared]() {
         cleanup_execution(prepared, /*retire_aicore=*/true);
@@ -590,7 +596,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // reach `recover_device_or_mark_unusable`, and it is returned only once
     // the device side has finished normally.
     int diagnostics_rc = 0;
-    int rc = reap_run(prepared, &diagnostics_rc);
+    int rc = reap_run(active, &diagnostics_rc);
     if (rc != 0) {
         // The device/sync error remains authoritative over teardown errors.
         return DrainOutcome::device_error(rc, prepared.physical_complete);
@@ -616,10 +622,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // by this run's own core count rather than the runner's, which describes
     // whichever run launched last.
     print_handshake_results(prepared.kernel_args, prepared.num_aicore);
-    // Every device step above completed and published its own proof, so the
-    // device half is settled here. The diagnostics half still fails the run for
-    // the caller, and says nothing about the device.
-    return DrainOutcome::device_complete(diagnostics_rc);
+    // A committed runtime error can coexist with physical completion and a
+    // diagnostics failure. Keep both results and allow normal reclamation.
+    return DrainOutcome{program_result(active), diagnostics_rc, true};
 }
 
 void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool retire_aicore) noexcept {
@@ -670,22 +675,6 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool retire_ai
 
 void DeviceRunner::abandon_prepared_execution(PreparedExecution &prepared) noexcept {
     cleanup_execution(prepared, /*retire_aicore=*/true);
-}
-
-int DeviceRunner::create_run_stream(void **out) {
-    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    *out = nullptr;
-
-    rtStream_t stream = nullptr;
-    int rc = rtStreamCreate(&stream, 0);
-    if (rc != 0) {
-        LOG_ERROR("rtStreamCreate (run stream) failed: %d", rc);
-        ACL_LOG_ERROR_DETAIL(rc);
-        return rc;
-    }
-
-    *out = stream;
-    return 0;
 }
 
 int DeviceRunner::ensure_run_streams() {
@@ -955,7 +944,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 if (wait_rc != 0) return wait_rc;
                 whole_operator = true;
             }
-            const int output_rc = queue_program_outputs(prepared, streams.aicpu);
+            const int output_rc = queue_program_tensors(prepared, streams.aicpu);
             if (output_rc != 0) return output_rc;
             const int boundary_rc =
                 record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, -1, whole_operator);
@@ -964,6 +953,8 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
         }
     );
     if (result.rc != 0 && prepared.execution_gate && result.progress != LaunchProgress::NotStarted) {
+        // Cancellation can report a second SDK failure before launch returns.
+        note_program_sdk_error(result.rc);
         (void)release_execution_gate(prepared, ExecutionGateDecision::Cancel);
     }
     return result;
@@ -1012,14 +1003,15 @@ int DeviceRunner::queue_cross_run_wait(
     return record_cross_run_proof(prepared, waiter_stream);
 }
 
-int DeviceRunner::reap_run(PreparedExecution &prepared, int *diagnostics_rc) {
+int DeviceRunner::reap_run(ActiveExecution &active, int *diagnostics_rc) {
+    auto &prepared = *active.prepared;
     if (!prepared.streams.ready()) {
         LOG_ERROR("reap_run: this run has no stream binding");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const DfxRunConfig &dfx = prepared.dfx;
     const uint32_t pipeline_slot = prepared.pipeline_slot;
-    int rc = wait_run_fence(prepared);
+    int rc = wait_execution_boundary(active);
     if (rc != 0) {
         log_run_failure(prepared, rc);
         // The fence wait surfaces the AICore op-timeout (STARS-reaped op ->
@@ -1169,6 +1161,7 @@ void DeviceRunner::mark_device_unusable(int runtime_rc) {
 }
 
 void DeviceRunner::recover_device_or_mark_unusable(int aicore_rc) {
+    note_program_sdk_error(aicore_rc);
     mark_device_unusable(aicore_rc);
     // A borrowed context cannot drain or reset the caller's entire device.
     // Poison stops this runner's admission; recovery belongs to the caller.
@@ -1176,6 +1169,11 @@ void DeviceRunner::recover_device_or_mark_unusable(int aicore_rc) {
         LOG_ERROR("Execution error %d: borrowed device context marked unusable", aicore_rc);
         return;
     }
+
+    // A stopped Program Context keeps unresolved owners pinned until the
+    // worker exits. A standalone owner's force_reset_device() performs its
+    // own bounded drain and confirms generation end before releasing them.
+    if (program_fatal_code() != 0) return;
 
     // An AICore launch failure (207001) or an op-timeout reaped by STARS
     // (surfaced as 507000/507018/507046 at stream sync) leaves the device
@@ -1212,43 +1210,8 @@ void DeviceRunner::recover_device_or_mark_unusable(int aicore_rc) {
 
 namespace {
 
-// RAII: bring ACL up if needed, and finalize on scope exit ONLY if this guard
-// is the one that initialized it. On the L2 poison path the rt-layer runner
-// never brought ACL up (acl_ready_ is false, so finalize() did a bare
-// rtDeviceReset and no aclFinalize), so aclInit here genuinely initializes ACL
-// and we own its teardown. If some other owner already init'd ACL, aclInit
-// returns 100002 and we leave it alone — finalizing it would tear ACL down for
-// the rest of the process.
-class AclInitGuard {
-public:
-    AclInitGuard() {
-        aclError rc = aclInit(nullptr);
-        if (rc == ACL_SUCCESS) {
-            owns_ = true;
-            ok_ = true;
-        } else if (static_cast<int>(rc) == ACL_ERROR_REPEAT_INITIALIZE) {
-            ok_ = true;
-        } else {
-            LOG_ERROR("force_reset_device: aclInit failed: %d", static_cast<int>(rc));
-        }
-    }
-    ~AclInitGuard() {
-        if (owns_) {
-            (void)aclFinalize();
-        }
-    }
-    AclInitGuard(const AclInitGuard &) = delete;
-    AclInitGuard &operator=(const AclInitGuard &) = delete;
-    bool ok() const { return ok_; }
-
-private:
-    bool owns_{false};
-    bool ok_{false};
-};
-
-// RAII: bind the device to this thread for the force reset, and unbind it on
-// scope exit so the per-thread device reference does not leak into the next
-// Worker on this card.
+// One thread binding for reset or probe. Scope cleanup does not repeat an
+// explicit close attempt, including one whose release failed.
 class DeviceBindGuard {
 public:
     explicit DeviceBindGuard(int device_id) :
@@ -1260,10 +1223,13 @@ public:
             LOG_ERROR("force_reset_device: aclrtSetDevice(%d) failed: %d", device_id_, static_cast<int>(rc));
         }
     }
-    ~DeviceBindGuard() {
-        if (bound_) {
-            (void)aclrtResetDevice(device_id_);
-        }
+    ~DeviceBindGuard() { (void)close(); }
+    int close() {
+        if (!bound_) return 0;
+        bound_ = false;
+        const int rc = aclrtResetDevice(device_id_);
+        if (rc != ACL_SUCCESS) LOG_ERROR("force_reset_device: aclrtResetDevice(%d) failed: %d", device_id_, rc);
+        return rc;
     }
     DeviceBindGuard(const DeviceBindGuard &) = delete;
     DeviceBindGuard &operator=(const DeviceBindGuard &) = delete;
@@ -1282,6 +1248,49 @@ private:
 
 }  // namespace
 
+void DeviceRunner::drain_before_force_reset() {
+    using std::chrono::milliseconds;
+    using std::chrono::steady_clock;
+    // Ignore the diagnostic backlog. A notice already queued for this
+    // device before the drain must not shorten a later reset's wait.
+    const auto *monitor = dma_workspace_handle_ != nullptr ? fault_monitor_if_held() : nullptr;
+    DeviceFaultNoticeCursor cursor;
+    if (monitor != nullptr) cursor.skip_to_current(*monitor);
+    const auto start = steady_clock::now();
+    const auto deadline = start + milliseconds(timeout_config_.stream_sync_timeout_ms);
+    const int rc = aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
+    const auto core_failed = [](int code) {
+        return code == ACL_ERROR_RT_AICORE_EXCEPTION || code == ACL_ERROR_RT_AICORE_TIMEOUT;
+    };
+    if (dma_workspace_handle_ == nullptr || (!core_failed(rc) && !core_failed(program_fatal_code()))) return;
+
+    // With STOP the drain can return the AICore error while the AICPU
+    // scheduler is still running. Resetting CP-process SDMA streams then
+    // can block inside the driver for 150 s (#1425). Give the scheduler
+    // the remainder of this same drain budget to report its own failure.
+    // A notice only affects reset timing. It proves neither completion
+    // nor retirement, which still requires reset and a successful probe.
+    bool reported = false;
+    while (monitor != nullptr && steady_clock::now() < deadline) {
+        cursor.consume(*monitor, [&](const DeviceFaultNotice &notice) {
+            if (notice.device_id == static_cast<uint32_t>(device_id_) &&
+                (notice.error_code == ACL_ERROR_RT_AICPU_EXCEPTION ||
+                 notice.error_code == ACL_ERROR_RT_AICPU_TIMEOUT) &&
+                run_stream_ids_.attribute(notice.stream_id) == RunStreamIdentities::Attribution::Mine) {
+                reported = true;
+            }
+        });
+        if (reported) break;
+        std::this_thread::sleep_until(std::min(deadline, steady_clock::now() + milliseconds(10)));
+    }
+    if (monitor == nullptr) std::this_thread::sleep_until(deadline);
+    const auto elapsed = std::chrono::duration_cast<milliseconds>(steady_clock::now() - start);
+    LOG_WARN(
+        "SDMA teardown after AICore failure: first error=%d, drain rc=%d, AICPU notice=%d, elapsed_ms=%lld",
+        program_fatal_code(), rc, static_cast<int>(reported), static_cast<long long>(elapsed.count())
+    );
+}
+
 int DeviceRunner::force_reset_device() {
     if (device_id_ < 0) {
         teardown_recorder_.note_stage(TEARDOWN_STAGE_REFUSED);
@@ -1296,14 +1305,17 @@ int DeviceRunner::force_reset_device() {
         teardown_recorder_.note_stage(TEARDOWN_STAGE_REFUSED);
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    // aclrtResetDeviceForce is an ACL API; bring ACL up for the whole sequence,
-    // released on scope exit so a repeated poison-then-reset cycle in a
-    // long-lived process leaks no ACL state.
-    AclInitGuard acl_guard;
-    if (!acl_guard.ok()) {
-        LOG_ERROR("force_reset_device: ACL init failed; cannot reset device %d", device_id_);
-        teardown_recorder_.note_stage(TEARDOWN_STAGE_PREAMBLE_FAILED);
-        return PTO_RUNTIME_ERR_INTERNAL;
+    // ACL acquired here belongs to the runner's checked fatal finalization.
+    // An existing external initialization remains borrowed.
+    if (!acl_ready_) {
+        const int rc = aclInit(nullptr);
+        if (rc == ACL_SUCCESS) {
+            acl_ready_ = true;
+        } else if (rc != ACL_ERROR_REPEAT_INITIALIZE) {
+            LOG_ERROR("force_reset_device: aclInit failed: %d", rc);
+            teardown_recorder_.note_stage(TEARDOWN_STAGE_PREAMBLE_FAILED);
+            return rc;
+        }
     }
     {
         // Reset phase. Bind the device, best-effort drain (the op-timeout
@@ -1318,7 +1330,7 @@ int DeviceRunner::force_reset_device() {
             teardown_recorder_.note_stage(TEARDOWN_STAGE_PREAMBLE_FAILED);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        (void)aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
+        drain_before_force_reset();
         LOG_WARN("force_reset_device: calling aclrtResetDeviceForce(%d)", device_id_);
         aclError rc = aclrtResetDeviceForce(device_id_);
         teardown_recorder_.note_reset_api(TEARDOWN_RESET_API_ACL_RESET_DEVICE_FORCE, static_cast<int>(rc));
@@ -1375,6 +1387,8 @@ int DeviceRunner::force_reset_device() {
         LOG_ERROR("force_reset_device: post-reset probe rtFree on device %d failed: %d", device_id_, free_rc);
         return free_rc;
     }
+    const int unbind_rc = probe_bind.close();
+    if (unbind_rc != ACL_SUCCESS) return unbind_rc;
     LOG_WARN(
         "force_reset_device: aclrtResetDeviceForce(%d) established a usable device generation (probe confirmed)",
         device_id_
@@ -1526,6 +1540,7 @@ int DeviceRunner::finalize_impl() {
             c2c_ctrl_address_valid_ = false;
             c2c_ctrl_address_ = 0;
             device_id_ = -1;
+            program_fatal_code_.store(0, std::memory_order_release);
             device_unusable_.store(false, std::memory_order_release);
         }
         LOG_WARN("DeviceRunner finalized after fatal device failure");

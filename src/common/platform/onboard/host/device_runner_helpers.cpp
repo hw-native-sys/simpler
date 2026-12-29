@@ -21,6 +21,7 @@
 #include <runtime/rt.h>
 
 #include <cstring>
+#include <memory>
 #include <type_traits>
 
 #include "acl/acl.h"
@@ -32,7 +33,7 @@
 
 namespace {
 
-int query_stream_nonblocking(rtStream_t stream, const char *name) {
+int query_stream_nonblocking(rtStream_t stream, const char *name, const std::function<void(int)> &on_error) {
     if (stream == nullptr) {
         LOG_ERROR("rtStreamQuery (%s) received a null stream", name);
         return SIMPLER_NATIVE_RUN_POLL_ERROR;
@@ -42,6 +43,7 @@ int query_stream_nonblocking(rtStream_t stream, const char *name) {
     if (rc == RT_ERROR_NONE) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     if (rc == ACL_ERROR_RT_STREAM_NOT_COMPLETE) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
 
+    on_error(static_cast<int>(rc));
     LOG_ERROR("rtStreamQuery (%s) failed: %d", name, static_cast<int>(rc));
     ACL_LOG_ERROR_DETAIL(rc);
     return SIMPLER_NATIVE_RUN_POLL_ERROR;
@@ -63,11 +65,13 @@ int query_stream_error(rtStream_t stream, const char *name) {
 
 }  // namespace
 
-int query_stream_pair_nonblocking(rtStream_t aicpu_stream, rtStream_t aicore_stream) {
+int query_stream_pair_nonblocking(
+    rtStream_t aicpu_stream, rtStream_t aicore_stream, const std::function<void(int)> &on_error
+) {
     // Query both even when the first is pending. Besides making completion a
     // true pair fence, this preserves an error from either device queue.
-    const int aicpu_rc = query_stream_nonblocking(aicpu_stream, "AICPU");
-    const int aicore_rc = query_stream_nonblocking(aicore_stream, "AICore");
+    const int aicpu_rc = query_stream_nonblocking(aicpu_stream, "AICPU", on_error);
+    const int aicore_rc = query_stream_nonblocking(aicore_stream, "AICore", on_error);
     if (aicpu_rc == SIMPLER_NATIVE_RUN_POLL_ERROR || aicore_rc == SIMPLER_NATIVE_RUN_POLL_ERROR) {
         return SIMPLER_NATIVE_RUN_POLL_ERROR;
     }
@@ -232,13 +236,8 @@ int stage_graph_section(SlotPersistentArgs &slot, const void *bytes, size_t leng
 
 void *KernelArgsHelper::launch_payload() {
     if (launch_payload_ == nullptr) return nullptr;
-    {
-        // The header, as of this submission. Arming runs between publication
-        // and here and writes into `args`, so copying it earlier would send the
-        // device a run's stale bases. The entry region behind it is not
-        // rewritten: it holds the prepare snapshot's values.
-        std::memcpy(launch_payload_, &args, sizeof(KernelArgs));
-    }
+    // Arming supplies this run's bases. The entry tail keeps its prepare snapshot.
+    std::memcpy(launch_payload_, &args, sizeof(KernelArgs));
     return launch_payload_;
 }
 
@@ -273,6 +272,22 @@ static int release_device_snapshot(SlotPersistentArgs &slot, MemoryAllocator &al
     return 0;
 }
 
+static int reserve_device_snapshot(SlotPersistentArgs &slot, MemoryAllocator &allocator, size_t bytes) {
+    if (slot.snapshot_capacity >= bytes) return 0;
+    if (int rc = release_device_snapshot(slot, allocator); rc != 0) return rc;
+    int alloc_rc = 0;
+    slot.device_snapshot = allocator.alloc(bytes, &alloc_rc);
+    // Even an error can return a tracked allocation. A failed release leaves
+    // the block at zero capacity for checked retry during slot retirement.
+    if (alloc_rc != 0) {
+        const int release_rc = release_device_snapshot(slot, allocator);
+        return release_rc;
+    }
+    if (!slot.device_snapshot) return 0;
+    slot.snapshot_capacity = bytes;
+    return 0;
+}
+
 int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
     if (!runtime_args_prepared() || snapshot_source_ || slot_->private_initialization_pending)
         return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -282,16 +297,8 @@ int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
     auto &slot = *slot_;
     const int reserve_rc = reserve_upload_source(slot, bytes, allocate_rt_pinned_host, /*optional=*/true);
     if (reserve_rc != 0 || slot.runtime_upload_bytes < bytes) return reserve_rc;
-    if (slot.snapshot_capacity < bytes) {
-        const int release_rc = release_device_snapshot(slot, *allocator_);
-        if (release_rc != 0) return release_rc;
-        int alloc_rc = 0;
-        slot.device_snapshot = allocator_->alloc(bytes, &alloc_rc);
-        // An error output can still own storage but cannot back a device copy.
-        if (alloc_rc != 0) return release_device_snapshot(slot, *allocator_);
-        if (!slot.device_snapshot) return 0;
-        slot.snapshot_capacity = bytes;
-    }
+    const int device_rc = reserve_device_snapshot(slot, *allocator_, bytes);
+    if (device_rc != 0 || !slot.device_snapshot) return device_rc;
     auto *host = static_cast<std::byte *>(slot.runtime_upload_source);
     size_t written = 0;
     const int pack_rc =
@@ -313,8 +320,7 @@ int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
     return 0;
 }
 
-int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink) {
-    if (runtime_args_state_ != RuntimeArgsState::Prepared || stream == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+int KernelArgsHelper::assemble_launch_payload() {
     if (slot_ == nullptr || slot_->shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     if (plan_.supported && !entry_args_prepared_) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot_->private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -355,7 +361,7 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     const size_t package_bytes = layout.packet_bytes;
     const size_t image_offset = layout.image_offset;
     const size_t image_section_bytes = layout.image_section_bytes;
-    // RTS patches the submitted packet. The final Graph section determines where its image starts.
+    // RTS relocation uses offsets in the complete packet.
     if (image.relocation_count != 0) {
         const auto base = static_cast<uint32_t>(layout.data_offset);
         launch_relocations_.reserve(image.relocation_count);
@@ -406,6 +412,16 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
             execution_image_package_ = std::move(slot_->launch_package);
             launch_payload_ = execution_image_package_.data();
         }
+    }
+    return 0;
+}
+
+int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink &sink) {
+    if (stream == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (runtime_args_state_ == RuntimeArgsState::Prepared) {
+        if (const int rc = assemble_launch_payload(); rc != 0) return rc;
+    } else {
+        return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     runtime_args_state_ = RuntimeArgsState::Empty;
     int rc = 0;

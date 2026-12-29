@@ -525,6 +525,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         "discard_unlaunched_ccu",
         "request_ordered_preparation",
         "finish_and_publish",
+        "exit_on_program_fatal",
         "write_result",
         "publish_terminal",
         "fail_run",
@@ -588,6 +589,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     namespace.update(
         parent_pid=parent_pid,
         chip_platform="a2a3",
+        isolated_program=True,
         import_registry=group.imports[0],
         registry={1: ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])},
         cw=SimpleNamespace(_submit_chip_run_materialized=native),
@@ -633,7 +635,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             namespace["request_ordered_preparation"](staged)
         assert key in child._uses
         if outcome == "prepare-front-refused":
-            code, message = namespace["finish_and_publish"](staged, None)
+            code, message = namespace["finish_and_publish"](staged, None, completed_capacity=None)
             assert code == 1 and "front preparation failed" in message
         else:
             namespace["fail_run"](staged, str(failure.value))

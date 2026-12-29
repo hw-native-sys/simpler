@@ -773,8 +773,15 @@ alive even if no address was published. Such a retained owner cannot serve
 new requests. Fatal teardown avoids cleanup calls on stale device resources.
 
 While the Worker holds SDMA streams, fatal teardown allows one force reset.
-A2/A3 starts the bounded device drain without a fixed delay. Recovery
-requires a successful post-reset probe. If recovery fails, the Worker
+The A2/A3 owner starts the bounded device drain as soon as host readers stop.
+With STOP, an AICore exception or timeout can abort the Context while the
+AICPU scheduler is still running. Reset at that point can stall in the
+driver while it releases the SDMA streams. After an AICore failure the
+owner uses the remaining drain budget to watch for a new AICPU failure
+notice on one of its run streams. If the callback is unavailable or no
+matching notice arrives, reset starts at the original drain deadline.
+The notice only guides timing. Recovery requires a successful reset and
+post-reset probe. If recovery fails, the Worker
 quarantines the old resources. A confirmed reset invalidates device handles.
 The abandoned PTO-ISA manager remains allocated until process exit.
 See [#1425](https://github.com/hw-native-sys/simpler/issues/1425) for recovery
@@ -1621,7 +1628,16 @@ every earlier parent. Groups require ordered activation even without a
 domain fence. If neither condition for early activation holds, the
 communication constraint keeps the whole-parent physical END fence.
 
-This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries. Unknown partial submission retains resources and poisons admission; it is not reported as a clean cancellation. The existing failure contract remains conservative: all launched consumers must prove last use before their loans retire. Result observation retains the SDK stream synchronization verdict; a device completion record alone does not replace it. An unknown drain or partially failed launch retains storage, and poisoned communication cleanup refuses domain release, session destruction and reset. This does not promise transparent recovery after a failed communication run. Explicit domain release continues to use ordered cleanup.
+This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries.
+
+An unknown partial submission retains resources and stops admission.
+All launched consumers must prove last use before their loans retire.
+The [Program result](design/run-completion-fence.md#program-completion)
+requires the original completion proofs, retained SDK status, required output
+handling and cleanup on A2/A3 and A5. The private record supplies failure
+diagnostics, not a success prerequisite. An unknown drain retains storage. Failed communication
+cleanup can block domain release, session destruction and reset. Explicit
+domain release continues to use ordered cleanup.
 
 The query `comm_query_domain_allocation` takes a communication session and an allocation ID and returns the address ranges for that allocation's context and windows. The Worker uses those ranges to associate a task's device span with its allocation and holds a loan through the task's last use. A supported runtime that omits all six native domain-owner entry points uses the existing serial fallback for untracked domain spans. A runtime that exports any of the six must export all six plus `comm_query_domain_allocation`. Initialization rejects an incomplete set.
 

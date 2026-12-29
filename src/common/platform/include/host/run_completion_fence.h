@@ -75,8 +75,8 @@ private:
  * A stream query answers "is this queue drained", which is a fact about the
  * queue rather than about a run. Once a successor is queued behind a
  * predecessor, that answer covers the successor too, so a run's own completion
- * needs a boundary of its own: an event recorded on each stream immediately
- * after that stream's kernel. Stream order then makes the event complete only
+ * needs a boundary of its own: an event recorded after each stream's last
+ * operation, including tensor outputs. Stream order makes the event complete only
  * after the kernel it follows has exited, and a run is device-complete when
  * both of its recorded boundaries complete. Neither one alone establishes it —
  * the two kernels handshake, so either may still be running while the other has
@@ -202,6 +202,7 @@ public:
     using QueryEventFn = std::function<int(void *event, bool *complete)>;
     using WaitEventFn = std::function<int(void *event, int timeout_ms)>;
     using DestroyEventFn = std::function<int(void *event)>;
+    using RetireReadyEventFn = std::function<int(void *event)>;
 
     struct DeviceEventOps {
         CreateEventFn create;
@@ -209,6 +210,18 @@ public:
         QueryEventFn query;
         WaitEventFn wait;
         DestroyEventFn destroy;
+        RetireReadyEventFn retire_ready;
+
+        // Dependency observers use raw query. A completion owner also retires
+        // SDK resources before caching success; a successful wait already does so.
+        int query_and_retire_ready(void *event, bool *complete) const {
+            int rc = query(event, complete);
+            if (rc == 0 && *complete && retire_ready) {
+                rc = retire_ready(event);
+                if (rc != 0) *complete = false;
+            }
+            return rc;
+        }
     };
 
     explicit RunCompletionFence(DeviceEventOps ops) :
@@ -308,7 +321,7 @@ public:
     }
 
     /**
-     * Query both boundaries without waiting.
+     * Observe both boundaries without waiting for pending device work.
      *
      * Reports `Pending` rather than waiting behind the run's owner: drain holds
      * the state for the whole of its bounded wait, and a progress thread that
@@ -329,7 +342,7 @@ public:
             const auto role = static_cast<StreamRole>(index);
             if (target.complete) continue;
             bool complete = false;
-            int rc = ops_.query(target.event, &complete);
+            int rc = ops_.query_and_retire_ready(target.event, &complete);
             if (rc != 0 || complete) trace_observation(role, "query", rc, complete, cached, true);
             if (rc != 0) {
                 if (target.error == 0) target.error = rc;
@@ -374,7 +387,7 @@ public:
     }
 
     /**
-     * Query one recorded boundary of one run, without waiting and without
+     * Observe one recorded boundary without waiting for pending device work or
      * touching that run's own completion facts.
      *
      * Separate from `poll` because this answers a question *about* a run asked
@@ -753,7 +766,7 @@ private:
             bool complete = false;
             if ((now || slice) && target.error != 0) return target.error;
             if (now) {
-                rc = ops_.query(target.event, &complete);
+                rc = ops_.query_and_retire_ready(target.event, &complete);
                 if (rc != 0 || complete) trace_observation(role, "query", rc, complete, cached, true);
             }
             if (rc == 0 && !complete) {

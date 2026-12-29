@@ -208,7 +208,7 @@ int copy_in_host_inputs(const RuntimeT &runtime, const Api &api) {
 }
 
 // The slot may already be serving a successor. Read each output from the
-// original bound address, continuing after a failed copy to deliver the rest.
+// original bound address, returning the first error but still delivering the rest.
 template <class RuntimeT, class Api>
 int copy_back_host_outputs(const RuntimeT &runtime, const Api &api) {
     const auto &transfers = runtime.host_transfers();
@@ -224,7 +224,7 @@ int copy_back_host_outputs(const RuntimeT &runtime, const Api &api) {
         );
         if (status != 0) {
             LOG_ERROR("Failed to copy tensor %d from device: %d", i, status);
-            rc = status;
+            if (rc == 0) rc = status;
         }
     }
     return rc;

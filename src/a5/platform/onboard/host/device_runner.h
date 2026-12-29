@@ -300,14 +300,16 @@ private:
     std::mutex stream_admission_mu_;
     bool default_streams_admitted_{false};
     aclrtEvent stream_admission_event_{nullptr};
-    // A physical slot can be refilled before the original handle observes both SDK streams.
+    // The stream lease can outlive the physical slot until the handle delivers its result.
     RunStreamPairPool run_streams_{
         run_stream_ids_,
-        [](void **stream) {
-            return rtStreamCreate(stream, 0);
+        [this](void **stream) {
+            return create_program_stream(stream);
         },
-        [](void *stream) {
-            return rtStreamDestroy(stream);
+        [this](void *stream) {
+            const int rc = rtStreamDestroy(stream);
+            if (rc != 0) note_program_sdk_error(rc);
+            return rc;
         },
         [this](void *aicpu, void *aicore) {
             return admit_program_streams(aicpu, aicore);

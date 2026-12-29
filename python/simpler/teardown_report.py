@@ -22,10 +22,8 @@ keeps them apart.
 confirmed reset invalidates that device generation's allocations rather than
 making an old device pointer reusable.
 
-Only a2a3 `host_build_graph` onboard publishes a teardown report today. The
-onboard platform runner is shared across runtimes, so the runtime itself opts
-in; one that has not answers "nothing recorded", which reads back as an
-uncommitted record.
+An isolated Program child reports a fatal exit without reset before leaving
+the process. On the finalize path, reporting is opt-in for each runtime.
 """
 
 from __future__ import annotations
@@ -145,6 +143,25 @@ def encode_teardown_report_payload(report_bytes: bytes, *, child_pid: int) -> by
     stamped[0:_SCHEMA_BYTES] = b"\x00" * _SCHEMA_BYTES
     struct.pack_into("=i", stamped, _SCHEMA_BYTES, child_pid)
     return bytes(stamped)
+
+
+def encode_program_exit_payload(*, child_pid: int, device_id: int, fatal_code: int) -> bytes:
+    """Record the native failure that made the isolated child skip finalize."""
+    return _WIRE.pack(
+        0,
+        child_pid,
+        device_id,
+        TeardownPath.FATAL,
+        TeardownResetStage.NOT_ATTEMPTED,
+        TeardownResetApi.NONE,
+        0,
+        0,
+        0,
+        fatal_code,
+        0,
+        0,
+        0,
+    )
 
 
 def decode_teardown_report(raw: bytes, *, expected_pid: int) -> TeardownReport:
