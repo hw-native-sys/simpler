@@ -20,7 +20,7 @@ inline __aicore__ void trigger_window(__gm__ int64_t *args, uint32_t offset, uin
     if (args[offset + 3] == 0) {
         // Length zero is this test kernel's exit-only request.
         const uint64_t words[7]{};
-        (void)submit_ccu_mission(ctx, comm, ccu_id, words, sizeof(words));
+        (void)send_request_entry(ctx, CcuTrigger(comm, ccu_id, words, sizeof(words)));
         return;
     }
     const uint64_t round = args[offset + 2] - (ccu_id == 1 ? 2 : 1);
@@ -36,14 +36,12 @@ inline __aicore__ void trigger_window(__gm__ int64_t *args, uint32_t offset, uin
         {Arg::Kind::Scalar, 0, target, 0},
         {Arg::Kind::Scalar, 0, source, 0}
     };
-    uint64_t words[10]{};
-    uint64_t bytes = 0;
-    const bool resolved = simpler::ccu::resolve_call_args(comm, call_args, words, bytes);
+    const auto request = CcuTrigger(comm, ccu_id, call_args);
     auto *audit = reinterpret_cast<__gm__ Tensor *>(args[offset]);
     auto *out = reinterpret_cast<__gm__ uint64_t *>(audit->buffer.addr) + audit->start_offset;
     for (uint32_t i = 0; i < 7; ++i)
-        out[i] = words[i];
-    out[7] = resolved && bytes == 56 && submit_ccu_mission(ctx, comm, ccu_id, call_args);
+        out[i] = request.data[i];
+    out[7] = send_request_entry(ctx, request);
     dcci(out, cache_line_t::ENTIRE_DATA_CACHE);
     dsb(DSB_DDR);
 }

@@ -36,5 +36,5 @@ inline __aicore__ void trigger_mission(__gm__ int64_t *args, uint32_t offset, ui
     }
     const uint64_t output_index = output->start_offset + (mode == 3 ? 1 : 0);
     uint64_t parameters[]{output->buffer.addr + output_index * sizeof(uint64_t), value, mode != 0};
-    (void)submit_ccu_mission(ctx, comm, ccu_id, parameters, sizeof(parameters));
+    (void)send_request_entry(ctx, CcuTrigger(comm, ccu_id, parameters, sizeof(parameters)));
 }

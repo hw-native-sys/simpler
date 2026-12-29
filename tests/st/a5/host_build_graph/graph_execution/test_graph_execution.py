@@ -184,7 +184,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
             return;
         }
         auto ctx = get_async_ctx(args);
-        (void)submit_ccu_mission(ctx, nullptr, 0, nullptr, 0);
+        (void)send_request_entry(ctx, CcuTrigger(nullptr, 0, nullptr, 0));
     }
     dsb((mem_dsb_t)0);
     pipe_barrier(PIPE_ALL);

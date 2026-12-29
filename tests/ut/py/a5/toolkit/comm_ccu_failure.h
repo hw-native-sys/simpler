@@ -45,18 +45,50 @@ extern "C" aclError aclrtStreamQuery(aclrtStream stream, aclrtStreamStatus *stat
     return state.query_error;
 }
 
-extern "C" CcuResult HcommCcuGetMemToken(uint64_t, uint64_t, uint64_t *token) {
-    *token = 1;
+extern "C" CcuResult HcommCcuGetMemToken(uint64_t address, uint64_t bytes, uint64_t *token) {
+    if (!address || !bytes || simpler::ccu::fail_window_token) return CCU_E_PARA;
+    *token = address ^ bytes;
     return CCU_SUCCESS;
 }
+
+static void test_ccu_memory_tokens() {
+    using namespace simpler::ccu;
+    uint64_t token{};
+    assert(query_window_token(0x4000, 512, token) && token == 0x4200);
+    HcommDomainResourceBackend backend;
+    HcommPreparedMission mission{};
+    mission.parameter_alignment = 64;
+    mission.ccu_id = 3;
+    fail_window_token = true;
+    assert(!query_window_token(0x4000, 512, token));
+    try {
+        backend.prepare({mission}, 41);
+        assert(false);
+    } catch (const std::runtime_error &error) {
+        assert(std::string(error.what()).find("ccu_id=3") != std::string::npos);
+        assert(mappings.empty());
+    }
+    fail_window_token = false;
+    // Retry the same generation. Even a zero-byte payload needs a token for its one-byte allocation.
+    const auto *workspace = reinterpret_cast<const SimplerCcuWorkspace *>(backend.prepare({mission}, 41));
+    const auto *control = reinterpret_cast<const SimplerCcuControl *>(workspace->controls_addr) + mission.ccu_id;
+    assert(control->parameter_size == 0 && control->parameter_token == (control->parameter_addr ^ 1));
+    backend.discard(41);
+    assert(backend.close() && mappings.empty());
+}
+
 extern "C" HcclResult
 HcclThreadAcquireWithStream(HcclComm, CommEngine engine, aclrtStream stream, uint32_t, ThreadHandle *thread) {
     assert(engine == COMM_ENGINE_CCU);
     *thread = reinterpret_cast<uint64_t>(stream);
     return HCCL_SUCCESS;
 }
-extern "C" CcuResult HcommCcuKernelLaunch(ThreadHandle thread, CcuKernelHandle, const void *, uint32_t) {
+static constexpr uint64_t kTestParameterBytes = 8;
+extern "C" CcuResult HcommCcuKernelLaunch(ThreadHandle thread, CcuKernelHandle, const void *args, uint32_t count) {
     assert(ccu_test_streams.count(reinterpret_cast<aclrtStream>(thread)));
+    assert(count == SIMPLER_CCU_TASK_ARGUMENT_COUNT);
+    const auto *words = static_cast<const uint64_t *>(args);
+    assert(words[0] && words[1] == (words[0] ^ kTestParameterBytes));
     return CCU_SUCCESS;
 }
 extern "C" aclError aclrtLaunchKernelWithHostArgs(
@@ -87,7 +119,7 @@ add_ccu_abort_registration(CommHandle h, uint64_t id, uint32_t mission_count = 1
             mission.ready_gate_address = 0x1000 + i * 64;
             mission.trigger_gate_address = 0x2000 + i * 64;
             mission.done_gate_address = 0x3000 + i * 64;
-            mission.parameter_size = 8;
+            mission.parameter_size = kTestParameterBytes;
             mission.parameter_alignment = 64;
             missions.push_back(mission);
         }
@@ -229,9 +261,56 @@ extern "C" HcclResult HcclGetCommName(HcclComm, char *name) {
     return HCCL_SUCCESS;
 }
 
-extern "C" HcclResult HcclRankGraphGetLinks(HcclComm comm, uint32_t, uint32_t, uint32_t, CommLink **, uint32_t *) {
+static std::vector<uint32_t> peer_dies;
+
+extern "C" HcclResult
+HcclRankGraphGetLinks(HcclComm comm, uint32_t, uint32_t, uint32_t, CommLink **links, uint32_t *count) {
     assert(live_ccu_communicators.count(comm) == 1);
-    return HCCL_E_INTERNAL;
+    if (peer_dies.empty()) return HCCL_E_INTERNAL;
+    static CommLink link{};
+    link.linkAttr.linkProtocol = COMM_PROTOCOL_UBC_CTP;
+    *links = &link;
+    *count = 1;
+    return HCCL_SUCCESS;
+}
+
+extern "C" HcclResult
+HcclChannelAcquire(HcclComm, CommEngine engine, const HcclChannelDesc *descs, uint32_t count, ChannelHandle *channels) {
+    assert(engine == COMM_ENGINE_CCU && count == peer_dies.size());
+    for (uint32_t i = 0; i < count; ++i)
+        channels[i] = 1 + descs[i].remoteRank;
+    return HCCL_SUCCESS;
+}
+
+extern "C" CcuResult HcommCcuInsResDescCreate(uint32_t die, HcommCcuResDescHandle *desc) {
+    *desc = die + 1;
+    return CCU_SUCCESS;
+}
+extern "C" CcuResult HcommCcuInsResDescDestroy(HcommCcuResDescHandle) { return CCU_SUCCESS; }
+extern "C" CcuResult
+HcommCcuKernelQueryResReq(const void *, const void **args, uint32_t count, HcommCcuResDescHandle desc) {
+    assert(count == 1);
+    const auto channel = *static_cast<const ChannelHandle *>(args[0]);
+    assert(channel == 1 || channel == 3);
+    return peer_dies.at(channel == 1 ? 0 : 1) == desc - 1 ? CCU_SUCCESS : CCU_E_PARA;
+}
+
+static void test_ccu_channel_die() {
+    using namespace simpler::ccu;
+    const auto base = reinterpret_cast<HcclComm>(1);
+    std::shared_ptr<HcommDomainChannels> domain;
+    peer_dies = {1, 1};
+    create_hcomm_domain_channels(base, 41, {2, 0, 1}, 1, domain, COMM_CCU_MODE_SCHED);
+    assert(domain->die == 1 && domain->channels[0] == 1 && domain->channels[1] == 0 && domain->channels[2] == 3);
+    assert(domain->close());
+    domain.reset();
+    peer_dies = {0, 1};
+    try {
+        create_hcomm_domain_channels(base, 42, {2, 0, 1}, 1, domain, COMM_CCU_MODE_SCHED);
+        assert(false);
+    } catch (const std::runtime_error &) {
+        assert(domain && !domain->communicator && live_ccu_communicators.empty());
+    }
 }
 
 static void test_ccu_communicator_modes(const char *module_path) {

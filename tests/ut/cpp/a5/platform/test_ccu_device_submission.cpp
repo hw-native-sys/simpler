@@ -77,29 +77,6 @@ struct Fixture {
         mission.done = {reinterpret_cast<uint64_t>(&done), 1};
     }
 };
-TEST(CcuDeviceSubmission, RegistersDoneBeforeWritingParametersOrTrigger) {
-    Fixture f;
-    const uint64_t input[]{19, 23};
-    ASSERT_TRUE(simpler::ccu::submit_mission(&f.mission, input, sizeof(input), [&](uint64_t address, uint64_t mask) {
-        EXPECT_EQ(address, f.mission.done.address);
-        EXPECT_EQ(mask, 1U);
-        EXPECT_EQ(f.parameters[0], 0U);
-        EXPECT_EQ(f.trigger, 0U);
-        return true;
-    }));
-    EXPECT_EQ(f.parameters[0], 19U);
-    EXPECT_EQ(f.parameters[1], 23U);
-    EXPECT_EQ(f.trigger, (uint64_t{1} << 63) | 1);
-}
-TEST(CcuDeviceSubmission, RegistrationFailureDoesNotPublishParametersOrTrigger) {
-    Fixture f;
-    const uint64_t input[]{19, 23};
-    EXPECT_FALSE(simpler::ccu::submit_mission(&f.mission, input, sizeof(input), [](uint64_t, uint64_t) {
-        return false;
-    }));
-    EXPECT_EQ(f.parameters[0], 0U);
-    EXPECT_EQ(f.trigger, 0U);
-}
 TEST(CcuDeviceSubmission, DirectCallableIndexChecksBoundsAndGeneration) {
     Fixture f;
     SimplerCcuControl missions[]{f.mission, f.mission};
@@ -120,16 +97,6 @@ TEST(CcuDeviceSubmission, DirectCallableIndexChecksBoundsAndGeneration) {
     EXPECT_EQ(simpler::ccu::ccu_control(&workspace, 1), nullptr);
     workspace.struct_size = 2;
     EXPECT_EQ(simpler::ccu::ccu_control(&workspace, 0), nullptr);
-}
-TEST(CcuDeviceSubmission, RejectsAliasedEventsBeforeRegisteringCompletion) {
-    Fixture f;
-    f.mission.done.address = f.mission.trigger.address;
-    const uint64_t input[]{19, 23};
-    EXPECT_FALSE(simpler::ccu::submit_mission(&f.mission, input, sizeof(input), [](uint64_t, uint64_t) {
-        ADD_FAILURE();
-        return true;
-    }));
-    EXPECT_EQ(f.trigger, 0U);
 }
 TEST(CcuDeviceSubmission, PreservesLogicalPeerScalarRegardlessOfPhysicalRankMapping) {
     CommCcuWindow windows[]{{0x1000, 1024, 17, 4, 0}, {0x8000, 1024, 29, 2, 0}};

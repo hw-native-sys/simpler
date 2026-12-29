@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -31,15 +32,23 @@
 
 #include "ccu_domain_registration_hcomm.h"
 #include "ccu_run_lifecycle_hcomm.h"
+#include "comm/ccu/ccu_sdk_primitives.h"
 #include "common/unified_log.h"
 
-extern "C" CcuResult CcuNotifyWait(ChannelHandle channel, uint32_t local_notify_index, uint16_t mask);
+// PTO-ISA names AscendC::ccu explicitly. CANN 9.3 also ships the primitives under hcomm::ccu.
+namespace AscendC::ccu {
+using namespace ::hcomm::ccu;
+}
+#include <pto/comm/async/ccu/ccu_device.hpp>
+#include <pto/comm/async/ccu/ccu_resources.hpp>
 
 namespace simpler::ccu {
 
 bool query_window_token(uint64_t address, uint64_t size, uint64_t &token) {
-    return HcommCcuGetMemToken(address, size, &token) == HCCL_SUCCESS;
+    // MemToken only needs the local allocation. The domain owns its communicator and streams.
+    return pto::comm::ccu::CcuDevice{}.MemToken(address, size, token);
 }
+
 namespace {
 
 [[noreturn]] void fail(const char *operation, int code) {
@@ -68,8 +77,6 @@ void check_communicator(int code, const char *operation, CommCcuMode mode) {
     }
 }
 
-CcuResult probe_channel_die(const ChannelHandle *channel) { return CcuNotifyWait(*channel, 0, 1); }
-
 std::string sibling_trigger_binary() {
     Dl_info info{};
     if (::dladdr(reinterpret_cast<const void *>(&prepare_hcomm_ccu_callable), &info) == 0 || info.dli_fname == nullptr)
@@ -79,15 +86,14 @@ std::string sibling_trigger_binary() {
     return (slash == std::string::npos ? std::string(".") : path.substr(0, slash)) + "/ccu_event_trigger.o";
 }
 
-std::array<uint64_t, SIMPLER_CCU_MAX_RANKS>
-acquire_peer_channels(HcclComm communicator, uint32_t rank, uint32_t rank_count) {
+void acquire_peer_channels(HcommDomainChannels &domain, uint32_t rank, uint32_t rank_count) {
     std::vector<HcclChannelDesc> descriptors;
     std::vector<uint32_t> peers;
     for (uint32_t peer = 0; peer < rank_count; ++peer) {
         if (peer == rank) continue;
         CommLink *links = nullptr;
         uint32_t link_count = 0;
-        check(HcclRankGraphGetLinks(communicator, 0, rank, peer, &links, &link_count), "HcclRankGraphGetLinks");
+        check(HcclRankGraphGetLinks(domain.communicator, 0, rank, peer, &links, &link_count), "HcclRankGraphGetLinks");
         for (uint32_t i = 0; i < link_count; ++i) {
             if (links[i].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP) continue;
             HcclChannelDesc descriptor{};
@@ -105,35 +111,19 @@ acquire_peer_channels(HcclComm communicator, uint32_t rank, uint32_t rank_count)
     }
     std::vector<ChannelHandle> handles(peers.size());
     check(
-        HcclChannelAcquire(communicator, COMM_ENGINE_CCU, descriptors.data(), descriptors.size(), handles.data()),
+        HcclChannelAcquire(
+            domain.communicator, COMM_ENGINE_CCU, descriptors.data(), descriptors.size(), handles.data()
+        ),
         "HcclChannelAcquire(all peers)"
     );
-    std::array<uint64_t, SIMPLER_CCU_MAX_RANKS> channels{};
-    for (size_t i = 0; i < peers.size(); ++i) {
-        if (handles[i] == 0) throw std::runtime_error("HcclChannelAcquire returned a null peer channel");
-        channels[peers[i]] = handles[i];
-    }
-    return channels;
-}
-
-uint32_t find_channel_die(ChannelHandle channel) {
-    int32_t selected = -1;
-    const void *arguments[] = {&channel};
-    for (uint32_t die = 0; die < 2; ++die) {
-        HcommCcuResDescHandle descriptor{};
-        check(HcommCcuInsResDescCreate(die, &descriptor), "HcommCcuInsResDescCreate(probe)");
-        const int query =
-            HcommCcuKernelQueryResReq(reinterpret_cast<const void *>(probe_channel_die), arguments, 1, descriptor);
-        check(HcommCcuInsResDescDestroy(descriptor), "HcommCcuInsResDescDestroy(probe)");
-        if (query == CCU_SUCCESS) {
-            if (selected >= 0) throw std::runtime_error("CCU channel maps to multiple IO dies");
-            selected = static_cast<int32_t>(die);
-        } else if (query != CCU_E_PARA && query != CCU_E_UNAVAIL) {
-            fail("HcommCcuKernelQueryResReq(channel probe)", query);
-        }
-    }
-    if (selected < 0) throw std::runtime_error("CCU channel has no usable IO die");
-    return static_cast<uint32_t>(selected);
+    if (std::find(handles.begin(), handles.end(), 0) != handles.end())
+        throw std::runtime_error("HcclChannelAcquire returned a null peer channel");
+    std::optional<uint32_t> die;
+    check(pto::comm::ccu::QueryCcuChannelsDie(handles, die), "QueryCcuChannelsDie");
+    if (!die) throw std::runtime_error("CCU domain has no peer channel");
+    domain.die = *die;
+    for (size_t i = 0; i < peers.size(); ++i)
+        domain.channels[peers[i]] = handles[i];
 }
 
 SimplerCcuRegistrationBinding binding_for(
@@ -175,11 +165,14 @@ public:
             prepared.event_result = event_result;
             auto &resources = prepared.resources;
             std::vector<SimplerCcuControl> descriptors;
+            pto::comm::ccu::CcuDevice device;
             for (const auto &mission : missions) {
-                const auto parameter_address =
-                    allocate(std::max<uint64_t>(mission.parameter_size, 1), mission.parameter_alignment);
-                const auto parameter_token = token(parameter_address, std::max<uint64_t>(mission.parameter_size, 1));
-                SimplerCcuLaunchArguments arguments{parameter_address, parameter_token};
+                const auto bytes = std::max<uint64_t>(mission.parameter_size, 1);
+                SimplerCcuLaunchArguments arguments{allocate(bytes, mission.parameter_alignment), 0};
+                if (!device.MemToken(arguments.parameter_addr, bytes, arguments.parameter_token))
+                    throw std::runtime_error(
+                        "CCU parameter token query failed for ccu_id=" + std::to_string(mission.ccu_id)
+                    );
                 resources.push_back(
                     {mission.ccu_id,
                      mission.program_handle,
@@ -192,9 +185,9 @@ public:
                 descriptor.run_generation = generation;
                 descriptor.ccu_id = mission.ccu_id;
                 descriptor.parameter_alignment = mission.parameter_alignment;
-                descriptor.parameter_addr = parameter_address;
+                descriptor.parameter_addr = arguments.parameter_addr;
                 descriptor.parameter_size = mission.parameter_size;
-                descriptor.parameter_token = parameter_token;
+                descriptor.parameter_token = arguments.parameter_token;
                 descriptor.ready = {mission.ready_gate_address, SIMPLER_CCU_EVENT_MASK};
                 descriptor.trigger = {mission.trigger_gate_address, SIMPLER_CCU_EVENT_MASK};
                 descriptor.done = {mission.done_gate_address, SIMPLER_CCU_EVENT_MASK};
@@ -446,11 +439,6 @@ private:
         const uint64_t address = reinterpret_cast<uint64_t>(base);
         return (address + alignment - 1) & ~(uint64_t(alignment) - 1);
     }
-    static uint64_t token(uint64_t address, uint64_t bytes) {
-        uint64_t result{};
-        check(HcommCcuGetMemToken(address, bytes, &result), "HcommCcuGetMemToken");
-        return result;
-    }
     void release_memory(uint64_t generation) {
         for (auto &allocation : allocations_[generation]) {
             if (allocation) check(aclrtFree(allocation), "aclrtFree(CCU run)");
@@ -516,16 +504,7 @@ void create_hcomm_domain_channels(
         "HcclCreateSubCommConfig(CCU)", mode
     );
     try {
-        result->channels = acquire_peer_channels(result->communicator, rank, ranks.size());
-        uint32_t die = UINT32_MAX;
-        for (const auto channel : result->channels) {
-            if (channel == 0) continue;
-            const auto peer_die = find_channel_die(channel);
-            if (die != UINT32_MAX && die != peer_die) throw std::runtime_error("CCU domain channels span IO dies");
-            die = peer_die;
-        }
-        result->die = die;
-        return;
+        acquire_peer_channels(*result, rank, ranks.size());
     } catch (...) {
         // The caller must retain a failed domain when communicator destruction fails.
         if (!result->close()) throw std::runtime_error("CCU channel rollback is unconfirmed");

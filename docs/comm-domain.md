@@ -1126,16 +1126,12 @@ does not by itself resolve execution stalls or teardown failures.
 Mixed-mode domains and mixed submissions require
 separate hardware validation; selecting a mode alone does not establish that support.
 
-The typed `submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` overload
-accepts positional `CcuCallArg` scalars and window references (rank, byte offset,
-byte size). It validates all references before admitting completion or triggering,
-then expands each window to two words: owner address plus offset, and window token.
-Scalars expand to one word. The native kernel declares the resulting byte size in
-its manifest. Runtime publishes those words to P; the user never supplies W
-tokens. P's launch token remains independent. Native kernels consume the ordered
-words and issue their own CCU instructions. Channel selection remains separate
-from window resolution. Peer ranks are ordinary scalars in domain-logical order.
-The kernel must validate or guarantee their range before indexing channels.
+AIV kernels call `send_request_entry(async_ctx, CcuTrigger(comm_ctx, ccu_id, call_args))`.
+The builder expands each `CcuCallArg` scalar to one word and each window
+reference (rank, byte offset, byte size) to its owner address plus offset and
+W token. P's launch token stays independent. The native kernel consumes the
+declared parameter layout and chooses channels by logical peer rank. For raw
+buffers and the typed PyPTO entry, see the [native ABI](design/ccu-native-abi.md#windows-and-device-workspace).
 
 A `ChipCallable` stores CCU definitions alongside its AIV children. Domain creation
 prepares communication resources without registering or launching a kernel.
@@ -1150,10 +1146,9 @@ registration.
 Submit explicitly supplies `ccu_bindings`, either a sequence of registration
 handles or, for a group, a worker-to-sequence dictionary. Bindings describe each
 rank's actual missions; the algorithm determines which ranks must issue requests.
-Repeated scalar contexts and multiple domains are permitted. The device API stays
-`submit_ccu_mission(async_ctx, comm_ctx, ccu_id, args)` and resolves the selected
-mission through the domain workspace. No independent execution or slot argument
-is added. Duplicate references to one registration launch one mission.
+Repeated scalar contexts and multiple domains are permitted. Submission resolves
+the selected mission through the domain workspace. Duplicate references to
+one registration launch one mission.
 
 Prepare creates private per-run parameters and controls. Existing L3 group dispatch,
 run FIFO and L2 activation ordering govern publication and launch; a successor
