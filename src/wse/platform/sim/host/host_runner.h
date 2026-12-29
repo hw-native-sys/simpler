@@ -41,6 +41,7 @@
 
 #include "callable.h"
 #include "call_config.h"
+#include "host_build_graph/common/kernel_mode.h"
 #include "prepare_callable_common.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
@@ -281,8 +282,7 @@ public:
      */
     std::mutex &callable_registration_mutex() { return callable_registration_mu_; }
 
-    // One-step bind: install the reference to the callable's
-    // registration-owned function tables and its active_callable_id, then run
+    // One-step bind: install the callable's Host view and active_callable_id, then run
     // the per-run bind_callable_to_runtime_impl with the state's
     // host_orch_func_ptr. `api` is bound to this run; `orch_args` is a
     // const PlatformChipArgs* (void* keeps task_interface headers out of this
@@ -526,18 +526,10 @@ protected:
         size_t total_size{0};
         int refcount{0};
         std::vector<void *> dlopen_handles;
-        // The callable's registration-owned function tables, dense over
-        // [0, table_len). Sim performs no upload, so the "device" addresses
-        // below are the vectors' own host addresses and the AICPU reads them in
-        // place. The object view holds the CoreCallable objects inside
-        // `host_scratch`; the entry view holds the host function pointers this
-        // registration's dlopen resolved, which is what a device consumer of
-        // resolved entries would dispatch through.
+        // Host-only, indexed by function ID. Each CoreCallable in host_scratch
+        // already holds the entry resolved from its child DSO.
         std::vector<uint64_t> object_table;
-        std::vector<uint64_t> entry_table;
-        uint64_t object_table_dev{0};
-        uint64_t entry_table_dev{0};
-        uint32_t table_len{0};
+        std::vector<WseKernelMode> registered_modes;
     };
     std::unordered_map<uint64_t, ChipCallableBuffer> chip_callable_buffers_;
 

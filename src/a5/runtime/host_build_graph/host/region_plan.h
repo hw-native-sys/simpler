@@ -29,8 +29,8 @@
 
 #include "calendar_planning_stats.h"
 #include "common/device_phase.h"
-#include "dispatch_payload.h"
 #include "host/scheduler_notification_address.h"
+#include "host_build_graph/graph.h"
 #include "host_build_graph/host/calendar_contract.h"
 #include "host_build_graph/host/control_folding.h"
 #include "host_build_graph/runtime_types.h"
@@ -99,6 +99,8 @@ struct HostBodyTask {
 
 struct HostGraphTemplate {
     std::vector<HostBodyTask> tasks;
+    uint32_t entry_count{0};  // One address per active role, independent of the block count.
+    uint64_t template_offset{0};
     std::vector<int32_t> fanin_offsets;
     std::vector<int32_t> fanin_indices;
     uint64_t executable_blocks{0};
@@ -131,8 +133,6 @@ struct GraphPlanInput {
 struct ExternalAddresses {
     uint64_t graph_storage{0};
     uint64_t graph_storage_count{0};
-    uint64_t callable_table{0};
-    uint64_t callable_count{0};
 };
 
 inline bool plan_layout(
@@ -626,13 +626,14 @@ inline bool collect_calendar_sinks(const std::vector<TaskInput> &tasks, std::vec
     return true;
 }
 
+template <typename ResolveEntry>
 inline bool build_tables(
     const std::vector<uint64_t> &sinks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
-    const GraphPlanInput &graph, const std::vector<GraphInstanceLayout> &instances = {}, void *profiling = nullptr
+    const GraphPlanInput &graph, ResolveEntry resolve_entry, const std::vector<GraphInstanceLayout> &instances = {},
+    void *profiling = nullptr
 ) {
     if (base == nullptr || sinks.size() > layout.table_task_count || (graph.invocation_count && !sinks.empty()) ||
         graph.invocation_count != layout.graph_invocation_count ||
-        graph.template_count * sizeof(PercounterGraphTemplate) != layout.graph_templates_bytes ||
         (graph.template_count != 0 && graph.templates == nullptr) || instances.size() != graph.invocation_count ||
         (!instances.empty() &&
          (instances.front().body_base != layout.table_task_count ||
@@ -651,16 +652,44 @@ inline bool build_tables(
         control->sink_count = sinks.size();
     }
 
-    auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
-    for (size_t i = 0; i < graph.template_count; ++i)
-        templates[i].task_count = graph.templates[i].tasks.size();
+    uint64_t written = 0;
+    for (size_t i = 0; i < graph.template_count; ++i) {
+        const auto &body = graph.templates[i];
+        if (body.template_offset != written || body.tasks.size() > SUB_TASK_MAX_NUM ||
+            body.entry_count > body.tasks.size() * PLATFORM_CORES_PER_BLOCKDIM)
+            return false;
+        const auto bytes = body.entry_count * sizeof(uint64_t);
+        if (sizeof(PercounterGraphTemplate) + bytes > layout.graph_templates_bytes - written) return false;
+        auto *record = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset + written);
+        *record = {static_cast<uint32_t>(body.tasks.size()), static_cast<uint32_t>(body.entry_count)};
+        // Resolve into the upload itself. Repeated invocations share this template,
+        // and neither a cached schedule nor a pending prepare owns any addresses.
+        auto *cursor = reinterpret_cast<uint64_t *>(record + 1);
+        const auto *end = cursor + body.entry_count;
+        for (const auto &task : body.tasks) {
+            if (task.active_mask >> PLATFORM_CORES_PER_BLOCKDIM) return false;
+            for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
+                if (!(task.active_mask & (1U << role))) continue;
+                if (cursor == end) return false;
+                const auto entry = resolve_entry(task.kernel_ids[role]);
+                if (!entry) return false;
+                *cursor++ = entry;
+            }
+        }
+        if (cursor != end) return false;
+        written += sizeof(*record) + bytes;
+    }
+    if (written != layout.graph_templates_bytes) return false;
     auto *invocations = region_at<PercounterGraphInvocation>(base, layout.graph_invocations_offset);
     auto *graph_profiles =
         profiling == nullptr ? nullptr : region_at<PercounterGraphProfile>(profiling, layout.graph_profiles_offset);
     for (size_t rank = 0; rank < instances.size(); ++rank) {
         const auto &instance = instances[rank];
+        if (instance.template_index >= graph.template_count ||
+            instance.task_count != graph.templates[instance.template_index].tasks.size())
+            return false;
         invocations[rank].template_offset =
-            layout.graph_templates_offset + instance.template_index * sizeof(PercounterGraphTemplate);
+            layout.graph_templates_offset + graph.templates[instance.template_index].template_offset;
         invocations[rank].shell_task_id = instance.shell_task_id;
         invocations[rank].body_base = instance.body_base;
         invocations[rank].task_count = instance.task_count;
@@ -696,8 +725,8 @@ inline bool build_tables(
     control->graph_prepare_offset = layout.graph_prepare_offset;
     control->graph_storage_address = external.graph_storage;
     control->graph_storage_count = external.graph_storage_count;
-    control->callable_addresses_address = external.callable_table;
-    control->callable_addresses_count = external.callable_count;
+    control->graph_templates_offset = layout.graph_templates_offset;
+    control->graph_templates_bytes = layout.graph_templates_bytes;
     control->async_groups_offset = layout.async_groups_offset;
     control->async_entries_offset = layout.async_entries_offset;
     control->async_completions_offset = layout.async_completions_offset;

@@ -79,20 +79,3 @@ scheduler_evaluate_task_predicate(__gm__ SchedulerDispatchPredicate *predicate) 
         return SchedulerPredicateResult::MALFORMED;
     }
 }
-
-/**
- * Resolve a kernel id against the callable table.
- *
- * `callable_count` is the table's own published length, not a capacity the
- * region reserves: the table belongs to the callable's registration block, so
- * an index past the length addresses memory no table occupies. The read needs
- * no cache maintenance of its own -- the AICore invalidates its whole data
- * cache once at bootstrap, before any dispatch can reach here.
- */
-inline __aicore__ bool scheduler_lookup_callable_address(
-    __gm__ uint64_t *callable_addresses, uint32_t callable_count, uint16_t kernel_id, uint64_t *callable_address
-) {
-    if (callable_addresses == nullptr || callable_address == nullptr || kernel_id >= callable_count) return false;
-    *callable_address = callable_addresses[kernel_id];
-    return *callable_address != 0;
-}

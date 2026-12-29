@@ -8,22 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-/**
- * A callable's two function tables are a pure function of its own bytes and the
- * base its registration block becomes readable at.
- *
- * Registration builds them once and every run that binds the callable
- * references them, so what has to hold is that the derivation is complete
- * before publication and identical for every caller of one block: the length
- * covers exactly the callable's func_id domain, holes read zero, an
- * unaddressable func_id is refused rather than sized around, and the two views
- * differ only in the one step that separates a CoreCallable object from the
- * address its consumer dispatches through.
- *
- * These cases drive the shared derivation directly, without a device: the
- * platform halves differ only in the base they pass and whether they copy the
- * result.
- */
+// Registration resolves sparse object addresses at the current image base.
+// HBG uses them on the Host, and TMR publishes a copy to its scheduler.
 
 #include <gtest/gtest.h>
 
@@ -114,12 +100,7 @@ TEST(CallableFunctionTables, ANegativeFuncIdIsRefusedAndNamed) {
     EXPECT_EQ(bad_func_id, -1);
 }
 
-// The onboard shape: the scratch is patched for a device base, so the object
-// view is where each CoreCallable lands on the device and the entry view is
-// that object plus the header the code sits behind. Sparse func_ids leave
-// holes, and a hole has to read zero — an unmapped func_id is what the
-// device-side callable check rejects.
-TEST(CallableFunctionTables, TheObjectAndEntryViewsComeFromOnePatchedScratch) {
+TEST(CallableFunctionTables, DeviceObjectsMatchPatchedBinaryAddresses) {
     const std::vector<int32_t> func_ids = {5, 0, 2};
     const std::vector<uint8_t> buffer = make_chip_with_children(func_ids);
     const ChipCallable *callable = as_chip(buffer);
@@ -135,26 +116,22 @@ TEST(CallableFunctionTables, TheObjectAndEntryViewsComeFromOnePatchedScratch) {
     patch_chip_callable_scratch_for_device(callable, layout, kDeviceBase, scratch.data());
 
     std::vector<uint64_t> object(length, 0xdead);
-    std::vector<uint64_t> entry(length, 0xdead);
-    chip_callable_fill_tables(callable, layout, scratch.data(), kDeviceBase, length, object.data(), entry.data());
+    chip_callable_fill_object_table(callable, layout, kDeviceBase, length, object.data());
 
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const uint32_t func_id = static_cast<uint32_t>(callable->child_func_id(i));
         const uint64_t expected_object = kDeviceBase + layout.header_size + callable->child_offset(i);
         EXPECT_EQ(object[func_id], expected_object) << "func_id=" << func_id;
-        EXPECT_EQ(entry[func_id], expected_object + CoreCallable::binary_data_offset()) << "func_id=" << func_id;
+        const auto *child = reinterpret_cast<const CoreCallable *>(scratch.data() + (object[func_id] - kDeviceBase));
+        EXPECT_EQ(child->resolved_addr(), expected_object + CoreCallable::binary_data_offset())
+            << "func_id=" << func_id;
     }
     for (uint32_t func_id : {1u, 3u, 4u}) {
         EXPECT_EQ(object[func_id], 0u) << "hole func_id=" << func_id;
-        EXPECT_EQ(entry[func_id], 0u) << "hole func_id=" << func_id;
     }
 }
 
-// The sim shape: no patch for a device base and no copy. The scratch is the
-// block, so the object view holds its own host addresses, and each child's
-// resolved_addr_ is the host function pointer registration's dlopen produced —
-// which is what the entry view must carry, through the same one formula.
-TEST(CallableFunctionTables, TheEntryViewCarriesWhateverResolvedAddrHolds) {
+TEST(CallableFunctionTables, SimObjectsContainResolvedHostEntries) {
     const std::vector<uint8_t> buffer = make_chip_with_children({1, 4});
     const ChipCallable *callable = as_chip(buffer);
     const ChipCallableLayout layout = compute_chip_callable_layout(callable);
@@ -169,30 +146,24 @@ TEST(CallableFunctionTables, TheEntryViewCarriesWhateverResolvedAddrHolds) {
     }
 
     std::vector<uint64_t> object(5, 0);
-    std::vector<uint64_t> entry(5, 0);
-    chip_callable_fill_tables(callable, layout, scratch.data(), host_base, 5, object.data(), entry.data());
+    chip_callable_fill_object_table(callable, layout, host_base, 5, object.data());
 
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const uint32_t func_id = static_cast<uint32_t>(callable->child_func_id(i));
         EXPECT_EQ(object[func_id], host_base + layout.header_size + callable->child_offset(i));
-        EXPECT_EQ(entry[func_id], kHostEntries[i]) << "func_id=" << func_id;
+        EXPECT_EQ(reinterpret_cast<const CoreCallable *>(object[func_id])->resolved_addr(), kHostEntries[i])
+            << "func_id=" << func_id;
     }
 }
 
-// A runtime whose device consumers resolve the entry out of the object asks for
-// no entry view, and must then get a complete object view and no writes past it.
-TEST(CallableFunctionTables, TheEntryViewIsOptional) {
-    const std::vector<uint8_t> buffer = make_chip_with_children({0});
-    const ChipCallable *callable = as_chip(buffer);
-    const ChipCallableLayout layout = compute_chip_callable_layout(callable);
-
-    std::vector<uint8_t> scratch(layout.total_size);
-    std::memcpy(scratch.data(), buffer.data(), layout.total_size);
-    patch_chip_callable_scratch_for_device(callable, layout, kDeviceBase, scratch.data());
-
-    std::vector<uint64_t> object(1, 0xdead);
-    chip_callable_fill_tables(callable, layout, scratch.data(), kDeviceBase, 1, object.data(), nullptr);
+TEST(CallableFunctionTables, ObjectTableRespectsItsExactExtent) {
+    const auto buffer = make_chip_with_children({0});
+    const auto *callable = as_chip(buffer);
+    const auto layout = compute_chip_callable_layout(callable);
+    uint64_t object[]{0, 0xdead};
+    chip_callable_fill_object_table(callable, layout, kDeviceBase, 1, object);
     EXPECT_EQ(object[0], kDeviceBase + layout.header_size + callable->child_offset(0));
+    EXPECT_EQ(object[1], 0xdeadU);
 }
 
 // What makes one pooled block a consistent owner for every callable_id that
@@ -209,13 +180,8 @@ TEST(CallableFunctionTables, IdenticalBytesYieldIdenticalTables) {
     ASSERT_EQ(first_layout.content_hash, second_layout.content_hash);
 
     auto build = [](const std::vector<uint8_t> &buffer, const ChipCallableLayout &layout) {
-        std::vector<uint8_t> scratch(layout.total_size);
-        std::memcpy(scratch.data(), buffer.data(), layout.total_size);
-        patch_chip_callable_scratch_for_device(as_chip(buffer), layout, kDeviceBase, scratch.data());
         std::vector<uint64_t> object(7, 0);
-        std::vector<uint64_t> entry(7, 0);
-        chip_callable_fill_tables(as_chip(buffer), layout, scratch.data(), kDeviceBase, 7, object.data(), entry.data());
-        object.insert(object.end(), entry.begin(), entry.end());
+        chip_callable_fill_object_table(as_chip(buffer), layout, kDeviceBase, 7, object.data());
         return object;
     };
     EXPECT_EQ(build(first, first_layout), build(second, second_layout));

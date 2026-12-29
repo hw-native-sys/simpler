@@ -202,12 +202,46 @@ dispatch offset to find the vector. An ordinary Calendar can therefore
 replay without AICPU rebuilding these vectors in shared working memory.
 
 The RTS relocation count is 16 bits. If a launch needs more than 65,535
-ordinary Tensor pointers, AICPU binds that launch's vectors in working
-memory before START. Graph shells need writable execution state. On relocated
-launches without `args_dump`, the thread preparing each Graph initializes its
-shell slot from the RTS packet. For launches over the limit or with `args_dump`,
-AICPU binds the shells eagerly before START. Graph materialization binds child
-arguments in invocation storage.
+ordinary Tensor pointers, the packet carries their descriptors and Scalar
+values. Host sizes a writable region after any Graph shells. AICPU writes
+the same aligned argument vectors there in task order before START, with
+each predicate following its task's arguments. Graph shells need writable
+execution state. Each packet reserves one writable shell per Graph invocation.
+The invocation index selects that shell. The original task ID locates its source
+in the packet and identifies it for profiling. On relocated launches without
+`args_dump`, the thread preparing each Graph initializes its own shell. For launches over the limit or with `args_dump`,
+AICPU binds the shells eagerly before START.
+
+Each Graph invocation has its own Tensor and argument pools. The ordinary
+packet, overflow workspace and Graph materializer use the same word-based
+reservations. Each kernel vector holds Tensor descriptor addresses followed
+by Scalar values and any reserved predicate tail, rounded up to 64 bytes
+with a minimum of one line. A failed reservation leaves the cursor unchanged.
+The final cursor must match the plan before packet-end padding. During replay
+AICPU rebinds each child's Tensors and inherited Scalars for this invocation.
+
+Where argument copies are needed, the writer reserves all three at once.
+Each copy has its own Tensor descriptors immediately before the vector.
+The writer returns the device address of the first copied vector. The
+dispatch writer uses the required absolute or relative reference. Each
+nonempty Graph invocation's copy region begins on a 128-byte boundary.
+
+At bind time Host resolves each active role's Kernel ID against the current
+registration. An A5 Graph template in this launch contains an 8-byte header
+and one 8-byte entry per active role, in task order. Repeated invocations
+share these addresses and bind their own arguments. The recorded Graph and
+the current ordinary tasks supply the IDs. The cached placement plan supplies
+the schedule and binding positions. DFX can keep separate IDs for structural
+checks. AICPU publishes the dispatch records only after validating the
+template and binding the invocation.
+
+A5 HBG uploads neither a kernel entry table nor a callable object table.
+When a run selects a task for argument dumping, Host binds the widest active
+signature, the output visibility mask and all active kernel IDs in that
+task's dump record. AICPU captures the actual values at dispatch and
+completion. Changing the dump level on a later run does not require
+re-registering the callable.
+
 Treat descriptors and argument words as read-only. Order writes to tensor
 contents and indirect input tables before execution on the caller stream.
 

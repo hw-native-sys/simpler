@@ -12,8 +12,8 @@
 #pragma once
 
 #include "common/args_dump.h"
-#include "gm.h"
-#include "scheduler_types.h"
+#include "scheduler/gm.h"
+#include "scheduler/scheduler_types.h"
 
 enum class SchedulerArgsDumpStatus : uint64_t { Idle = 0, WouldBlock = 1, InProgress = 2, Sealed = 3, Aborted = 4 };
 enum class SchedulerArgsDumpArrival : uint8_t { Waiting, Publisher, Ready, Invalid };
@@ -35,8 +35,8 @@ struct alignas(64) SchedulerArgsDumpHeader {
 };
 
 // The mutable cache line is accessed only by GM atomics after publication.
-// Argument metadata occupies separate immutable lines; AICPU initializes its
-// output mask before READY and never writes a participant's state line.
+// Host binds the signature and output mask outside the mutable cache line.
+// AICPU fills Graph argument locations before publishing the invocation.
 struct alignas(64) SchedulerArgsDumpTask {
     volatile uint64_t before_state;
     volatile uint64_t returned_participants;
@@ -58,6 +58,7 @@ struct alignas(64) SchedulerArgsDumpTask {
     ArgsDumpTaskMetadata dump_metadata;
     uint64_t active_mask;
     uint64_t expected_participants;
+    ArgsDumpSignature signature;
 };
 
 // A selected output snapshot cannot precede deferred completion. The existing

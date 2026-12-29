@@ -28,7 +28,7 @@
 #include "runtime.h"
 #include "scheduler/calendar_wire.h"
 #include "scheduler/wire_types.h"
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 #include "scheduler/scheduler_args_dump_tensor.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/gm.h"

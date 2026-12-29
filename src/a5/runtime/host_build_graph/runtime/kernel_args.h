@@ -9,17 +9,13 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-/** Fixed kernel argument vector and invocation-context suffix. */
-
 #pragma once
 
 #include <stdint.h>
 
 #include "arg_direction.h"
-#include "intrinsic.h"
+#include "host_build_graph/constants.h"
 
-inline constexpr uint32_t DISPATCH_MAX_ARGS = MAX_TENSOR_ARGS + MAX_SCALAR_ARGS + EXT_PARAMS_COUNT;
-inline constexpr uint32_t TASK_IMAGE_TENSOR_STRIDE = 128;
-
-static_assert(MAX_TENSOR_ARGS + MAX_SCALAR_ARGS == SPMD_LOCAL_CONTEXT_INDEX);
-static_assert(MAX_TENSOR_ARGS + MAX_SCALAR_ARGS + 1 == SPMD_GLOBAL_CONTEXT_INDEX);
+inline constexpr bool kernel_argument_counts_valid(uint32_t tensors, uint32_t scalars) {
+    return tensors <= MAX_TENSOR_ARGS && scalars <= MAX_SCALAR_ARGS;
+}

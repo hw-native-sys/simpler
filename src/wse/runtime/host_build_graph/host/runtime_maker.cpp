@@ -46,6 +46,7 @@
 #include "launch.h"
 #include "dso.h"
 #include "host_build_graph/runtime_status.h"
+#include "host_build_graph/host/callable_entry.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "native_graph_plan.h"
 #include "calendar_plan.h"
@@ -596,7 +597,7 @@ pack_tensor_waits(const std::vector<WseTensorWait> &waits, const std::vector<wse
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const sm_layout::SegmentOffsets &device_segments, NativeGraphHostPlan &native_plan,
-    const WseLaunchRecords &launch_records
+    const WseLaunchRecords &launch_records, const std::vector<WseKernelMode> &registered_modes
 ) {
     runtime->publish_scheduler_bootstrap(0, 0);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) return false;
@@ -748,11 +749,10 @@ bool create_scheduler_state(
             int kernel = -1;
             for (int entry : shape.kernel_ids)
                 if (entry >= 0) kernel = entry;
-            if (kernel < 0 || static_cast<uint64_t>(kernel) >= runtime->callable_table_len() ||
-                runtime->callable_entry_table_addr() == 0)
-                return false;
-            const auto *entries = reinterpret_cast<const uint64_t *>(runtime->callable_entry_table_addr());
-            plan.entry = entries[kernel];
+            if (static_cast<size_t>(kernel) >= registered_modes.size()) return false;
+            plan.entry = scheduler_resolve_callable_entry(
+                runtime->get_function_bin_addr(kernel), SchedulerCallableAddressSpace::HOST
+            );
             plan.blocks = child ? child->logical_block_num :
                                   host_sm_handle.header->tasks.get_slot_state_by_task_id(original).logical_block_num;
             plan.sync_start =
@@ -776,9 +776,9 @@ bool create_scheduler_state(
                 return false;
             }
             plan.mode = launches[ref]->mode;
-            const auto *modes = wse::kernel_modes(entries, runtime->callable_table_len());
-            if (const auto *error =
-                    wse::launch_mode_error(plan.mode, modes[kernel], plan.sync_start, !launches[ref]->groups.empty())) {
+            if (const auto *error = wse::launch_mode_error(
+                    plan.mode, registered_modes[kernel], plan.sync_start, !launches[ref]->groups.empty()
+                )) {
                 LOG_ERROR("%s: kernel=%d mode=%s", error, kernel, wse_kernel_mode_name(plan.mode));
                 return false;
             }
@@ -940,7 +940,9 @@ struct HostPreparePlan : RetainedHostPreparePlan<RuntimeArenaLayout> {
     WseLaunchRecords launches;
 };
 
-int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
+int32_t commit_host_plan(
+    Runtime *runtime, const HostApi *api, HostPreparePlan &plan, const std::vector<WseKernelMode> &registered_modes
+) {
     const auto &layout = plan.layout;
     auto &host_arena = plan.host_arena;
     void *host_sm = plan.host_sm;
@@ -1048,7 +1050,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         instance.args_base = instance.heap_base + recorded_graph.required_heap;
     }
     if (!create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, device_segments, plan.native_graph, plan.launches
+            runtime, api, host_sm_handle, total_tasks, task_capacity, device_segments, plan.native_graph, plan.launches,
+            registered_modes
         )) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1069,7 +1072,8 @@ int32_t run_host_orchestration(
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted
+    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted,
+    const std::vector<WseKernelMode> &registered_modes
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1104,7 +1108,7 @@ int32_t run_host_orchestration(
     OrchestratorState orchestrator{};
     const auto *entry_points = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     WseLaunchState launch_state(
-        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count
+        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count, registered_modes
     );
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
@@ -1160,11 +1164,6 @@ int32_t run_host_orchestration(
     WseOrchOps orch_ops{};
     wse::bind_ops(&orch_ctx, orch_ops, launch_state);
     orch_ops.sram = &sram;
-    if (runtime->callable_table_len() && runtime->callable_entry_table_addr()) {
-        const auto *entries = reinterpret_cast<const uint64_t *>(runtime->callable_entry_table_addr());
-        launch_state.registered_modes = wse::kernel_modes(entries, runtime->callable_table_len());
-        launch_state.kernel_count = runtime->callable_table_len();
-    }
     orchestrator.total_cluster_count = block_dim * PLATFORM_AIC_CORES_PER_BLOCKDIM;
     orchestrator.total_aiv_count = block_dim * PLATFORM_AIV_CORES_PER_BLOCKDIM;
     // Host get/set operates only on explicit HOST/NONE arguments. Uploaded
@@ -1311,7 +1310,10 @@ int32_t run_host_orchestration(
 
 // Re-enter only the resource commit. The callback and HOST copies have already
 // completed, and their outputs stay owned by the slot while it waits.
-int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan) {
+int resume_host_plan(
+    Runtime *runtime, const HostApi *api, const std::shared_ptr<HostPreparePlan> &plan,
+    const std::vector<WseKernelMode> &registered_modes
+) {
     if (plan->committed) return PTO_RUNTIME_ERR_INTERNAL;
     api->set_prepare_plan(plan);
     plan->resume(*runtime, *api);
@@ -1332,7 +1334,7 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         }
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int32_t result = commit_host_plan(runtime, api, *plan);
+    const int32_t result = commit_host_plan(runtime, api, *plan, registered_modes);
     if (result == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
@@ -1491,16 +1493,13 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     return 0;
 }
 
-// WSE PE dispatch uses registration-owned resolved kernel entry addresses.
-extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
-
 // Bind arguments and prepare graph storage against registration-owned callable entries.
 // Returns zero on success; publication and output delivery are separate operations.
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *worker_layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
     const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
-    uint32_t device_id
+    uint32_t device_id, const std::vector<WseKernelMode> &registered_modes
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1531,7 +1530,7 @@ extern "C" int bind_callable_to_runtime_impl(
     // Only the successful attempt borrows the accepted descriptors. The graph
     // keeps its bound addresses even if the caller relocates the argument container.
     const auto commit = [&](const std::shared_ptr<HostPreparePlan> &plan) {
-        const int rc = resume_host_plan(runtime, api, plan);
+        const int rc = resume_host_plan(runtime, api, plan, registered_modes);
         if (rc == 0 && plan->staging_bytes != 0) runtime->bind_host_args(*orch_args);
         return rc;
     };
@@ -1715,7 +1714,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, sync_windows, sram, device_id, *orch_args
+            *plan, global_windows, sync_windows, sram, device_id, *orch_args, registered_modes
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

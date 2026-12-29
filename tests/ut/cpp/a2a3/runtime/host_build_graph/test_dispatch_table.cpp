@@ -8,41 +8,21 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-/**
- * The func_id -> CoreCallable dispatch table a Runtime resolves through holds
- * exactly the active callable's mappings.
- *
- * Every entry is an address inside one callable's retained registration block,
- * which unregistering that callable frees for the allocator to hand out again.
- * The scheduler dereferences the entry to read `CoreCallable::resolved_addr()`
- * and the AICore calls what it finds, so an entry that outlives its block is
- * executed as code — it surfaces as an AICore UB out-of-bounds with a program
- * counter in a data region (issue #1489).
- *
- * The table is owned by that registration and a bind installs one reference to
- * it, so what these tests pin is that the reference names one callable's table
- * and its length: a func_id the active callable does not define resolves to
- * zero whatever an earlier callable published there. They hold on the Runtime
- * itself, without a device.
- */
-
+// The Host must resolve each kernel against the current registration. A stale
+// mapping can otherwise name a freed block when the next callable has fewer
+// children (issue #1489).
 #include <gtest/gtest.h>
 
 #include <cstdint>
 
-#include "host_build_graph/runtime.h"
+#include "host_build_graph/host/callable_entry.h"
 
 namespace {
 
-// Stand-ins for two callables' registration-owned tables. Nothing dereferences
-// the entries; only the reference's bookkeeping is under test. The device
-// addresses are distinct from the host views so a lookup that reached for the
-// device address instead would read the wrong memory.
+// Deliberately unmapped addresses. Onboard bind must never dereference them.
 constexpr uint64_t kCallableAChild0 = 0x7000'0000'1000ull;
 constexpr uint64_t kCallableAChild1 = 0x7000'0000'2000ull;
 constexpr uint64_t kCallableBChild0 = 0x7000'0000'9000ull;
-constexpr uint64_t kTableADev = 0x7100'0000'0000ull;
-constexpr uint64_t kTableBDev = 0x7100'0000'8000ull;
 
 // Callable A: func_ids {0, 1}. Callable B: func_id {0} only, and the wider
 // variant {0..7} used for the sparse-hole case.
@@ -60,23 +40,21 @@ TEST(DispatchTable, StartsEmpty) {
 
 TEST(DispatchTable, BindPublishesTheCallablesAddresses) {
     Runtime runtime;
-    runtime.set_callable_tables(kTableA, kTableADev, 0, 2);
+    runtime.set_host_callable_table(kTableA, 2, nullptr);
     EXPECT_EQ(runtime.get_function_bin_addr(0), kCallableAChild0);
     EXPECT_EQ(runtime.get_function_bin_addr(1), kCallableAChild1);
-    EXPECT_EQ(runtime.dev.callable_table_addr_, kTableADev);
-    EXPECT_EQ(runtime.dev.callable_table_len_, 2u);
+    EXPECT_EQ(runtime.callable_table_len(), 2u);
 }
 
 TEST(DispatchTable, ClearDropsEveryMapping) {
     Runtime runtime;
-    runtime.set_callable_tables(kTableA, kTableADev, 0, 2);
+    runtime.set_host_callable_table(kTableA, 2, nullptr);
 
     runtime.clear_callable_tables();
 
     EXPECT_EQ(runtime.get_function_bin_addr(0), 0u);
     EXPECT_EQ(runtime.get_function_bin_addr(1), 0u);
-    EXPECT_EQ(runtime.dev.callable_table_addr_, 0u);
-    EXPECT_EQ(runtime.dev.callable_table_len_, 0u);
+    EXPECT_EQ(runtime.callable_table_len(), 0u);
 }
 
 // The regression: callable A defines two children, callable B only one. B's
@@ -85,26 +63,22 @@ TEST(DispatchTable, ClearDropsEveryMapping) {
 TEST(DispatchTable, ANarrowerCallableLeavesNoStaleEntry) {
     Runtime runtime;
 
-    runtime.set_callable_tables(kTableA, kTableADev, 0, 2);
+    runtime.set_host_callable_table(kTableA, 2, nullptr);
     ASSERT_EQ(runtime.get_function_bin_addr(1), kCallableAChild1);
 
     // A unregisters, freeing its block; bind(B) names B's own table.
-    runtime.set_callable_tables(kTableB, kTableBDev, 0, 1);
+    runtime.set_host_callable_table(kTableB, 1, nullptr);
 
     EXPECT_EQ(runtime.get_function_bin_addr(0), kCallableBChild0);
     EXPECT_EQ(runtime.get_function_bin_addr(1), 0u)
         << "func_id 1 still resolves into the registration block that unregistering A freed";
 }
 
-// A run whose graph names a func_id the active callable does not define must
-// resolve to zero, which the AICore's `function_bin_addr == 0` check rejects,
-// rather than to some earlier callable's address. Holes inside the bound
-// length and indices past it must answer alike.
 TEST(DispatchTable, AnUndefinedFuncIdResolvesToZero) {
     Runtime runtime;
-    runtime.set_callable_tables(kTableA, kTableADev, 0, 2);
+    runtime.set_host_callable_table(kTableA, 2, nullptr);
 
-    runtime.set_callable_tables(kTableBSparse, kTableBDev, 0, 8);
+    runtime.set_host_callable_table(kTableBSparse, 8, nullptr);
 
     for (int func_id = 0; func_id < CHIP_MAX_FUNC_ID; func_id++) {
         if (func_id == 7) continue;
@@ -115,40 +89,40 @@ TEST(DispatchTable, AnUndefinedFuncIdResolvesToZero) {
 
 TEST(DispatchTable, OutOfRangeFuncIdsResolveToZero) {
     Runtime runtime;
-    runtime.set_callable_tables(kTableA, kTableADev, 0, 2);
+    runtime.set_host_callable_table(kTableA, 2, nullptr);
 
     EXPECT_EQ(runtime.get_function_bin_addr(-1), 0u);
     EXPECT_EQ(runtime.get_function_bin_addr(2), 0u);
     EXPECT_EQ(runtime.get_function_bin_addr(CHIP_MAX_FUNC_ID), 0u);
 }
 
-// An empty table is not a reference: a callable with no children must leave the
-// descriptor naming nothing, so the device guard short-circuits instead of
-// dereferencing an address no table lives at.
 TEST(DispatchTable, AnEmptyTableIsRefusedRatherThanPublished) {
     Runtime runtime;
-    runtime.set_callable_tables(kTableA, kTableADev, 0, 2);
+    runtime.set_host_callable_table(kTableA, 2, nullptr);
 
-    runtime.set_callable_tables(nullptr, 0, 0, 0);
+    runtime.set_host_callable_table(nullptr, 0, nullptr);
 
-    EXPECT_EQ(runtime.dev.callable_table_addr_, 0u);
-    EXPECT_EQ(runtime.dev.callable_table_len_, 0u);
+    EXPECT_EQ(runtime.callable_table_len(), 0u);
     EXPECT_EQ(runtime.get_function_bin_addr(0), 0u);
 }
 
-// The a5 host_build_graph AICore scheduler dispatches from the entry view, whose
-// address the bind carries beside the object one and which the descriptor never
-// holds — it reaches the device through the scheduler worker context.
-TEST(DispatchTable, TheEntryViewIsHeldSeparatelyFromTheObjectView) {
+TEST(DispatchTable, HostResolvesEntriesAndDumpDirectionsWithoutReadingDeviceMemory) {
     Runtime runtime;
-    EXPECT_EQ(runtime.callable_entry_table_addr(), 0u);
-
-    runtime.set_callable_tables(kTableA, kTableADev, kTableBDev, 2);
-    EXPECT_EQ(runtime.callable_entry_table_addr(), kTableBDev);
-    EXPECT_EQ(runtime.dev.callable_table_addr_, kTableADev);
-
+    const ArgsDumpSignature signatures[] = {{{0}, 1}, {{0}, 2}};
+    runtime.set_host_callable_table(kTableA, 2, signatures);
+    const auto device = SchedulerCallableAddressSpace::DEVICE;
+    EXPECT_EQ(
+        scheduler_resolve_callable_entry(runtime.get_function_bin_addr(1), device),
+        kCallableAChild1 + CoreCallable::binary_data_offset()
+    );
+    const int32_t ids[SUBTASK_SLOT_COUNT] = {0, 1, -1};
+    ArgsDumpSignature signature{};
+    ASSERT_TRUE(scheduler_resolve_dump_signature(runtime, device, ids, 3, signature));
+    EXPECT_EQ(signature.count, 2);
+    runtime.set_host_callable_table(kTableB, 1, signatures);
+    EXPECT_FALSE(scheduler_resolve_dump_signature(runtime, device, ids, 3, signature));
     runtime.clear_callable_tables();
-    EXPECT_EQ(runtime.callable_entry_table_addr(), 0u);
+    EXPECT_EQ(runtime.callable_signatures(), nullptr);
 }
 
 }  // namespace

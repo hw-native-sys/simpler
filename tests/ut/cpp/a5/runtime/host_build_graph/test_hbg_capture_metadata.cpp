@@ -18,6 +18,7 @@
 #include "aicpu/hbg_execution_image.h"
 #include "aicpu/runtime_launch_view.h"
 #include "callable.h"
+#include "chip_callable_layout.h"
 #include "fixture.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "host_build_graph/host/orchestrator.h"
@@ -28,6 +29,10 @@ namespace native_admission_test {
 namespace {
 class CaptureRunner : public Runner {
 public:
+    const auto &select_uploaded_callable(uint64_t hash) {
+        callables_.at(1).chip_buffer_hash = hash;
+        return chip_callable_buffers_.at(hash);
+    }
     void use_ordinary_task() {
         static OrchContext *current;
         static struct {
@@ -53,12 +58,9 @@ public:
         };
         callables_[1].host_orch_func_ptr = &callbacks;
         static auto binary = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-        static uint64_t entry = 0x1000;
-        reinterpret_cast<CoreCallable *>(binary.data())->set_resolved_addr(entry);
+        reinterpret_cast<CoreCallable *>(binary.data())->set_resolved_addr(0x1000);
         auto &table = chip_callable_buffers_[1];
         table.object_table = {reinterpret_cast<uint64_t>(binary.data())};
-        table.object_table_dev = reinterpret_cast<uint64_t>(table.object_table.data());
-        table.entry_table_dev = reinterpret_cast<uint64_t>(&entry);
         table.table_len = 1;
     }
     int prepare_execution(
@@ -155,6 +157,55 @@ protected:
         EXPECT_EQ(std::memcmp(copy.source, &word, sizeof(word)), 0);
     }
 };
+
+TEST_F(CaptureMetadataTest, UploadKeepsSparseKernelMetadataOnHostAcrossBindings) {
+    runner->use_ordinary_task();
+    const uint8_t code[] = {1, 2, 3, 4};
+    const int32_t ids[] = {0, 19};
+    auto make_image = [&](ArgDirection direction) {
+        const ArgDirection mixed[] = {ArgDirection::IN, direction};
+        const std::vector<uint8_t> children[] = {
+            make_callable<CORE_MAX_TENSOR_ARGS>(mixed, 1, code, sizeof(code), CALLABLE_ALIGN),
+            make_callable<CORE_MAX_TENSOR_ARGS>(mixed, 2, code, sizeof(code), CALLABLE_ALIGN)
+        };
+        return make_chip_callable(nullptr, 0, "orch", code, sizeof(code), ids, children, 2, "");
+    };
+    const auto first = make_image(ArgDirection::OUT);
+    const auto second = make_image(ArgDirection::INOUT);
+    const auto *chip = reinterpret_cast<const ChipCallable *>(first.data());
+    const auto *other = reinterpret_cast<const ChipCallable *>(second.data());
+    const auto hash = compute_chip_callable_layout(chip).content_hash;
+    auto &transport = control();
+    // Fail exactly a code-only upload. An appended table would change the transfer size.
+    transport.copy_error_bytes = first.size();
+    transport.copy_rc = -17;
+    EXPECT_EQ(runner->upload_chip_callable_buffer(chip), 0u);
+    transport.copy_rc = 0;
+    const size_t uploads = transport.uploads.size();
+    const uint64_t address = runner->upload_chip_callable_buffer(chip);
+    ASSERT_NE(address, 0u);
+    ASSERT_EQ(runner->upload_chip_callable_buffer(chip), address);
+    EXPECT_EQ(transport.uploads.size(), uploads + 1);
+    ASSERT_NE(runner->upload_chip_callable_buffer(other), 0u);
+    const auto &block = runner->select_uploaded_callable(hash);
+    EXPECT_EQ(block.total_size, first.size());
+    EXPECT_EQ(block.refcount, 2);
+    EXPECT_EQ(block.object_table_dev, 0u);
+    static_assert(!Runtime::USES_DEVICE_CALLABLE_TABLE);
+    Attempt a(*runner, 0, 101), b(*runner, 1, 102);
+    ASSERT_NO_FATAL_FAILURE(record_image(a, 17));
+    runner->select_uploaded_callable(compute_chip_callable_layout(other).content_hash);
+    ASSERT_NO_FATAL_FAILURE(record_image(b, 33));
+    const auto &ra = *static_cast<NativeRunContext<DeviceRunnerBase> *>(a.storage)->runtime;
+    const auto &rb = *static_cast<NativeRunContext<DeviceRunnerBase> *>(b.storage)->runtime;
+    EXPECT_EQ(ra.callable_table_len(), 20u);
+    EXPECT_EQ(ra.get_function_bin_addr(18), 0u);
+    EXPECT_EQ(ra.get_function_bin_addr(19), address + offsetof(ChipCallable, storage_) + chip->child_offset(1));
+    ASSERT_NE(ra.callable_signatures(), nullptr);
+    ASSERT_NE(rb.callable_signatures(), nullptr);
+    EXPECT_EQ(ra.callable_signatures()[19].sig(1), ArgDirection::OUT);
+    EXPECT_EQ(rb.callable_signatures()[19].sig(1), ArgDirection::INOUT);
+}
 
 TEST_F(CaptureMetadataTest, RetainedGenerationsRestoreTheirOwnDeviceSnapshots) {
     auto &c = control();

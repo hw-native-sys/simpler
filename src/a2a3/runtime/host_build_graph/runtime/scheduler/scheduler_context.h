@@ -276,13 +276,6 @@ private:
     static constexpr uint8_t RETIREMENT_REQUESTED = 2;
     uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
     std::atomic<int32_t> retirement_error_{0};
-    // The active callable's registration-owned object-address table and the
-    // number of entries it holds, both bound from the descriptor in the cold
-    // path. The table is in the callable's registration block, not in the
-    // descriptor, so the length is the only bound available here: an index past
-    // it is unmapped rather than in-range-and-zero.
-    uint64_t *func_id_to_addr_{nullptr};
-    uint32_t func_id_to_addr_count_{0};
 
     // --- Thread/core configuration ---
     simpler::a2a3::HbgThreadPlan thread_plan_{};
@@ -616,16 +609,4 @@ private:
 #if SIMPLER_DFX
     __attribute__((noinline, cold)) void log_chip_swimlane_summary(int32_t thread_idx, int32_t cur_thread_completed);
 #endif
-
-    // =========================================================================
-    // Small inline helpers
-    // =========================================================================
-
-    uint64_t get_function_bin_addr(int func_id) const {
-        if (!func_id_to_addr_ || func_id < 0 || static_cast<uint32_t>(func_id) >= func_id_to_addr_count_) {
-            LOG_ERROR("func_id=%d is out of range [0, %u) or the table is unbound", func_id, func_id_to_addr_count_);
-            return 0;
-        }
-        return func_id_to_addr_[func_id];
-    }
 };

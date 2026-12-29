@@ -20,7 +20,7 @@
 #include "common/unified_log.h"
 #include "aicpu/aicpu_device_config.h"
 #include "aicpu/device_time.h"
-#include "callable.h"
+#include "kernel_binding.h"
 #include "common/chip_swimlane_profiling.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
@@ -136,11 +136,10 @@ void SchedulerContext::build_payload(
     DispatchPayload &dispatch_payload, ChipTaskSlotState &slot_state, SubtaskSlot subslot, int32_t block_idx,
     bool force_gate
 ) {
-    int32_t slot_idx = static_cast<int32_t>(subslot);
-    uint64_t callable_addr = get_function_bin_addr(slot_state.to_descriptor().kernel_id[slot_idx]);
-    const CoreCallable *callable = reinterpret_cast<const CoreCallable *>(callable_addr);
-    dispatch_payload.function_bin_addr = callable->resolved_addr();
     auto &payload = slot_state.to_payload();
+    const auto *child = graph_kernel_binding(slot_state);
+    const auto *entries = child ? child->kernel_entries : payload.argument_source().kernel_entries;
+    dispatch_payload.function_bin_addr = entries[static_cast<int32_t>(subslot)];
     // A claimed early-stage range stays gated even if producer completion flips
     // the shared state before this payload is built. All other dispatches run on
     // pickup.
@@ -263,14 +262,7 @@ int SchedulerContext::prepare_block_for_dispatch(
 ) {
 #if SIMPLER_DFX
     if (is_dump_args_enabled()) {
-        dump_args_for_task<SUBTASK_SLOT_COUNT>(
-            thread_idx, slot_state.to_descriptor(), slot_state.to_payload(), slot_state.active_mask,
-            ArgsDumpStage::BEFORE_DISPATCH,
-            [this](int32_t func_id) {
-                return get_function_bin_addr(func_id);
-            },
-            &slot_state.to_payload().dump_metadata
-        );
+        dump_task_arguments(thread_idx, slot_state, ArgsDumpStage::BEFORE_DISPATCH);
     }
 #endif
     CoreTracker &tracker = core_trackers_[thread_idx];

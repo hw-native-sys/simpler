@@ -114,10 +114,18 @@ class TestSingleBlockMixHostBuildGraphA5(SceneTestCase):
 
     def test_run(self, st_platform, st_worker, request):
         level = dump_args_level(request.config.getoption("--dump-args", default="off"))
+        # These tasks have no explicit marks. A PARTIAL run publishes neither file.
+        artifacts = ("args_dump.json", "args.bin") if level == 1 else ("args_dump.json",)
+
+        def snapshot(path):
+            stat = path.stat()
+            return stat.st_mtime_ns, path.read_bytes() if path.suffix == ".json" else stat.st_size
+
         before = {
-            path: (path.stat().st_mtime_ns, path.read_bytes())
+            path: snapshot(path)
             for folder in _outputs_dir().glob("TestSingleBlockMixHostBuildGraphA5_*")
-            for path in folder.rglob("args_dump.json")
+            for name in artifacts
+            for path in folder.rglob(name)
         }
         super().test_run(st_platform, st_worker, request)
         if not level:
@@ -127,9 +135,13 @@ class TestSingleBlockMixHostBuildGraphA5(SceneTestCase):
             current = [
                 path
                 for folder in _outputs_dir().glob(f"{label}_*")
-                for path in folder.rglob("args_dump.json")
-                if before.get(path) != (path.stat().st_mtime_ns, path.read_bytes())
+                for name in artifacts
+                for path in folder.rglob(name)
+                if before.get(path) != snapshot(path)
             ]
+            if level == 1:
+                assert not current, current
+                continue
             assert len(current) == 1, current
             path = current[0]
             manifest = json.loads(path.read_text())
@@ -147,11 +159,6 @@ def _check_mix_payloads(manifest, payload, level, args, params):
     assert not manifest.get("counts_unknown", False)
     assert not manifest.get("host_discarded_args", 0) and not manifest.get("metadata_discarded_records", 0)
     records = manifest["args"]
-    # This graph has no explicit marks. PARTIAL selects no tasks, whereas
-    # HYBRID emits every task's metadata without copying its payload.
-    if level == 1:
-        assert records == [] and manifest["total_args"] == 0 and payload == b""
-        return
     assert len(records) == manifest["total_args"] == TASK_COUNT * 9
     assert all("run_epoch" not in record for record in records)
     inputs = (args.a, args.b, None, args.d, args.e, None, args.g, args.h, None)

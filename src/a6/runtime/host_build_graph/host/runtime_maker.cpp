@@ -71,7 +71,7 @@
 #include "image_pack.h"
 #include "graph_image_view.h"
 #include "scheduler/scheduler_graph.h"
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 #include "scheduler/scheduler_types.h"
 #include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/host_tensor_access.h"
@@ -1328,13 +1328,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     LOG_INFO("Orchestration SO: %zu bytes uploaded", orch_so_size);
     return 0;
 }
-
-/**
- * The host_build_graph AICore scheduler dispatches from resolved kernel-entry
- * addresses it reads out of the registration-owned entry table, so registration
- * builds that view alongside the object one.
- */
-extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 
 /**
  * Per-run binding: build device-side argument storage (tensor copy-out, GM

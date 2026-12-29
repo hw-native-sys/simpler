@@ -62,6 +62,7 @@
 #include "arg_direction.h"
 #include "call_config.h"
 #include "callable.h"
+#include "common/args_dump_task_metadata.h"
 #include "common/device_phase.h"
 #include "common/device_run_result.h"
 #include "common/dma_workspace.h"
@@ -2945,16 +2946,15 @@ protected:
         // dedup lookup skips it, and finalize retries the free.
         bool release_pending{false};
         // The callable's func_id -> CoreCallable object address table, dense
-        // over [0, table_len) and the host source the device copy was made
-        // from. `table_len` is one past the callable's largest child func_id,
+        // over [0, table_len). Only a device consumer needs a copy in GM.
+        // `table_len` is one past the callable's largest child func_id,
         // never CHIP_MAX_FUNC_ID: the content hash covers the child func_ids
         // and offsets, so every cid sharing this entry has exactly this table.
         std::vector<uint64_t> object_table;
+        // On HBG the original Host callable can expire before a dump-enabled run.
+        std::vector<ArgsDumpSignature> dump_signatures;
         std::vector<CoreInputCacheProof> input_cache_proofs;
         uint64_t object_table_dev{0};
-        // The same domain resolved to kernel-entry addresses, present only on a
-        // runtime whose device scheduler dispatches from them.
-        uint64_t entry_table_dev{0};
         uint32_t table_len{0};
 
         void *allocation_ptr() const noexcept {

@@ -12,32 +12,49 @@
 
 #include <cstring>
 
+#include "host_build_graph/runtime_types.h"
 #include "scheduler/argument_metadata.h"
 
 namespace simpler::percounter {
 
-// Each copy places contiguous descriptors immediately before its kernel argument vector.
-inline constexpr size_t calendar_argument_copy_bytes(uint32_t tensor_count) {
-    static_assert(sizeof(DispatchPayload) % 128 == 0 && sizeof(simpler::hbg::Tensor) % 128 == 0);
-    return size_t{tensor_count} * sizeof(simpler::hbg::Tensor) + sizeof(DispatchPayload);
+inline constexpr size_t calendar_argument_copy_region_bytes(CalendarArgumentPrefetch prefetch) {
+    return (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(prefetch);
 }
 
-inline void calendar_copy_arguments(
-    uint8_t *destination, uint64_t device_address, const simpler::hbg::Tensor *descriptors, const uint64_t *arguments,
-    uint32_t tensors, uint32_t scalars
+// Reserve all copies before writing. The Host stages bytes at a different
+// address from the one the kernel uses. AICPU writes directly to device memory.
+inline bool calendar_copy_arguments(
+    uint8_t *write_base, uint64_t device_base, uint64_t capacity, uint64_t &cursor, const TaskPayload &payload,
+    uint64_t &first_copy_address
 ) {
-    const size_t descriptor_bytes = size_t{tensors} * sizeof(*descriptors);
-    if (tensors != 0) std::memcpy(destination, descriptors, descriptor_bytes);
-    auto *slots = reinterpret_cast<uint64_t *>(destination + descriptor_bytes);
-    uint64_t tensor_address = device_address;
-    for (uint32_t i = 0; i < tensors; ++i) {
-        slots[i] = tensor_address;
-        tensor_address += sizeof(*descriptors);
+    const auto tensors = static_cast<uint32_t>(payload.tensor_count);
+    const auto scalars = static_cast<uint32_t>(payload.scalar_count);
+    if (!kernel_argument_counts_valid(tensors, scalars) || cursor > capacity) return false;
+    if (!tensors && !scalars) {
+        first_copy_address = 0;
+        return true;
     }
-    if (scalars != 0) std::memcpy(slots + tensors, arguments + tensors, size_t{scalars} * sizeof(*slots));
-    const size_t used = size_t{tensors} + scalars;
-    const size_t used_bytes = used * sizeof(*slots);
-    if (used_bytes < sizeof(DispatchPayload)) std::memset(slots + used, 0, sizeof(DispatchPayload) - used_bytes);
+    const auto prefetch = calendar_argument_prefetch(tensors, scalars, 0);
+    const auto bytes = calendar_argument_copy_region_bytes(prefetch);
+    if (bytes > capacity - cursor || !write_base || !device_base || capacity > UINT64_MAX - device_base) return false;
+
+    const auto *descriptors = payload.tensor_data();
+    const auto *values = payload.scalar_data();
+    const auto stride = calendar_argument_copy_bytes(prefetch);
+    for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
+        const uint64_t offset = cursor + n * stride;
+        auto *destination = write_base + offset;
+        if (tensors) std::memcpy(destination, descriptors, prefetch.tensor_bytes);
+        const KernelArgumentVector replica(
+            reinterpret_cast<uint64_t *>(destination + prefetch.tensor_bytes), tensors, scalars
+        );
+        replica.write_tensor_addresses(device_base + offset, sizeof(*descriptors));
+        replica.copy_scalars(values, scalars);
+        replica.clear_padding(scalars);
+    }
+    first_copy_address = device_base + cursor + prefetch.tensor_bytes;
+    cursor += bytes;
+    return true;
 }
 
 }  // namespace simpler::percounter

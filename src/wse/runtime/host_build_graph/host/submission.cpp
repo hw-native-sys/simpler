@@ -148,10 +148,9 @@ TaskOutputTensors submit_impl(
         const bool per_block = !launch.block_args.empty();
         const bool managed = state.sram.active();
         const bool sync_start = args.launch_spec.require_sync_start();
-        if (!comm && (kernel < 0 || static_cast<size_t>(kernel) >= state.kernel_count || !state.registered_modes))
+        if (!comm && (kernel < 0 || static_cast<size_t>(kernel) >= state.registered_modes.size()))
             throw std::invalid_argument("WSE kernel ID is outside the bound callable");
-        const auto registered =
-            comm ? static_cast<uint64_t>(WseKernelMode::MULTI_THREAD) : state.registered_modes[kernel];
+        const auto registered = comm ? WseKernelMode::MULTI_THREAD : state.registered_modes[kernel];
         if (const auto *error = wse::launch_mode_error(launch.mode, registered, sync_start, !launch.group_ids.empty()))
             throw std::invalid_argument(std::string(error) + ": " + wse_kernel_mode_name(launch.mode));
         const bool single_thread = launch.mode == WseKernelMode::SINGLE_THREAD;

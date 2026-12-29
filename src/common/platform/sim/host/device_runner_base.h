@@ -1157,17 +1157,9 @@ protected:
         size_t total_size{0};
         int refcount{0};
         std::vector<void *> dlopen_handles;
-        // The callable's registration-owned function tables, dense over
-        // [0, table_len). Sim performs no upload, so the "device" addresses
-        // below are the vectors' own host addresses and the AICPU reads them in
-        // place. The object view holds the CoreCallable objects inside
-        // `host_scratch`; the entry view holds the host function pointers this
-        // registration's dlopen resolved, which is what a device consumer of
-        // resolved entries would dispatch through.
+        // Borrowed on the Host by HBG. TMR also exposes these local addresses
+        // to the simulated scheduler.
         std::vector<uint64_t> object_table;
-        std::vector<uint64_t> entry_table;
-        uint64_t object_table_dev{0};
-        uint64_t entry_table_dev{0};
         uint32_t table_len{0};
     };
     std::unordered_map<uint64_t, ChipCallableBuffer> chip_callable_buffers_;

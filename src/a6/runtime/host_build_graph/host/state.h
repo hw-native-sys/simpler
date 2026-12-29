@@ -38,11 +38,11 @@
 #include "host_build_graph/shared_memory.h"
 #include "intrinsic.h"
 #include "host/platform_compile_info.h"
-#include "callable_entry.h"
+#include "host_build_graph/host/callable_entry.h"
 #include "image/image_pack.h"
 #include "scheduler/argument_metadata.h"
 #include "scheduler/launch_arguments.h"
-#include "calendar_args_dump.h"
+#include "host_build_graph/host/calendar_args_dump.h"
 #include "calendar_cache.h"
 #include "calendar_image.h"
 #include "calendar_phase_placement.h"
@@ -919,11 +919,12 @@ inline int publish_calendar_state(
     CalendarTaskImage image;
     if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr()); rc != 0) return rc;
     const auto &device_segments = plan.device_segments;
+    const auto address_space = SchedulerCallableAddressSpace::DEVICE;
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     CalendarArgsDumpPlan dump{};
     if (!plan_calendar_args_dump(
             runtime, host_sm_handle, image.data, device_segments, task_metadata, graph_plan,
-            GraphImageView{graph.section, graph.section_bytes}, &dump
+            GraphImageView{graph.section, graph.section_bytes}, address_space, &dump
         )) {
         LOG_ERROR("A6 HBG calendar: could not plan argument capture");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1063,8 +1064,6 @@ inline int publish_calendar_state(
     ExternalAddresses external{};
     external.graph_storage = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) + device_segments.storage;
     external.graph_storage_count = task_count;
-    external.callable_table = runtime->callable_entry_table_addr();
-    external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
     if (!build_tables(inputs, layout, host_base, external, graph_plan, host_profiling)) {
         LOG_ERROR("A6 calendar: failed to build scheduler metadata");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1081,7 +1080,6 @@ inline int publish_calendar_state(
         const uint64_t replica_base = device_base + copy_offsets[id];
         std::memcpy(host_calendar + offset, &replica_base, sizeof(replica_base));
     }
-    const auto address_space = SchedulerCallableAddressSpace::DEVICE;
     const uint64_t storage_field = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) +
                                    offsetof(SharedMemoryHeader, tasks) +
                                    offsetof(SharedMemoryTaskHeader, initial_storage);

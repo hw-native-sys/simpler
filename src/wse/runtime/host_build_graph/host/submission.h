@@ -52,11 +52,12 @@ struct WseLaunchState {
     explicit WseLaunchState(
         const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
         const std::vector<wse::SramAllocation> &local_windows, uint32_t device, const ChipTaskArgs &boundary,
-        const PlatformChipArgs &accepted, int32_t pool_count
+        const PlatformChipArgs &accepted, int32_t pool_count, const std::vector<WseKernelMode> &modes
     ) :
         global_windows(windows),
         sync_windows(sync),
-        sram(local_windows, device, boundary, accepted, pool_count) {
+        sram(local_windows, device, boundary, accepted, pool_count),
+        registered_modes(modes) {
         launches.device_id = device;
     }
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
@@ -64,17 +65,16 @@ struct WseLaunchState {
     std::mutex launches_mutex;
     WseLaunchRecords launches;
     wse::AutoSram sram;
-    // Borrowed from the callable's entry table for the duration of this bind.
-    const uint64_t *registered_modes{};
-    size_t kernel_count{};
+    // Borrowed from the current registration for the duration of orchestration.
+    const std::vector<WseKernelMode> &registered_modes;
 };
 
 namespace wse {
 // Submission and graph replay both validate the mode against the bound callable.
 // The caller checks the kernel index before reading the mode table.
-inline const char *launch_mode_error(WseKernelMode mode, uint64_t registered, bool sync_start, bool has_groups) {
+inline const char *launch_mode_error(WseKernelMode mode, WseKernelMode registered, bool sync_start, bool has_groups) {
     if (const auto *error = kernel_mode_error(mode, sync_start, has_groups)) return error;
-    if (static_cast<uint64_t>(mode) != registered) return "WSE kernel mode conflicts with the registered variant";
+    if (mode != registered) return "WSE kernel mode conflicts with the registered variant";
     return nullptr;
 }
 

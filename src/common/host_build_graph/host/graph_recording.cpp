@@ -427,6 +427,7 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     int32_t total_fanins = 0;
     int32_t root_count = 0;
     int32_t predicate_count = 0;
+    KernelArgumentPool arguments{INT32_MAX};
     // task_count, not tasks.size(): the array keeps the slots a longer body left behind,
     // and those are not part of this recording.
     // The flat arrays a recorded task indexes into. Each is grown only by the recorder,
@@ -450,6 +451,9 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
             source.fanin_offset > recorded_fanins || source.fanin_count > recorded_fanins - source.fanin_offset) {
             return std::nullopt;
         }
+        if (source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count > MAX_SCALAR_ARGS ||
+            !arguments.reserve(source.tensor_count, source.scalar_count))
+            return std::nullopt;
         total_tensors += source.tensor_count;
         total_scalars += source.scalar_count;
         total_fanins += source.fanin_count;
@@ -467,6 +471,7 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     recorded_graph.boundary_scalar_count = recording.bound_boundary().params.scalar_count();
     recorded_graph.tensor_arg_count = total_tensors;
     recorded_graph.scalar_arg_count = total_scalars;
+    recorded_graph.kernel_argument_words = static_cast<int32_t>(arguments.used);
     recorded_graph.predicate_count = predicate_count;
     size_t execution_storage_bytes = 0;
     // Each invocation keeps a copy of the fanin CSR in its execution storage.
@@ -669,8 +674,7 @@ bool graph_pack_image(
     for (int32_t i = 0; i < boundary_params.tensor_count(); ++i) {
         if (boundary_params.tensor(i).ref().ndims > MAX_TENSOR_DIMS) return false;
     }
-    constexpr size_t header_bytes = offsetof(Graph, off_predicates) + sizeof(Graph::off_predicates);
-    std::memcpy(image, &recorded_graph, header_bytes);
+    std::memcpy(image, &recorded_graph, sizeof(recorded_graph));
     return true;
 }
 

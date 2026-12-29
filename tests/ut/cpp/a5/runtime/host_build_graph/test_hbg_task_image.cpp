@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -24,6 +25,61 @@
 #include "task_image_status.h"
 
 namespace {
+TEST(KernelArgumentPoolTest, MeasurementAndWritingUseTheSameCheckedWordOffsets) {
+    alignas(64) uint64_t buffer[48]{};
+    KernelArgumentPool measure{48};
+    KernelArgumentPool writer{48};
+    KernelArgumentVector args{};
+    for (const auto &row :
+         {std::array<uint32_t, 5>{0, 0, 0, 0, 8}, {1, 7, 0, 8, 16}, {1, 8, 0, 16, 32}, {1, 5, 3, 32, 48}}) {
+        const auto [tensors, scalars, tail, start, end] = row;
+        ASSERT_EQ(measure.used, start);
+        ASSERT_TRUE(measure.reserve(tensors, scalars, tail));
+        ASSERT_TRUE(writer.reserve(buffer, args, tensors, scalars, tail));
+        EXPECT_EQ(measure.used, end);
+        EXPECT_EQ(writer.used, end);
+        EXPECT_EQ(args.tensor_addresses, buffer + start);
+        EXPECT_EQ(args.scalars, buffer + start + tensors);
+        EXPECT_EQ(args.next, buffer + end);
+    }
+    ASSERT_TRUE(measure.full());
+    ASSERT_TRUE(writer.full());
+    args = KernelArgumentVector(buffer, 0, 0);
+    KernelArgumentPool short_pool{47, 32};
+    ASSERT_FALSE(short_pool.reserve(1, 5, 3));
+    ASSERT_FALSE(short_pool.reserve(buffer, args, 1, 5, 3));
+    EXPECT_EQ(short_pool.used, 32U);
+    EXPECT_EQ(args.next, buffer + 8);
+    EXPECT_FALSE(short_pool.reserve(buffer + 1, args, 0, 0));
+    EXPECT_EQ(short_pool.used, 32U);
+    KernelArgumentPool unaligned{48, 1};
+    EXPECT_FALSE(unaligned.reserve(0, 0));
+    EXPECT_FALSE(unaligned.reserve(buffer, args, 0, 0));
+    EXPECT_EQ(unaligned.used, 1U);
+    EXPECT_EQ(args.next, buffer + 8);
+}
+
+TEST(KernelArgumentPoolTest, GraphUpperBoundIncludesTheLastPartialLine) {
+    Graph graph{};
+    graph.task_count = 1;
+    graph.tensor_arg_count = 33;
+    graph.scalar_arg_count = 16;
+    graph.kernel_argument_words = 56;
+    GraphExecutionStorageLayout layout{};
+    ASSERT_TRUE((graph_kernel_execution_layout<33, 16>(graph, &layout)));
+    EXPECT_EQ(layout.fanin_offsets_offset - layout.arguments_offset, 56U * sizeof(uint64_t));
+    graph.kernel_argument_words = 64;
+    EXPECT_FALSE((graph_kernel_execution_layout<33, 16>(graph, &layout)));
+
+    graph.tensor_arg_count = MAX_TENSOR_ARGS;
+    graph.scalar_arg_count = MAX_SCALAR_ARGS;
+    graph.kernel_argument_words = ((MAX_TENSOR_ARGS + MAX_SCALAR_ARGS + 7) / 8) * 8;
+    ASSERT_TRUE(graph_kernel_execution_layout(graph, &layout));
+    EXPECT_EQ(layout.fanin_offsets_offset - layout.arguments_offset, graph.kernel_argument_words * sizeof(uint64_t));
+    graph.kernel_argument_words += 8;
+    EXPECT_FALSE(graph_kernel_execution_layout(graph, &layout));
+}
+
 class TaskImageTest : public ::testing::Test {
 protected:
     static constexpr uint64_t kTasks = 3;
@@ -129,7 +185,7 @@ TEST_F(TaskImageTest, SingleTaskPadsOnlyToTheSnapshotBoundary) {
     const auto *source = static_cast<const char *>(mirror.get());
     const sm_layout::BindUsage usage{1, 0, 0, 0};
     const auto layout = task_image::layout(source, kTasks, usage);
-    const auto payload_end = layout.scalar_pool + sizeof(DispatchPayload);
+    const auto payload_end = layout.scalar_pool + ARG_POOL_ALIGN;
     ASSERT_EQ(layout.scalar_pool, layout.storage + sizeof(ChipTaskStorage));
     ASSERT_EQ(layout.end, CHIP_ALIGN_UP(payload_end, HBG_SNAPSHOT_HEADER_BYTES));
 
@@ -138,12 +194,37 @@ TEST_F(TaskImageTest, SingleTaskPadsOnlyToTheSnapshotBoundary) {
     auto *out = static_cast<char *>(packed.get());
     std::memset(out, 0x5a, layout.end + CHIP_ALIGN_SIZE);
     ASSERT_EQ(task_image::pack(source, kTasks, usage, layout, {0, 0}, out, 0), layout.end);
-    EXPECT_TRUE(std::all_of(out + payload_end, out + layout.end, [](char byte) {
+    EXPECT_TRUE(std::all_of(out + layout.scalar_pool, out + layout.end, [](char byte) {
         return byte == 0;
     }));
     EXPECT_TRUE(std::all_of(out + layout.end, out + layout.end + CHIP_ALIGN_SIZE, [](char byte) {
         return byte == 0x5a;
     }));
+}
+
+TEST_F(TaskImageTest, SnapshotPaddingCannotCoverAnIncorrectArgumentBudget) {
+    for (int i = 0; i < 2; ++i)
+        new (&handle.header->tasks.task_storage[i]) ChipTaskStorage{};
+    const auto *source = static_cast<const char *>(mirror.get());
+    const sm_layout::BindUsage usage{2, 0, 0, 0};
+    auto layout = task_image::layout(source, kTasks, usage);
+    ASSERT_EQ(layout.argument_words, 16U);
+    auto packed = image(layout.end);
+    auto *out = static_cast<char *>(packed.get());
+    ASSERT_NE(out, nullptr);
+    std::memset(out, 0x5a, layout.end);
+    --layout.argument_words;
+    EXPECT_THROW(task_image::pack(source, kTasks, usage, layout, {0, 0}, out, 0), AssertionError);
+    EXPECT_EQ(out[layout.scalar_pool + 64], 0x5a);
+
+    // An unconsumed row is an error even when extra snapshot bytes are available.
+    auto oversized = image(layout.end + HBG_SNAPSHOT_HEADER_BYTES);
+    ASSERT_NE(oversized, nullptr);
+    layout.argument_words = 24;
+    layout.end += HBG_SNAPSHOT_HEADER_BYTES;
+    EXPECT_THROW(
+        task_image::pack(source, kTasks, usage, layout, {0, 0}, static_cast<char *>(oversized.get()), 0), AssertionError
+    );
 }
 
 TEST_F(TaskImageTest, LayoutRejectsAReferenceOutsideTheUsedArgumentPool) {
@@ -204,19 +285,21 @@ TEST_F(CalendarTaskImage, PacketKeepsShortVectorsAlignedAcrossGraphAndEmptyTasks
     auto *tasks = handle.header->tasks.task_storage;
     for (int i = 0; i < 4; ++i)
         new (&tasks[i]) ChipTaskStorage{};
+    tasks[0].slot.active_mask = LaneMask::aic();
     tasks[0].payload.tensor_count = 1;
     tasks[0].payload.bind_regions(tensor, nullptr, nullptr);
     tasks[1].slot.task_kind = TaskKind::GRAPH;
     tasks[1].payload.tensor_count = 1;
     tasks[1].payload.scalar_count = 1;
     tasks[1].payload.bind_regions(tensor, scalars, nullptr);
+    tasks[2].slot.active_mask = LaneMask::aic();
+    tasks[3].slot.active_mask = LaneMask::aic();
     tasks[3].payload.scalar_count = 1;
     tasks[3].payload.bind_regions(nullptr, scalars + 8, nullptr);
     const sm_layout::BindUsage usage{4, 0, 1, 16};
-    task_image::PacketLayout packet;
-    const auto layout = task_image::layout(source(), capacity, usage, &packet);
-    ASSERT_TRUE(packet.has_graph);
-    ASSERT_EQ(packet.tensor_slots, 1U);
+    const auto layout = task_image::layout(source(), capacity, usage, true);
+    ASSERT_EQ(layout.graph_count, 1U);
+    ASSERT_EQ(layout.tensor_slots, 1U);
     auto packed = image(layout.end);
     auto *out = static_cast<char *>(packed.get());
     std::memset(out, 0xa5, layout.end);
@@ -238,17 +321,66 @@ TEST_F(CalendarTaskImage, PacketKeepsShortVectorsAlignedAcrossGraphAndEmptyTasks
     }
 }
 
+TEST_F(CalendarTaskImage, TensorPrefixMovesTheNinthArgumentToASecondLine) {
+    constexpr uint32_t line = ARG_POOL_ALIGN / sizeof(uint64_t);
+    const auto from = sm_layout::segment_offsets(capacity);
+    auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(source() + from.tensor_pool);
+    auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
+    for (int i = 0; i < 2; ++i) {
+        new (&tensors[i]) simpler::hbg::Tensor{};
+        auto &task = *new (&handle.header->tasks.task_storage[i]) ChipTaskStorage{};
+        task.slot.active_mask = LaneMask::aic();
+        task.payload.tensor_count = 1;
+        task.payload.scalar_count = 7 + i;
+        task.payload.bind_regions(tensors + i, scalars + line * i, nullptr);
+        std::fill_n(scalars + line * i, 7 + i, 17 + i);
+    }
+    auto &empty = *new (&handle.header->tasks.task_storage[2]) ChipTaskStorage{};
+    empty.slot.active_mask = LaneMask::aic();
+
+    const sm_layout::BindUsage usage{3, 0, 2, 2 * line};
+    const auto layout = task_image::layout(source(), capacity, usage, true);
+    auto packed = image(layout.end);
+    ASSERT_NE(packed, nullptr);
+    auto *out = static_cast<char *>(packed.get());
+    std::vector<HbgImageRelocation> entries;
+    ASSERT_EQ(task_image::pack(source(), capacity, usage, layout, {0, 0}, out, 0, true, &entries), layout.end);
+    ASSERT_EQ(entries.size(), 2U);
+    alignas(ARG_POOL_ALIGN) uint64_t working[3 * line]{};
+    KernelArgumentPool writable{3 * line};
+    const auto *pool = reinterpret_cast<const uint64_t *>(out + layout.scalar_pool);
+    for (int i = 0; i < 2; ++i) {
+        const auto &task = task_image::task_at(out, layout, i);
+        const auto tensor_offset = layout.tensor_pool + i * sizeof(*tensors);
+        EXPECT_EQ(entries[i].addr_offset, layout.scalar_pool + i * ARG_POOL_ALIGN);
+        EXPECT_EQ(entries[i].data_offset, tensor_offset);
+        const auto *args = pool + i * line;
+        EXPECT_EQ(args[0], 0U);
+        EXPECT_EQ(task.payload.scalar_data(), args + 1);
+        ASSERT_TRUE(simpler::percounter::bind_calendar_launch_arguments(writable, working, task));
+        EXPECT_EQ(working[i * line], reinterpret_cast<uint64_t>(out + tensor_offset));
+        for (int j = 1; j <= 7 + i; ++j) {
+            EXPECT_EQ(args[j], 17U + i);
+            EXPECT_EQ(working[i * line + j], 17U + i);
+        }
+    }
+    EXPECT_TRUE(writable.full());
+    EXPECT_EQ(task_image::payload(out, layout, 2).scalar_data(), pool + 3 * line);
+}
+
 TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
     using simpler::hbg::Tensor;
     using namespace simpler::percounter;
     constexpr uint64_t limit = UINT16_MAX;
     constexpr uint64_t rows = limit / MAX_TENSOR_ARGS + 1;
     constexpr uint64_t scalar_stride = CHIP_ALIGN_SIZE / sizeof(uint64_t);
-    const auto bytes = SharedMemoryHandle::calculate_size(rows);
+    constexpr uint64_t slots = rows + 2;
+    constexpr uint64_t vector_words = CHIP_ALIGN_UP(MAX_TENSOR_ARGS + 1, scalar_stride);
+    const auto bytes = SharedMemoryHandle::calculate_size(slots);
     mirror = image(bytes);
-    ASSERT_TRUE(handle.init(source(), bytes, rows));
+    ASSERT_TRUE(handle.init(source(), bytes, slots));
     handle.header->tasks.total_tasks = rows;
-    const auto from = sm_layout::segment_offsets(rows);
+    const auto from = sm_layout::segment_offsets(slots);
     auto *tasks = handle.header->tasks.task_storage;
     auto *tensors = reinterpret_cast<Tensor *>(source() + from.tensor_pool);
     auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
@@ -261,6 +393,7 @@ TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
     }
     for (uint64_t i = 0; i < rows; ++i) {
         auto &payload = (new (&tasks[i]) ChipTaskStorage{})->payload;
+        tasks[i].slot.active_mask = LaneMask::aic();
         payload.tensor_count = MAX_TENSOR_ARGS;
         payload.scalar_count = 1;
         scalars[i * scalar_stride] = UINT64_MAX - i;
@@ -271,33 +404,33 @@ TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
         SCOPED_TRACE(count);
         tasks[rows - 1].payload.tensor_count = count - (rows - 1) * MAX_TENSOR_ARGS;
         const sm_layout::BindUsage usage{rows, 0, count, rows * scalar_stride};
-        task_image::PacketLayout packet;
-        const auto layout = task_image::layout(source(), rows, usage, &packet);
-        ASSERT_EQ(packet.tensor_slots, count);
-        ASSERT_EQ(packet.relocatable(), count == limit);
+        const auto layout = task_image::layout(source(), slots, usage, true);
+        ASSERT_EQ(layout.tensor_slots, count);
+        ASSERT_EQ(layout.relocatable(), count == limit);
+        ASSERT_EQ(layout.fallback_argument_words, count == limit ? 0 : rows * vector_words);
         auto packed = image(layout.end);
         ASSERT_NE(packed, nullptr);
         std::vector<HbgImageRelocation> entries;
         ASSERT_EQ(
             task_image::pack(
-                source(), rows, usage, layout, {0, 0}, static_cast<char *>(packed.get()), 0, true,
-                packet.relocatable() ? &entries : nullptr
+                source(), slots, usage, layout, {0, 0}, static_cast<char *>(packed.get()), 0, true,
+                layout.relocatable() ? &entries : nullptr
             ),
             layout.end
         );
         ASSERT_EQ(entries.size(), count == limit ? count : 0);
-        if (!packet.relocatable()) {
+        if (!layout.relocatable()) {
             EXPECT_EQ(
                 layout.end,
                 CHIP_ALIGN_UP(layout.scalar_pool + usage.scalar_elems * sizeof(uint64_t), HBG_SNAPSHOT_HEADER_BYTES)
             );
         }
 
-        const auto working_bytes = calendar_working_bytes(packet.relocatable() ? 0 : rows);
+        const auto working_bytes = calendar_working_bytes(0, layout.fallback_argument_words);
+        ASSERT_EQ(working_bytes, sizeof(SharedMemoryHeader) + layout.fallback_argument_words * sizeof(uint64_t));
         auto working = image(working_bytes);
         ASSERT_NE(working, nullptr);
         auto *header = static_cast<SharedMemoryHeader *>(working.get());
-        auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
         const auto packet_bytes = sizeof(HbgExecutionImage) + layout.end + sizeof(HbgImageReference);
         const auto delivery_bytes = CHIP_ALIGN_UP(hbg_execution_image_offset(0) + packet_bytes, CHIP_ALIGN_SIZE);
         // Keep both deliveries alive so a stale descriptor cannot match the next packet by address reuse.
@@ -324,18 +457,21 @@ TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
             const auto *initial = header->tasks.initial_storage;
             ASSERT_EQ(initial, reinterpret_cast<const ChipTaskStorage *>(data + layout.storage));
             const auto *descriptors = reinterpret_cast<const Tensor *>(data + layout.tensor_pool);
+            auto *storage = reinterpret_cast<uint64_t *>(header + 1);
+            KernelArgumentPool pool{layout.fallback_argument_words};
             for (uint64_t i = 0; i < rows; ++i) {
                 const auto &task = initial[i];
                 const auto n = tasks[i].payload.tensor_count;
                 ASSERT_EQ(task.payload.tensor_count, n);
                 ASSERT_EQ(task.payload.scalar_count, 1);
                 const uint64_t *args;
-                if (packet.relocatable()) {
+                if (layout.relocatable()) {
                     args = task.payload.scalar_data() - n;
                 } else {
-                    ASSERT_TRUE(bind_calendar_launch_arguments(bindings[i], task));
-                    args = bindings[i].ordinary.arguments.args;
+                    args = storage + i * vector_words;
+                    ASSERT_TRUE(bind_calendar_launch_arguments(pool, storage, task));
                 }
+                ASSERT_EQ(reinterpret_cast<uintptr_t>(args) % ARG_POOL_ALIGN, 0U);
                 for (int32_t j = 0; j < n; ++j) {
                     const auto index = i * MAX_TENSOR_ARGS + j;
                     ASSERT_EQ(args[j], reinterpret_cast<uint64_t>(&descriptors[index])) << index;
@@ -343,8 +479,56 @@ TEST_F(CalendarTaskImage, FullRelocationTableFallsBackWithoutTruncation) {
                 }
                 ASSERT_EQ(args[n], UINT64_MAX - i) << i;
             }
+            EXPECT_TRUE(pool.full());
         }
     }
+
+    // Graph shells and dependency-only rows do not consume writable kernel vectors.
+    auto &shell = *new (&tasks[rows]) ChipTaskStorage{};
+    shell.slot.task_kind = TaskKind::GRAPH;
+    new (&tasks[rows + 1]) ChipTaskStorage{};
+    handle.header->tasks.total_tasks = slots;
+    const auto mixed = task_image::layout(source(), slots, {slots, 0, limit + 1, rows * scalar_stride}, true);
+    ASSERT_EQ(mixed.graph_count, 1U);
+    ASSERT_EQ(mixed.fallback_argument_words, rows * vector_words);
+    EXPECT_EQ(
+        calendar_working_bytes(mixed.graph_count, mixed.fallback_argument_words),
+        sizeof(SharedMemoryHeader) + sizeof(ChipTaskStorage) + rows * vector_words * sizeof(uint64_t)
+    );
+}
+
+TEST_F(CalendarTaskImage, WorkingVectorsReserveThePredicateBeforeAdvancingToTheNextLine) {
+    using namespace simpler::percounter;
+    constexpr size_t line = ARG_POOL_ALIGN / sizeof(uint64_t);
+    auto *scalars = reinterpret_cast<uint64_t *>(source() + sm_layout::segment_offsets(capacity).scalar_pool);
+    auto *tasks = handle.header->tasks.task_storage;
+    auto &first = *new (&tasks[0]) ChipTaskStorage{};
+    first.slot.active_mask = LaneMask::aic();
+    first.slot.task_attrs.set_predicate();
+    first.payload.predicate = {0x10000, 17, 4, PredicateOp::EQ};
+    first.payload.scalar_count = line - 1;
+    first.payload.bind_regions(nullptr, scalars, nullptr);
+    std::fill_n(scalars, line - 1, 43);
+    auto &empty = *new (&tasks[1]) ChipTaskStorage{};
+    empty.slot.active_mask = LaneMask::aic();
+
+    alignas(ARG_POOL_ALIGN) uint64_t words[3 * line]{};
+    KernelArgumentPool short_pool{2 * line - 1};
+    ASSERT_FALSE(bind_calendar_launch_arguments(short_pool, words, first));
+    ASSERT_EQ(short_pool.used, 0U);
+    EXPECT_EQ(words[0], 0U);
+    KernelArgumentPool pool{3 * line};
+    ASSERT_TRUE(bind_calendar_launch_arguments(pool, words, first));
+    ASSERT_EQ(pool.used, 2 * line);
+    EXPECT_EQ(words[line - 2], 43U);
+    DispatchPredicate predicate{};
+    std::memcpy(&predicate, static_cast<const void *>(words + 2 * line - CALENDAR_PREDICATE_WORDS), sizeof(predicate));
+    EXPECT_EQ(predicate.addr, first.payload.predicate.addr);
+    EXPECT_EQ(predicate.target, 17);
+    EXPECT_EQ(predicate.elem_size, 4U);
+    EXPECT_EQ(predicate.op, PredicateOp::EQ);
+    ASSERT_TRUE(bind_calendar_launch_arguments(pool, words, empty));
+    EXPECT_TRUE(pool.full());
 }
 
 TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
@@ -353,6 +537,8 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
     auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
     auto &first = *new (&handle.header->tasks.task_storage[0]) ChipTaskStorage{};
     auto &scalar_only = *new (&handle.header->tasks.task_storage[1]) ChipTaskStorage{};
+    first.slot.active_mask = LaneMask::aic();
+    scalar_only.slot.active_mask = LaneMask::aic();
     first.payload.tensor_count = 2;
     first.payload.scalar_count = 3;
     first.payload.bind_regions(tensors, scalars, nullptr);
@@ -380,30 +566,30 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
         ),
         layout.end
     );
-    auto *args = reinterpret_cast<DispatchPayload *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
+    auto *args = reinterpret_cast<uint64_t *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
     const auto &payload = task_image::payload(packed.get(), layout, 0);
-    EXPECT_EQ(payload.scalar_data(), args[0].args + 2);
-    EXPECT_EQ(args[0].args[0], device_base + layout.tensor_pool);
-    EXPECT_EQ(args[0].args[1], device_base + layout.tensor_pool + 128);
-    EXPECT_EQ(args[0].args[2], 17U);
-    EXPECT_EQ(args[0].args[3], UINT64_MAX);
-    EXPECT_EQ(args[0].args[4], 0x123456789abcdef0ULL);
+    EXPECT_EQ(payload.scalar_data(), args + 2);
+    EXPECT_EQ(args[0], device_base + layout.tensor_pool);
+    EXPECT_EQ(args[1], device_base + layout.tensor_pool + sizeof(simpler::hbg::Tensor));
+    EXPECT_EQ(args[2], 17U);
+    EXPECT_EQ(args[3], UINT64_MAX);
+    EXPECT_EQ(args[4], 0x123456789abcdef0ULL);
     EXPECT_EQ(payload.tensor_data()[0].buffer.addr, 0x40000U);
     EXPECT_EQ(payload.tensor_data()[1].buffer.addr, 0x40010U);
-    args[0].args[2] = 93;
+    args[2] = 93;
     EXPECT_EQ(payload.scalar_data()[0], 93U);
-    EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args[1].args);
-    EXPECT_EQ(layout.end, layout.scalar_pool + 2 * sizeof(DispatchPayload));
+    EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args + ARG_POOL_ALIGN / sizeof(uint64_t));
+    EXPECT_EQ(layout.end, layout.scalar_pool + 2 * ARG_POOL_ALIGN);
 
     constexpr uint64_t kernels[PLATFORM_CORES_PER_BLOCKDIM]{7, 0, 0};
     for (uint32_t i = 0; i != 2; ++i) {
         const auto &packed_payload = task_image::payload(packed.get(), layout, i);
-        const uint64_t argument_address = device_base + layout.scalar_pool + i * sizeof(DispatchPayload);
+        const auto *words = packed_payload.scalar_data() - packed_payload.tensor_count;
+        const uint64_t argument_address = device_base + layout.scalar_pool + i * ARG_POOL_ALIGN;
         simpler::percounter::PercounterCounter counter{};
         ASSERT_EQ(
             simpler::percounter::percounter_prepare_argument_metadata(
-                counter, kernels, 1, argument_address, &args[i], packed_payload.tensor_count,
-                packed_payload.scalar_count
+                counter, kernels, 1, argument_address, words, packed_payload.tensor_count, packed_payload.scalar_count
             ),
             SchedulerGraphResult::OK
         );
@@ -414,7 +600,7 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
             EXPECT_EQ(counter.arguments_address - counter.prefetch.tensor_distance, device_base + descriptor_offset);
             EXPECT_EQ(counter.prefetch.tensor_bytes, 256U);
         } else {
-            EXPECT_EQ(args[i].args[0], 93U);
+            EXPECT_EQ(words[0], 93U);
             EXPECT_EQ(counter.prefetch.tensor_distance, 0U);
             EXPECT_EQ(counter.prefetch.tensor_bytes, 0U);
         }
@@ -429,6 +615,7 @@ TEST_F(CalendarTaskImage, WideGraphBoundaryDoesNotConsumeAKernelVector) {
     graph.payload.scalar_count = GRAPH_MAX_SCALAR_ARGS;
     graph.payload.bind_regions(nullptr, scalars, nullptr);
     auto &ordinary = *new (&handle.header->tasks.task_storage[1]) ChipTaskStorage{};
+    ordinary.slot.active_mask = LaneMask::aic();
     ordinary.payload.scalar_count = 1;
     ordinary.payload.bind_regions(nullptr, scalars + GRAPH_MAX_SCALAR_ARGS, nullptr);
     for (uint32_t i = 0; i < GRAPH_MAX_SCALAR_ARGS + 1; ++i)
@@ -442,13 +629,13 @@ TEST_F(CalendarTaskImage, WideGraphBoundaryDoesNotConsumeAKernelVector) {
         ),
         layout.end
     );
-    auto *args = reinterpret_cast<DispatchPayload *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
+    const auto *args = reinterpret_cast<const uint64_t *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
     const auto &boundary = task_image::payload(packed.get(), layout, 0);
-    EXPECT_EQ(boundary.scalar_data(), reinterpret_cast<uint64_t *>(args + 2));
+    EXPECT_EQ(boundary.scalar_data(), args);
     for (uint32_t i = 0; i < GRAPH_MAX_SCALAR_ARGS; ++i)
         EXPECT_EQ(boundary.scalar_data()[i], 100 + i);
-    EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args[1].args);
-    EXPECT_EQ(args[1].args[0], 100 + GRAPH_MAX_SCALAR_ARGS);
+    EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args + GRAPH_MAX_SCALAR_ARGS);
+    EXPECT_EQ(args[GRAPH_MAX_SCALAR_ARGS], 100 + GRAPH_MAX_SCALAR_ARGS);
 }
 
 TEST_F(CalendarTaskImage, GraphOutputAddressesAndPrivateExecutionAddressesRebaseIndependently) {
@@ -479,12 +666,12 @@ TEST_F(CalendarTaskImage, GraphOutputAddressesAndPrivateExecutionAddressesRebase
     }
 }
 
-TEST_F(CalendarTaskImage, LayoutRejectsPlainTaskExceedingDispatchPayloadLimitAndOutOfRangeScalar) {
+TEST_F(CalendarTaskImage, LayoutRejectsExcessKernelArgumentsAndOutOfRangeScalar) {
     const auto from = sm_layout::segment_offsets(capacity);
     auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
     auto &entry = *new (&handle.header->tasks.task_storage[0]) ChipTaskStorage{};
     auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(source() + from.tensor_pool);
-    // 48 total args (MAX_TENSOR_ARGS=32 + MAX_SCALAR_ARGS=16) fits exactly in DispatchPayload.
+    entry.slot.active_mask = LaneMask::aic();
     entry.payload.tensor_count = MAX_TENSOR_ARGS;
     entry.payload.scalar_count = MAX_SCALAR_ARGS;
     entry.payload.bind_regions(tensors, scalars, nullptr);
@@ -498,7 +685,7 @@ TEST_F(CalendarTaskImage, LayoutRejectsPlainTaskExceedingDispatchPayloadLimitAnd
     const sm_layout::BindUsage tight_usage{1, 0, 0, 1};
     EXPECT_THROW(task_image::layout(source(), capacity, tight_usage), AssertionError);
 
-    // 49 total args on a plain task (33 tensors + 16 scalars, or 32 tensors + 17 scalars) overflows DispatchPayload.
+    // Tensor and Scalar counts have independent kernel limits.
     entry.payload.tensor_count = MAX_TENSOR_ARGS + 1;
     entry.payload.scalar_count = MAX_SCALAR_ARGS;
     entry.payload.bind_regions(tensors, scalars, nullptr);
@@ -513,10 +700,11 @@ TEST_F(CalendarTaskImage, LayoutRejectsPlainTaskExceedingDispatchPayloadLimitAnd
 }
 
 TEST(CalendarTaskImageChunked, PackOver64TasksAndTensorsWithCanaryAndGraphScalars) {
-    // 70 tasks (> 64-item chunk boundary), 68 ordinary tasks with 1 tensor + 1 scalar each (68 > 64 tensors)
-    // and 2 Graph tasks carrying boundary scalars, packed into an 0xAA canary-filled buffer.
+    // The last vector in the first tile spans two lines. The next tile continues after both.
     constexpr uint64_t kCap = 72;
     constexpr uint64_t kTasks = 70;
+    constexpr int32_t kLineWords = ARG_POOL_ALIGN / sizeof(uint64_t);
+    constexpr uint64_t kWideTask = 63;
     const uint64_t sm_bytes = SharedMemoryHandle::calculate_size(kCap);
     using Memory = std::unique_ptr<void, decltype(&std::free)>;
     Memory mirror(std::aligned_alloc(CHIP_ALIGN_SIZE, sm_bytes), std::free);
@@ -544,17 +732,18 @@ TEST(CalendarTaskImageChunked, PackOver64TasksAndTensorsWithCanaryAndGraphScalar
             scalars[s_cursor + 2] = 0x1000ULL + i * 10 + 2;
             s_cursor += 3;
         } else {
+            entry.slot.active_mask = LaneMask::aic();
             entry.payload.tensor_count = 1;
-            entry.payload.scalar_count = 1;
+            entry.payload.scalar_count = i == kWideTask ? kLineWords : 1;
             entry.payload.bind_regions(tensors + t_cursor, scalars + s_cursor, nullptr);
             new (&tensors[t_cursor]) simpler::hbg::Tensor{};
             const uint64_t addr = (i % 2 == 0) ? (HEAP_VIRTUAL_BASE + t_cursor * 64) : (0x80000000ULL + t_cursor * 64);
             tensors[t_cursor].init_external(
                 reinterpret_cast<void *>(addr), 32, shape, 1, DataType::UINT32, 0, false, AddressSpace::DEVICE
             );
-            scalars[s_cursor] = 0x20000ULL + i;
+            for (int32_t j = 0; j < entry.payload.scalar_count; ++j)
+                scalars[s_cursor++] = 0x20000ULL + i + j;
             ++t_cursor;
-            ++s_cursor;
         }
     }
     ASSERT_GT(t_cursor, 64U);
@@ -576,34 +765,36 @@ TEST(CalendarTaskImageChunked, PackOver64TasksAndTensorsWithCanaryAndGraphScalar
         layout.end
     );
 
-    auto *args = reinterpret_cast<DispatchPayload *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
+    const auto *words = reinterpret_cast<const uint64_t *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
+    constexpr uint64_t argument_bytes = (kTasks + 1) * ARG_POOL_ALIGN;
+    ASSERT_EQ(layout.end, CHIP_ALIGN_UP(layout.scalar_pool + argument_bytes, HBG_SNAPSHOT_HEADER_BYTES));
     uint64_t expected_t = 0;
     for (uint64_t i = 0; i < kTasks; ++i) {
         const auto &p = task_image::payload(packed.get(), layout, i);
+        ASSERT_EQ(p.scalar_data(), words + p.tensor_count);
         if (i == 5 || i == 67) {
-            // Graph task's DispatchPayload slot must be completely zeroed (no 0xAA residue).
-            for (size_t w = 0; w < 48; ++w)
-                EXPECT_EQ(args[i].args[w], 0ULL);
             ASSERT_EQ(p.scalar_count, 3);
             EXPECT_EQ(p.scalar_data()[0], 0x1000ULL + i * 10 + 0);
             EXPECT_EQ(p.scalar_data()[1], 0x1000ULL + i * 10 + 1);
             EXPECT_EQ(p.scalar_data()[2], 0x1000ULL + i * 10 + 2);
         } else {
-            EXPECT_EQ(args[i].args[0], kDeviceBase + layout.tensor_pool + expected_t * sizeof(simpler::hbg::Tensor));
-            EXPECT_EQ(args[i].args[1], 0x20000ULL + i);
-            // Trailing words of DispatchPayload must be zeroed (no 0xAA canary left).
-            for (size_t w = 2; w < 48; ++w)
-                EXPECT_EQ(args[i].args[w], 0ULL);
+            EXPECT_EQ(words[0], kDeviceBase + layout.tensor_pool + expected_t * sizeof(simpler::hbg::Tensor));
+            ASSERT_EQ(p.scalar_count, i == kWideTask ? kLineWords : 1);
+            for (int32_t j = 0; j < p.scalar_count; ++j)
+                EXPECT_EQ(words[1 + j], 0x20000ULL + i + j);
             const uint64_t expected_addr =
                 (i % 2 == 0) ? (kHeapBase + expected_t * 64) : (0x80000000ULL + expected_t * 64);
             EXPECT_EQ(p.tensor_data()[0].buffer.addr, expected_addr);
             ++expected_t;
         }
+        const size_t span = i == kWideTask ? 2 * kLineWords : kLineWords;
+        for (size_t w = p.tensor_count + p.scalar_count; w < span; ++w)
+            EXPECT_EQ(words[w], 0ULL);
+        words += span;
     }
-    // Trailing alignment padding after Graph boundary scalars must also be zeroed.
-    const uint64_t scalar_used = kTasks * sizeof(DispatchPayload) + 6 * sizeof(uint64_t);
+    // The snapshot may need additional padding after the final vector.
     const auto *raw = static_cast<const uint8_t *>(packed.get());
-    for (uint64_t off = layout.scalar_pool + scalar_used; off < layout.end; ++off) {
+    for (uint64_t off = layout.scalar_pool + argument_bytes; off < layout.end; ++off) {
         EXPECT_EQ(raw[off], 0U);
     }
 }

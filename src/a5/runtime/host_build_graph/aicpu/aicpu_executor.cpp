@@ -19,7 +19,7 @@
 #include "aicore_lifecycle.h"
 #include "aicpu_executor.h"
 #include "aicpu/abort_aicore_startup.h"
-#include "args_dump_service.h"
+#include "host_build_graph/aicpu/args_dump_service.h"
 #include "calendar_task_timing.h"
 #include "supervisor.h"
 #include "urma_shutdown_drain.h"
@@ -316,12 +316,36 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
         control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
         return false;
     if (relocated && !control->args_dump_offset) return true;
-    auto *bindings = reinterpret_cast<CalendarTaskBinding *>(header + 1);
+    auto *shells = reinterpret_cast<ChipTaskStorage *>(header + 1);
+    const uint64_t shell_slots = control->graph_invocation_count;
+    if (shell_slots > count) return false;
+    uint64_t shell_index = 0;
+    auto *arguments = reinterpret_cast<uint64_t *>(shells + shell_slots);
+    const auto pool_base = reinterpret_cast<uintptr_t>(tasks + count);
+    const auto pool_bytes = bytes - sizeof(*header) - count * sizeof(*tasks);
+    if (control->fallback_argument_words >
+        count * kernel_argument_words(MAX_TENSOR_ARGS, MAX_SCALAR_ARGS, CALENDAR_PREDICATE_WORDS))
+        return false;
+    KernelArgumentPool pool{control->fallback_argument_words};
     cache_invalidate_range(tasks, bytes - sizeof(*header));
     for (uint64_t i = 0; i < count; ++i) {
-        if (!relocated || tasks[i].slot.task_kind == TaskKind::GRAPH) {
-            if (!bind_calendar_launch_arguments(bindings[i], tasks[i])) return false;
-            if (relocated) cache_flush_range(&bindings[i], sizeof(bindings[i].graph));
+        const auto &source = tasks[i];
+        if (source.slot.task_kind == TaskKind::GRAPH) {
+            if (shell_index == shell_slots) return false;
+            bind_calendar_graph_shell(shells[shell_index++], source);
+        } else if (!relocated && !source.slot.active_mask.is_empty()) {
+            const auto &payload = source.payload;
+            if (payload.image_arguments ||
+                !valid_packet_pool_span(
+                    pool_base, pool_bytes, payload.tensor_data(), payload.tensor_count, sizeof(simpler::hbg::Tensor),
+                    alignof(simpler::hbg::Tensor)
+                ) ||
+                !valid_packet_pool_span(
+                    pool_base, pool_bytes, payload.scalar_data(), payload.scalar_count, sizeof(uint64_t),
+                    alignof(uint64_t)
+                ) ||
+                !bind_calendar_launch_arguments(pool, arguments, source))
+                return false;
         }
         if (control->args_dump_offset && !bind_calendar_args_dump_child(
                                              percounter_region<void>(control, control->args_dump_offset), i, tasks[i],
@@ -329,7 +353,8 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
                                          ))
             return false;
     }
-    if (!relocated) cache_flush_range(bindings, count * sizeof(*bindings));
+    if (!pool.full() || shell_index != shell_slots) return false;
+    cache_flush_range(shells, shell_slots * sizeof(*shells) + control->fallback_argument_words * sizeof(uint64_t));
     wmb();
     return true;
 }
@@ -544,20 +569,14 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             auto *control = simpler::percounter::percounter_control(runtime);
             if (control != nullptr && control->args_dump_offset != 0) {
                 auto *dump_image = simpler::percounter::percounter_region<void>(control, control->args_dump_offset);
-                if (!initialize_resident_args_dump_outputs(
-                        dump_image, runtime->dev.callable_table_addr_, runtime->dev.callable_table_len_
-                    ))
-                    init_failed_.store(true, std::memory_order_release);
+                if (!bind_args_dump_recording(dump_image)) init_failed_.store(true, std::memory_order_release);
                 args_dump_services_ = new (std::nothrow) ResidentArgsDumpService[nthreads];
                 if (args_dump_services_ == nullptr) init_failed_.store(true, std::memory_order_release);
                 else {
                     args_dump_service_count_ = nthreads;
                     args_dump_services_allocated_this_init_ = true;
                     for (int32_t thread = 0; thread < nthreads; ++thread)
-                        if (!args_dump_services_[thread].initialize(
-                                dump_image, runtime->dev.callable_table_addr_, runtime->dev.callable_table_len_, thread,
-                                nthreads
-                            ))
+                        if (!args_dump_services_[thread].initialize(dump_image, thread, nthreads))
                             init_failed_.store(true, std::memory_order_release);
                 }
             }

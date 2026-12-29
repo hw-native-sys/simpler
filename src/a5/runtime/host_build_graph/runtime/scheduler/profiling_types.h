@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "host_build_graph/task_id.h"
 #include "scheduler/scheduler_types.h"
 
 namespace simpler::percounter {

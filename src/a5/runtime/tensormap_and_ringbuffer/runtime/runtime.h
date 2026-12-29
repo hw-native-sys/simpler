@@ -230,6 +230,8 @@ inline constexpr size_t RUNTIME_LAUNCH_DESCRIPTOR_BYTES = offsetof(DeviceRuntime
  */
 class Runtime {
 public:
+    static constexpr bool USES_DEVICE_CALLABLE_TABLE = true;
+
     // The launch descriptor starts at offset zero. The packet contains
     // the control prefix and the entry arguments for this run.
     DeviceRuntimeLaunchDesc dev;

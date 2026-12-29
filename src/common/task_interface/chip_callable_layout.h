@@ -13,7 +13,7 @@
  * used by DeviceRunner::upload_chip_callable_buffer on every platform variant.
  *
  * The byte-size math (mirroring make_chip_callable()'s layout), the FNV-1a dedup
- * hash, and the derivation of the callable's two func_id-indexed tables are
+ * hash, and the callable's func_id-indexed object table are
  * identical on onboard and sim. Only the H2D mechanism diverges: onboard
  * rtMemcpy's the scratch into device GM after rewriting each child's
  * resolved_addr_ to a device offset; sim instead dlopen's each child kernel
@@ -183,38 +183,15 @@ chip_callable_input_cache_proofs(const ChipCallable *callable, uint32_t length) 
     return proofs;
 }
 
-/**
- * Fill the two func_id-indexed views of `callable` from `scratch`, a byte copy
- * of it whose children's resolved_addr_ already hold the address the dispatch
- * path will use.
- *
- * `object_base` is the address that scratch becomes readable at — a device base
- * onboard, the scratch's own host address in sim — so `object[func_id]` is
- * where that child's CoreCallable lands there. `entry[func_id]` takes the
- * child's resolved_addr_ verbatim, which is that same object plus
- * CoreCallable::binary_data_offset() onboard and the dlopen'd host function
- * pointer in sim; one formula therefore serves both platforms. Entries no child
- * claims stay 0, which is what an unmapped func_id must read.
- *
- * Both spans hold `length` entries, as chip_callable_table_length() computed
- * for this same callable. `entry` may be null on a runtime whose consumers
- * resolve the entry out of the object themselves.
- */
-inline void chip_callable_fill_tables(
-    const ChipCallable *callable, const ChipCallableLayout &layout, const uint8_t *scratch, uint64_t object_base,
-    uint32_t length, uint64_t *object, uint64_t *entry
+// Map each child to its object in the registered image. The same offsets
+// apply to device code and to the simulator's local scratch.
+inline void chip_callable_fill_object_table(
+    const ChipCallable *callable, const ChipCallableLayout &layout, uint64_t object_base, uint32_t length,
+    uint64_t *objects
 ) {
-    for (uint32_t i = 0; i < length; ++i) {
-        object[i] = 0;
-        if (entry != nullptr) entry[i] = 0;
-    }
-    for (int32_t i = 0; i < callable->child_count(); ++i) {
-        const uint32_t off = callable->child_offset(i);
-        const auto *child = reinterpret_cast<const CoreCallable *>(scratch + layout.header_size + off);
-        const uint32_t func_id = static_cast<uint32_t>(callable->child_func_id(i));
-        object[func_id] = object_base + layout.header_size + off;
-        if (entry != nullptr) entry[func_id] = child->resolved_addr();
-    }
+    std::fill_n(objects, length, uint64_t{0});
+    for (int32_t i = 0; i < callable->child_count(); ++i)
+        objects[callable->child_func_id(i)] = object_base + layout.header_size + callable->child_offset(i);
 }
 
 /**

@@ -17,6 +17,7 @@
 #include "common/platform_config.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_core.h"
+#include "kernel_binding.h"
 #include "runtime.h"
 #include "spin_hint.h"
 
@@ -165,14 +166,7 @@ bool SchedulerContext::complete_slot_task(
     if (task_complete && !defer_completion_to_consumer) {
 #if SIMPLER_DFX
         if (is_dump_args_enabled()) {
-            dump_args_for_task<SUBTASK_SLOT_COUNT>(
-                thread_idx, slot_state.to_descriptor(), slot_state.to_payload(), slot_state.active_mask,
-                ArgsDumpStage::AFTER_COMPLETION,
-                [this](int32_t func_id) {
-                    return get_function_bin_addr(func_id);
-                },
-                &slot_state.to_payload().dump_metadata
-            );
+            dump_task_arguments(thread_idx, slot_state, ArgsDumpStage::AFTER_COMPLETION);
         }
 #endif
         // 3S+1P: hand the finished task to the dedicated resolution (P) thread.

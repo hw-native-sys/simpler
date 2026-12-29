@@ -495,16 +495,20 @@ bool layout_calendar(
         const auto &body = graphs.templates[inv.template_index];
         const auto count = body.tasks.size();
         if (count > UINT32_MAX - total_tasks) return false;
+        // Individual vectors are 64 B aligned. Each invocation starts on a 128 B boundary.
         const auto arguments = body.argument_bytes;
-        if (arguments > UINT64_MAX - upload.graph_argument_bytes) return false;
+        const uint64_t mask = arguments ? alignof(CalendarDispatchLine) - 1 : 0;
+        if (upload.graph_argument_bytes > UINT64_MAX - mask) return false;
+        const uint64_t start = (upload.graph_argument_bytes + mask) & ~mask;
+        if (arguments > UINT64_MAX - start) return false;
         image.instances[i] = {
             static_cast<uint32_t>(inv.shell_task_id), inv.template_index, total_tasks, static_cast<uint32_t>(count)
         };
         if (const auto index = outer.span_by_rank[i]; index != UINT32_MAX) {
             if (index >= inputs.size() || inputs[index].invocation != static_cast<int32_t>(i)) return false;
-            upload.spans[index].argument_offset = upload.graph_argument_bytes;
+            upload.spans[index].argument_offset = start;
         }
-        upload.graph_argument_bytes += arguments;
+        upload.graph_argument_bytes = start + arguments;
         total_tasks += count;
     }
 

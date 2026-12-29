@@ -18,12 +18,10 @@
  * - Execution parameters (block_dim, aicpu_thread_num)
  * - Host transfers between accepted and bound entry arguments
  * - Device orchestration state (gm_sm_ptr_, orch_args_)
- * - The reference to the active callable's registration-owned function tables
+ * - Host references to registered kernel objects and argument signatures
  *
- * Task dispatch uses a per-core DispatchPayload written by the scheduler.
- * At dispatch time, build_payload() copies tensor pointers and scalars from
- * the task payload into the per-core args[], populates SPMD context, then
- * signals AICore via DATA_MAIN_BASE.
+ * Each bind resolves entries from the current registration. The device launch
+ * descriptor carries no registration table, including during argument capture.
  */
 
 #pragma once
@@ -42,6 +40,7 @@
 #include <vector>
 
 #include "common/core_type.h"
+#include "common/args_dump_task_metadata.h"
 #include "common/device_phase.h"
 #include "common/host_phase_kind.h"
 #include "common/platform_config.h"
@@ -249,16 +248,6 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     int32_t aicpu_allowed_cpu_count;
     int32_t aicpu_launch_count;
 
-    // Reference to the active callable's registration-owned func_id ->
-    // CoreCallable object address table: the device address of entry 0 and the
-    // number of entries the table holds. The table itself lives in that
-    // callable's retained registration block and is written by the single
-    // registration copy that also delivers the code those addresses name, so a
-    // run publishes the reference and never the contents. Both are zero until a
-    // bind names a callable; a func_id at or past the length is unmapped.
-    uint64_t callable_table_addr_;
-    uint32_t callable_table_len_;
-
     // Total tasks the host orchestrator submitted, handed to the scheduler by
     // SchedulerContext::on_graph_attached. host_build_graph builds the whole
     // graph on the host, so this scalar is the count's only carrier: the shared
@@ -338,6 +327,8 @@ static_assert(
  */
 class Runtime {
 public:
+    static constexpr bool USES_DEVICE_CALLABLE_TABLE = false;
+
     // The device-copied half. First member, so the copy starts at offset 0.
     DeviceRuntimeLaunchDesc dev;
     RuntimeSharedState host_shared_state_;
@@ -359,13 +350,11 @@ private:
         int32_t active_callable_id_;
         uint64_t callable_content_hash_{0};
 
-        // Host view of the active callable's registration-owned object-address
-        // table, borrowed for as long as that callable stays registered, plus
-        // the device address of its resolved-entry sibling. Host-only because
-        // the first is a host pointer, and because the host lookup must not
-        // reach for the device address `dev` carries.
+        // Borrowed from the registration. Only resolved per-task data travels
+        // with the launch, including when argument capture is enabled.
         const uint64_t *callable_table_host_;
-        uint64_t callable_entry_table_addr_;
+        uint32_t callable_table_len_{0};
+        const ArgsDumpSignature *callable_signatures_{nullptr};
 
         // A5 simulator finalization passes the original staging bounds to its copy helper.
         void *retained_temp_base_{nullptr};
@@ -594,39 +583,23 @@ public:
      * through the host view of the registration-owned table.
      *
      * Returns 0 for a func_id at or past the table's length, and for every
-     * func_id while no callable is bound. Reads host memory: the device address
-     * the descriptor carries is never dereferenced here.
+     * func_id while no callable is bound.
      */
-    uint64_t get_function_bin_addr(int func_id) const;
+    uint64_t get_function_bin_addr(int func_id) const {
+        if (host_.callable_table_host_ == nullptr || func_id < 0 ||
+            static_cast<uint32_t>(func_id) >= host_.callable_table_len_) {
+            return 0;
+        }
+        return host_.callable_table_host_[func_id];
+    }
     const CoreInputCacheProof *get_function_input_cache_proof(int func_id) const;
+    // Host-only object addresses and signatures are borrowed from this registration.
+    void set_host_callable_table(const uint64_t *objects, uint32_t length, const ArgsDumpSignature *signatures);
+    const ArgsDumpSignature *callable_signatures() const { return host_.callable_signatures_; }
     friend void bind_registered_input_cache_proofs(Runtime &runtime, const std::vector<CoreInputCacheProof> &proofs);
 
-    /**
-     * Bind this run to one registration-owned function-table pair.
-     *
-     * `host_view` addresses `len` object-address entries the registration owns
-     * for as long as the callable stays registered; `object_table_addr` is that
-     * same table's device address, and `entry_table_addr` names its
-     * resolved-entry sibling — zero on a runtime whose device scheduler reads
-     * no such view.
-     */
-    void
-    set_callable_tables(const uint64_t *host_view, uint64_t object_table_addr, uint64_t entry_table_addr, uint32_t len);
-
-    /**
-     * Drop the function-table reference.
-     *
-     * A bind installs the reference, and a bind that fails afterwards must not
-     * leave the previous callable's standing: unregistering that callable frees
-     * the block these addresses point into, the scheduler dereferences them,
-     * and the AICore calls what it finds there.
-     */
     void clear_callable_tables();
 
-    /** Device address of the bound resolved-entry table, 0 when none is bound. */
-    uint64_t callable_entry_table_addr() const;
-
-    /** Entries in the bound function tables, 0 when none is bound. */
     uint32_t callable_table_len() const;
 
     const HostTensorTransfers &host_transfers() const { return host_.transfers_; }

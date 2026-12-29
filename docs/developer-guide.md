@@ -398,16 +398,20 @@ The compiled binaries are packed into a `ChipCallable` (orch SO + each
 child `CoreCallable`) and registered once via
 `DeviceRunner::upload_chip_callable_buffer(callable)`, which fixes up each
 child's `resolved_addr_` and returns the address of the ChipCallable header.
-The same call derives each child's address from that header plus the child's
-recorded offset and builds the callable's func_id-indexed function tables, so
-every run that binds the callable references them instead of rebuilding them.
+The registration derives each child's address from that header and the child's
+recorded offset. The Host keeps the object addresses indexed by `func_id`.
+TMR also exposes this table to its device scheduler. Onboard TMR appends it to
+the aligned callable image, and simulation reuses the local object addresses.
 
-Where those tables live is backend-specific. **Onboard** places them in the
-`CALLABLE_ALIGN`-aligned tail of the same device allocation and delivers them in
-the same single H2D as the code, so registration still makes one allocation and
-one copy. **Sim** issues no H2D at all — its "upload" is a host scratch — and
-keeps the object and entry tables in separate host vectors that the pooled
-registration owns; a run references those vectors' own addresses.
+HBG resolves kernel entries on the Host at every bind, including cache hits.
+A2/A3 bind ordinary entries to the task payload and Graph child entries to the
+current launch. A5 and A6 bind entries to Calendar dispatches. WSE binds the
+local function and execution mode when it builds the launch plan. No HBG
+device receives a registration table.
+
+Onboard HBG retains compact argument directions on the Host. Simulation
+reads each local `CoreCallable` directly. Only tasks selected for capture
+receive a signature. Changing the dump level does not require registration.
 
 ## Features
 

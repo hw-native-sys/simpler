@@ -28,7 +28,7 @@ a5_hbg_case(test_dma_workspace.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
 a5_hbg_case(test_hbg_args_dump_service.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES
-        ${A5_HBG_DIR}/aicpu/args_dump_service.cpp
+        ${SIMPLER_REPO_ROOT}/src/common/host_build_graph/aicpu/args_dump_service.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp)
 
 a5_hbg_case(test_hbg_task_image.cpp
@@ -111,7 +111,7 @@ a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp TIMEOUT 20
     SOURCES
         ${A5_HBG_DIR}/aicpu/steps.cpp
         ${A5_HBG_DIR}/aicpu/aicore_lifecycle.cpp
-        ${A5_HBG_DIR}/aicpu/args_dump_service.cpp
+        ${SIMPLER_REPO_ROOT}/src/common/host_build_graph/aicpu/args_dump_service.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/platform_entry_args.cpp

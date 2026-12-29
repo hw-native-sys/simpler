@@ -32,7 +32,6 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "dispatch_payload.h"
 #include "scheduler/scheduler_types.h"
 #include "scheduler/profiling_memory.h"
 

@@ -19,7 +19,7 @@
 #include "aicore_lifecycle.h"
 #include "aicpu_executor.h"
 #include "aicpu/abort_aicore_startup.h"
-#include "args_dump_service.h"
+#include "host_build_graph/aicpu/args_dump_service.h"
 #include "calendar_task_timing.h"
 #include "supervisor.h"
 #include "aicpu/cache_maintenance.h"
@@ -279,20 +279,14 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
             auto *control = simpler::percounter::percounter_control(runtime);
             if (control != nullptr && control->args_dump_offset != 0) {
                 auto *dump_image = simpler::percounter::percounter_region<void>(control, control->args_dump_offset);
-                if (!initialize_resident_args_dump_outputs(
-                        dump_image, runtime->dev.callable_table_addr_, runtime->dev.callable_table_len_
-                    ))
-                    init_failed_.store(true, std::memory_order_release);
+                if (!bind_args_dump_recording(dump_image)) init_failed_.store(true, std::memory_order_release);
                 args_dump_services_ = new (std::nothrow) ResidentArgsDumpService[nthreads];
                 if (args_dump_services_ == nullptr) init_failed_.store(true, std::memory_order_release);
                 else {
                     args_dump_service_count_ = nthreads;
                     args_dump_services_allocated_this_init_ = true;
                     for (int32_t thread = 0; thread < nthreads; ++thread)
-                        if (!args_dump_services_[thread].initialize(
-                                dump_image, runtime->dev.callable_table_addr_, runtime->dev.callable_table_len_, thread,
-                                nthreads
-                            ))
+                        if (!args_dump_services_[thread].initialize(dump_image, thread, nthreads))
                             init_failed_.store(true, std::memory_order_release);
                 }
             }

@@ -120,11 +120,6 @@ extern "C" __attribute__((weak)) int build_kernel_pipeline_contract_impl(
     return -1;
 }
 
-// False is the honest answer for a target with no runtime maker: nothing here
-// publishes an entry table, so a caller is told there is none rather than
-// being sent to read one.
-extern "C" __attribute__((weak)) bool runtime_uses_callable_entry_table_impl() { return false; }
-
 // The capture-side twin of `dep_gen_host_graph_take`. A runtime that captures
 // on the device carries this same weak false, and a target with no runtime
 // maker is in the same position: no host graph is active here.

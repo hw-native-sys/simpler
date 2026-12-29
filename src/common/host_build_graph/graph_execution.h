@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <type_traits>
 
+#include "host_build_graph/constants.h"
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/runtime_types.h"
 #include "tensor.h"
@@ -57,6 +58,7 @@ enum class GraphArgumentStorage : uint8_t {
     KERNEL_ARGUMENTS,
 };
 
+// A6 retains fixed-stride vectors. A5 packs each vector on a cache line.
 inline constexpr size_t GRAPH_KERNEL_ARGUMENT_WORDS = MAX_TENSOR_ARGS + MAX_SCALAR_ARGS;
 
 struct GraphExecution {
@@ -99,12 +101,11 @@ struct GraphExecution {
     // read-mostly — each byte is written once per execution at completion —
     // so concurrent scanners share those lines rather than contend for them.
     std::atomic<ChipTaskState> *task_states{nullptr};
-    // Argument storage belongs to this execution. Tensor spans use Graph
-    // offsets. Scalar-only storage uses scalar_offset; kernel-vector storage
-    // gives each task GRAPH_KERNEL_ARGUMENT_WORDS words and aliases its Scalar
-    // span to the vector's tail.
+    // This invocation owns both pools. Kernel vectors place Tensor pointers
+    // before the Scalar span. Scalar-only materialization uses scalar_offset.
     simpler::hbg::Tensor *task_tensor_pool{nullptr};
     uint64_t *task_argument_pool{nullptr};
+    int32_t consumed_argument_words{0};
     // Where this execution's Graph image starts inside the launch section,
     // not a pointer into it. The section belongs to whichever thread's launch
     // arguments carried it, and that thread may return while a peer is still
@@ -136,9 +137,9 @@ struct GraphExecution {
     ChipTaskStorage &task_at(int32_t index) const { return task_storage[index]; }
 
     uint64_t *kernel_arguments(int32_t index) const {
-        return argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS ?
-                   task_argument_pool + static_cast<size_t>(index) * GRAPH_KERNEL_ARGUMENT_WORDS :
-                   nullptr;
+        if (argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS) return nullptr;
+        auto &payload = task_at(index).payload;
+        return payload.scalar_data() - payload.tensor_count;
     }
 
     // Readiness accessors, named and ordered as SharedMemoryTaskHeader's so a
@@ -190,7 +191,7 @@ static_assert(
 // [std::atomic<ChipTaskState> x task_count].
 //
 // Tensor spans follow Graph tensor_offset. The selected runtime uses either
-// scalar_arg_count words or a fixed kernel vector per body task. Both layouts
+// scalar_arg_count words or an aligned kernel vector per body task. Both layouts
 // keep each payload and its relative argument references in the same allocation.
 //
 // The two regions after them are this execution's own copy of the Graph's fanin
@@ -208,12 +209,13 @@ struct GraphExecutionStorageLayout {
     size_t total_bytes;
 };
 
+// Callers supply the pool size in words. Only A6 requests a fixed vector per task.
 inline bool graph_execution_storage_layout(
-    int32_t task_count, int32_t tensor_arg_count, int32_t scalar_arg_count, int32_t edge_count,
+    int32_t task_count, int32_t tensor_arg_count, int32_t argument_words, int32_t edge_count,
     GraphExecutionStorageLayout *out, GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
 ) {
     if (out == nullptr || task_count <= 0 || task_count > SUB_TASK_MAX_NUM || tensor_arg_count < 0 ||
-        scalar_arg_count < 0 || edge_count < 0 ||
+        argument_words < 0 || edge_count < 0 ||
         (argument_storage != GraphArgumentStorage::SCALARS &&
          argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS)) {
         return false;
@@ -226,10 +228,9 @@ inline bool graph_execution_storage_layout(
     // the row array's 4 and the index array's 2 are already satisfied and no
     // padding is spent. Row count is task_count + 1, the same length the image
     // carries.
-    const size_t argument_words = argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS ?
-                                      static_cast<size_t>(task_count) * GRAPH_KERNEL_ARGUMENT_WORDS :
-                                      static_cast<size_t>(scalar_arg_count);
-    out->fanin_offsets_offset = out->arguments_offset + argument_words * sizeof(uint64_t);
+    if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS)
+        argument_words = task_count * static_cast<int32_t>(GRAPH_KERNEL_ARGUMENT_WORDS);
+    out->fanin_offsets_offset = out->arguments_offset + static_cast<size_t>(argument_words) * sizeof(uint64_t);
     out->fanin_indices_offset = out->fanin_offsets_offset + (static_cast<size_t>(task_count) + 1) * sizeof(int32_t);
     // The state array is last because it is the one region with no alignment of
     // its own: a byte needs none, so appending it disturbs no other section's
@@ -238,6 +239,20 @@ inline bool graph_execution_storage_layout(
     out->states_offset = out->fanin_indices_offset + static_cast<size_t>(edge_count) * sizeof(uint16_t);
     out->total_bytes = out->states_offset + static_cast<size_t>(task_count) * sizeof(std::atomic<ChipTaskState>);
     return true;
+}
+
+template <uint32_t MaxTensors = MAX_TENSOR_ARGS, uint32_t MaxScalars = MAX_SCALAR_ARGS>
+inline bool graph_kernel_execution_layout(const Graph &graph, GraphExecutionStorageLayout *out) {
+    constexpr int32_t line = ARG_POOL_ALIGN / sizeof(uint64_t);
+    const int32_t words = graph.kernel_argument_words;
+    if (graph.task_count <= 0 || graph.task_count > SUB_TASK_MAX_NUM || graph.scalar_arg_count < 0 || words % line ||
+        words < graph.task_count * line || words < graph.scalar_arg_count ||
+        graph.tensor_arg_count > words - graph.scalar_arg_count ||
+        static_cast<uint64_t>(words) > graph.task_count * kernel_argument_words(MaxTensors, MaxScalars))
+        return false;
+    return graph_execution_storage_layout(
+        graph.task_count, graph.tensor_arg_count, graph.kernel_argument_words, graph.edge_count, out
+    );
 }
 
 inline bool graph_execution_storage_bytes(

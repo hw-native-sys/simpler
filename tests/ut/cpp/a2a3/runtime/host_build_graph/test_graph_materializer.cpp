@@ -21,7 +21,7 @@
 #include <vector>
 #include "common/runtime_phase.h"
 #include "runtime.h"
-#include "callable.h"
+#include "kernel_binding.h"
 #include "scheduler/scheduler_context.h"
 #include "aicpu/platform_entry_args.h"
 
@@ -123,16 +123,15 @@ public:
     static auto plan(const SchedulerContext &c) { return c.thread_plan_; }
     static int schedulers(SchedulerContext &c) { return c.thread_plan_.scheduler_count(); }
     static int cores(SchedulerContext &c, int thread) { return c.core_trackers_[thread].core_num(); }
-    static bool dispatch(SchedulerContext &c, ChipTaskSlotState &slot, uint64_t *table) {
-        c.func_id_to_addr_ = table;
-        c.func_id_to_addr_count_ = 1;
+    static uint64_t dispatch(SchedulerContext &c, ChipTaskSlotState &slot) {
         c.core_trackers_[0].init(1);
         c.core_trackers_[0].set_cluster(0, 0, 1, 2);
         SchedulerContext::PublishHandle handles[3];
         const int count = c.prepare_block_for_dispatch(0, 0, slot, ResourceShape::AIC, false, 0, handles);
         for (int i = 0; i < count; ++i)
             c.publish_subtask_to_core(handles[i], 0, 0);
-        return c.core_exec_states_[0].running_slot_state == &slot;
+        EXPECT_EQ(c.core_exec_states_[0].running_slot_state, &slot);
+        return c.payload_per_core_[0][c.core_exec_states_[0].dispatch_seq & 1u].function_bin_addr;
     }
     static int32_t
     timeout_running_core(SchedulerContext &c, SharedMemoryHeader &header, Runtime &runtime, AicpuPhaseTimer &timer) {
@@ -164,7 +163,6 @@ protected:
     ChipTaskStorage &ordinary = host_tasks[0];
     GraphExecution execution{};
     int32_t offsets[2]{};
-    int32_t predecessor{0};
     std::atomic<ChipTaskState> task_states[2]{};
     int result = 0;
     std::thread m;
@@ -410,18 +408,40 @@ TEST_F(GraphMaterializerTest, NonGraphKeepsThreeSchedulersAndResolution) {
 
 TEST_F(GraphMaterializerTest, SchedulerStagesOrdinaryKernelWhileMaterializerIsHeld) {
     start();
-    CoreCallable callable{};
-    callable.set_resolved_addr(0x1000);
-    uint64_t table[] = {reinterpret_cast<uint64_t>(&callable)};
+    TaskPayload initial{};
+    initial.kernel_entries[0] = 0x1000;
+    ordinary.payload.image_arguments = &initial;
     ordinary.slot.active_mask = LaneMask::aic();
     ordinary.slot.logical_block_num = 1;
     ordinary.task.kernel_id[0] = 0;
     published_registers = 0;
-    EXPECT_TRUE(SchedulerContextTestPeer::dispatch(*context, ordinary.slot, table));
+    EXPECT_EQ(SchedulerContextTestPeer::dispatch(*context, ordinary.slot), 0x1000u);
     EXPECT_EQ(published_registers.load(), 1);
     EXPECT_FALSE(SchedulerContextTestPeer::done(*context));
     release();
     m.join();
+}
+
+TEST_F(GraphMaterializerTest, GraphInvocationsShareEntriesAndOnlySelectedChildrenCarrySignatures) {
+    struct Launch {
+        TaskPayload shells[2];
+        GraphKernelBinding children[2];
+        ArgsDumpSignature signature;
+    } launch{};
+    launch.children[1].dump_signature_offset =
+        offsetof(Launch, signature) - offsetof(Launch, children) - sizeof(GraphKernelBinding);
+    execution.task_count = 2;
+    for (auto &shell : launch.shells) {
+        shell.graph_bindings_offset =
+            static_cast<uint32_t>(reinterpret_cast<char *>(launch.children) - reinterpret_cast<char *>(&shell));
+        outer.payload.image_arguments = &shell;
+        body.slot.sub_task_local_id = 0;
+        ASSERT_EQ(graph_kernel_binding(body.slot), &launch.children[0]);
+        EXPECT_EQ(kernel_dump_signature(*graph_kernel_binding(body.slot)), nullptr);
+        body.slot.sub_task_local_id = 1;
+        ASSERT_EQ(graph_kernel_binding(body.slot), &launch.children[1]);
+        EXPECT_EQ(kernel_dump_signature(*graph_kernel_binding(body.slot)), &launch.signature);
+    }
 }
 
 TEST_F(GraphMaterializerTest, UnpreparedGraphDoesNotBlockLaterOrdinaryTaskInTheSameStride) {
@@ -468,8 +488,17 @@ TEST_F(GraphMaterializerTest, DiscoveryFollowsHostOrder) {
 TEST_P(GraphMaterializerTest, BootstrapReadinessAndPublicationRouteRootExactlyOnce) {
     const bool complete_before_shell = GetParam();
     outer.slot.graph_context = nullptr;
-    outer.payload.bind_regions(nullptr, nullptr, &predecessor);
+    struct Launch {
+        TaskPayload shell;
+        GraphKernelBinding child;
+        int32_t predecessor;
+    } launch{};
+    launch.shell.bind_regions(nullptr, nullptr, &launch.predecessor);
+    launch.shell.graph_bindings_offset = offsetof(Launch, child);
+    launch.child.kernel_entries[0] = 0x2000;
+    outer.payload.image_arguments = &launch.shell;
     outer.payload.fanin_count = 1;
+    body.slot.sub_task_local_id = 0;
     ordinary.slot.active_mask = body.slot.active_mask = LaneMask::aic();
     ordinary.slot.logical_block_num = body.slot.logical_block_num = 1;
     ordinary.task.kernel_id[0] = body.task.kernel_id[0] = 0;
@@ -488,11 +517,9 @@ TEST_P(GraphMaterializerTest, BootstrapReadinessAndPublicationRouteRootExactlyOn
     ChipTaskSlotState *ready[2]{};
     ASSERT_EQ(scheduler->get_ready_tasks_batch(scheduler->ready_queues, ResourceShape::AIC, ready, 2), 1);
     ASSERT_EQ(ready[0], &ordinary.slot);
-    CoreCallable callable{};
-    callable.set_resolved_addr(0x1000);
-    uint64_t table[] = {reinterpret_cast<uint64_t>(&callable)};
+    ordinary.payload.kernel_entries[0] = 0x1000;
     published_registers = 0;
-    EXPECT_TRUE(SchedulerContextTestPeer::dispatch(*context, ordinary.slot, table));
+    EXPECT_EQ(SchedulerContextTestPeer::dispatch(*context, ordinary.slot), 0x1000u);
     SchedulerContextTestPeer::finish_task(*context, &ordinary.slot);
     std::thread resolver([&] {
         context->run_resolution_thread(&runtime, 3);
@@ -521,7 +548,7 @@ TEST_P(GraphMaterializerTest, BootstrapReadinessAndPublicationRouteRootExactlyOn
     EXPECT_EQ(root_count, 1);
     EXPECT_EQ(ready[0], &body.slot);
     if (root_count == 1 && ready[0] == &body.slot)
-        EXPECT_TRUE(SchedulerContextTestPeer::dispatch(*context, *ready[0], table));
+        EXPECT_EQ(SchedulerContextTestPeer::dispatch(*context, *ready[0]), 0x2000u);
     EXPECT_EQ(published_registers.load(), 2);
     EXPECT_EQ(scheduler->get_ready_tasks_batch(scheduler->ready_queues, ResourceShape::AIC, ready, 2), 0);
     SchedulerContextTestPeer::stop(*context);

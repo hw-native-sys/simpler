@@ -22,10 +22,8 @@ a2a3_hbg_case(test_hbg_tensormap.cpp
 a2a3_hbg_case(test_dep_gen_host_graph.cpp
     SOURCES ${SIMPLER_SRC}/common/host_build_graph/host/dep_gen_host_graph.cpp)
 
-# The func_id -> CoreCallable dispatch table holds exactly the active callable's
-# mappings. An entry that outlives the ChipCallable buffer it points into is
-# dereferenced by the scheduler and called by the AICore, so this links the
-# Runtime implementation to pin the contract without a device.
+# Link the Host registration lookup so entry resolution and signature selection
+# can be tested without a device.
 a2a3_hbg_case(test_dispatch_table.cpp
     SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
 

@@ -175,6 +175,12 @@ native children's public parent/local `TaskId`, rather than their private
 scheduler index. Mix tasks include all active AIC/AIV participants and emit one
 argument set per task, rather than one per block or core.
 
+The Host selects the widest active kernel signature for each selected task.
+The dump record carries the tensor directions, the output visibility mask
+and every active kernel ID. This works for both ordinary and native Graph
+tasks without a device lookup table. A run with no selected tasks needs no
+selection image.
+
 The Host builds the selection image with an empty recording key. Before
 releasing the AICore START gate, the AICPU leader binds the image to the
 current DFX recording. Each task boundary has one publisher identified by
@@ -360,14 +366,12 @@ Key fields:
   (`0` off / `1` partial / `2` hybrid / `3` full).
 - `task_id` — runtime task identity. Use to correlate with swimlane / PMU
   output.
-- `func_id` — **array** of the task's active-subtask kernel ids (its mix
-  membership). A single-kernel task is `[N]`; a cooperative or packed mix is
-  `[i, j, ...]` (one entry per active subtask). The dump emits each payload
-  tensor **once** with this array, so a mix is recoverable by grouping on
-  `task_id` and reading the func set. `[-1]` when unknown (the
-  `host_build_graph` dump path, which does not thread func_id). Note: the
-  array is the task's mix set, **not** a claim that each listed kernel reads
-  this specific slot.
+- `func_id` — array of active kernel IDs for the task. HBG preserves these
+  IDs for ordinary tasks and native Graph children. A single kernel gives
+  `[N]` and a cooperative or packed mix gives `[i, j, ...]`, one entry per
+  active subtask. Each captured tensor appears once per stage with the
+  task's full array. Individual kernels may use only some slots. `[-1]`
+  indicates an unknown kernel ID.
 - `arg_index` — payload argument index (the slot this tensor occupies).
   Tensor entries use the payload tensor index; scalar entries use
   `payload.tensor_count + scalar_index`. When scalar lvalue selection matched
@@ -712,8 +716,10 @@ payload tensor is thus emitted **once** (not duplicated per subtask); a
 mix is recoverable as the func set carried on each slot. A signature entry
 beyond the payload is skipped (memory safety — a prefix-dispatched task);
 payload slots the signature does not reach are left undumped with a soft
-completeness warning. (The `host_build_graph` dump path is a separate
-overload that also maps positionally and stamps `func_id = [-1]`.) Scalar
+completeness warning. HBG resolves the widest active signature on the Host
+for each selected task and preserves its active kernel IDs. On A5 and A6 the
+Host also computes the output visibility mask for the copy service. A2/A3
+use the bound signature at dispatch, completion and timeout. Scalar
 values are dumped separately from the flat payload `scalars[]`, once per
 task (with the same func_id array); their dtype table is registered at
 submit time and emitted as a dump-only metadata record at

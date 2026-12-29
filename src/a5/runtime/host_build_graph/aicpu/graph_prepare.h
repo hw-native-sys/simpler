@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "args_dump_service.h"
+#include "host_build_graph/aicpu/args_dump_service.h"
 #include "calendar_graph_binding.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/device_time.h"
@@ -189,8 +189,7 @@ inline bool validate_calendar_graph_spans(PercounterControl *control, const Cale
            calendar_span<uint32_t>(header.graph_order_offset, control->graph_invocation_count, header.source_bytes) &&
            calendar_spans_valid(header) && calendar_binding_storage_valid(header, *control) &&
            calendar_invocation_storage_valid(control) && valid_calendar_graph_prepare_region(control) &&
-           control->graph_storage_address != 0 && control->graph_storage_address % alignof(ChipTaskStorage) == 0 &&
-           control->callable_addresses_address != 0 && control->callable_addresses_count <= SIZE_MAX / sizeof(uint64_t);
+           control->graph_storage_address != 0 && control->graph_storage_address % alignof(ChipTaskStorage) == 0;
 }
 
 inline bool validate_calendar_invocations_and_order(
@@ -202,10 +201,10 @@ inline bool validate_calendar_invocations_and_order(
     const auto limit = calendar_graph_input_limit(control);
     auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
     cache_invalidate_range(inputs, control->graph_invocation_count * sizeof(*inputs));
-    cache_invalidate_range(
-        reinterpret_cast<const void *>(control->callable_addresses_address),
-        control->callable_addresses_count * sizeof(uint64_t)
-    );
+    if (control->graph_templates_offset < sizeof(*control) ||
+        !calendar_span<uint8_t>(control->graph_templates_offset, control->graph_templates_bytes, limit))
+        return false;
+    const auto templates_end = control->graph_templates_offset + control->graph_templates_bytes;
     const uint64_t total = control->graph_invocation_count;
     // Larger orders use the invocation records as scratch until validation finishes.
     constexpr uint32_t ORDER_UNSEEN = UINT32_MAX;
@@ -216,8 +215,8 @@ inline bool validate_calendar_invocations_and_order(
     for (uint64_t rank = 0; rank < total; ++rank) {
         const auto &invocation = inputs[rank];
         if (invocation.body_base != body_end || invocation.shell_task_id >= control->graph_storage_count ||
-            invocation.template_offset < sizeof(*control) ||
-            !calendar_span<PercounterGraphTemplate>(invocation.template_offset, 1, limit))
+            invocation.template_offset < control->graph_templates_offset ||
+            !calendar_span<PercounterGraphTemplate>(invocation.template_offset, 1, templates_end))
             return false;
         const uint64_t task_count = invocation.task_count;
         if (task_count == 0 || task_count > SUB_TASK_MAX_NUM || body_end > control->task_count ||
@@ -558,6 +557,7 @@ bind_graph_calendar_launch(const CalendarLaunch &launch, uint64_t bytes, uint64_
         ) ||
         !calendar_span<uint8_t>(control->calendar_offset, source->execution_bytes, control->image_bytes) ||
         control->async_groups_offset != launch.async_groups_offset ||
+        control->fallback_argument_words != launch.fallback_argument_words ||
         control->async_entries_offset != launch.async_entries_offset)
         return false;
     if (control->task_timing_offset) {
@@ -614,6 +614,7 @@ inline bool bind_calendar_launch(Runtime *runtime, PercounterControl *control) {
     control->task_count = control->table_task_count = control->graph_storage_count = count;
     control->graph_storage_address = reinterpret_cast<uint64_t>(header + 1);
     control->argument_base_field = launch->argument_base_field;
+    control->fallback_argument_words = launch->fallback_argument_words;
     control->mix_task_count = launch->mix_task_count;
     control->requires_mix_init = runtime->dev.scheduler_bootstrap.packet_requires_mix_init;
     std::copy_n(launch->max_sync_blocks, 3, control->max_sync_blocks);
@@ -695,14 +696,14 @@ inline PercounterGraphProfile *calendar_graph_profile(PercounterControl *control
 
 inline SchedulerGraphResult bind_calendar_graph_task(
     PercounterControl *control, CalendarGraphWriter &writer, GraphExecution &execution, uint32_t local,
-    uint64_t argument_base
+    uint64_t argument_base, const uint64_t *&next_entry, const uint64_t *entries_end
 ) {
     const auto &child = execution.task_at(local);
     const auto &payload = child.payload;
     auto *args = execution.kernel_arguments(local);
-    if (!args || static_cast<uint32_t>(payload.tensor_count) > MAX_TENSOR_ARGS ||
-        static_cast<uint32_t>(payload.scalar_count) > MAX_SCALAR_ARGS)
-        return SchedulerGraphResult::INVALID_ARGUMENTS;
+    const auto tensors = static_cast<uint32_t>(payload.tensor_count);
+    const auto scalars = static_cast<uint32_t>(payload.scalar_count);
+    if (!args || tensors > MAX_TENSOR_ARGS || scalars > MAX_SCALAR_ARGS) return SchedulerGraphResult::INVALID_ARGUMENTS;
     if (control->args_dump_offset != 0 &&
         !bind_calendar_args_dump_child(
             percounter_region<void>(control, control->args_dump_offset), writer.task_base + local, child, &execution,
@@ -710,10 +711,10 @@ inline SchedulerGraphResult bind_calendar_graph_task(
         ))
         return SchedulerGraphResult::INVALID_ARGUMENTS;
     const auto original = reinterpret_cast<uint64_t>(args);
-    const auto distance = payload.tensor_count ? original - reinterpret_cast<uint64_t>(payload.tensor_data()) : 0;
+    const auto *descriptors = tensors ? payload.tensor_data() : nullptr;
+    const auto distance = tensors ? original - reinterpret_cast<uint64_t>(descriptors) : 0;
     if (distance > UINT32_MAX) return SchedulerGraphResult::INVALID_ARGUMENTS;
-    auto prefetch =
-        calendar_argument_prefetch(payload.tensor_count, payload.scalar_count, static_cast<uint32_t>(distance));
+    const auto prefetch = calendar_argument_prefetch(tensors, scalars, static_cast<uint32_t>(distance));
     const bool active = !child.slot.active_mask.is_empty();
     // The Host verified the aggregate dimensions. Check each mapped task
     // against its concrete payload as the owner writes it, before Ready.
@@ -725,33 +726,22 @@ inline SchedulerGraphResult bind_calendar_graph_task(
         ((mapped.may_defer & CALENDAR_MAY_DEFER) != 0) != slot.may_defer ||
         (active && mapped.timing_slot != slot.task_attrs.timing_slot()))
         return SchedulerGraphResult::INVALID_ARGUMENTS;
-    uint64_t copies = 0;
-    if (active && prefetch.argument_bytes) {
-        const size_t bytes = calendar_argument_copy_bytes(payload.tensor_count);
-        if ((CALENDAR_DISPATCH_REPLICAS - 1) * bytes > writer.graph.argument_bytes - writer.copied)
-            return SchedulerGraphResult::INVALID_ARGUMENTS;
-        const uint64_t first = writer.graph.argument_base + writer.copied;
-        copies = first + prefetch.tensor_bytes - argument_base;
-        for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
-            const uint64_t address = first + n * bytes;
-            calendar_copy_arguments(
-                reinterpret_cast<uint8_t *>(address), address, payload.tensor_data(), args, payload.tensor_count,
-                payload.scalar_count
-            );
-        }
-        writer.copied += (CALENDAR_DISPATCH_REPLICAS - 1) * bytes;
-    }
-    const auto *entries = reinterpret_cast<const uint64_t *>(control->callable_addresses_address);
-    auto result = SchedulerGraphResult::INVALID_ARGUMENTS;
+    uint64_t first_copy_address = 0;
+    if (active && !calendar_copy_arguments(
+                      reinterpret_cast<uint8_t *>(writer.graph.argument_base), writer.graph.argument_base,
+                      writer.graph.argument_bytes, writer.copied, payload, first_copy_address
+                  ))
+        return SchedulerGraphResult::INVALID_ARGUMENTS;
+    const auto copies = first_copy_address ? first_copy_address - argument_base : 0;
+    auto status = SchedulerGraphResult::INVALID_ARGUMENTS;
     const auto resolve = [&](uint32_t role, uint32_t &kernel, uint64_t &entry) {
         if (!active) return true;
-        const auto k = child.task.kernel_id[role];
-        if (k < 0 || static_cast<uint64_t>(k) >= control->callable_addresses_count || !entries[k]) {
-            result = SchedulerGraphResult::INVALID_CALLABLE;
+        kernel = static_cast<uint32_t>(child.task.kernel_id[role]);
+        if (kernel >= CHIP_MAX_FUNC_ID || next_entry == entries_end || !*next_entry) {
+            status = SchedulerGraphResult::INVALID_CALLABLE;
             return false;
         }
-        kernel = static_cast<uint32_t>(k);
-        entry = entries[k];
+        entry = *next_entry++;
         return true;
     };
     // Coherent GM writes become visible together at the owner's release publication.
@@ -760,7 +750,7 @@ inline SchedulerGraphResult bind_calendar_graph_task(
                active ? original - argument_base : 0, copies, prefetch, resolve
            ) ?
                SchedulerGraphResult::OK :
-               result;
+               status;
 }
 
 inline constexpr uint64_t CALENDAR_GRAPH_LOOKAHEAD = 8;
@@ -952,7 +942,7 @@ inline bool valid_packet_pool_span(
 // bind_packet_arguments validates the task table before any owner starts.
 // An appended Calendar and its seed are outside the argument pools.
 inline bool bind_relocated_graph_shell(
-    const Runtime *runtime, const ChipTaskStorage *initial, CalendarTaskBinding &binding, uint64_t shell_task_id
+    const Runtime *runtime, const ChipTaskStorage *initial, ChipTaskStorage &binding, uint64_t shell_task_id
 ) {
     const auto &source = initial[shell_task_id];
     cache_invalidate_range(&source, sizeof(source));
@@ -977,7 +967,8 @@ inline bool bind_relocated_graph_shell(
         );
     if (payload.scalar_count != 0)
         cache_invalidate_range(payload.scalar_data(), static_cast<size_t>(payload.scalar_count) * sizeof(uint64_t));
-    return bind_calendar_launch_arguments(binding, source);
+    bind_calendar_graph_shell(binding, source);
+    return true;
 }
 
 inline bool calendar_graph_prepare_step(
@@ -1071,21 +1062,34 @@ inline bool calendar_graph_prepare_step(
         const auto *sm = static_cast<const SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
         const auto *initial = sm ? sm->tasks.initial_storage : nullptr;
         const uint64_t argument_base = control->argument_base_field ? reinterpret_cast<uint64_t>(initial) : 0;
-        auto *bindings = initial ? reinterpret_cast<CalendarTaskBinding *>(control->graph_storage_address) : nullptr;
-        const bool bind_shell = bindings && control->argument_base_field && !control->args_dump_offset;
-        if (bind_shell &&
-            !bind_relocated_graph_shell(runtime, initial, bindings[inv.shell_task_id], inv.shell_task_id)) {
+        // Launch packets store only the shells in invocation order. The original
+        // task id still names the immutable source and the non-packet task table.
+        auto *storage = reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address);
+        auto &outer = storage[initial ? rank : inv.shell_task_id];
+        const bool bind_shell = initial && control->argument_base_field && !control->args_dump_offset;
+        if (!bind_shell) cache_invalidate_range(&outer, sizeof(outer));
+        if ((bind_shell && !bind_relocated_graph_shell(runtime, initial, outer, inv.shell_task_id)) ||
+            (initial && !bind_shell && outer.payload.image_arguments != &initial[inv.shell_task_id].payload)) {
             calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
             return false;
         }
-        auto &outer = bindings ? bindings[inv.shell_task_id].graph :
-                                 reinterpret_cast<ChipTaskStorage *>(control->graph_storage_address)[inv.shell_task_id];
-        if (!bind_shell) cache_invalidate_range(&outer, sizeof(outer));
         const auto view = graph_image_view_for_reader(*runtime);
         auto *execution = graph_execution_localize(outer.slot, view, GraphArgumentStorage::KERNEL_ARGUMENTS);
+        const auto start = control->graph_templates_offset;
+        const auto bytes = control->graph_templates_bytes;
+        if (start < sizeof(*control) || !calendar_span<uint8_t>(start, bytes, calendar_graph_input_limit(control)) ||
+            inv.template_offset < start ||
+            !calendar_span<PercounterGraphTemplate>(inv.template_offset, 1, start + bytes)) {
+            calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
         const auto *definition = calendar_graph_input<PercounterGraphTemplate>(control, inv.template_offset);
         cache_invalidate_range(definition, sizeof(*definition));
         if (execution == nullptr || definition->task_count != inv.task_count ||
+            definition->entry_count > inv.task_count * PLATFORM_CORES_PER_BLOCKDIM ||
+            !calendar_span<uint64_t>(
+                inv.template_offset + sizeof(*definition), definition->entry_count, start + bytes
+            ) ||
             static_cast<uint64_t>(execution->task_count) != inv.task_count ||
             !graph_execution_materialize_body(*execution, view)) {
             calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
@@ -1106,14 +1110,17 @@ inline bool calendar_graph_prepare_step(
             CalendarGraphWriter writer{
                 header, graph, base, counters + inv.body_base, static_cast<uint32_t>(inv.body_base), incoming
             };
+            const auto *entry = reinterpret_cast<const uint64_t *>(definition + 1);
+            const auto *entries_end = entry + definition->entry_count;
             for (uint32_t local = 0; local < inv.task_count; ++local) {
-                const auto result = bind_calendar_graph_task(control, writer, *execution, local, argument_base);
+                const auto result =
+                    bind_calendar_graph_task(control, writer, *execution, local, argument_base, entry, entries_end);
                 if (result != SchedulerGraphResult::OK) {
                     calendar_prepare_fail(control, progress, rank + 1, result);
                     return false;
                 }
             }
-            if (!writer.write_exits()) {
+            if (entry != entries_end || !writer.write_exits()) {
                 calendar_prepare_fail(control, progress, rank + 1, SchedulerGraphResult::INVALID_ARGUMENTS);
                 return false;
             }

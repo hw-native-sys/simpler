@@ -9,6 +9,7 @@
 | 构建与加载 | 仅提供 `host_build_graph`。Cube 和 Vector 分别使用 `dav-920r1-cube` 和 `dav-920r1-vec` | [构建配置](runtime/host_build_graph/build_config.py) |
 | 设备启动 | 54 个簇，每簇 1C1V。各核通过 GM 握手区报告就绪，AICPU 使用 CntNotify 发布 START。各核收到 START 后向 IPC4 写入 IDLE，按预先绑定的 Calendar 行执行 | [启动与退出](runtime/host_build_graph/aicore/lane_loop.h) |
 | 任务规划 | Host 为普通同步任务分配日历行和完成槽，将等待条件绑定为 HSCB 组号与累计目标。当前最多 32 组 | [任务检查](runtime/host_build_graph/host/state.h) · [完成槽绑定](runtime/host_build_graph/host/calendar_bind.cpp) |
+| 入口绑定 | 每次绑定时，Host 用当前注册的设备对象地址加上二进制偏移，将入口写进 Calendar。设备不接收对象表或入口表。开启参数转储时，Host 只为选中的任务下发签名和输出掩码，AICPU 采集实参 | [入口解析](../common/host_build_graph/host/callable_entry.h) · [转储规划](../common/host_build_graph/host/calendar_args_dump.h) |
 | 执行与收尾 | 每轮由 0 号核复位 HSCB 组。满足条件的依赖使用 HWTS 屏障，其余依赖通过 HSCB Record 和 Wait、WaitSpr 交接。正常退休时，各核从 START 推导退出值，写入 GM 的 `retired_lifecycle` 并等待放行。异常退出时，AICPU 通过 CntNotify 广播 EXIT | [核间同步](runtime/host_build_graph/aicore/calendar_sync.h) |
 | 算子报错 | 每个常驻核保留一条 64 字节记录，用于传回错误详情。出错的核停止发布完成计数 | [错误记录](runtime/host_build_graph/runtime/kernel_error_record.h) · [核执行](runtime/host_build_graph/aicore/lane_loop.h) |
 

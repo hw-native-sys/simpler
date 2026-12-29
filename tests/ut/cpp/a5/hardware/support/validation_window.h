@@ -10,17 +10,23 @@
  */
 #pragma once
 
+#include <type_traits>
+
 #include "scheduler/wire_types.h"
-#include "dispatch_payload.h"
 
 namespace simpler::percounter {
 struct WindowImage {
+    struct alignas(64) KernelArgs {
+        uint64_t args[3];
+    };
+    static_assert(std::is_trivially_copyable_v<KernelArgs> && std::is_standard_layout_v<KernelArgs>);
+
     PercounterControl control;
     pto2::resident::AsyncGroupData group;
     DeferredCompletionEntry entries[PERCOUNTER_ASYNC_CAPACITY];
     CalendarDispatch dispatch[3];
     CalendarExecutionRow rows[3];
-    DispatchPayload payload[3];
+    KernelArgs payload[3];
     uint64_t counter[3];
     uint32_t done[3];
     uint32_t entered[3];

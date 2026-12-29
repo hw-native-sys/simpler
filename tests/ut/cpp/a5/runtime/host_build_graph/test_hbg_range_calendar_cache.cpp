@@ -532,6 +532,32 @@ TEST_F(RangeCalendarCacheTest, SingleGraphPublishesInitialInvocationWithoutExtra
         ASSERT_GT(writer.graph.exit_count, 0u);
         const auto *wait = reinterpret_cast<const CalendarWait *>(base + writer.graph.auxiliary);
         EXPECT_EQ(wait->read_cmd, last.completion_notify_address | CALENDAR_WAIT_DEFER);
+
+        // Graph references already name the first argument word, past the descriptors.
+        const uint64_t first_copy = run ? 0x4800 : 0;
+        const auto resolve = [](uint32_t role, uint32_t &kernel, uint64_t &entry) {
+            kernel = 10 + role;
+            entry = 0x8000 + role * 64;
+            return true;
+        };
+        ASSERT_TRUE(writer.write_task(0, 0, 0x2400, first_copy, {512, 128, 128}, resolve));
+        const auto &mix = writer.task(0);
+        for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
+            ASSERT_LT(mix.bindings[role], writer.graph.binding_count);
+            const auto binding = writer.graph.bindings + mix.bindings[role] * sizeof(CalendarDispatch);
+            for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
+                const auto offset = binding + r * wire.replica_stride;
+                const auto &record = *reinterpret_cast<const CalendarDispatch *>(base + offset);
+                const bool copy = r && first_copy;
+                EXPECT_EQ(record.kernel_entry, 0x8000 + role * 64);
+                EXPECT_EQ(record.kernel_id, 10 + role);
+                EXPECT_EQ(record.profile_task_id, 1U);
+                EXPECT_EQ(record.done_add_cmd, a5_soc_sram_add_address(tables.counters[1].completion_notify_address));
+                EXPECT_EQ(record.extra_offset, writer.graph.auxiliary + mix.extra);
+                EXPECT_EQ(record.args_address, copy ? first_copy + (r - 1) * 256 : 0x2400);
+                EXPECT_EQ(record.prefetch_word, (128ULL << 48) | (128ULL << 32) | (copy ? 128 : 512));
+            }
+        }
     }
 }
 
@@ -654,7 +680,7 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
     ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE));
 }
 
-TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeterministically) {
+TEST_F(RangeCalendarCacheTest, FirstArgumentCopyAddressRebindsAllReplicasDeterministically) {
     ASSERT_NO_FATAL_FAILURE(encode());
     for (uint32_t run = 0; run < 2; ++run) {
         CalendarImage reference, actual;
@@ -675,9 +701,9 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
                 counter.kernel_ids[role] = 100 * run + 4 * id + role;
             }
             counter.arguments_address = base + 0x1000 + 64 * id;
-            counter.argument_replica_base = base + 0x4000 + 0x400 * id;
+            counter.first_argument_copy_address = base + 0x4000 + 0x400 * id + 128;
             counter.predicate_address = base + 0x8000 + 16 * id;
-            counter.prefetch = {128 + 64 * run, 128, 64};
+            counter.prefetch = calendar_argument_prefetch(1, run ? 8 : 0, 128 + 64 * run);
         }
         actual_host = reference_host;
         std::vector<uint64_t> notifications(reference.load<CalendarHeader>(0).notify_slots_count);
@@ -699,18 +725,15 @@ TEST_F(RangeCalendarCacheTest, NonZeroArgumentReplicaBaseRebindsAllReplicasDeter
             auto expected_replica_prefetch = counter.prefetch;
             expected_replica_prefetch.tensor_distance = expected_replica_prefetch.tensor_bytes;
             const uint64_t expected_prefetch_word = calendar_argument_prefetch_word(expected_replica_prefetch);
-            const uint32_t copy_bytes =
-                calendar_argument_copy_bytes(counter.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+            const uint32_t copy_bytes = run ? 256 : 192;
             for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
                 const uint32_t offset = patch.offset + replica * actual.header.outer_stride;
                 const auto rep = actual.load<CalendarDispatch>(offset);
                 EXPECT_EQ(rep.kernel_entry, base_record.kernel_entry);
                 EXPECT_EQ(rep.done_add_cmd, base_record.done_add_cmd);
                 EXPECT_EQ(rep.prefetch_word, expected_prefetch_word);
-                EXPECT_EQ(
-                    rep.args_address,
-                    counter.argument_replica_base + counter.prefetch.tensor_bytes + (replica - 1) * copy_bytes
-                );
+                const auto descriptor_base = base + 0x4000 + 0x400 * patch.global_task;
+                EXPECT_EQ(rep.args_address, descriptor_base + 128 + (replica - 1) * copy_bytes);
                 EXPECT_EQ(rep.kernel_id, base_record.kernel_id);
             }
         }
@@ -946,6 +969,7 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
     CalendarImage source;
     ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &source, pmu));
     const std::vector<std::byte> pristine_bytes = source.bytes;
+    ASSERT_GT(source.header.replica_stride, source.header.outer_stride);
 
     // Confirm the image contains ordinary + graph body dispatches and both inline + external waits.
     bool saw_ordinary_inline = false;
@@ -978,9 +1002,9 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
         }
         counter.arguments_address = 0x90000ULL + id * 0x200ULL;
         counter.predicate_address = 0xA0000ULL + id * 0x40ULL;
-        counter.prefetch = {256, 128, static_cast<uint16_t>(2 * sizeof(simpler::hbg::Tensor))};
+        counter.prefetch = {512, 128, 256};
         // Give even-indexed ordinary tasks argument replicas and odd-indexed ones none.
-        counter.argument_replica_base = (id % 2 == 0) ? (0xD0000ULL + id * 0x1000ULL) : 0ULL;
+        counter.first_argument_copy_address = (id % 2 == 0) ? (0xD0000ULL + id * 0x1000ULL + 256) : 0ULL;
     }
     buf_host = ref_host;
 
@@ -1007,44 +1031,36 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
     // Bound output buffer must match in-place binding byte-for-byte.
     EXPECT_EQ(dest_buf, inplace.bytes);
 
-    // Explicitly validate all 4 replicas for every dispatch record.
+    // The compact upload and expanded execution tables use different addresses.
     for (const auto &patch : source.dispatches) {
-        CalendarDispatch base_d{};
-        std::memcpy(&base_d, dest_buf.data() + patch.offset, sizeof(base_d));
         const auto &counter = buf_host.counters[patch.global_task];
         const bool is_inline = patch.inline_wait_index != UINT32_MAX;
-        if (is_inline) {
-            EXPECT_NE(base_d.inline_wait.read_cmd, 0ULL);
-        }
-        for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
-            const uint32_t displacement = replica * source.header.replica_stride;
-            CalendarDispatch rep_d{};
-            std::memcpy(&rep_d, dest_buf.data() + patch.offset + replica * source.header.outer_stride, sizeof(rep_d));
-            EXPECT_EQ(rep_d.done_add_cmd, base_d.done_add_cmd);
-            EXPECT_EQ(rep_d.kernel_entry, base_d.kernel_entry);
-            EXPECT_EQ(rep_d.kernel_id, base_d.kernel_id);
-            EXPECT_EQ(rep_d.extra_offset, base_d.extra_offset);
-            EXPECT_EQ(rep_d.profile_task_id, base_d.profile_task_id);
-            EXPECT_EQ(rep_d.inline_wait.read_cmd, base_d.inline_wait.read_cmd);
-            EXPECT_EQ(rep_d.inline_wait.target, base_d.inline_wait.target);
-            if (is_inline) {
-                EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset + displacement);
-            } else {
-                EXPECT_EQ(rep_d.waits_offset, base_d.waits_offset);
-            }
-            if (counter.argument_replica_base != 0) {
-                auto expected_prefetch = counter.prefetch;
-                expected_prefetch.tensor_distance = expected_prefetch.tensor_bytes;
-                EXPECT_EQ(rep_d.prefetch_word, calendar_argument_prefetch_word(expected_prefetch));
-                const uint64_t expected_args =
-                    counter.argument_replica_base + expected_prefetch.tensor_bytes +
-                    (replica - 1) *
-                        calendar_argument_copy_bytes(expected_prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
-                EXPECT_EQ(rep_d.args_address, expected_args);
-            } else {
-                EXPECT_EQ(rep_d.args_address, base_d.args_address);
-                EXPECT_EQ(rep_d.prefetch_word, base_d.prefetch_word);
-            }
+        const auto local = patch.offset - source.header.outer_bindings;
+        const auto first = inplace.load<CalendarDispatch>(patch.offset);
+        const auto done = source.barrier_only_completion[patch.global_task] ?
+                              0 :
+                              a5_soc_sram_add_address(counter.completion_notify_address);
+        if (is_inline) EXPECT_NE(first.inline_wait.read_cmd, 0ULL);
+        for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
+            const auto execution = source.header.dispatch_offset + local + r * source.header.replica_stride;
+            CalendarDispatch record{};
+            std::memcpy(&record, dest_buf.data() + patch.offset + r * source.header.outer_stride, sizeof(record));
+            EXPECT_EQ(record.done_add_cmd, done);
+            EXPECT_EQ(record.kernel_entry, counter.function_addresses[patch.role]);
+            EXPECT_EQ(record.kernel_id, counter.kernel_ids[patch.role]);
+            EXPECT_EQ(record.extra_offset, patch.extra_offset);
+            EXPECT_EQ(record.profile_task_id, patch.global_task);
+            EXPECT_EQ(record.inline_wait.read_cmd, first.inline_wait.read_cmd);
+            EXPECT_EQ(record.inline_wait.target, first.inline_wait.target);
+            EXPECT_EQ(
+                record.waits_offset,
+                is_inline ? execution + offsetof(CalendarDispatch, inline_wait) : patch.waits_offset
+            );
+            const bool copy = r && patch.global_task % 2 == 0;
+            const auto descriptor_base = 0xD0000ULL + patch.global_task * 0x1000ULL;
+            const auto expected = copy ? descriptor_base + 256 + (r - 1) * 384 : counter.arguments_address;
+            EXPECT_EQ(record.args_address, expected);
+            EXPECT_EQ(record.prefetch_word, (256ULL << 48) | (128ULL << 32) | (copy ? 256 : 512));
         }
     }
 }
