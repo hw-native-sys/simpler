@@ -5805,11 +5805,13 @@ class TestRunHandle:
         monkeypatch.setattr(worker, "_release_domain_now", freed.append)
         steps = []
 
-        def release_during_remote_frees():
+        def release_at_retirement(owner):
+            assert owner is resources
             pool.submit(domain.release).result(timeout=5.0)
             assert resources.pending_release_domains == [domain] and not freed
+            Worker._retire_run_domains(worker, resources)
 
-        monkeypatch.setattr(worker, "_flush_pending_remote_frees", release_during_remote_frees)
+        monkeypatch.setattr(worker, "_retire_run_domains", release_at_retirement)
         with ThreadPoolExecutor(max_workers=1) as pool:
             assert worker._finalize_run_handle(handle, 1, None, _after_step=steps.append) is None
 

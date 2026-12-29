@@ -187,6 +187,39 @@ def test_cached_callback_interrupt_allows_successor_to_drain(error_type):
     assert caught.value is failure
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_first_successor_registers_during_completion_callback(failed):
+    worker = FenceWorker()
+    first = RunHandle(cast(Worker, worker), 1, (), completion=1)
+    second = RunHandle(cast(Worker, worker), 2, (), completion=2)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def completion(error):
+        assert error is None
+        entered.set()
+        assert release.wait(timeout=5)
+        if failed:
+            raise RuntimeError("outer callback failed")
+
+    first._completion_callback = completion
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        waiter = pool.submit(first.result)
+        try:
+            assert entered.wait(timeout=5)
+            Worker._attach_success_predecessor(cast(Worker, worker), second, first)
+            assert 2 not in worker.allowed
+        finally:
+            release.set()
+        if failed:
+            with pytest.raises(RuntimeError, match="outer callback failed"):
+                waiter.result(timeout=5)
+        else:
+            waiter.result(timeout=5)
+    # The producer must release its successor even if the consumer never waits.
+    assert worker.allowed[2] is not failed
+
+
 def test_successor_snapshot_can_outlive_worker_close():
     worker = Worker(WorkerSpec(3))
     worker.init()
@@ -206,8 +239,9 @@ def test_successor_snapshot_can_outlive_worker_close():
                 worker.close()
             return iter(snapshot)
 
-    first._success_successors = CloseOnSnapshot(first._success_successors)
     try:
+        assert first._success_successors is not None
+        first._success_successors = CloseOnSnapshot(first._success_successors)
         first.result(timeout=3)
         assert close_started
         assert second.finalized
@@ -251,6 +285,7 @@ def test_independent_wait_drives_held_fifo_head(monkeypatch, close_first, failed
     first = worker.submit(noop, completion_callback=completion)
     held = worker.submit(noop, success_predecessor=first)
     last = worker.submit(noop)
+    assert worker.wait_any([first], timeout=3) is first
     assert first.done and not first.finalized
     assert not held.done and not last.done
 
@@ -692,6 +727,7 @@ def test_submit_drives_success_dependency_only_when_full_fifo_blocks_admission(f
     capacity = worker._orch._o._admissible_depth
     assert capacity > 0
     held = [worker.submit(noop, success_predecessor=first) for _ in range(capacity)]
+    assert worker.wait_any([first], timeout=3) is first
     assert first.done and not first.finalized
     assert not any(handle.done for handle in held)
     try:
