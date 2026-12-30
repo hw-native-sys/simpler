@@ -261,8 +261,17 @@ The runner reuses pinned transfer storage per execution slot. This keeps
 DMA independent of the caller's choice of Host allocator. Before submission
 the runner reserves space for the outputs using the device staging alignment.
 Adjacent slices share a DMA transfer even when the binder placed them in a
-different order. Retirement copies only the tensor bytes to the caller in
-argument order.
+different order. Once physical completion is proved for a fully submitted
+launch, retirement checks the execution gate. Cancellation leaves the staged
+bytes unpublished. Otherwise retirement copies only the tensor bytes to the
+caller and waits for all copies to finish before releasing the slot.
+
+On A5 HBG, [large staged outputs](../buffer-abi.md) can be written in
+parallel. Even a serial fallback can follow device slice order. Binding
+rejects overlapping `HOST/H2D` ranges with a writer, and callers cannot rely
+on the order of individual writes. Finalization can still fail after the
+copy. Keep [Program Host outputs](../execution-model.md#program-host-outputs)
+exclusive until release and read them only after the final result succeeds.
 
 A5 Program runs on runner-owned streams also place the enabled
 [device timing](../dfx/device-phases.md) image after the tensor slices in

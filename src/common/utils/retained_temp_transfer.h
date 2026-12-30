@@ -123,7 +123,7 @@ inline void copy_lane(
 // unclaimed owner_pid_ (0) so first use has no __cxa_guard_acquire lock that
 // could wedge a concurrent fork(), and a child forked before any large transfer
 // can claim the pool for parallel copies. Once claimed, workers spawn lazily on
-// the first copy() meeting the parallel threshold and join cleanly in shutdown()
+// the first eligible pack or output reservation and join cleanly in shutdown()
 // (called before DSO dlclose via simpler_runtime_release_host_services) or
 // owning-process teardown. Worker state lives behind a raw pointer and exec_mu_
 // lives in a union so a forked child (pid != owner_pid_) never touches pre-fork
@@ -148,34 +148,28 @@ public:
     TransferCopyPool(const TransferCopyPool &) = delete;
     TransferCopyPool &operator=(const TransferCopyPool &) = delete;
 
-    // Concurrent callers are contention-free: if another thread owns the pool
-    // (or shutdown is running), the caller runs sequential memcpy immediately.
-    void copy(const CopySegment *segments, size_t segment_count, size_t total_bytes) noexcept {
+    bool prepare() noexcept {
+        auto lock = try_acquire();
+        if (!lock) return false;
+        ensure_workers_locked();
+        return state_ != nullptr;
+    }
+
+    // A staged output may only use workers started before submission.
+    enum class Startup { Lazy, Prepared };
+
+    void copy(
+        const CopySegment *segments, size_t segment_count, size_t total_bytes, Startup startup = Startup::Lazy
+    ) noexcept {
         if (segment_count == 0u || total_bytes == 0u) return;
-        const pid_t cur_pid = ::getpid();
-        pid_t owner = owner_pid_.load(std::memory_order_acquire);
-        if (owner == 0) {
-            if (!owner_pid_.compare_exchange_strong(
-                    owner, cur_pid, std::memory_order_acq_rel, std::memory_order_acquire
-                ) &&
-                owner != cur_pid) {
-                copy_segments_sequential(segments, segment_count);
-                return;
-            }
-        } else if (owner != cur_pid) {
+        auto exec_lk = try_acquire();
+        if (!exec_lk) {
             copy_segments_sequential(segments, segment_count);
             return;
         }
-
-        std::unique_lock<std::mutex> exec_lk;
         size_t active_lanes = 1u;
         try {
-            exec_lk = std::unique_lock<std::mutex>(exec_mu_.mu, std::try_to_lock);
-            if (!exec_lk.owns_lock()) {
-                copy_segments_sequential(segments, segment_count);
-                return;
-            }
-            ensure_workers_locked();
+            if (startup == Startup::Lazy) ensure_workers_locked();
             if (state_ == nullptr) {
                 exec_lk.unlock();
                 copy_segments_sequential(segments, segment_count);
@@ -275,6 +269,8 @@ public:
     }
 
 private:
+    friend struct TransferCopyPoolTestPeer;
+
     struct State {
         std::mutex mu;
         std::condition_variable worker_cv;
@@ -289,6 +285,20 @@ private:
         size_t total_bytes = 0;
         size_t active_lanes = 1;
     };
+
+    std::unique_lock<std::mutex> try_acquire() noexcept {
+        const pid_t pid = ::getpid();
+        pid_t owner = owner_pid_.load(std::memory_order_acquire);
+        if (owner == 0) {
+            owner_pid_.compare_exchange_strong(owner, pid, std::memory_order_acq_rel, std::memory_order_acquire);
+        }
+        if (owner != 0 && owner != pid) return {};
+        try {
+            return std::unique_lock<std::mutex>(exec_mu_.mu, std::try_to_lock);
+        } catch (...) {
+            return {};
+        }
+    }
 
     void ensure_workers_locked() noexcept {
         if (state_ != nullptr || init_attempted_) return;
