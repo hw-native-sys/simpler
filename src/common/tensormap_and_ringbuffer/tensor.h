@@ -473,14 +473,19 @@ private:
     ///   extent_elem += (shapes[i] - 1) · strides[i]
     ///   is_contiguous &&= (shapes[i] == 1 || strides[i] == prod(shapes[i+1..]))
     void refresh_derived() {
+        for (uint32_t i = 0; i < ndims; ++i) {
+            if (shapes[i] == 0) {
+                extent_elem_cache = 0;
+                is_contiguous = true;
+                return;
+            }
+        }
         uint64_t e = 1;
         uint64_t expected = 1;
         bool contig = true;
         for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
             if (!tensor_stride_is_contiguous(shapes[i], strides[i], expected)) contig = false;
-            if (shapes[i] > 0) {
-                e += static_cast<uint64_t>(shapes[i] - 1) * static_cast<uint64_t>(strides[i]);
-            }
+            e += static_cast<uint64_t>(shapes[i] - 1) * static_cast<uint64_t>(strides[i]);
             expected *= shapes[i];
         }
         extent_elem_cache = e;

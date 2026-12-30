@@ -299,6 +299,90 @@ TEST_F(TensorMapTest, OverlapSlowPathCovered) {
     EXPECT_EQ(result.entries[0].overlap_status, OverlapStatus::COVERED);
 }
 
+TEST_F(TensorMapTest, OverlapMixedDtypeByteRange) {
+    // FP32 [0, 4) elems -> bytes [0, 16)
+    const uint32_t fp32_base_shape[] = {8};
+    const uint32_t int8_base_shape[] = {32};
+    auto fp32_base = simpler::tmr::make_tensor_external(
+        reinterpret_cast<void *>(0x3000), fp32_base_shape, 1, DataType::FLOAT32, false, 0
+    );
+    auto int8_base = simpler::tmr::make_tensor_external(
+        reinterpret_cast<void *>(0x3000), int8_base_shape, 1, DataType::INT8, false, 0
+    );
+
+    const uint32_t fp32_s[] = {4};
+    const uint32_t fp32_o[] = {0};
+    auto fp32_prod = fp32_base.view(fp32_s, fp32_o);
+
+    // INT8 [4, 8) elems -> bytes [4, 8): overlaps FP32 [0, 16) bytes despite disjoint element indices.
+    const uint32_t int8_ov_s[] = {4};
+    const uint32_t int8_ov_o[] = {4};
+    auto int8_overlap = int8_base.view(int8_ov_s, int8_ov_o);
+
+    // INT8 [16, 20) elems -> bytes [16, 20): disjoint in bytes.
+    const uint32_t int8_disj_s[] = {4};
+    const uint32_t int8_disj_o[] = {16};
+    auto int8_disjoint = int8_base.view(int8_disj_s, int8_disj_o);
+
+    tmap.insert(fp32_prod, TaskId::make(0, 0));
+
+    TestLookupResult hit;
+    run_lookup(tmap, int8_overlap, hit);
+    ASSERT_EQ(hit.count, 1);
+    EXPECT_EQ(hit.entries[0].overlap_status, OverlapStatus::OTHER);
+
+    TestLookupResult miss;
+    run_lookup(tmap, int8_disjoint, miss);
+    EXPECT_EQ(miss.count, 0);
+
+    // Unknown dtype fails safe to OTHER.
+    auto unknown_in = int8_disjoint;
+    unknown_in.dtype = DataType::DATA_TYPE_NUM;
+    TestLookupResult fail_safe;
+    run_lookup(tmap, unknown_in, fail_safe);
+    ASSERT_EQ(fail_safe.count, 1);
+    EXPECT_EQ(fail_safe.entries[0].overlap_status, OverlapStatus::OTHER);
+}
+
+TEST_F(TensorMapTest, EmptyStridedViewHasZeroExtentAndNoOverlap) {
+    const uint32_t s_empty[] = {0, 4};
+    const uint32_t st_empty[] = {8, 1};
+    auto t_empty = simpler::tmr::make_tensor_strided(
+        reinterpret_cast<void *>(0x4000), s_empty, st_empty, 2, DataType::FLOAT32, false, 0
+    );
+    EXPECT_TRUE(t_empty.is_contiguous);
+    EXPECT_EQ(t_empty.extent_elem_cache, 0ULL);
+    EXPECT_EQ(t_empty.extent_elem(), 0ULL);
+
+    auto t_transposed = t_empty.transpose(0, 1);
+    EXPECT_TRUE(t_transposed.is_contiguous);
+    EXPECT_EQ(t_transposed.extent_elem_cache, 0ULL);
+
+    const uint32_t s_live[] = {2, 4};
+    auto t_live = simpler::tmr::make_tensor_external(
+        reinterpret_cast<void *>(0x4000), s_live, 2, DataType::FLOAT32, false, 0
+    );
+    tmap.insert(t_empty, TaskId::make(0, 0));
+
+    TestLookupResult res;
+    run_lookup(tmap, t_live, res);
+    EXPECT_EQ(res.count, 0);
+}
+
+TEST_F(TensorMapTest, LargeStorageRefShapeAndOffsetDoNotTruncateUint32) {
+    const uint32_t s2[] = {2, 4};
+    const uint32_t st2[] = {4, 1};
+    auto t2 = simpler::tmr::make_tensor_strided(
+        reinterpret_cast<void *>(0x5000), s2, st2, 2, DataType::INT8, false, 0
+    );
+    t2.buffer.size = (static_cast<uint64_t>(UINT32_MAX) + 4ULL) * 4ULL;
+    t2.start_offset = (static_cast<uint64_t>(UINT32_MAX) + 1ULL) * 4ULL;
+
+    ChipTensorMapEntry entry{};
+    entry.copy_from_tensor(t2);
+    EXPECT_EQ(entry.check_overlap(t2), OverlapStatus::OTHER);
+}
+
 // =============================================================================
 // Version-based overlap detection
 // =============================================================================

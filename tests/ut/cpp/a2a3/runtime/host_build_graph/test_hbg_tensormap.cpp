@@ -334,11 +334,35 @@ namespace {
 OverlapStatus reference_check_overlap(const ChipTensorMapEntry &entry, const simpler::hbg::Tensor &input) {
     if (input.version > entry.version) return OverlapStatus::OTHER;
     const uint64_t in_begin = input.start_offset;
-    const uint64_t in_end = input.start_offset + input.extent_elem();
+    const uint64_t in_extent = input.extent_elem();
     const uint64_t ent_begin = entry.start_offset;
-    const uint64_t ent_end = entry.start_offset + entry.effective_extent_elem();
-    if (!(in_end > ent_begin && ent_end > in_begin)) return OverlapStatus::NO_OVERLAP;
-    if (input.dtype != entry.dtype || input.ndims != entry.ndims || entry.ndims == 0) return OverlapStatus::OTHER;
+    const uint64_t ent_extent = entry.effective_extent_elem();
+    if (in_extent == 0 || ent_extent == 0) return OverlapStatus::NO_OVERLAP;
+    const uint64_t ent_elem = get_element_size(entry.dtype);
+    const uint64_t in_elem = get_element_size(input.dtype);
+    if (ent_elem == 0 || in_elem == 0) return OverlapStatus::OTHER;
+    if (input.dtype == entry.dtype) {
+        if (in_extent <= UINT64_MAX - in_begin && ent_extent <= UINT64_MAX - ent_begin) {
+            if (!(in_begin + in_extent > ent_begin && ent_begin + ent_extent > in_begin)) {
+                return OverlapStatus::NO_OVERLAP;
+            }
+        }
+    } else {
+        if (in_begin <= UINT64_MAX / in_elem && ent_begin <= UINT64_MAX / ent_elem &&
+            in_extent <= UINT64_MAX / in_elem && ent_extent <= UINT64_MAX / ent_elem) {
+            const uint64_t in_b_begin = in_begin * in_elem;
+            const uint64_t ent_b_begin = ent_begin * ent_elem;
+            const uint64_t in_b_ext = in_extent * in_elem;
+            const uint64_t ent_b_ext = ent_extent * ent_elem;
+            if (in_b_ext <= UINT64_MAX - in_b_begin && ent_b_ext <= UINT64_MAX - ent_b_begin) {
+                if (!(in_b_begin + in_b_ext > ent_b_begin && ent_b_begin + ent_b_ext > in_b_begin)) {
+                    return OverlapStatus::NO_OVERLAP;
+                }
+            }
+        }
+        return OverlapStatus::OTHER;
+    }
+    if (input.ndims != entry.ndims || entry.ndims == 0) return OverlapStatus::OTHER;
     for (uint32_t i = 0; i < entry.ndims; ++i)
         if (input.strides[i] != entry.strides[i]) return OverlapStatus::OTHER;
     if (entry.strides[entry.ndims - 1] != 1) return OverlapStatus::OTHER;
@@ -347,31 +371,35 @@ OverlapStatus reference_check_overlap(const ChipTensorMapEntry &entry, const sim
     uint32_t ref_shapes[MAX_TENSOR_DIMS] = {};
     for (uint32_t i = 1; i < entry.ndims; ++i)
         ref_shapes[i] = entry.strides[i - 1] / entry.strides[i];
-    const uint64_t elem_size = get_element_size(entry.dtype);
-    if (elem_size == 0) return OverlapStatus::OTHER;
-    const uint64_t numel_storage = input.buffer.size / elem_size;
+    const uint64_t numel_storage = input.buffer.size / ent_elem;
     if (numel_storage % entry.strides[0] != 0) return OverlapStatus::OTHER;
-    ref_shapes[0] = static_cast<uint32_t>(numel_storage / entry.strides[0]);
-    uint32_t in_offsets[MAX_TENSOR_DIMS] = {};
-    uint32_t ent_offsets[MAX_TENSOR_DIMS] = {};
+    const uint64_t ref_shape0 = numel_storage / entry.strides[0];
+    if (ref_shape0 > UINT32_MAX) return OverlapStatus::OTHER;
+    ref_shapes[0] = static_cast<uint32_t>(ref_shape0);
+    uint64_t in_offsets[MAX_TENSOR_DIMS] = {};
+    uint64_t ent_offsets[MAX_TENSOR_DIMS] = {};
     uint64_t in_remain = input.start_offset;
     uint64_t ent_remain = entry.start_offset;
     for (uint32_t i = 0; i < entry.ndims; ++i) {
-        const uint32_t st = entry.strides[i];
-        in_offsets[i] = static_cast<uint32_t>(in_remain / st);
-        ent_offsets[i] = static_cast<uint32_t>(ent_remain / st);
+        const uint64_t st = entry.strides[i];
+        in_offsets[i] = in_remain / st;
+        ent_offsets[i] = ent_remain / st;
         in_remain %= st;
         ent_remain %= st;
     }
     if (in_remain != 0 || ent_remain != 0) return OverlapStatus::OTHER;
     for (uint32_t i = 0; i < entry.ndims; ++i) {
-        if (static_cast<uint64_t>(in_offsets[i]) + input.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
-        if (static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i] > ref_shapes[i]) return OverlapStatus::OTHER;
+        if (in_offsets[i] > ref_shapes[i] || input.shapes[i] > ref_shapes[i] - in_offsets[i]) {
+            return OverlapStatus::OTHER;
+        }
+        if (ent_offsets[i] > ref_shapes[i] || entry.shapes[i] > ref_shapes[i] - ent_offsets[i]) {
+            return OverlapStatus::OTHER;
+        }
     }
     bool contains = true;
     for (uint32_t i = 0; i < entry.ndims; ++i) {
-        Segment in_seg{in_offsets[i], static_cast<uint64_t>(in_offsets[i]) + input.shapes[i]};
-        Segment ent_seg{ent_offsets[i], static_cast<uint64_t>(ent_offsets[i]) + entry.shapes[i]};
+        Segment in_seg{in_offsets[i], in_offsets[i] + input.shapes[i]};
+        Segment ent_seg{ent_offsets[i], ent_offsets[i] + entry.shapes[i]};
         if (!in_seg.line_segment_intersection(ent_seg)) return OverlapStatus::NO_OVERLAP;
         if (!in_seg.contains(ent_seg)) contains = false;
     }
@@ -710,4 +738,128 @@ TEST(HbgTensorMapReuse, SparseResetClearsAllBucketsAndHighTaskHeadsAfterFreeList
     run_lookup(map, fresh, after_insert);
     ASSERT_EQ(after_insert.count, 1);
     EXPECT_EQ(after_insert.entries[0].entry->producer_task_id, TaskId::make_global(12));
+}
+
+TEST(HbgTensorMapOverlap, MixedDtypeByteRangeOverlapAndDisjoint) {
+    const uint32_t fp32_base_shape[] = {8};
+    const uint32_t int8_base_shape[] = {32};
+    auto fp32_base = simpler::hbg::make_tensor_external(
+        reinterpret_cast<void *>(0xD000), fp32_base_shape, 1, DataType::FLOAT32, false, 0
+    );
+    auto int8_base = simpler::hbg::make_tensor_external(
+        reinterpret_cast<void *>(0xD000), int8_base_shape, 1, DataType::INT8, false, 0
+    );
+
+    // FP32 [0, 4) elems -> bytes [0, 16).
+    const uint32_t fp32_s[] = {4};
+    const uint32_t fp32_o[] = {0};
+    auto fp32_view = fp32_base.view(fp32_s, fp32_o);
+
+    // INT8 [4, 8) elems -> bytes [4, 8): disjoint in element index space, overlaps in bytes!
+    const uint32_t int8_overlap_s[] = {4};
+    const uint32_t int8_overlap_o[] = {4};
+    auto int8_overlap = int8_base.view(int8_overlap_s, int8_overlap_o);
+
+    // INT8 [16, 20) elems -> bytes [16, 20): disjoint in bytes.
+    const uint32_t int8_disjoint_s[] = {4};
+    const uint32_t int8_disjoint_o[] = {16};
+    auto int8_disjoint = int8_base.view(int8_disjoint_s, int8_disjoint_o);
+
+    ChipTensorMapEntry fp32_entry{};
+    fp32_entry.copy_from_tensor(fp32_view);
+    EXPECT_EQ(fp32_entry.check_overlap(int8_overlap), OverlapStatus::OTHER);
+    EXPECT_EQ(fp32_entry.check_overlap(int8_overlap), reference_check_overlap(fp32_entry, int8_overlap));
+    EXPECT_EQ(fp32_entry.check_overlap(int8_disjoint), OverlapStatus::NO_OVERLAP);
+    EXPECT_EQ(fp32_entry.check_overlap(int8_disjoint), reference_check_overlap(fp32_entry, int8_disjoint));
+
+    // Symmetric direction: INT8 producer vs FP32 consumer.
+    ChipTensorMapEntry int8_entry{};
+    int8_entry.copy_from_tensor(int8_overlap);
+    EXPECT_EQ(int8_entry.check_overlap(fp32_view), OverlapStatus::OTHER);
+    EXPECT_EQ(int8_entry.check_overlap(fp32_view), reference_check_overlap(int8_entry, fp32_view));
+
+    ChipTensorMapEntry int8_disjoint_entry{};
+    int8_disjoint_entry.copy_from_tensor(int8_disjoint);
+    EXPECT_EQ(int8_disjoint_entry.check_overlap(fp32_view), OverlapStatus::NO_OVERLAP);
+    EXPECT_EQ(int8_disjoint_entry.check_overlap(fp32_view), reference_check_overlap(int8_disjoint_entry, fp32_view));
+
+    // Unknown dtype fails safe to OTHER instead of falsely reporting NO_OVERLAP.
+    auto unknown_view = int8_disjoint;
+    unknown_view.dtype = DataType::DATA_TYPE_NUM;
+    EXPECT_EQ(fp32_entry.check_overlap(unknown_view), OverlapStatus::OTHER);
+    EXPECT_EQ(fp32_entry.check_overlap(unknown_view), reference_check_overlap(fp32_entry, unknown_view));
+
+    // Byte-end overflow at 2^64 must fail safe to OTHER rather than saturating to a false NO_OVERLAP.
+    const uint32_t single_s[] = {1};
+    const uint32_t pair_s[] = {2};
+    auto fp32_end = simpler::hbg::make_tensor_external(
+        reinterpret_cast<void *>(0xD100), pair_s, 1, DataType::FLOAT32, false, 0
+    );
+    fp32_end.start_offset = UINT64_MAX / 4ULL;  // bytes [2^64 - 4, 2^64 + 4)
+    auto int8_end = simpler::hbg::make_tensor_external(
+        reinterpret_cast<void *>(0xD100), single_s, 1, DataType::INT8, false, 0
+    );
+    int8_end.start_offset = UINT64_MAX;  // bytes [2^64 - 1, 2^64)
+    ChipTensorMapEntry fp32_end_entry{};
+    fp32_end_entry.copy_from_tensor(fp32_end);
+    EXPECT_EQ(fp32_end_entry.check_overlap(int8_end), OverlapStatus::OTHER);
+    EXPECT_EQ(fp32_end_entry.check_overlap(int8_end), reference_check_overlap(fp32_end_entry, int8_end));
+    ChipTensorMapEntry int8_end_entry{};
+    int8_end_entry.copy_from_tensor(int8_end);
+    EXPECT_EQ(int8_end_entry.check_overlap(fp32_end), OverlapStatus::OTHER);
+    EXPECT_EQ(int8_end_entry.check_overlap(fp32_end), reference_check_overlap(int8_end_entry, fp32_end));
+}
+
+TEST(HbgTensorMapOverlap, EmptyStridedViewHasZeroExtentAndNoOverlap) {
+    // Non-standard stride on an empty view must still produce extent_elem_cache == 0 and is_contiguous == true.
+    const uint32_t s_empty[] = {0, 4};
+    const uint32_t st_empty[] = {8, 1};
+    auto t_empty = simpler::hbg::make_tensor_strided(
+        reinterpret_cast<void *>(0xE000), s_empty, st_empty, 2, DataType::FLOAT32, false, 0
+    );
+    EXPECT_TRUE(t_empty.is_contiguous);
+    EXPECT_EQ(t_empty.extent_elem_cache, 0ULL);
+    EXPECT_EQ(t_empty.extent_elem(), 0ULL);
+
+    auto t_transposed = t_empty.transpose(0, 1);
+    EXPECT_TRUE(t_transposed.is_contiguous);
+    EXPECT_EQ(t_transposed.extent_elem_cache, 0ULL);
+
+    const uint32_t s_live[] = {2, 4};
+    auto t_live = simpler::hbg::make_tensor_external(
+        reinterpret_cast<void *>(0xE000), s_live, 2, DataType::FLOAT32, false, 0
+    );
+    ChipTensorMapEntry e_empty{};
+    e_empty.copy_from_tensor(t_empty);
+    EXPECT_EQ(e_empty.check_overlap(t_live), OverlapStatus::NO_OVERLAP);
+    EXPECT_EQ(e_empty.check_overlap(t_empty), OverlapStatus::NO_OVERLAP);
+
+    ChipTensorMapEntry e_live{};
+    e_live.copy_from_tensor(t_live);
+    EXPECT_EQ(e_live.check_overlap(t_empty), OverlapStatus::NO_OVERLAP);
+}
+
+TEST(HbgTensorMapOverlap, LargeStorageAndOffsetDoNotTruncateUint32) {
+    // 1D storage > UINT32_MAX elements must fall back conservatively to OTHER rather than truncating ref0.
+    const uint32_t s1[] = {4};
+    auto t1 = simpler::hbg::make_tensor_external(reinterpret_cast<void *>(0xF000), s1, 1, DataType::INT8, false, 0);
+    t1.buffer.size = (static_cast<uint64_t>(UINT32_MAX) + 16ULL);
+    t1.start_offset = static_cast<uint64_t>(UINT32_MAX) + 2ULL;
+    auto t1_in = t1;
+    t1_in.start_offset = static_cast<uint64_t>(UINT32_MAX) + 2ULL;
+    ChipTensorMapEntry e1{};
+    e1.copy_from_tensor(t1);
+    EXPECT_EQ(e1.check_overlap(t1_in), OverlapStatus::OTHER);
+    EXPECT_EQ(e1.check_overlap(t1_in), reference_check_overlap(e1, t1_in));
+
+    // 2D storage with ref_shape0 > UINT32_MAX must also return OTHER rather than truncating ref_shapes[0].
+    const uint32_t s2[] = {2, 4};
+    const uint32_t st2[] = {4, 1};
+    auto t2 = simpler::hbg::make_tensor_strided(reinterpret_cast<void *>(0xF100), s2, st2, 2, DataType::INT8, false, 0);
+    t2.buffer.size = (static_cast<uint64_t>(UINT32_MAX) + 4ULL) * 4ULL;
+    t2.start_offset = 4ULL;
+    ChipTensorMapEntry e2{};
+    e2.copy_from_tensor(t2);
+    EXPECT_EQ(e2.check_overlap(t2), OverlapStatus::OTHER);
+    EXPECT_EQ(e2.check_overlap(t2), reference_check_overlap(e2, t2));
 }

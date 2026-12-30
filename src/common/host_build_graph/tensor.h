@@ -447,10 +447,13 @@ private:
 
     void refresh_derived() {
         Geometry geometry;
-        for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i)
+        bool empty = false;
+        for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
+            empty |= shapes[i] == 0;
             geometry.include(shapes[i], strides[i]);
-        extent_elem_cache = geometry.extent;
-        is_contiguous = geometry.contiguous;
+        }
+        extent_elem_cache = empty ? 0 : geometry.extent;
+        is_contiguous = empty || geometry.contiguous;
     }
 
     /// Assert the view stays inside the underlying buffer (byte-range safety).
