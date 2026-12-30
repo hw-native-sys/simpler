@@ -10,7 +10,7 @@
  */
 #include "protocol.h"
 #include <wse/group.h>
-#include <wse/sa.h>
+#include <wse/tstore_with_notify.h>
 #include <stdexcept>
 #include <string_view>
 #include <unistd.h>
@@ -45,6 +45,28 @@ void cancel_blocked_waiter(const wse::SaHandle &sa, int fd) {
         return;
     }
     throw std::runtime_error("unsatisfied SA wait succeeded");
+}
+
+void store_bytes(const wse::SaHandle &sa, uintptr_t address, int fd) {
+    // Only the valid 3 x 5 rectangle contributes, despite the 32-element row stride.
+    alignas(64) float input[32 * 32] = {}, output[32 * 32] = {};
+    using GM = pto::global_tensor<float, pto::RowMajor<32, 32>>;
+    GM src(input), dst(output);
+    pto::VecTileM32<float, 32, 32, 3, 5> tile;
+    input[2 * 32 + 4] = 17;
+    output[5] = 42;
+    pto::TLOAD(tile, src);
+    sa.init(address, UINT32_MAX - 3 * 5 * sizeof(float));
+    // A rejected store must leave the byte counter unchanged.
+    pto::global_tensor<float, pto::RowMajor<2, 32>> too_small(output);
+    expect_error<std::invalid_argument>([&] {
+        pto::TSTORE_WITH_NOTIFY(too_small, tile, address, sa);
+    });
+    pto::TSTORE_WITH_NOTIFY(dst, tile, address, sa);
+    sa.subscribe(address, UINT32_MAX, 0);
+    sa.wait(0);
+    if (output[2 * 32 + 4] != 17 || output[5] != 42) throw std::runtime_error("unexpected partial TSTORE contents");
+    notify_test(fd, 'S');
 }
 
 void ordered_tasks(const wse::SaHandle &sa, uintptr_t address, int fd) {
@@ -115,6 +137,7 @@ extern "C" void kernel_entry(int64_t *args) {
         sa.init(address);
         return;
     }
+    if (scenario == Scenario::StoreBytes) return store_bytes(sa, address, static_cast<int>(args[1]));
     if (scenario == Scenario::OrderedTasks) return ordered_tasks(sa, address, static_cast<int>(args[1]));
     if (scenario == Scenario::PeerExit) return peer_exit(sa, args, address, other);
     if (scenario == Scenario::SingleBlockLeak || scenario == Scenario::SameCoreBlocks ||

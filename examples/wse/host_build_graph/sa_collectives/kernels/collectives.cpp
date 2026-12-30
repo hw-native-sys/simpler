@@ -10,6 +10,7 @@
  */
 #include <pto/pto-inst.hpp>
 #include <wse/dma.h>
+#include <wse/tstore_with_notify.h>
 #include "inbox.h"
 #include "tensor.h"
 
@@ -42,8 +43,8 @@ void copy_tile(GM dst, GM src) {
 // Each sender owns one slot on the destination. A self-copy is already visible on return.
 void send(const wse::SaHandle &sa, Inbox dst, unsigned rank, Tile &tile, bool remote = true) {
     auto target = slot(dst.data, rank);
-    pto::TSTORE(target, tile);
-    if (remote) sa.publish(dst.key, TileBytes);
+    if (remote) pto::TSTORE_WITH_NOTIFY(target, tile, dst.key, sa);
+    else pto::TSTORE(target, tile);
 }
 
 void two_producers(const wse::SaHandle &sa, const int64_t *args, unsigned rank, float *input, float *output) {
