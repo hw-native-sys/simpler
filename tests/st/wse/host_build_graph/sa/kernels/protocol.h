@@ -21,4 +21,5 @@ enum class Scenario : int64_t {
     SingleBlockLeak = 5,
     SameCoreBlocks = 6,
     DistributedLeafLeak = 7,
+    InitReceiver = 8,
 };

@@ -599,6 +599,17 @@ int DeviceRunner::prepare_execution(
             engine->unbind();
         destroy_run_(run->state);
     });
+    // Cores without a graph pool still use their configured SA capacity.
+    for (uint32_t core = 0; core < sram_.core_count(); ++core)
+        run->sa.configure_core(core, wse::DEFAULT_NOTIFY_COUNTERS[core], 0);
+    const auto *pools = reinterpret_cast<const WsePoolPlan *>(
+        reinterpret_cast<const std::byte *>(descriptor) + descriptor->pool_offset
+    );
+    for (uint64_t i = 0; i < descriptor->pool_count; ++i) {
+        const auto &pool = pools[i];
+        if (pool.counter_count)
+            run->sa.configure_core(pool.core, wse::DEFAULT_NOTIFY_COUNTERS[pool.core], pool.counter_count);
+    }
     run->dma_trace.sync_base = sync.base;
     run->dma_trace.gm_domain_id = sram_.global_memory_backing().domain_id;
     run->dma_trace.swimlane = config.enable_chip_swimlane != 0;

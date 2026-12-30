@@ -21,7 +21,7 @@ identity for graph validation and coordination.
 
 See [same-domain collectives](collectives.md) for static SRAM layouts and per-stage notifications.
 To share completed `TSTORE` writes across Cores and tasks in one Device Run,
-see [scalar publication](collectives.md#scalar-publication-after-tstore).
+see [Core-local byte notifications](collectives.md#core-local-byte-notifications-after-tstore).
 
 ## Build and test
 

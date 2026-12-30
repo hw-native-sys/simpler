@@ -16,17 +16,15 @@ namespace wse {
 // This handle borrows the Device port for the current kernel invocation.
 class SaHandle {
 public:
-    // The address identifies a counter shared within this Device Run. It is never dereferenced.
-    void init(uintptr_t counter_addr, uint32_t initial_arrival = 0) const {
-        port_.init(port_.context, core_, counter_addr, initial_arrival);
+    // The receiving Core owns this key across Tasks in one Device Run.
+    void init(uintptr_t counter_addr, uint32_t initial_bytes = 0) const {
+        port_.init(port_.context, core_, counter_addr, initial_bytes);
     }
 
-    // Publish completed stores and add arrivals, independent of payload size.
-    void publish(uintptr_t counter_addr, uint32_t arrival_count = 1) const {
-        port_.publish(port_.context, counter_addr, arrival_count);
-    }
+    // Any sender can publish valid payload bytes after a synchronous store completes.
+    void publish(uintptr_t counter_addr, uint32_t bytes) const { port_.publish(port_.context, counter_addr, bytes); }
 
-    // The target is absolute. All PEs on a Core share events 0..6.
+    // Only the receiving Core can subscribe. The target is an absolute byte count.
     void subscribe(uintptr_t counter_addr, uint32_t expected, uint32_t event_id) const {
         port_.subscribe(port_.context, task_, core_, counter_addr, expected, event_id);
     }

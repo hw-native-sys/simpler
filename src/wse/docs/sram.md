@@ -292,9 +292,11 @@ its generation and byte threshold. Private DMA counters remain caller-owned.
 Set `hardware.notify_counters_per_core` in the simulation configuration
 to a single count or an array of `core_count` counts. Each entry accepts
 0 through 4096. The default is 4096, the limit of the 12-bit encoding.
-A count of zero disables managed notifications on that Core. Exhaustion
-fails submission even if another Core has free counters. A run must
-also provide four bytes of backing SRAM for each issued ID.
+A count of zero disables graph and SA counter allocation on that Core.
+The graph reserves its IDs first and needs four bytes of backing SRAM
+per graph ID. [SA registrations](collectives.md#core-local-byte-notifications-after-tstore)
+use the remaining IDs on the receiving Core. Exhaustion fails graph
+submission or the new SA registration even if another Core has free IDs.
 
 The graph identifies a counter by `(core, counter_id)`. During admission
 WSEsim maps ID 0 to the first word in the reserved tail of that Core's

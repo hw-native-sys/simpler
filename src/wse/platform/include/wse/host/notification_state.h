@@ -21,41 +21,54 @@
 #include <vector>
 
 namespace wse {
-// A Device Run owns one address namespace. The first initializer selects the home Core.
+// A key names one destination Core counter for the lifetime of a Device Run.
 class NotificationState {
 public:
+    // Called before launch. The graph owns IDs [0, reserved) in this same Core bank.
+    void configure_core(uint32_t core, uint32_t capacity, uint32_t reserved) {
+        if (core >= MAX_CORE_COUNT || capacity > MAX_NOTIFY_COUNTERS_PER_CORE || reserved > capacity)
+            throw std::out_of_range("invalid WSE SA Core counter capacity");
+        // Most Runs use the hardware maximum and have no graph counters on this Core.
+        if (!reserved && capacity == MAX_NOTIFY_COUNTERS_PER_CORE && !cores_.count(core)) return;
+        auto &home = cores_[core];
+        if (!home.arrivals.empty()) throw std::logic_error("WSE SA Core is already in use");
+        home.first = reserved;
+        home.capacity = capacity;
+    }
+
     void init(uint32_t core, uintptr_t address, uint32_t initial = 0) {
+        if (core >= MAX_CORE_COUNT) throw std::out_of_range("invalid WSE SA Core");
         if (address < 4096 || address % 8) throw std::invalid_argument("invalid WSE SA counter address");
         std::lock_guard lock(mutex_);
         if (auto it = bindings_.find(address); it != bindings_.end()) {
+            require_local(core, it->second);
             for (const auto &entry : events_)
                 if (entry.second.address == address) throw std::logic_error("WSE SA counter still has subscribers");
-            const auto ref = it->second;
-            cores_.at(ref.core).arrivals[ref.id] = initial;
+            cores_.at(core).value(it->second.id) = initial;
             return;
         }
-        auto &values = cores_[core].arrivals;
-        if (values.size() >= UINT32_MAX) throw std::length_error("WSE SA counter IDs exhausted");
-        const auto id = static_cast<uint32_t>(values.size());
-        values.push_back(initial);
+        auto &home = cores_[core];
+        const auto id = home.first + static_cast<uint32_t>(home.arrivals.size());
+        if (id >= home.capacity) throw std::length_error("WSE SA counter IDs exhausted");
+        home.arrivals.push_back(initial);
         bindings_.emplace(address, WseCounterRef{core, id});
     }
 
-    void publish(uintptr_t address, uint32_t count = 1) {
+    void publish(uintptr_t address, uint32_t bytes) {
         // Unlock after the increment releases prior synchronous TSTOREs to every successful wait.
         std::lock_guard lock(mutex_);
         const auto ref = counter(address);
         auto &home = cores_.at(ref.core);
-        auto &value = home.arrivals[ref.id];
-        if (count > UINT32_MAX - value) throw std::overflow_error("WSE SA arrival count overflow");
-        value += count;
+        auto &value = home.value(ref.id);
+        if (bytes > UINT32_MAX - value) throw std::overflow_error("WSE SA arrival count overflow");
+        value += bytes;
         home.changed.notify_all();
     }
 
     void subscribe(uint64_t owner, uint32_t core, uintptr_t address, uint32_t expected, uint32_t event) {
         const auto slot = key(core, event);
         std::lock_guard lock(mutex_);
-        counter(address);
+        require_local(core, counter(address));
         for (auto it = events_.lower_bound({core, 0}); it != events_.end() && it->first.first == core; ++it)
             if (it->second.address == address) throw std::logic_error("WSE Core already subscribed to this SA counter");
         if (!events_.emplace(slot, Subscription{owner, address, expected}).second)
@@ -75,7 +88,7 @@ public:
         auto &home = cores_.at(ref.core);
         // Other keys may grow this Core's vector while the mutex is released. The ID stays stable.
         if (!home.changed.wait_for(lock, timeout, [&] {
-                return aborted_ || home.arrivals[ref.id] >= sub.target;
+                return aborted_ || home.value(ref.id) >= sub.target;
             }))
             throw std::runtime_error("WSE SA wait timed out");
         if (aborted_) throw std::runtime_error("WSE SA wait cancelled");
@@ -109,8 +122,14 @@ private:
     };
     struct CoreCounters {
         std::condition_variable changed;
+        uint32_t first = 0, capacity = MAX_NOTIFY_COUNTERS_PER_CORE;
         std::vector<uint32_t> arrivals;
+        uint32_t &value(uint32_t id) { return arrivals[id - first]; }
     };
+
+    static void require_local(uint32_t core, WseCounterRef ref) {
+        if (ref.core != core) throw std::logic_error("WSE SA requires a counter on the calling Core");
+    }
 
     static EventKey key(uint32_t core, uint32_t event) {
         if (event >= 7) throw std::out_of_range("WSE SA event must be in [0, 6]");

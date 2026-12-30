@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Exercise scalar publication across tasks through the WSE PE executor."""
+"""Exercise destination byte notifications across tasks through the WSE PE executor."""
 
 import json
 import os
@@ -39,19 +39,11 @@ def test_sa_collectives(tmp_path, st_platform, st_device_ids, default_dtype, mon
     finally:
         torch.set_default_dtype(previous)
 
-    # All four examples synchronize after init. AllGather also protects both rounds of reads.
-    for case, rounds in (("two_producers", 1), ("all_gather", 3), ("reduce_sum", 1), ("all_to_all", 1)):
+    for case in ("two_producers", "all_gather", "reduce_sum", "all_to_all"):
         records, _, issues = read_records(tmp_path / case)
         assert not issues
-        group = [row for row in records if row["kind"] == "group"]
-        assert len(group) == 2 * 4 * rounds
-        for epoch in range(1, rounds + 1):
-            members = [row for row in group if row["epoch"] == epoch]
-            arrivals = [row for row in members if row["phase"] == "arrive"]
-            releases = [row for row in members if row["phase"] == "release"]
-            for phase in (arrivals, releases):
-                assert sorted(row["core_id"] for row in phase) == [0, 1, 2, 3]
-            assert max(row["monotonic_ns"] for row in arrivals) <= min(row["monotonic_ns"] for row in releases)
+        assert {row["core_id"] for row in records if row["kind"] == "kernel"} == {0, 1, 2, 3}
+        assert not any(row["kind"] in {"group", "startup"} for row in records)
 
 
 @pytest.fixture
@@ -97,8 +89,8 @@ def test_sa_protocol(tmp_path, st_platform, st_device_ids, capfd, mode, error, n
                 assert reader.recv(1) == b"W"
                 calendar = json.loads((tmp_path / "calendar.json").read_text())
                 rows = [row for core in calendar["cores"] for row in core]
-                assert len(rows) == 2 and all(not row["sync_start"] for row in rows)
-                assert calendar["waits"] == [[], [0]]
+                assert len(rows) == 3 and all(not row["sync_start"] for row in rows)
+                assert calendar["waits"] == [[], [0], [1]]
                 worker.run(handle, args, config)
                 assert reader.recv(1) == b"W"
         else:
