@@ -44,7 +44,6 @@ struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
     uint16_t group_count;
-    bool guard_dma : 1;
     bool reclaim_output : 1;
     Retirement retirement : 2;
     // A rank is a local lane index. Pack the four ranks to retain the 72-byte calendar row.
@@ -54,7 +53,6 @@ struct Work {
     uint32_t wait_count;
     uint32_t tick, output_mask;
     bool started, execute, has_notify;
-    uint8_t release_count;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset;
     // Kernel scalars followed by an optional counter table, or a WseCommPlan.

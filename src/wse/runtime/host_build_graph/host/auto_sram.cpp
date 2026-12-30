@@ -9,11 +9,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "auto_sram.h"
-#include "release_order.h"
 #include <algorithm>
 #include <array>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include "host_build_graph/host/heap_planner.h"
@@ -31,6 +31,30 @@ void require(bool condition, const char *reason) {
     if (!condition) throw std::invalid_argument(reason);
 }
 
+void place_virtual(simpler::hbg::HeapBuffer &buf, uint64_t &next) {
+    buf.vaddr = next;
+    next += CHIP_ALIGN_UP(buf.vsize, PACKED_OUTPUT_ALIGN);
+}
+
+// The common packer breaks equal-size ties by virtual address. Keep the
+// buffer-to-root mapping and a disjoint raw layout for its fallback.
+bool order_by_first_use(std::vector<simpler::hbg::HeapBuffer> &buffers) {
+    std::vector<simpler::hbg::HeapBuffer *> order;
+    order.reserve(buffers.size());
+    for (auto &buf : buffers)
+        if (!buf.pinned) order.push_back(&buf);
+    const auto earlier = [](const auto *a, const auto *b) {
+        return a->users.front() < b->users.front();
+    };
+    if (std::is_sorted(order.begin(), order.end(), earlier)) return false;
+    std::stable_sort(order.begin(), order.end(), earlier);
+    uint64_t next = 0;
+    size_t index = 0;
+    for (auto &buf : buffers)
+        place_virtual(buf.pinned ? buf : *order[index++], next);
+    return true;
+}
+
 // The common packer computes completion ancestry. For a sparse Core, project
 // the DAG onto the tasks using its roots. A bit represents the last local
 // user along a path, including paths crossing other Cores. The packer takes
@@ -39,6 +63,14 @@ bool pack_core_heap(
     std::vector<simpler::hbg::HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
     const std::vector<uint8_t> &early, uint64_t &peak
 ) {
+    // A single live root has no reuse decisions or ancestry to compute.
+    if (buffers.size() == 1) {
+        auto &only = buffers.front();
+        only.new_offset = 0;
+        only.aligned_size = CHIP_ALIGN_UP(only.vsize, CHIP_ALIGN_SIZE);
+        peak = only.aligned_size;
+        return true;
+    }
     std::vector<int32_t> users;
     for (const auto &buf : buffers)
         users.insert(users.end(), buf.users.begin(), buf.users.end());
@@ -544,21 +576,6 @@ void AutoSram::bind_counters(WseLaunchRecords &records, uint32_t tasks) {
     }
 }
 
-void AutoSram::handoff(uint64_t old, const Root &next, WseLaunchRecords &records) const {
-    const auto storage = static_cast<uint32_t>((old - logical_base) / PACKED_OUTPUT_ALIGN);
-    auto append = [&](const Use &use, bool wait) {
-        if (use.block == WseTensorWait::ALL_BLOCKS) {
-            const auto count = records.ordinary.at(use.task).blocks.size();
-            for (uint32_t b = 0; b < count; ++b)
-                records.releases.push_back({storage, use.task, b, wait});
-        } else records.releases.push_back({storage, use.task, use.block, wait});
-    };
-    for (const auto &use : roots_.at(old).users)
-        append(use, false);
-    for (const auto &use : next.users)
-        if (use.write) append(use, true);
-}
-
 // The Host unrolls the output ring. Only a local kernel output with
 // exactly one managed send and no other readers can recycle on that send.
 // Leave the ordinary layout intact if a separate ring cannot fit.
@@ -610,52 +627,8 @@ void AutoSram::plan_output_ring(
         const auto old = outputs[i - depth];
         const auto send = roots_.at(old).users.back().task;
         records.ordinary.at(send).comm.reclaim_before = root.users.front().task;
-        handoff(old, root, records);
+        records.local_order.emplace_back(send, root.users.front().task);
     }
-}
-
-// Only a later Task may acquire a slot. Each generation keeps the whole
-// slot until every Block using any of its views has retired.
-void AutoSram::plan_releases(
-    const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak
-) {
-    struct Slot {
-        uint64_t offset, size, key;
-    };
-    std::vector<uint64_t> order = keys;
-    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
-        return roots_.at(a).users.front().task < roots_.at(b).users.front().task;
-    });
-    std::multimap<uint32_t, Slot> live;
-    std::multimap<uint64_t, Slot> available;
-    uint64_t span = 0;
-    for (const auto key : order) {
-        auto &root = roots_.at(key);
-        const auto first = root.users.front().task;
-        while (!live.empty() && live.begin()->first < first) {
-            auto slot = live.begin()->second;
-            available.emplace(slot.size, slot);
-            live.erase(live.begin());
-        }
-        const uint64_t size = CHIP_ALIGN_UP(root.bytes, CHIP_ALIGN_SIZE);
-        auto it = root.landing ? available.end() : available.lower_bound(size);
-        Slot slot{};
-        if (it == available.end()) {
-            // A later generation can also use the padding up to the next aligned start.
-            const auto start = CHIP_ALIGN_UP(span, PACKED_OUTPUT_ALIGN);
-            if (start > capacity || size > capacity - start) return;
-            slot = {start, std::min<uint64_t>(CHIP_ALIGN_UP(size, PACKED_OUTPUT_ALIGN), capacity - start), key};
-        } else {
-            slot = it->second;
-            available.erase(it);
-            handoff(slot.key, root, records);
-            slot.key = key;
-        }
-        span = std::max(span, slot.offset + size);
-        root.offset = slot.offset;
-        if (!root.landing) live.emplace(root.users.back().task, slot);
-    }
-    peak = span;
 }
 
 void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int32_t count) {
@@ -751,32 +724,65 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
         for (const auto key : keys) {
             const auto &root = roots_.at(key);
             auto &buf = buffers.emplace_back();
-            buf.vaddr = raw;
             buf.vsize = root.bytes;
+            place_virtual(buf, raw);
             buf.pinned = root.landing;
             for (const auto &use : root.users)
                 if (buf.users.empty() || buf.users.back() != int32_t(use.task)) buf.users.push_back(use.task);
-            raw += CHIP_ALIGN_UP(root.bytes, PACKED_OUTPUT_ALIGN);
         }
         if (buffers.empty()) continue;
         uint64_t peak = 0;
-        if (buffers.size() == 1) {
-            // Fanins were checked above. A single live root has no reuse decisions
-            // and needs no whole-graph ancestor table for this Core.
-            auto &only = buffers.front();
-            only.new_offset = 0;
-            only.aligned_size = CHIP_ALIGN_UP(only.vsize, CHIP_ALIGN_SIZE);
-            peak = only.aligned_size;
-        } else if (!pack_core_heap(buffers, fanins, early, peak)) {
-            throw std::invalid_argument("invalid WSE lifetime graph");
-        }
-        for (size_t i = 0; i < keys.size(); ++i)
-            roots_.at(keys[i]).offset = buffers[i].new_offset;
+        auto pack = [&] {
+            require(pack_core_heap(buffers, fanins, early, peak), "invalid WSE lifetime graph");
+            for (size_t i = 0; i < keys.size(); ++i)
+                roots_.at(keys[i]).offset = buffers[i].new_offset;
+        };
+        pack();
         // A ring wrap can order a barrier member after a send waiting for its peer.
         // Keep a fitting Task layout when a Group is bound by multiple Tasks.
         const auto capacity = pool.bytes - counter_bytes;
         if (!shared_group || peak > capacity) plan_output_ring(keys, records, capacity, peak);
-        if (peak > capacity && !records.tensor_waits.empty()) plan_releases(keys, records, capacity, peak);
+        if (peak > capacity && !records.tensor_waits.empty() && order_by_first_use(buffers)) {
+            pack();
+            if (peak > capacity) {
+                // Try declaration order first when adding local calendar constraints.
+                raw = 0;
+                for (auto &buf : buffers)
+                    place_virtual(buf, raw);
+            }
+        }
+        if (peak > capacity && !records.tensor_waits.empty() && !shared_group) {
+            // Under pressure, let the packer use a fixed order of local kernels.
+            // A push may outlive its row and cannot participate in this chain.
+            std::set<uint32_t> local;
+            for (const auto &buffer : buffers) {
+                if (buffer.pinned) continue;
+                for (auto task : buffer.users) {
+                    const auto &launch = records.ordinary.at(task);
+                    if (launch.comm.kind == WseCommKind::NONE &&
+                        std::all_of(launch.blocks.begin(), launch.blocks.end(), [&](const auto &block) {
+                            return block.plan.core_id == core;
+                        }))
+                        local.insert(task);
+                }
+            }
+            const auto start = records.local_order.size();
+            for (auto it = local.begin(); it != local.end(); ++it) {
+                if (it == local.begin()) continue;
+                const auto previous = *std::prev(it);
+                auto &deps = fanins[*it];
+                if (std::find(deps.begin(), deps.end(), previous) != deps.end()) continue;
+                deps.push_back(previous);
+                records.local_order.emplace_back(previous, *it);
+            }
+            if (records.local_order.size() != start) {
+                pack();
+                // Local order can make new pairs eligible to share a slot.
+                if (peak > capacity && order_by_first_use(buffers)) pack();
+            }
+            for (auto i = start; i < records.local_order.size(); ++i)
+                fanins[records.local_order[i].second].pop_back();
+        }
         if (peak > capacity) {
             std::string live;
             for (auto key : keys) {
@@ -802,15 +808,6 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
             );
         }
     }
-    // DMA retirement protects every reused allocation, including handoffs
-    // whose data and completion waits already establish the required order.
-    for (const auto &use : records.releases) {
-        if (use.wait) continue;
-        auto &launch = records.ordinary.at(use.task);
-        if (launch.comm.reclaim_before == UINT32_MAX) launch.blocks.at(use.block).plan.guard_dma = 1;
-    }
-    prune_releases(fanins, records.notifications, records.tensor_waits, records.releases);
-
     auto bind_view = [&](View &v) {
         auto it = roots_.find(v.buffer.addr);
         if (it != roots_.end()) {

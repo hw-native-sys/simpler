@@ -136,40 +136,6 @@ bool write_calendar(
         if (task) out << ",";
         write_waits(task);
     }
-    if (descriptor.release_count) {
-        const auto *uses = reinterpret_cast<const WseReleaseUse *>(base + descriptor.releases_offset);
-        uint64_t next_word = 0;
-        out << "],\"releases\":[";
-        for (uint64_t i = 0; i < descriptor.release_count;) {
-            const auto storage = uses[i].storage_id;
-            const auto task = uses[i].task;
-            auto end = i;
-            while (end < descriptor.release_count && uses[end].storage_id == storage && !uses[end].wait)
-                ++end;
-            if (task >= descriptor.graph.task_count || end == i) return false;
-            const auto &transfer = descriptor.communication(nodes[task]);
-            out << (i ? "," : "") << "{\"storage_id\":" << storage << ",\"word\":";
-            const bool send = end - i == 1 && transfer.kind == WseCommKind::WRITE_WITH_NOTIFY;
-            const auto *word =
-                send || wse_release_covers_task(uses + i, end - i, nodes[task]) ? completions[task] : nullptr;
-            if (!word) {
-                while (next_word < word_count && words[next_word].role != WseSyncRole::RELEASE)
-                    ++next_word;
-                if (next_word == word_count) return false;
-                word = &words[next_word++];
-            }
-            wse::write_sync_word(out, *word);
-            for (const auto wait : {false, true}) {
-                out << (wait ? ",\"waiters\":[" : ",\"contributors\":[");
-                const auto first = i;
-                for (; i < descriptor.release_count && uses[i].storage_id == storage && uses[i].wait == wait; ++i)
-                    out << (i == first ? "" : ",") << "{\"task\":" << uses[i].task << ",\"block\":" << uses[i].block
-                        << "}";
-                out << "]";
-            }
-            out << "}";
-        }
-    }
     if (descriptor.pool_count) {
         out << "],\"bindings\":[";
         for (uint64_t ref = 0; ref < descriptor.graph.task_count; ++ref) {

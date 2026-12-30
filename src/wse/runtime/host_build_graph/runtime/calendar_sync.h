@@ -12,7 +12,7 @@
 #include <cstdint>
 #include "common/hardware_spec.h"
 
-enum class WseSyncRole : uint32_t { COMPLETION = 0, RELEASE = 1, PREDECESSOR = 2 };
+enum class WseSyncRole : uint32_t { COMPLETION = 0, PREDECESSOR = 1 };
 enum class WseSyncOperation : uint32_t { LOAD, STORE, ADD };
 
 struct WseSyncWord {

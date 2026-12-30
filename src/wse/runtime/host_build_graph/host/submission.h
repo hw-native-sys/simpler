@@ -41,7 +41,8 @@ struct WseLaunchRecords {
     std::vector<WseStoragePlan> storage;
     std::vector<WseTensorNotify> notifications;
     std::vector<WseTensorWait> tensor_waits;
-    std::vector<WseReleaseUse> releases;
+    // Host-only order for rows sharing a local slot. Never a Device wait.
+    std::vector<std::pair<uint32_t, uint32_t>> local_order;
     std::vector<WseGroupDefinition> groups;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;

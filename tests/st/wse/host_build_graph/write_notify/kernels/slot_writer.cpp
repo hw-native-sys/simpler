@@ -37,5 +37,5 @@ extern "C" void kernel_entry(int64_t *args) {
         );
     }
     if (args[3] && write(static_cast<int>(args[3]), "x", 1) != 1)
-        throw std::runtime_error("cannot signal release test");
+        throw std::runtime_error("cannot signal slot reuse test");
 }
