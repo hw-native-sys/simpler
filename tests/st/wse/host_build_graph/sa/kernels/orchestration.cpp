@@ -41,7 +41,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         rt_submit_wse_task(0, task, {.placement = {{10}}});
         return;
     }
-    if (scenario == Scenario::SingleBlockLeak) {
+    if (scenario == Scenario::SingleBlockLeak || scenario == Scenario::StoreBytes) {
         rt_submit_wse_task(0, task, {.placement = {{2}}});
         return;
     }

@@ -18,7 +18,7 @@ import pytest
 import torch
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, TaskArgs
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
 from examples.wse.host_build_graph.sa_collectives.run import run
 from simpler_setup.tools.wse.barrier_records import read_records
@@ -69,6 +69,7 @@ def notices():
         pytest.param(5, "unconsumed event", id="unsynchronized-unconsumed"),
         pytest.param(6, None, id="same-core-blocks"),
         pytest.param(7, "unconsumed event", id="deferred-unconsumed"),
+        pytest.param(9, None, id="store-bytes"),
     ],
 )
 def test_sa_protocol(tmp_path, st_platform, st_device_ids, capfd, mode, error, notices):
@@ -89,6 +90,9 @@ def test_sa_protocol(tmp_path, st_platform, st_device_ids, capfd, mode, error, n
             config.output_prefix = str(tmp_path)
         if error is None:
             worker.run(handle, args, config)
+            if mode == 9:
+                reader.settimeout(5)
+                assert reader.recv(1) == b"S"
             if mode == 3:
                 reader.settimeout(5)
                 assert reader.recv(1) == b"W"
@@ -111,3 +115,27 @@ def test_sa_protocol(tmp_path, st_platform, st_device_ids, capfd, mode, error, n
                 with pytest.raises(RuntimeError):
                     submission.wait(timeout=60)
             assert error in capfd.readouterr().err
+
+
+def test_remote_subbyte_store(st_platform, st_device_ids):
+    signature = [D.INOUT]
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "subbyte_orch.cpp",
+        signature,
+        [("subbyte.cpp", [D.INOUT, D.SCALAR])],
+    )
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        handle = worker.register(program)
+        (inbox,) = worker.device_memory().alloc_local([6], shape=(32,), dtype=DataType.UINT8)
+        sentinel = torch.full((32,), 0x55, dtype=torch.uint8)
+        worker.copy_to(inbox, sentinel)
+        args = TaskArgs()
+        args.add_tensor(inbox.tensor(shapes=(32,), dtype=DataType.UINT8), TensorArgType.INOUT)
+        worker.run(handle, args)
+        actual = torch.empty_like(sentinel)
+        worker.copy_from(actual, inbox)
+        assert torch.equal(actual[:16], sentinel[:16])
+        assert actual[16:].tolist() == [(15 - i) * 16 + i for i in range(16)]
