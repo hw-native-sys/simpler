@@ -35,6 +35,14 @@ rt_wse_tensor(uint32_t core, const TensorCreateInfo &info, DepMode mode = DepMod
     return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info, mode);
 }
 
+// Close the current DATA_DRIVEN round after submitting all readers. Derive
+// the next round's views from the returned root, which keeps the same slot.
+static inline simpler::hbg::Tensor rt_wse_next_round(const simpler::hbg::Tensor &previous) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->next_round(ctx, previous);
+}
+
 // One input and one destination view, plus optional control dependencies.
 static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args, const WseCommSpec &spec = {}) {
     auto *ctx = current_orch_context();

@@ -146,7 +146,7 @@ std::vector<std::vector<uint32_t>> ready_checks(
         }
     }
     // Walk each Core in execution order. Only its first consumer of a
-    // one-shot counter checks the arrival, irrespective of Block IDs.
+    // counter threshold checks the arrival, irrespective of Block IDs.
     std::vector<std::vector<uint32_t>> result(d.calendar_row_count);
     std::vector<uint32_t> seen(d.notify_count, UINT32_MAX);
     for (uint32_t core = 0; core < d.calendar_core_count; ++core) {
@@ -467,9 +467,10 @@ struct WseRun {
         auto &home = local(core);
         auto &slot = home.subscriptions[id];
         const auto previous = __atomic_load_n(&slot.ready, __ATOMIC_RELAXED);
-        if (previous == slot.target) return;
+        const auto target = slot.sender ? slot.target : previous + slot.target;
+        if (target <= previous) return;
         const auto *word = reinterpret_cast<const uint32_t *>(home.counter_base) + id;
-        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < slot.target) return;
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < target) return;
         --home.pending_arrivals;
         if (const auto *sender = slot.sender) {
             record(
@@ -485,7 +486,7 @@ struct WseRun {
         } else {
             ++ready_conditions;
         }
-        __atomic_store_n(&slot.ready, slot.target, __ATOMIC_RELEASE);
+        __atomic_store_n(&slot.ready, target, __ATOMIC_RELEASE);
         changed.notify_all();
     }
 
@@ -873,6 +874,7 @@ struct WseRun {
                 );
         }
         const auto *notifications = descriptor_table<WseTensorNotify>(*d, d->notify_offset, d->notify_count);
+        std::vector<uint32_t> remaining(d->notify_count);
         for (uint64_t i = 0; i < d->notify_count; ++i) {
             const auto &n = notifications[i];
             counters.address(n.counter);  // Validate the logical ID before indexing its subscription.
@@ -882,21 +884,24 @@ struct WseRun {
                 n.block >= source_plans[n.producer].blocks || n.leader > i)
                 throw std::invalid_argument("invalid WSE Tensor notification");
             if (n.leader == i) {
-                if (owner != UINT32_MAX || n.target < n.bytes)
-                    throw std::invalid_argument("invalid WSE Tensor counter");
-                owner = n.producer;
+                if (n.previous == UINT32_MAX) {
+                    if (owner != UINT32_MAX) throw std::invalid_argument("invalid WSE Tensor counter");
+                    slot.target = n.target;
+                } else if (!slot.target || n.previous >= i || owner != n.previous || remaining[n.previous] ||
+                           uint64_t{notifications[n.previous].target} + slot.target != n.target) {
+                    throw std::invalid_argument("invalid WSE Tensor notification round");
+                }
+                owner = i;
+                remaining[i] = slot.target;
                 ++local(n.counter.core).pending_arrivals;
-            } else {
-                const auto &leader = notifications[n.leader];
-                if (leader.leader != n.leader || &subscription(leader.counter) != &slot ||
-                    n.bytes > leader.target - slot.target)
-                    throw std::invalid_argument("invalid shared WSE Tensor counter");
-            }
-            slot.target += n.bytes;
+            } else if (owner != n.leader || n.previous != UINT32_MAX ||
+                       &subscription(notifications[n.leader].counter) != &slot)
+                throw std::invalid_argument("invalid shared WSE Tensor counter");
+            if (remaining[n.leader] < n.bytes) throw std::invalid_argument("invalid WSE Tensor threshold");
+            remaining[n.leader] -= n.bytes;
         }
-        for (uint64_t i = 0; i < d->notify_count; ++i)
-            if (const auto &n = notifications[i]; n.leader == i && subscription(n.counter).target != n.target)
-                throw std::invalid_argument("invalid WSE Tensor threshold");
+        for (auto bytes : remaining)
+            if (bytes) throw std::invalid_argument("invalid WSE Tensor threshold");
         const auto checks = ready_checks(*d, source_plans, calendar, rows, indices, notifications);
         const std::vector<uint32_t> no_checks;
         uint64_t next_output = 0;

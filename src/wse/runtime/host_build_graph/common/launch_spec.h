@@ -71,4 +71,5 @@ struct WseOrchOps : OrchOps {
     void (*bind_sram)(OrchContext *, int32_t);
     simpler::hbg::Tensor (*tensor)(OrchContext *, uint32_t, const TensorCreateInfo &, DepMode);
     TaskOutputTensors (*submit_comm)(OrchContext *, const CoreTaskArgs &, const WseCommSpec &);
+    simpler::hbg::Tensor (*next_round)(OrchContext *, const simpler::hbg::Tensor &);
 };

@@ -228,6 +228,26 @@ View AutoSram::create(uint32_t core, const TensorCreateInfo &info, DepMode mode)
     return view;
 }
 
+View AutoSram::next_round(const View &previous) {
+    const auto it = roots_.find(previous.buffer.addr);
+    require(it != roots_.end() && it->second.mode == DepMode::DATA_DRIVEN, "expected a DATA_DRIVEN WSE Tensor");
+    auto &root = it->second;
+    require(
+        !previous.manual_dep && previous.is_contiguous && !offset(previous) && previous.buffer.size == root.bytes &&
+            previous.nbytes() == root.bytes,
+        "WSE Tensor round requires the whole root"
+    );
+    require(previous.version == root.version && root.version < INT32_MAX, "stale WSE Tensor round");
+    require(!root.deliveries.empty(), "empty WSE Tensor round");
+    for (const auto &part : root.deliveries)
+        require(part.last_consumer != UINT32_MAX, "unconsumed WSE Tensor round output");
+    root.rounds.push_back({std::move(root.deliveries), root.users.size()});
+    root.deliveries.clear();
+    auto result = previous;
+    result.version = ++root.version;
+    return result;
+}
+
 std::pair<uint32_t, WseCommPlan>
 AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records) {
     require(
@@ -458,6 +478,7 @@ void AutoSram::track_block(
             if (users.empty() || users.back().task != id || users.back().block != block_id)
                 users.push_back({id, block_id, false});
             users.back().write |= dir != TensorArgType::INPUT;
+            users.back().read |= dir == TensorArgType::INPUT;
             storage.version = v.version;
         } else {
             require(v.buffer.addr < logical_base, "foreign WSE logical storage");
@@ -519,6 +540,48 @@ void AutoSram::track_block(
     }
 }
 
+void AutoSram::bind_rounds(Root &root, WseLaunchRecords &records, std::vector<uint64_t> &labels, uint64_t &next) {
+    auto &rounds = root.rounds;
+    rounds.push_back({std::move(root.deliveries), root.users.size()});
+    const auto &first = rounds.front().parts;
+    for (size_t r = 1; r < rounds.size(); ++r) {
+        const auto &parts = rounds[r].parts;
+        require(parts.size() == first.size(), "WSE Tensor output layout changed between rounds");
+        // An arrival covers the writer's final bytes. Every old reader, including
+        // a forwarding DMA, must also be finished before any new writer starts.
+        for (size_t u = r == 1 ? 0 : rounds[r - 2].users_end; u < rounds[r - 1].users_end; ++u) {
+            const auto &reader = root.users[u];
+            if (!reader.read) continue;
+            for (const auto &part : parts) {
+                const auto writer = records.notifications[part.notify_index].producer;
+                order_checks_.push_back({int32_t(reader.task), int32_t(writer), 0, root.bytes});
+            }
+        }
+    }
+
+    // Match by byte interval, even when producers submit in a different order.
+    // Two parts can share an ID only when their readers coincide in every round.
+    std::map<std::vector<uint64_t>, uint64_t> groups;
+    for (size_t i = 0; i < first.size(); ++i) {
+        std::vector<uint64_t> readers;
+        for (const auto &round : rounds) {
+            const auto &part = round.parts[i];
+            require(
+                part.begin == first[i].begin && part.end == first[i].end,
+                "WSE Tensor output layout changed between rounds"
+            );
+            readers.push_back(labels[part.notify_index]);
+        }
+        auto [group, added] = groups.emplace(std::move(readers), next);
+        if (added) next += rounds.size();
+        for (size_t r = 0; r < rounds.size(); ++r) {
+            const auto index = rounds[r].parts[i].notify_index;
+            labels[index] = group->second + r;
+            if (r) records.notifications[index].previous = rounds[r - 1].parts[i].notify_index;
+        }
+    }
+}
+
 // Refine the partition once per reader. Outputs have the same final
 // label exactly when every reader waits for both or neither.
 void AutoSram::bind_counters(WseLaunchRecords &records, uint32_t tasks) {
@@ -541,7 +604,8 @@ void AutoSram::bind_counters(WseLaunchRecords &records, uint32_t tasks) {
     }
 
     // Allocate once in submission order, after the last reader is known.
-    // Explicit rounds alone can inherit a managed transfer's counter.
+    for (auto &[key, root] : roots_)
+        if (!root.rounds.empty()) bind_rounds(root, records, labels, next);
     std::map<std::pair<uint32_t, uint64_t>, uint32_t> group;
     uint32_t i = 0;
     for (uint32_t task = 0; task < tasks; ++task) {
@@ -557,11 +621,20 @@ void AutoSram::bind_counters(WseLaunchRecords &records, uint32_t tasks) {
                     first.target += out.bytes;
                     out.leader = it->second;
                     out.counter = first.counter;
+                    out.previous = UINT32_MAX;
                     continue;
                 }
+                require(added || out.previous == UINT32_MAX, "WSE cumulative notification threshold overflow");
                 it->second = i;
             }
-            out.counter = counters.allocate();
+            if (out.previous == UINT32_MAX) out.counter = counters.allocate();
+            else {
+                out.previous = outputs[out.previous].leader;
+                const auto &old = outputs[out.previous];
+                require(old.target <= UINT32_MAX - out.bytes, "WSE cumulative notification threshold overflow");
+                out.counter = old.counter;
+                out.target += old.target;
+            }
         }
         const auto it = records.ordinary.find(task);
         if (it == records.ordinary.end()) continue;
@@ -670,6 +743,7 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
             );
         }
     }
+    bind_counters(records, count);
     std::vector<int32_t> seen(count, -1);
     for (auto [before, after, begin, end] : order_checks_) {
         if (seen[before] == after) continue;
@@ -690,7 +764,6 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
                 std::to_string(after) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
             );
     }
-    bind_counters(records, count);
     std::vector<uint8_t> early(count, 0);
     std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
     for (auto &[key, root] : roots_) {

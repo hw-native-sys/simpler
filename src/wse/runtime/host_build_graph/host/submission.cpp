@@ -136,6 +136,17 @@ simpler::hbg::Tensor create_tensor(OrchContext *ctx, uint32_t core, const Tensor
     }
 }
 
+simpler::hbg::Tensor next_round(OrchContext *ctx, const simpler::hbg::Tensor &previous) {
+    try {
+        require_auto(ctx);
+        return launch_state(ctx).sram.next_round(previous);
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "WSE Tensor round rejected: %s\n", e.what());
+        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
+        return {};
+    }
+}
+
 TaskOutputTensors submit_impl(
     OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch,
     const WseCommPlan *comm = nullptr
@@ -433,6 +444,7 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.submit_comm = submit_comm;
     ops.bind_sram = bind_sram;
     ops.tensor = create_tensor;
+    ops.next_round = next_round;
     ops.launch_state = &state;
     ctx->ops = &ops;
 }

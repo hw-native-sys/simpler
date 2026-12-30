@@ -439,8 +439,8 @@ alone cannot detect a repeated range hiding a hole. For both dedicated and
 shared counters, WSEsim tracks submitted bytes locally per output argument
 across all producing PEs. The producer never reads the destination counter.
 It rejects excess bytes before issue and checks for missing bytes and
-outstanding DMA tickets at Block exit. Use a separate logical Tensor
-for another round. Each submission initializes its own counters.
+outstanding DMA tickets at Block exit. Each submission initializes its
+own counters.
 
 With the default `DepMode::AUTO`, both helpers perform the write without
 notification and readers wait for writer completion. In either mode explicit controls
@@ -448,6 +448,44 @@ and other ordinary dependencies still apply. The Calendar orders the
 writer before readers. A blocked Core cannot skip to a later row. An early
 arrival permits reads of the delivered range. The writer may still be
 using other operands. Group reuse still requires completion.
+
+#### Reusing a DATA_DRIVEN Tensor across rounds
+
+In an unrolled graph, call `rt_wse_next_round(x)` on the whole root
+after submitting all its readers. Use the returned Tensor to create
+the next round's views. The previous handle and its views expire.
+The InCore writer still issues its final writes with notification and
+the reader still uses `add_input`.
+
+```cpp
+auto x = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
+TaskId consumed = TaskId::invalid();
+for (uint32_t r = 0; r < rounds; ++r) {
+    if (r) x = rt_wse_next_round(x);
+    CoreTaskArgs write, read;
+    write.add_input(sources[r]);
+    write.add_output(x);
+    if (r) write.set_dependencies(&consumed, 1);
+    rt_submit_wse_task(0, write, {.placement = {{6}}});
+    read.add_input(x);
+    read.add_output(results[r]);
+    consumed = rt_submit_wse_task(1, read, {.placement = {{2}}}).task_id();
+}
+```
+
+The Host requires a completion path from every old reader, including
+forwarding transfers, to every next writer. Existing dependencies can
+provide this path. Preparation fails if the Host cannot prove the order.
+Use separate roots for independent or overlapping rounds.
+
+Each round must write the same set of disjoint byte intervals, in any
+submission order. Each interval needs a reader before advancing. The
+root keeps one landing slot. Views share an ID only within that root
+and only if their reader sets match in every round. For a group writing
+`q` bytes, the first three thresholds are `q`, `2 * q` and `3 * q`.
+The Host rejects cumulative counts above `UINT32_MAX`.
+The [round tests](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_rounds.py)
+check changing reader sets, reversed writers and repeated submissions.
 
 #### Landing slots and reusable storage
 
@@ -509,7 +547,7 @@ The descriptor stores consecutive output indices as ranges. Blocks of a
 Task with identical ordered input lists share one list. In `calendar.json`,
 `tensor_wait_bytes` reports the packed table size. Each row's `tensor_waits`
 retains the original order, per-view `bytes` and physical counter `target`.
-Only the first use of each counter per Core checks its arrival. The
+Only the first use of each counter threshold per Core checks its arrival. The
 `ready_checks` field counts these conditions, excluding retries and Task completion waits. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and

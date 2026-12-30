@@ -23,7 +23,8 @@ struct SyncCondition {
 };
 struct TaskRecord;
 // The receiving Core owns the ready threshold. A managed send arms its
-// completion at row retirement. Kernel outputs are armed at admission.
+// absolute target at row retirement. For a Tensor, target is the fixed
+// number of bytes per round and ready is the last published threshold.
 struct NotifySlot {
     uint32_t ready, target;
     const TaskRecord *sender;

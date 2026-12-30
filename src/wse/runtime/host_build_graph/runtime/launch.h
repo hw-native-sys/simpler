@@ -130,6 +130,7 @@ struct WseTensorNotify {
     WseCounterRef counter;
     uint32_t bytes;
     uint32_t leader{}, target{};
+    uint32_t previous{UINT32_MAX};  // Previous round's leader for a cumulative threshold.
 };
 static_assert(std::is_trivially_copyable_v<WseTensorNotify> && std::is_standard_layout_v<WseTensorNotify>);
 

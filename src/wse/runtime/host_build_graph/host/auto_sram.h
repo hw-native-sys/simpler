@@ -36,6 +36,7 @@ public:
     void bind(int32_t external_tensors);
     bool active() const { return !pools_.empty(); }
     simpler::hbg::Tensor create(uint32_t core, const TensorCreateInfo &info, DepMode mode);
+    simpler::hbg::Tensor next_round(const simpler::hbg::Tensor &previous);
     std::pair<uint32_t, WseCommPlan>
     communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records);
     void track_block(
@@ -47,7 +48,7 @@ public:
 private:
     struct CoreCounters {
         uint32_t core, capacity;
-        // One slot per ID. Only explicit transfer rounds can reuse an ID.
+        // One slot per ID. Only explicit rounds can reuse an ID.
         std::vector<uint32_t> generations;
         WseCounterRef allocate();
         void advance(WseCounterRef counter, uint32_t generation);
@@ -63,7 +64,11 @@ private:
     };
     struct Use {
         uint32_t task, block;
-        bool write;
+        bool write, read{};
+    };
+    struct Round {
+        std::vector<Delivery> parts;
+        size_t users_end;
     };
     struct Root {
         uint32_t core;
@@ -77,6 +82,7 @@ private:
         int32_t version{};
         bool landing{};
         uint32_t ring_slot{UINT32_MAX};
+        std::vector<Round> rounds{};
     };
     struct Access {
         uint64_t begin, end;
@@ -100,6 +106,7 @@ private:
     std::map<uint64_t, std::map<uint64_t, uint64_t>> landing_runs_;
     std::vector<OrderCheck> order_checks_;
     std::vector<Access> untracked_;
+    void bind_rounds(Root &root, WseLaunchRecords &records, std::vector<uint64_t> &labels, uint64_t &next);
     void bind_counters(WseLaunchRecords &records, uint32_t tasks);
     void
     plan_output_ring(const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak);
