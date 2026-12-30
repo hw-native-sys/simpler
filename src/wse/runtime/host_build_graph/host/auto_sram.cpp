@@ -547,16 +547,14 @@ void AutoSram::bind_rounds(Root &root, WseLaunchRecords &records, std::vector<ui
     for (size_t r = 1; r < rounds.size(); ++r) {
         const auto &parts = rounds[r].parts;
         require(parts.size() == first.size(), "WSE Tensor output layout changed between rounds");
-        // An arrival covers the writer's final bytes. Every old reader, including
-        // a forwarding DMA, must also be finished before any new writer starts.
+        // Keep the exact readers until the calendar fixes each Core's row order.
+        auto &check = records.round_checks.emplace_back();
         for (size_t u = r == 1 ? 0 : rounds[r - 2].users_end; u < rounds[r - 1].users_end; ++u) {
             const auto &reader = root.users[u];
-            if (!reader.read) continue;
-            for (const auto &part : parts) {
-                const auto writer = records.notifications[part.notify_index].producer;
-                order_checks_.push_back({int32_t(reader.task), int32_t(writer), 0, root.bytes});
-            }
+            if (reader.read) check.readers.emplace_back(reader.task, reader.block);
         }
+        for (const auto &part : parts)
+            check.writers.push_back(part.notify_index);
     }
 
     // Match by byte interval, even when producers submit in a different order.
@@ -743,7 +741,6 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
             );
         }
     }
-    bind_counters(records, count);
     std::vector<int32_t> seen(count, -1);
     for (auto [before, after, begin, end] : order_checks_) {
         if (seen[before] == after) continue;
@@ -764,6 +761,7 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
                 std::to_string(after) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
             );
     }
+    bind_counters(records, count);
     std::vector<uint8_t> early(count, 0);
     std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
     for (auto &[key, root] : roots_) {

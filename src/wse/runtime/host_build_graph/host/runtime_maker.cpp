@@ -567,6 +567,104 @@ bool allocate_group_slots(
     return true;
 }
 
+// Walk backwards from a new writer to prove that every old reader has
+// finished. Ready only proves the publishing Block has started. A subsequent
+// row on the same Core proves its completion, except for asynchronous sends.
+bool tensor_rounds_closed(
+    const std::vector<wse::CalendarTask> &tasks, const wse::CoreCalendar &calendar, const WseLaunchRecords &records
+) {
+    if (records.round_checks.empty()) return true;
+    const auto &rows = calendar.rows;
+    std::vector<std::vector<size_t>> by_block(tasks.size());
+    for (size_t task = 0; task < tasks.size(); ++task)
+        by_block[task].resize(tasks[task].block_cores.size());
+    for (size_t i = 0; i < rows.size(); ++i)
+        by_block[rows[i].task][rows[i].block] = i;
+
+    // One start and finish per row, then one completion per Task. Rowless
+    // control nodes carry their predecessors through to the next launch.
+    const auto start = [](size_t row) {
+        return 2 * row;
+    };
+    const auto finish = [](size_t row) {
+        return 2 * row + 1;
+    };
+    const size_t task_base = start(rows.size());
+    std::vector<std::vector<size_t>> before(task_base + tasks.size());
+    for (size_t t = 0; t < tasks.size(); ++t) {
+        auto &done = before[task_base + t];
+        if (by_block[t].empty()) {
+            for (auto pred : tasks[t].waits)
+                done.push_back(task_base + pred);
+        }
+        for (auto i : by_block[t]) {
+            auto &inputs = before[start(i)];
+            for (auto pred : tasks[t].waits)
+                inputs.push_back(task_base + pred);
+            WseTensorWait::for_row(records.tensor_waits.data(), records.tensor_waits.size(), rows[i], [&](uint32_t id) {
+                const auto &n = records.notifications[id];
+                inputs.push_back(start(by_block[n.producer][n.block]));
+            });
+            before[finish(i)].push_back(start(i));
+            done.push_back(finish(i));
+        }
+    }
+    for (size_t core = 1; core < calendar.indices.size(); ++core) {
+        const size_t first = calendar.indices[core - 1];
+        for (size_t i = first + 1; i < calendar.indices[core]; ++i) {
+            const auto kind = records.ordinary.at(rows[i - 1].task).comm.kind;
+            before[start(i)].push_back(kind == WseCommKind::WRITE_WITH_NOTIFY ? start(i - 1) : finish(i - 1));
+        }
+    }
+
+    std::vector<size_t> seen(before.size());
+    size_t epoch = 0;
+    for (const auto &check : records.round_checks) {
+        std::vector<size_t> readers;
+        for (auto [task, block] : check.readers) {
+            const auto &ids = by_block[task];
+            if (block == WseTensorWait::ALL_BLOCKS) readers.insert(readers.end(), ids.begin(), ids.end());
+            else readers.push_back(ids[block]);
+        }
+        uint32_t earliest = UINT32_MAX;
+        for (auto reader : readers)
+            earliest = std::min(earliest, rows[reader].tick);
+        // A Core starts its other writers after the first one in calendar order.
+        std::map<uint32_t, size_t> first_writer;
+        for (auto index : check.writers) {
+            const auto &n = records.notifications[index];
+            const auto row = by_block[n.producer][n.block];
+            const auto core = tasks[n.producer].block_cores[n.block];
+            auto [it, added] = first_writer.emplace(core, row);
+            if (!added) it->second = std::min(it->second, row);
+        }
+        for (auto [core, writer] : first_writer) {
+            ++epoch;
+            std::vector<size_t> pending{start(writer)};
+            while (!pending.empty()) {
+                const auto node = pending.back();
+                pending.pop_back();
+                // Ticks bound the search only. They cannot order different Cores.
+                if (node < task_base && rows[node / 2].tick < earliest) continue;
+                for (auto pred : before[node]) {
+                    if (seen[pred] == epoch) continue;
+                    seen[pred] = epoch;
+                    pending.push_back(pred);
+                }
+            }
+            for (auto reader : readers) {
+                if (seen[finish(reader)] == epoch) continue;
+                std::fprintf(
+                    stderr, "open WSE Tensor round: reader task=%u block=%u may overlap writer task=%u block=%u\n",
+                    rows[reader].task, rows[reader].block, rows[writer].task, rows[writer].block
+                );
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // The planner still sees each Block's own dependencies. Share a list
 // only after placement, so compression cannot change the calendar.
 std::vector<WseTensorWait>
@@ -845,6 +943,7 @@ bool create_scheduler_state(
         LOG_ERROR("WSE failed to plan the Core calendar");
         return false;
     }
+    if (!tensor_rounds_closed(tasks, calendar, launch_records)) return false;
     const auto packed_waits = pack_tensor_waits(tensor_waits, tasks);
     const auto tensor_waits_offset = reserve(packed_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
     const auto peers_offset =

@@ -35,12 +35,18 @@ struct WseKernelLaunch {
     std::vector<WseBlockArguments> blocks;
     std::vector<wse::CollectiveMember> collective_peers;
 };
+// Host-only proof obligations for two consecutive versions of one root.
+struct WseRoundCheck {
+    std::vector<std::pair<uint32_t, uint32_t>> readers;  // Task and Block, or ALL_BLOCKS
+    std::vector<uint32_t> writers;                       // Output notification indices
+};
 struct WseLaunchRecords {
     uint32_t device_id{};
     std::vector<WsePoolPlan> pools;
     std::vector<WseStoragePlan> storage;
     std::vector<WseTensorNotify> notifications;
     std::vector<WseTensorWait> tensor_waits;
+    std::vector<WseRoundCheck> round_checks;
     // Host-only order for rows sharing a local slot. Never a Device wait.
     std::vector<std::pair<uint32_t, uint32_t>> local_order;
     std::vector<WseGroupDefinition> groups;

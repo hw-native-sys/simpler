@@ -473,10 +473,25 @@ for (uint32_t r = 0; r < rounds; ++r) {
 }
 ```
 
-The Host requires a completion path from every old reader, including
-forwarding transfers, to every next writer. Existing dependencies can
-provide this path. Preparation fails if the Host cannot prove the order.
-Use separate roots for independent or overlapping rounds.
+The explicit dependency above is optional when the scheduled work
+already proves the order. After placing the Blocks, the Host checks
+that every old reader finishes before any next writer can start.
+The check follows Task completion waits, Core queue order and Tensor
+Ready waits without adding Device dependencies.
+
+For example, suppose a reader on Core 0 publishes a token to Core 2.
+The token can arrive while the reader is still using `x`, so Core 2
+cannot overwrite `x` based on that token alone. If Core 2 sends a
+result back and a later Block on Core 0 consumes it, that Block runs
+after the reader returns. A token from this later Block can safely
+enable the next writer on Core 2, provided all other readers have
+also finished.
+
+An asynchronous forwarding DMA may still read the slot after its row
+retires. Its completion must reach the next writer. A sibling Block's
+publication or a later tick on another Core gives no such guarantee.
+An open path fails preparation and reports the reader and writer
+Task and Block IDs. Use separate roots for overlapping rounds.
 
 Each round must write the same set of disjoint byte intervals, in any
 submission order. Each interval needs a reader before advancing. The

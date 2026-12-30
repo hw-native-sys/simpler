@@ -113,7 +113,9 @@ Host 把连续的输出编号压成区间。同一 Task 的所有 Block 按相�
 
 同一张展开的 HBG 内，可以显式复用 `DATA_DRIVEN` Tensor。提交完本轮全部读者后，调用 `x = rt_wse_next_round(x)`，再从返回的完整根创建下一轮的 View。旧句柄随即失效。各轮写入的字节区间必须相同，提交顺序可以不同。每段输出在换轮前至少需要一个读者。只有每轮的读者集合都相同的片段才能共享计数器。每轮合计写入 q 字节时，复用原核的落地槽和 Counter ID，前三轮的门限依次为 q、2q、3q，累计值不得超过 `UINT32_MAX`。
 
-Host 检查每个旧读者（含转发 DMA）到每个下一轮写者的完成依赖路径。缺少路径时拒绝提交，框架不会补加控制依赖。参见[跨轮用例](../../../../tests/st/wse/host_build_graph/write_notify/test_tensor_rounds.py)。
+日历排定后，Host 逐个核对旧读者的完成能否先于下一轮每个写者的启动。检查会沿已有的 Task 完成依赖、同核行序和 Block 的 Ready 等待回溯。不同核的 tick 大小、同一 Task 的其他 Block 已发布数据，都不能证明读者结束。转发 DMA 在发送行退出后仍可能读源，必须能证明搬运完成。无法证明时，框架在下发前报告读写双方的 Task 和 Block 编号，不会补加控制依赖。
+
+例如，Core 0 上的读者向 Core 2 发出通知时可能还在读 x，Core 2 不能仅凭这次通知就覆盖 x。如果 Core 2 将结果发回，Core 0 的后续 Block 接收结果后再向 Core 2 发出通知，同核行序就能证明原读者已经退出。只要其他读者也满足条件，Core 2 就能据此开始下一轮写入。参见[闭环与旁路读者用例](../../../../tests/st/wse/host_build_graph/write_notify/test_tensor_rounds.py)。
 
 同一 Core 的落地槽在本次图执行期间互不重叠。Host 为 `DATA_DRIVEN` Tensor、受管跨核 DMA 的目的 Tensor、由其他核写入的 `AUTO` Tensor 保留整个根存储。不同 View 可以分别写入同一个根的不同区域。受管 DMA 按实际写入的行检查相交，固定目的地址也参与检查。受管 DMA 向同一个槽逐轮写入时，使用 `previous_round` 指定上一次传输，目的切片和行布局必须一致。
 

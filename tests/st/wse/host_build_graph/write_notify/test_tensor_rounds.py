@@ -67,7 +67,7 @@ def test_tensor_rounds(tmp_path, st_platform, st_device_ids, counters):
 
 def test_invalid_rounds(st_platform, st_device_ids, capfd):
     failures = {
-        2: "unordered overlapping WSE accesses",
+        2: "open WSE Tensor round",
         3: "ambiguous WSE storage version",
         4: "round requires the whole root",
         5: "output layout changed between rounds",
@@ -85,3 +85,47 @@ def test_invalid_rounds(st_platform, st_device_ids, capfd):
                 worker.submit(handle, byte_args([src, dst], mode)).wait(timeout=30)
             assert reason in capfd.readouterr().err
         memory.free_local([src, dst])
+
+
+def test_round_closure(tmp_path, st_platform, st_device_ids, capfd):
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "round_closure.cpp",
+        [D.IN, D.IN, D.OUT, D.OUT, D.SCALAR],
+        [("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]), ("copy.cpp", [D.IN, D.OUT, D.IN])],
+        pools=((0, 4096), (2, 4096), (3, 128)),
+    )
+    with dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        handle = worker.register(program)
+        memory = worker.device_memory()
+        buffers = [
+            memory.alloc_local([core], shape=(size,), dtype=DataType.UINT8)[0]
+            for core, size in [(2, 512), (3, 512), (0, 1024), (3, 512)]
+        ]
+        data = bytearray(i % 251 for i in range(512))
+        worker.copy_to(buffers[0], data)
+        worker.copy_to(buffers[1], bytearray(512))
+        # Early Ready, a late side reader, an in-flight DMA and an unrelated sibling Block.
+        for mode, reader, writer in [(1, 1, 2), (2, 5, 6), (3, 2, 5), (5, 1, 4)]:
+            path = tmp_path / str(mode)
+            path.mkdir()
+            with pytest.raises(RunPreparationRefused):
+                worker.submit(handle, byte_args(buffers, mode, inputs=2), capture_config(path)).wait(timeout=30)
+            assert f"reader task={reader} block=0 may overlap writer task={writer} block=0" in capfd.readouterr().err
+            assert not (path / "wse_events.jsonl").exists()
+        for mode in (0, 4, 6):
+            path = tmp_path / str(mode)
+            path.mkdir()
+            worker.submit(handle, byte_args(buffers, mode, inputs=2), capture_config(path)).wait(timeout=30)
+            actual = bytearray(512)
+            worker.copy_from(actual, buffers[2])
+            assert actual == data
+            cal = json.loads((path / "calendar.json").read_text())
+            assert [w for w in cal["waits"] if w] == ([[2]] if mode == 4 else [])
+            if mode == 4:
+                worker.copy_from(actual, buffers[3])
+                assert actual == data
+            else:
+                assert not cal["sync_words"]
+        memory.free_local(buffers)
