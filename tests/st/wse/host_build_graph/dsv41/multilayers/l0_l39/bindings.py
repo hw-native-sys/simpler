@@ -35,14 +35,14 @@ def _values(items):
 
 
 class Table:
-    def __init__(self, sram_windows, root_args):
+    def __init__(self, sram_windows, root_args, *peer_args):
         self.sram_windows = sram_windows
-        self.root_args = root_args
+        self.roots = (root_args, *peer_args)
         self.layouts = {}
         self.fields = []
         self.scalars = []
 
-    def record(self, args, home):
+    def record(self, args, home, root):
         tensors, scalars = args["tensors"], args["scalars"]
         first, scalar = len(self.fields), len(self.scalars)
         words = [len(tensors), len(scalars)]
@@ -53,10 +53,12 @@ class Table:
             window = home if passthrough else t["window"]
             if passthrough and (window is None or t["window"] != self.sram_windows):
                 raise ValueError("unexpected external backbone tensor")
-            # Nested stage records carry the original Core window. The single
-            # backbone root also excludes its graph-managed receiver pool.
+            if not passthrough and not 0 <= window < self.sram_windows:
+                raise ValueError("invalid backbone SRAM window")
+            # Sign carriers against this rank's actual application window,
+            # excluding any graph-managed receiver storage.
             if t.get("carrier"):
-                shape = self.root_args.tensor(window).shapes
+                shape = root.tensor(window).shapes
             layout = (dtype, tag, tuple(shape), tuple(stride), passthrough)
             slot = self.layouts.setdefault(layout, len(self.layouts))
             self.fields.append(f"{{{window},{slot},{offset}}}")
@@ -67,29 +69,55 @@ class Table:
             signature = ((signature ^ word) * 0x100000001B3) & ((1 << 64) - 1)
         return _values((first, len(tensors), scalar, len(scalars), f"0x{signature:x}ull"))
 
-    def write(self, path, steps, devices, layers, *, features=None):
+    @staticmethod
+    def _ranks(devices, layers, peer_layers):
+        # A group has one ChipCallable. Each device needs its own verified records
+        # (including peer IDs, native addresses and offsets), but shares stage IDs.
+        ranks = (layers,) if peer_layers is None else (layers, peer_layers)
+        if len(devices) != len(ranks):
+            raise ValueError("expected one backbone table per device")
+        if peer_layers is not None:
+            if len(layers) != len(peer_layers):
+                raise ValueError("EP2 ranks must have the same number of layers")
+            for left, right in zip(layers, peer_layers, strict=True):
+                if any(set(a or ()) != set(b or ()) for a, b in zip(left, right, strict=True)):
+                    raise ValueError("EP2 ranks must use the same layer stages")
+        return ranks
+
+    def _stage_rows(self, ranks, steps, homes, group, name):
+        for rank, root in zip(ranks, self.roots, strict=True):
+            for step, data in zip(steps, rank, strict=True):
+                records = (data[group] or {}).get(name)
+                yield "{}" if records is None else self.record(records, homes.get(step.cache), root)
+
+    def write(self, path, steps, devices, layers, *, features=None, peer_layers=None):
         sram_windows = self.sram_windows
+        ranks = self._ranks(devices, layers, peer_layers)
+        if len(steps) != len(layers):
+            raise ValueError("expected one layer per backbone step")
+        path.mkdir(parents=True, exist_ok=True)
+        families = {step.family for step in steps}
         features = features or {}
         taps = [1 + hidden.FEATURE_LAYERS.index(step.layer) if step.layer in features else 0 for step in steps]
         headers = ["#pragma once", f"#define DSV41_TARGET_HIDDEN {int(any(taps))}"]
+        headers.extend(f"#define DSV41_HAS_{name.upper()} {int(name in families)}" for name in KERNEL_VARIANTS)
         rows = []
         homes = {s.layer: sram_windows + i for i, s in enumerate(s for s in steps if s.family.endswith("_full"))}
+        if len(self.roots) != len(ranks) or any(
+            root.tensor_count() != sram_windows + len(homes) or root.scalar_count() for root in self.roots
+        ):
+            raise ValueError("expected one SRAM and cache root per backbone rank")
         for group, namespace in enumerate(
             ("backbone_bindings", "dsv41::mla_prolog::bindings", "dsv41::sparse_attn::bindings")
         ):
             headers.append(f"namespace {namespace} {{")
             names = sorted({key for data in layers for key in data[group] or {}})
             for name in names:
-                index = len(rows) // len(steps)
+                index = len(rows) // (len(steps) * len(ranks))
                 headers.append(
                     f"inline auto {name}(const ChipTaskArgs &root) {{ return dsv41::backbone::bind(root,{index}); }}"
                 )
-                for step, data in zip(steps, layers, strict=True):
-                    records = (data[group] or {}).get(name)
-                    if records is None:
-                        rows.append("{}")
-                    else:
-                        rows.append(self.record(records, homes.get(step.cache)))
+                rows.extend(self._stage_rows(ranks, steps, homes, group, name))
             if group == 1:
                 headers.append(f"inline constexpr unsigned SignatureSize = {sram_windows};")
             headers.append("}")
@@ -106,10 +134,12 @@ class Table:
         with (path / "table.h").open("w") as out:
             print("#pragma once\nnamespace dsv41::backbone {", file=out)
             print(
-                f"constexpr unsigned Layers = {len(steps)}, Stages = {len(rows) // len(steps)}, "
-                f"RootTensors = {sram_windows + len(homes)}, Device = {devices[0]};",
+                f"constexpr unsigned Layers = {len(steps)}, Ranks = {len(ranks)}, "
+                f"Stages = {len(rows) // (len(steps) * len(ranks))}, "
+                f"RootTensors = {sram_windows + len(homes)};",
                 file=out,
             )
+            print("constexpr unsigned Devices[] =", _values(devices), ";", file=out)
             print("enum class Family {swa,c2_full,c2_reuse,c1_full,c1_reindex,c1_reuse};", file=out)
             print("constexpr Family Families[] =", _values("Family::" + step.family for step in steps), ";", file=out)
             print("constexpr KernelVariant Variants[] = {", file=out)

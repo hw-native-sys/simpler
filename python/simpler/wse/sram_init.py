@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import threading
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
@@ -24,9 +25,10 @@ from ._view import SramOperand, resolve, revalidate, validate_writes
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-    from ..buffer import FixedMemoryAddress
+    from ..buffer import Buffer, FixedMemoryAddress
     from ..task_interface import CallConfig, Tensor
     from ..worker import RunHandle, Worker
+    from ..worker_spec import WorkerTopology
     from ._view import OperandRole
 
 
@@ -44,7 +46,165 @@ def _owner(worker: Worker) -> SramBinding | None:
     return binding
 
 
-class SramBinding:
+@dataclass(frozen=True, eq=False)
+class SramDevice:
+    """One direct L2 topology node and its L3-owned storage. No independent Run lifecycle."""
+
+    topology: WorkerTopology
+    _owner: Worker
+    _memory: FixedDeviceMemory
+
+    @property
+    def child(self) -> int:
+        return self._memory.worker_id
+
+    @property
+    def level(self) -> int:
+        return self.topology.level
+
+    def device_memory(self, *, worker_id: int | None = None) -> FixedDeviceMemory:
+        """An L2 plan has exactly one chip, addressed locally as zero."""
+        if worker_id is not None and (type(worker_id) is not int or worker_id != 0):
+            raise ValueError("expected chip 0 in a single-device plan")
+        return self._memory
+
+    def create_buffer(self, nbytes: int) -> Buffer:
+        return self._owner.create_buffer(nbytes)
+
+    def release_buffer(self, buffer: Buffer) -> None:
+        self._owner.release_buffer(buffer)
+
+    def copy_from(self, dst: Buffer, src: FixedMemoryAddress, **kwargs) -> None:
+        if src._window.owner_worker_id != self.child:
+            raise ValueError("source belongs to another chip")
+        self._owner.copy_from(dst, src, **kwargs)
+
+    def copy_to(self, dst: FixedMemoryAddress, src: Buffer, **kwargs) -> None:
+        if dst._window.owner_worker_id != self.child:
+            raise ValueError("destination belongs to another chip")
+        self._owner.copy_to(dst, src, **kwargs)
+
+
+class SramPlan:
+    """Registration API shared by a binding and its single-chip plans."""
+
+    def __init__(self, binding: SramBinding, device: SramDevice):
+        if binding.worker is not device._owner:
+            raise ValueError("device belongs to a different SRAM owner")
+        self._parent = binding
+        self._device = device
+
+    @property
+    def worker(self) -> Worker | SramDevice:
+        return self._device
+
+    @property
+    def _binding(self) -> SramBinding:
+        return self._parent
+
+    def _planning(self, view: SramOperand | None = None) -> None:
+        self._binding._planning(view)
+        if view is not None and view.worker_id != self._device.child:
+            raise ValueError("SRAM view belongs to another chip")
+
+    def callback(self, fn: Callable, *args) -> None:
+        """Release an owned resource on failure, close or replacement."""
+        self._planning()
+        self._binding._resources.callback(fn, *args)
+
+    def view(self, tensor: Tensor, *, child: int, core: int, address: FixedMemoryAddress) -> SramOperand:
+        """Resolve a writable view without reserving its contents for a role."""
+        self._planning()
+        if address is None or child is None:
+            raise ValueError("a neutral SRAM view requires a child and the original writable address")
+        view = resolve(self.worker, tensor, child, core, address)
+        self._binding._roles[view] = None
+        return view
+
+    def input(
+        self,
+        tensor: Tensor | SramOperand,
+        *,
+        child: int | None = None,
+        core: int | None = None,
+        address: FixedMemoryAddress | None = None,
+        data: bytes | Literal[0] | None = None,
+    ) -> SramOperand:
+        """Protect existing input bytes or initialize a writable input."""
+        return self._register("input", tensor, child, core, address, data)
+
+    def output(
+        self,
+        tensor: Tensor | SramOperand,
+        *,
+        child: int | None = None,
+        core: int | None = None,
+        address: FixedMemoryAddress | None = None,
+        data: bytes | Literal[0] | None = None,
+    ) -> SramOperand:
+        """Declare a writable result, optionally with initial contents."""
+        return self._register("output", tensor, child, core, address, data)
+
+    def workspace(
+        self,
+        tensor: Tensor | SramOperand,
+        *,
+        child: int | None = None,
+        core: int | None = None,
+        address: FixedMemoryAddress | None = None,
+        data: bytes | Literal[0] | None = None,
+    ) -> SramOperand:
+        """Declare temporary storage, optionally with initial contents."""
+        return self._register("workspace", tensor, child, core, address, data)
+
+    def _register(
+        self,
+        role: OperandRole,
+        tensor: Tensor | SramOperand,
+        child: int | None,
+        core: int | None,
+        address: FixedMemoryAddress | None,
+        data: bytes | Literal[0] | None,
+    ) -> SramOperand:
+        if isinstance(tensor, SramOperand):
+            view = tensor
+            self._planning(view)
+            if child is not None or core is not None or address is not None:
+                raise ValueError("an SRAM operand already specifies its placement")
+            if self._binding._roles[view] is not None:
+                raise ValueError("SRAM operand already has a role")
+        else:
+            self._planning()
+            if child is None or core is None:
+                raise ValueError("SRAM tensor requires child and core")
+            if address is None and (role != "input" or data is not None):
+                raise ValueError("only an existing input can omit the writable address")
+            view = resolve(self.worker, tensor, child, core, address)
+
+        if data is not None:
+            if not view.contiguous:
+                raise ValueError("SRAM initialization requires a contiguous target")
+            if type(data) is int and data == 0:
+                self._binding._init_writes[view] = None
+            elif isinstance(data, bytes) and len(data) == view.nbytes:
+                self._binding._init_writes[view] = data
+            else:
+                raise ValueError("expected integer 0 or packed bytes matching the SRAM view length")
+        self._binding._roles[view] = role
+        return view
+
+    def indirect_input(self, view: SramOperand) -> None:
+        """Pin an indirectly read operand for each Run without assigning a role."""
+        self._planning(view)
+        binding = self._binding
+        if view not in binding._indirect_inputs:
+            args = TaskArgs()
+            args.add_tensor(view.tensor, TensorArgType.INPUT)
+            slot = 0 if binding.worker.level == 2 else binding.worker._next_level_slot(view.worker_id)
+            binding._indirect_inputs[view] = (slot, args)
+
+
+class SramBinding(SramPlan):
     """Plan under exclusive ownership. Successful context exit finishes H2D."""
 
     def __init__(self, worker: Worker):
@@ -53,11 +213,16 @@ class SramBinding:
         self._resources = ExitStack()
         self._entry = ExitStack()
         self._resources.callback(self._entry.close)
+        self._devices: dict[WorkerTopology, SramDevice] = {}
         self._roles: dict[SramOperand, OperandRole | None] = {}
         self._init_writes: dict[SramOperand, bytes | None] = {}
         self._indirect_inputs: dict[SramOperand, tuple[int, TaskArgs]] = {}
         self._run: RunHandle | None = None
         self._reclaimed = False
+
+    @property
+    def _binding(self) -> SramBinding:
+        return self
 
     @property
     def worker(self) -> Worker:
@@ -113,100 +278,22 @@ class SramBinding:
         if view is not None and view not in self._roles:
             raise ValueError("SRAM view belongs to a different binding")
 
-    def callback(self, fn: Callable, *args) -> None:
-        """Release an owned resource on failure, close or replacement."""
+    def for_child(self, child: WorkerTopology) -> SramPlan:
+        """Plan one direct L2 node from worker.topology.workers.
+
+        The plan's worker selects the node's fixed memory and supports host transfers.
+        Register chip 0 within the plan; every operand keeps its L3 worker_id for
+        retention and replay. Only the parent binding initializes, launches and retires.
+        """
         self._planning()
-        self._resources.callback(fn, *args)
-
-    def view(self, tensor: Tensor, *, child: int, core: int, address: FixedMemoryAddress) -> SramOperand:
-        """Resolve a writable view without reserving its contents for a role."""
-        self._planning()
-        if address is None:
-            raise ValueError("a neutral SRAM view requires the original writable address")
-        view = resolve(self.worker, tensor, child, core, address)
-        self._roles[view] = None
-        return view
-
-    def input(
-        self,
-        tensor: Tensor | SramOperand,
-        *,
-        child: int | None = None,
-        core: int | None = None,
-        address: FixedMemoryAddress | None = None,
-        data: bytes | Literal[0] | None = None,
-    ) -> SramOperand:
-        """Protect existing input bytes or initialize a writable input."""
-        return self._register("input", tensor, child, core, address, data)
-
-    def output(
-        self,
-        tensor: Tensor | SramOperand,
-        *,
-        child: int | None = None,
-        core: int | None = None,
-        address: FixedMemoryAddress | None = None,
-        data: bytes | Literal[0] | None = None,
-    ) -> SramOperand:
-        """Declare a writable result, optionally with initial contents."""
-        return self._register("output", tensor, child, core, address, data)
-
-    def workspace(
-        self,
-        tensor: Tensor | SramOperand,
-        *,
-        child: int | None = None,
-        core: int | None = None,
-        address: FixedMemoryAddress | None = None,
-        data: bytes | Literal[0] | None = None,
-    ) -> SramOperand:
-        """Declare temporary storage, optionally with initial contents."""
-        return self._register("workspace", tensor, child, core, address, data)
-
-    def _register(
-        self,
-        role: OperandRole,
-        tensor: Tensor | SramOperand,
-        child: int | None,
-        core: int | None,
-        address: FixedMemoryAddress | None,
-        data: bytes | Literal[0] | None,
-    ) -> SramOperand:
-        if isinstance(tensor, SramOperand):
-            view = tensor
-            self._planning(view)
-            if child is not None or core is not None or address is not None:
-                raise ValueError("an SRAM operand already specifies its placement")
-            if self._roles[view] is not None:
-                raise ValueError("SRAM operand already has a role")
-        else:
-            self._planning()
-            if child is None or core is None:
-                raise ValueError("SRAM tensor requires child and core")
-            if address is None and (role != "input" or data is not None):
-                raise ValueError("only an existing input can omit the writable address")
-            view = resolve(self.worker, tensor, child, core, address)
-
-        if data is not None:
-            if not view.contiguous:
-                raise ValueError("SRAM initialization requires a contiguous target")
-            if type(data) is int and data == 0:
-                self._init_writes[view] = None
-            elif isinstance(data, bytes) and len(data) == view.nbytes:
-                self._init_writes[view] = data
-            else:
-                raise ValueError("expected integer 0 or packed bytes matching the SRAM view length")
-        self._roles[view] = role
-        return view
-
-    def indirect_input(self, view: SramOperand) -> None:
-        """Pin an indirectly read operand for each Run without assigning a role."""
-        self._planning(view)
-        if view not in self._indirect_inputs:
-            args = TaskArgs()
-            args.add_tensor(view.tensor, TensorArgType.INPUT)
-            slot = 0 if self.worker.level == 2 else self.worker._next_level_slot(view.child)
-            self._indirect_inputs[view] = (slot, args)
+        if self.worker.level != 3 or child not in self.worker.topology.workers:
+            raise ValueError("expected a direct L2 child of the bound L3 Worker")
+        if child not in self._devices:
+            memory = self.worker.device_memory(worker_id=child)
+            if not isinstance(memory, FixedDeviceMemory) or memory.device_id != child.device_id:
+                raise ValueError("child must own local fixed memory on its declared Device")
+            self._devices[child] = SramDevice(child, self.worker, memory)
+        return SramPlan(self, self._devices[child])
 
     def _validate(self) -> None:
         for view in self._roles:

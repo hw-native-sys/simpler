@@ -39,6 +39,9 @@
 #include <stdexcept>
 #include <vector>
 
+using wse::descriptor_region;
+using wse::descriptor_table;
+
 namespace {
 class ImageBuilder {
 public:
@@ -90,21 +93,6 @@ private:
     std::vector<wse::SramRegion> regions_;
     std::vector<uint64_t> cursor_;
 };
-
-const std::byte *descriptor_region(
-    const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count, uint64_t stride, uint64_t alignment
-) {
-    if (count == 0 && offset == 0) return nullptr;
-    if (offset < sizeof(WseGraphDescriptor) || offset > descriptor.descriptor_bytes || offset % alignment ||
-        count > (descriptor.descriptor_bytes - offset) / stride)
-        throw std::invalid_argument("invalid WSE descriptor table");
-    return reinterpret_cast<const std::byte *>(&descriptor) + offset;
-}
-
-template <class T>
-const T *descriptor_table(const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count) {
-    return reinterpret_cast<const T *>(descriptor_region(descriptor, offset, count, sizeof(T), alignof(T)));
-}
 
 struct TaskCalendar {
     std::vector<uint32_t> row_by_block;
@@ -259,6 +247,7 @@ struct WseRun {
     std::map<std::pair<uint64_t, uint32_t>, uint32_t> start_ranks;
     wse::GroupPort groups{};
     wse::SaPort sa{};
+    wse::UrmaPort urma{};
     wse::BarrierTracePort trace{};
     void barrier_event(
         wse::BarrierKind kind, wse::BarrierEventPhase phase, uint32_t worker, uint64_t task, uint32_t block,
@@ -324,6 +313,7 @@ struct WseRun {
         for (auto &[_, barrier] : start_barriers)
             barrier->abort();
         if (sa.context) sa.abort(sa.context);
+        if (urma.engine) urma.cancel(urma.engine);
         if (groups.context) groups.abort(groups.context, reason);
         if (worker == UINT32_MAX) std::fprintf(stderr, "WSE run cancelled: %s\n", reason);
         else if (worker >= pe_streams())
@@ -617,7 +607,7 @@ struct WseRun {
         const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding &binding,
         uint32_t level, const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows,
         size_t global_window_count, const wse::GroupPort *group_port, const wse::BarrierTracePort *trace_port,
-        const wse::SaPort *sa_port
+        const wse::SaPort *sa_port, const wse::UrmaPort *urma_port
     ) :
         core_count(cores),
         expected_tasks(d->expected_tasks),
@@ -639,6 +629,13 @@ struct WseRun {
             sa = *sa_port;
         }
         if (group_port) groups = *group_port;
+        if (urma_port) {
+            urma = *urma_port;
+            if (!urma.engine || !urma.submit || !urma.test || !urma.wait_source || !urma.subscribe ||
+                !urma.test_notify || !urma.wait_notify || !urma.has_tickets || !urma.cancel || !urma.identity ||
+                !urma.local_tensor || !urma.peer_rank)
+                throw std::invalid_argument("incomplete WSE URMA port");
+        }
         if (trace_port) trace = *trace_port;
         auto bind_word = [&](uint32_t task, uint32_t block, uint32_t increments, WseSyncRole role) {
             const auto word = binding.assign(binding.context, task, block, increments, role);
@@ -743,7 +740,8 @@ struct WseRun {
                 {binding.memory.base, calendar_offset},
                 dma_ports ? dma_ports[core] : wse::DmaPort{},
                 groups,
-                sa
+                sa,
+                urma.engine ? &urma : nullptr
             };
             if (dma_ports)
                 image.objects<wse::DmaDescriptor>(core, wse::DmaSlotsPerCore, WseSectionKind::DMA_DESCRIPTORS);
@@ -1484,7 +1482,7 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
     uint32_t devices_per_gm_domain, const wse::SramAllocation *allocations, uint32_t allocation_count,
     const WseCalendarBinding *binding, uint32_t swimlane_level, char *error, size_t error_size,
     const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows, size_t global_window_count,
-    const wse::GroupPort *groups, const wse::BarrierTracePort *trace, const wse::SaPort *sa
+    const wse::GroupPort *groups, const wse::BarrierTracePort *trace, const wse::SaPort *sa, const wse::UrmaPort *urma
 ) {
     try {
         if (!d || !cores || cores > wse::MAX_CORE_COUNT || cores > region_count || region_count > UINT32_MAX ||
@@ -1501,7 +1499,7 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
         return new WseRun(
             d, cores, regions, static_cast<uint32_t>(region_count), allocations, allocation_count, *binding,
-            swimlane_level, dma_ports, global_windows, global_window_count, groups, trace, sa
+            swimlane_level, dma_ports, global_windows, global_window_count, groups, trace, sa, urma
         );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
@@ -1672,6 +1670,8 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
                 work->thread_num
             );
             wse_invoke_pe_kernel(run->application_base, core, pe, plan.ref, work->block, plan.entry, args);
+            if (run->urma.engine && run->urma.has_tickets(run->urma.engine, worker))
+                throw std::logic_error("WSE kernel returned with an unconsumed URMA ticket");
             run->barrier_event(
                 wse::BarrierKind::KERNEL, wse::BarrierEventPhase::END, worker, plan.ref, work->block, 0, rank,
                 work->thread_num

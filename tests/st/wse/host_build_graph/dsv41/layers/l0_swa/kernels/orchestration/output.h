@@ -23,14 +23,12 @@ deploy_output_ffn(orchestration::Composition &graph, const ChipTaskArgs &root, c
     const auto hc = b::hc_ffn(root);
     const auto gate_args = b::gate(root);
     const auto ffn_args = b::ffn(root);
-    const auto experts = deploy_output_chain(
-        graph, wo_input_args->value, wo->value, hc->value, gate_args->value, ffn_args->value, attended
-    );
+    const auto mixed = deploy_output_chain(graph, wo_input_args->value, wo->value, hc->value, attended);
 #if DSV41_COMBINE
     const auto combine = b::combine(root);
-    return graph.call(combine->value, ffn::deploy_combine, experts);
+    return deploy_moe(graph, gate_args->value, ffn_args->value, &combine->value, mixed);
 #else
-    return experts;
+    return deploy_moe(graph, gate_args->value, ffn_args->value, nullptr, mixed);
 #endif
 }
 

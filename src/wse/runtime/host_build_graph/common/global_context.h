@@ -15,6 +15,7 @@
 #include "wse/dma_types.h"
 #include "wse/group_types.h"
 #include "wse/sa_types.h"
+#include "wse/urma_types.h"
 
 namespace wse {
 struct KernelSyncRegion {
@@ -36,4 +37,5 @@ struct GlobalContext {
     wse::DmaPort dma;
     wse::GroupPort groups;
     wse::SaPort sa;
+    const wse::UrmaPort *urma;
 };

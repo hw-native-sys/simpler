@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 from simpler.task_interface import CallConfig
 
+from ...common.ep2 import Ep2Config
 from ...common.host_binding import preparation, validate
 from ...common.orchestration.native_arguments import NativeBindings
 from ...common.tensor_transfer import Endpoint
@@ -264,6 +265,7 @@ def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=
         batch=binding.batch,
         front_offsets=(front["front_offsets"]["residual"], front["front_offsets"]["coefficients"]),
     )
+    remote = inputs.get("remote_expert_outputs")
     routed = stages["gate"] = gate_program.prepare(
         worker,
         dict(
@@ -271,6 +273,7 @@ def prepare_output_ffn(binding, inputs, front, attention, *, wo_input_placement=
             weights=inputs["gate"][0],
             bias=inputs["gate"][1],
             external_mx=inputs["ep_mx"],
+            ep2_config=remote if isinstance(remote, Ep2Config) else None,
             options=options,
         ),
         placement=binding.stage_placements.get("gate"),

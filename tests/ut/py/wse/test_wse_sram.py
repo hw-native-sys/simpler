@@ -61,6 +61,11 @@ int main() {
     assert(wse::tensor_span(tensor, address, bytes));
     assert(address == reinterpret_cast<uint64_t>(data + 1));
     assert(bytes == 5 * sizeof(uint64_t));
+    wse::TensorByteLayout layout{};
+    wse::tensor_byte_layout(tensor, layout);
+    assert(wse::valid_tensor_byte_layout(layout, bytes));
+    assert(wse::occupied_bytes(layout, 2 * sizeof(uint64_t), sizeof(uint64_t)));
+    assert(!wse::occupied_bytes(layout, sizeof(uint64_t), sizeof(uint64_t)));
     tensor.start_offset = 0;
     tensor.shapes[0] = 65537;
     tensor.strides[0] = 65536;
@@ -109,7 +114,7 @@ def test_sram_native_contracts(tmp_path, global_bytes):
         "constexpr uint32_t DEVICES_PER_GM_DOMAIN = 3;\n"
         f"constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = {mmap.PAGESIZE};\n"
         f"constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = {mmap.PAGESIZE};\n"
-        f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL;\n"
+        f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL, DEFAULT_BATCHER_GM_BYTES = 0;\n"
         f"constexpr uint64_t DEFAULT_CAPACITIES[] = {{{capacities}}};\n"
         f"constexpr uint64_t DEFAULT_RESERVES[] = {{{reserves}}};\n}}\n"
     )
@@ -316,14 +321,20 @@ def test_sram_default_config_generation(tmp_path):
     header = (tmp_path / "build/generated/hardware_defaults.h").read_text()
     assert "4096ULL,8192ULL," in header and "1024ULL,1024ULL," in header
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 0ULL" in header
+    assert "DEFAULT_BATCHER_GM_BYTES = 0ULL" in header
     assert "DEVICES_PER_GM_DOMAIN = 3" in header
     assert "DEFAULT_NOTIFY_COUNTERS[] = {4096ULL,4096ULL," in header
     config["hardware"]["notify_counters_per_core"] = [0, 1, 8] + [4096] * 37
     config["hardware"]["global_memory_bytes"] = 4096
+    config["hardware"]["batcher_gm_bytes"] = 8192
+    config["hardware"]["devices_per_gm_domain"] = 1
     path.write_text(json.dumps(config))
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
     header = (tmp_path / "build/generated/hardware_defaults.h").read_text()
     assert "DEFAULT_GLOBAL_MEMORY_BYTES = 4096ULL" in header
+    assert "DEFAULT_BATCHER_GM_BYTES = 8192ULL" in header
+    del config["hardware"]["batcher_gm_bytes"]
+    config["hardware"]["devices_per_gm_domain"] = 3
     assert "DEFAULT_KERNEL_SYNC_BYTES = 96ULL" in header
     assert "DEFAULT_CALENDAR_SYNC_BYTES = 32ULL" in header
     assert "DEFAULT_NOTIFY_COUNTERS[] = {0ULL,1ULL,8ULL,4096ULL," in header

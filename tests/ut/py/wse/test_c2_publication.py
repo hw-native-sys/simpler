@@ -42,6 +42,7 @@ class Boundary:
         self._ordered_cleanup_error = None
         self._accepted_run_handles = set()
         self._config = dict(platform="wsesim", runtime="host_build_graph", device_id=DEVICES[0])
+        self.topology = SimpleNamespace(device_id=DEVICES[0])
         self.device_memory = Mock(return_value=Mock(spec=FixedDeviceMemory))
         self.programs = {}
         self.submits = 0

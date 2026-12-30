@@ -46,7 +46,8 @@ def test_chain_headers_include_remapped_window(worker, tmp_path):
     )
     header = graph._headers({number: layer for number in graph.LAYERS})
     table = header.with_name("table.h").read_text()
-    assert "RootTensors = 122," in table
+    assert "Ranks = 1," in table
+    assert "RootTensors = 122;" in table
 
 
 def test_reuse_requires_completion_of_both_readers():
@@ -81,6 +82,6 @@ def test_nested_carrier_is_limited_to_submitted_bytes(worker):
         strides=[1],
         carrier=True,
     )
-    table.record(dict(tensors=[carrier], scalars=[]), None)
+    table.record(dict(tensors=[carrier], scalars=[]), None, root)
     assert next(iter(table.layouts))[2] == (4096,)
     assert carrier["shapes"] == [base.nbytes]

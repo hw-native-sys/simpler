@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include <utility>
 
 namespace wse {
 // Local SRAM belongs to each Core, sync SRAM to the device and global memory to its sharing domain.
@@ -29,9 +30,11 @@ public:
         bool charge_capacity;
     };
     struct DeviceGroup {
+        enum class Role { Attachment, Owner };
         std::string directory;
         std::vector<int32_t> devices;
         int32_t device_id;
+        Role role{Role::Attachment};
     };
     SramStorage();
     explicit SramStorage(DeviceGroup group);
@@ -50,6 +53,10 @@ public:
     void check_application(uint64_t address, uint64_t bytes, bool write = false) const;
     MemoryWindow import_gm(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes);
     void unmap_gm(uint64_t token);
+    MemoryWindow logical_window(int32_t core) const;
+    MemoryWindow batcher_window() const;
+    void prepare_peer_batchers();
+    MemoryWindow peer_batcher_window(uint32_t device) const;
     std::vector<SramAllocation> allocations() const;
     std::vector<SramRegion> regions() const;
     void set_runtime_used(const std::vector<uint64_t> &used);
@@ -65,11 +72,12 @@ private:
     mutable std::mutex mutex_;
     using Mapping = std::shared_ptr<std::byte>;
     static Mapping map(size_t bytes, int shared_fd = -1);
-    static Mapping map_shared(
-        size_t bytes, int fd, const std::string &path, uint64_t layout, uint64_t file_bytes, uint64_t file_offset,
-        uint64_t session_bytes, uint64_t session_offset, uint64_t backing_slot,
-        const std::vector<MemoryWindow> &private_ranges = {}
-    );
+    struct Session;
+    struct Address {
+        uint64_t base, bytes, layout;
+    } address_{};
+    size_t batcher_slot_{};
+    std::pair<uint64_t, uint64_t> session_id_, directory_id_;
     struct ImportedGm {
         Mapping mapping;
         GlobalMemoryWindow window;
@@ -81,6 +89,13 @@ private:
     std::vector<GlobalMemoryWindow> global_windows_;
     size_t home_slot_{0};
     Mapping local_, global_, sync_, domain_sram_, domain_sync_;
+    Mapping batcher_;
+    std::map<uint32_t, Mapping> peer_batchers_;
+    uint64_t gm_logical_base_{0}, sram_logical_base_{0};
+    size_t batcher_mapping_bytes_{0};
+    bool has_logical_addressing_locked() const noexcept;
+    Mapping map_batcher(int fd) const;
+    void initialize_batcher_locked();
     uint32_t device_id_{0};
     uint64_t domain_stride_{0};
     bool active_device_locked(uint32_t device) const;

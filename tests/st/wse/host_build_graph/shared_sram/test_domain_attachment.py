@@ -22,6 +22,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.shared_gm.test_shared_gm import hardware_spec, make_worker
 from tests.st.wse.host_build_graph.shared_sram.program import upload
 from tests.st.wse.host_build_graph.shared_sram.test_shared_sram import _download, _tensor
 
@@ -66,7 +67,9 @@ try:
     else:
         assert not options["fault"], "faulted native attachment unexpectedly initialized"
         addresses = {}
-        for source in range(options["device"] // 4 * 4, options["device"] // 4 * 4 + 4):
+        width = options["width"]
+        first = options["device"] // width * width
+        for source in range(first, first + width):
             if source not in options["devices"]:
                 try:
                     cw.get_fixed_memory_window(0, source)
@@ -88,20 +91,23 @@ try:
             cw.copy_to(addresses[str(options["source"])][0], ctypes.addressof(values), ctypes.sizeof(values))
             print(json.dumps({"addresses": addresses, "written": 512, "exited_before_finalize": True}), flush=True)
             os._exit(0)
-        print(json.dumps({"addresses": addresses, "sample": sample.value, "protected": protected}))
+        print(json.dumps({"addresses": addresses, "sample": sample.value, "protected": protected,
+                          "committed": cw.committed_device_memory}))
 finally:
     cw.finalize()
 """
 
 
 def _attach(directory, profile, devices, platform, *, fault="", exit_after_write=False):
-    domain = devices[0] // 4
+    width = profile["hardware"]["devices_per_gm_domain"]
+    home = [device for device in devices if device // width == devices[0] // width]
     command = dict(
         directory=str(directory),
         lib_dir=profile["lib_dir"],
         devices=devices,
         device=devices[0],
-        source=domain * 4 if domain * 4 in devices else devices[-1],
+        source=min(home),
+        width=width,
         fault=fault,
         platform=platform,
         exit_after_write=exit_after_write,
@@ -111,6 +117,19 @@ def _attach(directory, profile, devices, platform, *, fault="", exit_after_write
     )
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(result.stdout.splitlines()[-1])
+
+
+def test_native_attachment_does_not_charge_batcher(st_device_ids, st_platform):
+    hardware = hardware_spec()
+    profile = {"lib_dir": str(RuntimeBuilder._LIB_DIR), "hardware": hardware}
+    devices = list(st_device_ids[:2])
+    with make_worker(st_platform, devices) as worker:
+        worker.init()
+        sram = worker.device_memory(worker_id=0).get_base_addr(coreid=0)
+        upload(worker, sram, np.array([271], dtype=np.float32))
+        attached = _attach(worker._device_group_directory.name, profile, devices, st_platform)
+        assert attached["sample"] == 271
+        assert worker.committed_device_memory(worker_id=0) - attached["committed"] == hardware["batcher_gm_bytes"] > 0
 
 
 def test_sparse_domain_native_attachment_and_conflict(tmp_path, st_device_ids, st_platform, monkeypatch):

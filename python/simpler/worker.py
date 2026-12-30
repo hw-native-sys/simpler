@@ -120,6 +120,7 @@ from _task_interface import (
 
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
+from . import wse_logical_address as _wse_logical_address
 from ._callable_args import borrow_arguments, retain_root_arguments
 from ._chip_affinity import bind_chip_affinity, plan_chip_affinity
 from ._host_exports import HostMemfd
@@ -930,6 +931,8 @@ _CTRL_BUFFER_EXPORT = 30
 _CTRL_FIXED_MEMORY_WINDOW = 31
 # Chip-child command 32 belongs to Global CommDomain unmapping.
 _CTRL_WSE_GM_RANGE = 33
+_CTRL_WSE_BATCHER_ATTACH = 35
+_CTRL_OP_NAMES[_CTRL_WSE_BATCHER_ATTACH] = "wse_batcher_attach"
 _CTRL_OP_NAMES[_CTRL_WSE_GM_RANGE] = "wse_gm_range"
 _WSE_GM_FRAME = struct.Struct("<QIIQQQQ")
 assert _WSE_GM_FRAME.size == 48
@@ -3656,6 +3659,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_UNAVAILABLE, 0, 0, 0)
                     except ValueError:
                         _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_INVALID_CORE, 0, 0, 0)
+            elif sub_cmd == _CTRL_WSE_BATCHER_ATTACH:
+                with _ctrl_payload(buf, what="WSE Batcher attach"):
+                    cw.prepare_batcher_peers()
             elif sub_cmd == _CTRL_WSE_GM_RANGE:
                 with _ctrl_payload(buf, what="WSE GM grant") as payload:
                     if len(payload) != _WSE_GM_FRAME.size:
@@ -5035,7 +5041,11 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
 
     reports_admissible_sets = False
     try:
-        cw = _ChipWorker() if device_group is None else _ChipWorker._for_device_group(*device_group)
+        cw = (
+            _ChipWorker()
+            if device_group is None
+            else _ChipWorker._for_device_group(*device_group, owner=platform == "wsesim")
+        )
         reports_admissible_sets = _initialize_chip_runtime(
             cw,
             device_id,
@@ -5062,6 +5072,11 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
         pinned_inputs = input_pool is not None and cw._register_program_input_pool(
             _buffer_field_addr(input_pool, 0), len(input_pool)
         )
+        fixed_memory = getattr(cw, "has_fixed_memory_windows", False) is True
+        if fixed_memory and platform == "wsesim":
+            # The parent consumes this frame before dispatch can reuse the task arguments.
+            with buf[_OFF_ARGS:_OFF_TEARDOWN_REPORT] as payload:
+                _wse_logical_address.write_logical_windows(payload, cw.fixed_logical_windows())
     except Exception as e:
         _tb.print_exc()
         _write_error(buf, 1, _format_exc(f"chip_process dev={device_id} prepare", e))
@@ -5103,7 +5118,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     # child to reach _INIT_READY before dispatching the first task, so the
     # per-rank host-side stream sync budget only covers actual op execution
     # rather than absorbing peer-rank init skew.
-    capabilities = _CHIP_FIXED_MEMORY_WINDOWS if getattr(cw, "has_fixed_memory_windows", False) is True else 0
+    capabilities = _CHIP_FIXED_MEMORY_WINDOWS if fixed_memory else 0
     if pinned_inputs:
         capabilities |= _CHIP_PINNED_INPUTS
     _CHIP_STARTUP_FMT.pack_into(buf, _OFF_PIPELINE_LEASE, granted_sets, capabilities)
@@ -9542,6 +9557,13 @@ class Worker:
             disable_pgo=self._disable_pgo,
         )
 
+        # The optional logical directory is immutable for the context lifetime.
+        # Ordinary native-memory calls consume only this cached metadata.
+        if platform == "wsesim" and _wse_logical_address.device_id_supported(device_id):
+            self._fixed_global_windows = _wse_logical_address.device_logical_windows(
+                device_id, self._chip_worker.fixed_logical_windows()
+            )
+
         # Pre-warm any registered ChipCallable so the first run(handle, …)
         # does not pay the H2D upload cost.
         for cid, target in self._callable_registry.items():
@@ -9956,12 +9978,23 @@ class Worker:
         for worker_id, pool in self._chip_input_pools.items():
             dw._set_program_input_pool(worker_id, _buffer_field_addr(pool, 0), len(pool), self._burn_buffer_identity())
 
+        if self._fixed_global_windows:
+            self._init_wse_logical_directory(deadline)
+
         self._orch = Orchestrator(dw.get_orchestrator(), self)
 
         self._connect_mpi_host_links(deadline)
         # Publish pending programs only after every route has joined the tree.
         for registration in self._scoped_handles.values():
             registration.publish(self, deadline=deadline)
+
+    def _init_wse_logical_directory(self, deadline: float) -> None:
+        """Attach peer Batcher mappings only after all chip owners have published their backing."""
+        assert self._worker is not None
+        for child in sorted(self._fixed_memory_chips):
+            self._worker.control_payload(
+                WorkerType.NEXT_LEVEL, child, _CTRL_WSE_BATCHER_ATTACH, b"\0", self._registration_timeout(deadline)
+            )
 
     def _await_children_ready(self, shms, pids, kind: str, deadline: float) -> None:
         """Block until every forked child reports INIT_READY, or abort.
@@ -13857,6 +13890,8 @@ class Worker:
         # op never leaves an identity resolving to memory that is already gone. Cleared on close().
         self._child_alloc = _DeviceAllocations()
         self._fixed_windows: dict[tuple[int, int, int], Buffer] = {}
+        # Published at init; an empty directory means unsupported, not uncollected.
+        self._fixed_global_windows: dict[tuple[int, int], int] = {}
         self._fixed_sram_windows: dict[tuple[int, int], Buffer] = {}
         self._fixed_memory_lock = threading.RLock()
         self._fixed_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
@@ -14392,6 +14427,37 @@ class Worker:
         """Byte span protected by a view, including gaps between strided elements."""
         return _strided_byte_span(view.shapes, view.strides, int(get_element_size(view.dtype)))
 
+    def _bind_wse_peer_tensors(self, workers, members, bindings):
+        """Resolve views under the group provenance lock. Owner arguments hold storage through drain."""
+        windows = {
+            window.identity: (
+                target,
+                self._fixed_global_windows.get((self._fixed_memory_source_device(target, device), core)),
+            )
+            for (target, core, device), window in self._fixed_windows.items()
+        }
+        owners = dict(zip(workers, members))
+        for rank, peers in enumerate(bindings):
+            if not peers:
+                continue
+            args = members[rank]
+            scalars = [args.scalar(i) for i in range(args.scalar_count())]
+            for first, tensor, access in peers:
+                identity = tensor.buffer.identity
+                allocation = self._fixed_allocations.get(identity)
+                root, offset = (allocation[1], allocation[2]) if allocation else (identity, 0)
+                target, base = windows.get(root, (None, None))
+                owner = owners.get(target)
+                if base is None or owner is None or target == workers[rank]:
+                    raise ValueError("WSE peer Tensor must belong to another Device in this group")
+                if not any(
+                    owner.tensor(i) == tensor and access & ~_required_remote_access_for_tag(owner.tag(i)) == 0
+                    for i in range(owner.tensor_count())
+                ):
+                    raise ValueError("WSE peer Tensor must match an owner boundary view and its access")
+                scalars[first] = base + offset + tensor.byte_offset
+            members[rank] = args._with_scalar_values(scalars)
+
     def _bind_fixed_storage_references(self, args, *, window_ranges=None):
         """Attach validated source geometry without changing any operand handle.
 
@@ -14678,6 +14744,7 @@ class Worker:
             for window in self._fixed_windows.values():
                 window.closed = True
             self._fixed_windows.clear()
+            self._fixed_global_windows.clear()
             self._fixed_sram_windows.clear()
             for allocation, *_ in self._fixed_allocations.values():
                 allocation.closed = True
@@ -14766,6 +14833,21 @@ class Worker:
             raise RuntimeError(f"unknown fixed memory window query status {status}")
         return base, nbytes
 
+    def _get_fixed_global_address(self, worker_id: int, memory, coreid, deviceid) -> int:
+        _, core, device = _fixed_window_request(memory, coreid, deviceid)
+        # Pure directory lookup: neither mailbox access nor device-state
+        # mutation occurs, so it remains valid after task submission.
+        with (
+            self._operation_lease("device_memory().get_global_addr", requires_execution_context=False),
+            self._fixed_memory_lock,
+        ):
+            self._check_device_memory_rank(worker_id)
+            source = self._fixed_memory_source_device(worker_id, device)
+            base = self._fixed_global_windows.get((source, core))
+            if base is None:
+                raise ValueError("WSE global address region is not available in this Worker")
+            return base
+
     def _get_fixed_memory_address(
         self, worker_id: int, memory: str | None, coreid: int | None, deviceid: int | None = None
     ) -> FixedMemoryAddress:
@@ -14780,13 +14862,14 @@ class Worker:
                 raise NotImplementedError("chip runtime does not expose fixed memory windows")
             with self._fixed_memory_lock, self._child_prov_worker_lock(worker_id):
                 key = (worker_id, core, device)
+                source = self._fixed_memory_source_device(worker_id, device)
+                global_base = self._fixed_global_windows.get((source, core))
                 with self._child_prov_lock:
                     window = self._fixed_windows.get(key)
                 if window is None:
                     base, nbytes = self._query_fixed_memory_window(worker_id, core, device)
                     if not base or not nbytes:
                         raise ValueError(f"{memory} memory window is unavailable")
-                    source = self._fixed_memory_source_device(worker_id, device)
                     if core >= 0:
                         with self._child_prov_lock:
                             window = self._fixed_sram_windows.get((source, core))
@@ -14812,7 +14895,7 @@ class Worker:
                             raise RuntimeError("same source storage has inconsistent virtual addresses")
                         with self._child_prov_lock:
                             self._fixed_windows[key] = window
-                        return FixedMemoryAddress(window)
+                        return FixedMemoryAddress(window, _global_base=global_base)
                     identity = self._burn_buffer_identity()
                     window = wrap_vmm_window(
                         base,
@@ -14839,7 +14922,7 @@ class Worker:
                                 self._fixed_sram_windows.pop((source, core))
                         window.closed = True
                         raise
-        return FixedMemoryAddress(window)
+        return FixedMemoryAddress(window, _global_base=global_base)
 
     def _fixed_memory_source_device(self, worker_id: int, device: int) -> int:
         if device != -1:
@@ -15033,7 +15116,15 @@ class Worker:
                     self._fixed_by_window.setdefault(plan.window.identity, set()).add(buffer.identity)
                     if owner is not None:
                         self._run_local_allocations[buffer.identity] = plan
-            addresses = tuple(FixedMemoryAddress(buffer) for buffer in created)
+            addresses = tuple(
+                FixedMemoryAddress(
+                    buffer,
+                    _global_base=(
+                        plan.window.global_addr + plan.offset if plan.window._global_base is not None else None
+                    ),
+                )
+                for buffer, plan in zip(created, plans, strict=True)
+            )
             if owner is not None:
                 owner.blocks.extend(addresses)
             return addresses
@@ -15042,6 +15133,30 @@ class Worker:
                 for buffer in created:
                     self._drop_fixed_allocation_locked(buffer)
             raise
+
+    def _release_urma_gm_view(self, worker_id: int, address: FixedMemoryAddress) -> bool:
+        """Recognize a live home GM view without creating or retiring any registration."""
+        if not isinstance(address, FixedMemoryAddress):
+            raise ValueError("urma_free requires an ordinary fixed memory address")
+        api = "device_memory().urma_free"
+        with self._operation_lease(api), self._fixed_memory_lock:
+            self._require_fixed_memory_live()
+            self._check_device_memory_rank(worker_id)
+            home = self._fixed_windows.get((worker_id, -1, -1))
+            if home is not address._window:
+                # The legacy fixed-window API may have first queried home GM
+                # using an explicit physical Device ID. Its root is equally
+                # valid and no new native mapping is needed for this no-op.
+                physical = self._fixed_memory_source_device(worker_id, -1)
+                home = self._fixed_windows.get((worker_id, -1, physical))
+            if home is None or home is not address._window:
+                return False  # SRAM release uses the existing alloc_local/free_local contract.
+            if address._relative_offset(0) >= home.nbytes:
+                raise ValueError("GM view address is outside the home window")
+        # This is only a known-use check; raw scalar/native GM accesses are
+        # part of the caller's placement and completion contract.
+        self._refuse_free_while_in_flight(home)
+        return True
 
     def _free_fixed_local(self, worker_id: int, addresses) -> None:
         self._require_fixed_memory_live()
@@ -17680,9 +17795,12 @@ class Worker:
                 held.discard(id(self))
 
     def _read_chip_startup_grants(self) -> tuple[list[int], set[int]]:
-        """Read run-slot grants and retain only the pools pinned by their chip child."""
+        """Read startup grants and logical addresses before the first task or control request."""
         grants: list[int] = []
         fixed_memory_chips: set[int] = set()
+        devices = self._config.get("device_ids", ())
+        logical = self._config["platform"] == "wsesim" and all(map(_wse_logical_address.device_id_supported, devices))
+        directory = {}
         for worker_id, shm in enumerate(self._chip_shms):
             buf = shm.buf
             assert buf is not None
@@ -17695,11 +17813,15 @@ class Worker:
             grants.append(granted_sets)
             if capabilities & _CHIP_FIXED_MEMORY_WINDOWS:
                 fixed_memory_chips.add(worker_id)
+                if logical:
+                    with buf[_OFF_ARGS:_OFF_TEARDOWN_REPORT] as payload:
+                        directory.update(_wse_logical_address.read_logical_windows(devices[worker_id], payload))
             if capabilities & _CHIP_PINNED_INPUTS:
                 if worker_id not in self._chip_input_pools:
                     raise RuntimeError(f"unexpected pinned input pool for chip worker {worker_id}")
             elif worker_id in self._chip_input_pools:
                 self._chip_input_pools.pop(worker_id).close()
+        self._fixed_global_windows = directory
         return grants, fixed_memory_chips
 
     @property

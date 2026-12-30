@@ -759,6 +759,78 @@ of the same page. After `dma_wait_source`, it loads the staged page from local S
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
+## Cross-Device URMA reads and writes
+
+URMA moves data between application SRAM and home GM in any combination.
+Use a local L3 Worker with one Device per GM domain, 16-bit Device IDs and
+Batcher GM enabled. Submit both Devices in the same group. A PE in a
+`MULTI_THREAD` Block issues a Write at the source or a Read at the destination.
+Its local SRAM operands must belong to the issuing Core.
+
+On the Host, `urma_alloc("global", offset=..., shape=..., dtype=...)` selects
+an existing GM range. The caller manages its placement. For SRAM, use
+`urma_alloc("local", coreid=..., shape=..., dtype=...)`. After all uses drain,
+`urma_free` releases the SRAM allocation and leaves GM in place.
+
+For ordinary submissions and Graph replay, bind each communication Tensor
+on its owner. A Graph request must use data and counters within the
+issuing Graph's `GraphTaskArgs` on the local Device. On the peer, each
+range must fit a Graph boundary Tensor submitted in this run. Binding
+only `ChipTaskArgs` on the peer is insufficient. Graph-private SRAM stays
+local.
+
+In a per-member `TaskArgs` list, add peer views after all local Tensors.
+The owner must bind the same view with compatible access. Use `INPUT` for
+a Read source and `OUTPUT` for a Write destination or its counter.
+
+```python
+args.add_tensor(local_src, TensorArgType.INOUT)
+args.add_peer_tensor(peer_dst, TensorArgType.OUTPUT)
+```
+
+Each peer view uses `2 + ndims` scalar slots in the callable signature.
+A Core task has 16 scalar slots. For a peer at scalar offset zero, use
+`rt_wse_add_peer_tensor(task, args, 0)` in the chip entry. For a Graph,
+append peer views last with `rt_wse_add_peer_tensor(graph, args, 0)`.
+Inside the Graph body, `rt_wse_forward_peer_args(task, args, first)`
+forwards all scalar slots from the first peer onward. Keep the same peer
+view ranks across replays. The owner can rebind addresses, but its Graph
+boundary Tensors must retain the recorded shapes, strides, data types,
+access tags, buffer sizes and alias relationships.
+
+```cpp
+const auto &src = *reinterpret_cast<const Tensor *>(args[0]);
+auto dst = wse::urma_peer_arg(args, 1);  // First peer slot after one local Tensor.
+auto event = wse::urma_write(args, dst, src, bytes);
+wse::urma_wait_source(args, event);
+```
+
+For a peer counter, forward a second view and pass it as the optional
+Notify argument. For strided views use `urma_submit` with disjoint
+destination rows. Explicit `urma_peer_tensor` also accepts a global
+address, byte span, access and optional `TensorByteLayout`.
+
+The raw overloads of `urma_write` and `urma_read` take destination and source
+`l2_addr` values, peer rank in `submit_next_level_group` order, byte count and
+an optional destination L2 counter address. The caller supplies valid ranges
+and permissions, ensures source readiness and keeps buffers alive until all
+users finish. Recreate peer references for each run.
+
+Requests from one Device to the same peer complete in order. Different peers
+may complete independently. Each PE has two tickets. `urma_wait_source` waits
+for the entire transfer and releases its ticket. Call it once per Event
+before returning, even if `urma_test` reports completion.
+
+Notify adds visible payload bytes to a separate, aligned destination SRAM
+`uint32_t` counter. For a Write to SRAM, the counter and destination
+payload must belong to the same Core. Initialize the counter and prevent
+wraparound. On the receiver, `urma_wait_notify` waits for the cumulative
+threshold set by `urma_subscribe` without resetting the counter. The
+threshold can be reached before the Event completes.
+
+See the [Tensor and Graph replay tests](../../../tests/st/wse/host_build_graph/urma/test_tensor_binding.py)
+and [raw address examples](../../../tests/st/wse/host_build_graph/urma/test_urma.py).
+
 ## Lifetime
 
 The Worker owns the fixed windows. `malloc` and `free` are unsupported on

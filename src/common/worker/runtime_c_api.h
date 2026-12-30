@@ -537,6 +537,14 @@ DeviceContextHandle
 create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id);
 
 /**
+ * Optional canonical participant factory for platforms with exclusive communication
+ * resources for each Device. Plain group contexts only attach ordinary shared memory.
+ */
+DeviceContextHandle create_device_context_for_group_owner(
+    const char *directory, const int32_t *device_ids, size_t count, int32_t device_id
+);
+
+/**
  * Destroy a device context created by create_device_context().
  * The caller must finalize every prepared native run and check finalize_device()
  * before destruction. Onboard runtimes refuse destruction while caller storage
@@ -684,6 +692,22 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
+/**
+ * Optional logical address directory, independent of the native memory addresses.
+ * A null windows pointer and zero capacity queries the count; a second call copies
+ * the immutable records. An unsupported directory reports zero records.
+ * The platform enumerates its own region selectors and omits unavailable regions.
+ */
+typedef struct FixedLogicalWindow {
+    int32_t core;
+    uint64_t base;
+    uint64_t bytes;
+} FixedLogicalWindow;
+int get_fixed_logical_windows_ctx(
+    DeviceContextHandle ctx, FixedLogicalWindow *windows, uint32_t capacity, uint32_t *count
+);
+// Peer Batcher attachment, before group READY.
+int prepare_batcher_peers_ctx(DeviceContextHandle ctx);
 int get_domain_memory_window_ctx(
     DeviceContextHandle ctx, int32_t device_id, int32_t core_id, uint64_t *base, uint64_t *bytes
 );

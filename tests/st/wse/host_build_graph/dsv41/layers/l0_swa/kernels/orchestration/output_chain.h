@@ -20,14 +20,20 @@ namespace dsv41::l0_swa {
 
 inline orchestration::Tasks deploy_output_chain(
     orchestration::Composition &graph, const ChipTaskArgs &wo_input_args, const ChipTaskArgs &wo,
-    const ChipTaskArgs &hc, const ChipTaskArgs &gate_args, const ChipTaskArgs &ffn_args,
-    const orchestration::Tasks &attended
+    const ChipTaskArgs &hc, const orchestration::Tasks &attended
 ) {
     const auto packed = graph.call(wo_input_args, wo_input::deploy, attended);
     const auto projected = graph.call(wo, wo_projection::deploy, packed);
-    const auto mixed = graph.call(hc, hc_ffn::deploy, projected);
+    return graph.call(hc, hc_ffn::deploy, projected);
+}
+
+inline orchestration::Tasks deploy_moe(
+    orchestration::Composition &graph, const ChipTaskArgs &gate_args, const ChipTaskArgs &ffn_args,
+    const ChipTaskArgs *combine, const orchestration::Tasks &mixed
+) {
     const auto routed = graph.call(gate_args, gate::deploy, mixed);
-    return graph.call(ffn_args, ffn::deploy, routed);
+    const auto experts = graph.call(ffn_args, ffn::deploy, routed);
+    return combine ? graph.call(*combine, ffn::deploy_combine, experts) : experts;
 }
 
 }  // namespace dsv41::l0_swa

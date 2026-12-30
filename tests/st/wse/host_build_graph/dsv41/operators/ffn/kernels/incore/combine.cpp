@@ -11,6 +11,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#include "../../../../common/ep2_exchange.h"
 #include "sram_args.h"
 #include "../orchestration/layout.h"
 #include "combine_math.h"
@@ -30,6 +31,18 @@ struct Selection {
     float weights[top_k];
 };
 static_assert(sizeof(Selection) == 48);
+
+// ACK reuses the drained TX prefix and writes to a separate word beyond both counters.
+void publish_and_wait(int64_t *args, uint64_t control, bool consumed) {
+    using namespace dsv41::ffn;
+    const uint64_t local_tx = args[7], remote_tx = args[8];
+    const unsigned notify_offset = consumed ? AckOffset : ReadyOffset;
+    const unsigned bytes = consumed ? sizeof(uint32_t) : ReturnBytes;
+    dsv41::ep2::exchange(
+        args, peer_rank(control), local_tx, remote_tx, consumed ? AckSinkOffset : ReturnBytes, bytes, notify_offset,
+        epoch(control)
+    );
+}
 
 void combine_expert_residual(
     const dsv41::ffn::CombineInputs &sources, const Selection *selections, BF *shared_rows, unsigned pe, uint8_t *frame
@@ -98,8 +111,8 @@ extern "C" void kernel_entry(int64_t *args) {
                     const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
                     const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
                     const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
-                    const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0x7ffffffu);
-                    const uint32_t dst_core = static_cast<uint32_t>(s1 >> 51);
+                    const uint32_t notify_off = static_cast<uint32_t>(s1 >> 24);
+                    const uint32_t dst_core = static_cast<uint32_t>(s1 >> 56);
                     wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
                     wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
                     wse::alltoallv(args, pair, &send, 1u, {0u, 0u});
@@ -125,7 +138,9 @@ extern "C" void kernel_entry(int64_t *args) {
             wse::alltoallv(args, hdr, sends, send_count, recv);
         }
         pipe_sync();
-        auto group = wse::init_group(args, args[4]);
+        const uint64_t control = args[4];
+        const unsigned round = dsv41::ffn::epoch(control);
+        auto group = wse::init_group(args, control & 7);
         group.sync();
         const auto &sel_hdr =
             *reinterpret_cast<const dsv41::ffn::SelGatherHeader *>(arena + dsv41::ffn::SelGatherHdrOff);
@@ -187,9 +202,28 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto *selections = reinterpret_cast<const Selection *>(arena + dsv41::ffn::SelectionOffset);
         const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
         auto *local = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
-        const unsigned landing = frame.nbytes() - dsv41::ffn::SharedScratch;
-        combine_expert_residual(sources, selections, reinterpret_cast<BF *>(local + landing), pe, local);
+        if (round) {
+            // AllToAllV delivered both origins. Interleave the second eight rows in token-major order.
+            constexpr unsigned row_bytes = width * sizeof(BF);
+            static_assert(tokens * local_experts * row_bytes == dsv41::ffn::ReturnBytes);
+            if (pe < local_experts) {
+                auto *tx = reinterpret_cast<uint8_t *>(sources.shared + dsv41::ffn::SharedScratch);
+                auto *src = reinterpret_cast<uint8_t *>(sources.packed[pe]) + tokens * row_bytes;
+                for (unsigned t = 0; t < tokens; ++t)
+                    peer::copy_bytes(tx + (t * local_experts + pe) * row_bytes, src + t * row_bytes, row_bytes);
+            }
+            pipe_sync();
+            wse::init_block_group(args).sync();
+            if (!pe) publish_and_wait(args, control, false);
+            wse::init_block_group(args).sync();
+        }
+        combine_expert_residual(sources, selections, reinterpret_cast<BF *>(sources.shared), pe, local);
         pipe_sync();
+        if (round) {
+            // Do not let the next layer overwrite receive SRAM until all PEs have drained their loads.
+            wse::init_block_group(args).sync();
+            if (!pe) publish_and_wait(args, control, true);
+        }
         group.sync();
     });
 }

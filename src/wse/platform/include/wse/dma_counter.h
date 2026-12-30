@@ -26,6 +26,24 @@
 #endif
 
 namespace wse::detail {
+// Wait for a counter change, with periodic cancellation checks by the caller.
+inline bool wait_counter_change(
+    const uint32_t *counter, uint32_t value, std::chrono::nanoseconds interval = std::chrono::milliseconds(10)
+) {
+#ifdef __linux__
+    const auto ns = interval.count();
+    const timespec timeout{static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
+    return syscall(SYS_futex, counter, FUTEX_WAIT, value, &timeout, nullptr, 0) == 0 || errno == EAGAIN ||
+           errno == EINTR || errno == ETIMEDOUT;
+#else
+    (void)counter;
+    (void)value;
+    (void)interval;
+    std::this_thread::yield();
+    return true;
+#endif
+}
+
 inline void wait_counter(
     const uint32_t *counter, uint32_t threshold, const std::atomic<bool> &failed,
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max()
@@ -41,15 +59,8 @@ inline void wait_counter(
             );
             throw std::runtime_error(message);
         }
-#ifdef __linux__
         // Shared SRAM counters can be updated by another Device process. Recheck cancellation on timeout.
-        const timespec timeout{0, 10000000};
-        if (syscall(SYS_futex, counter, FUTEX_WAIT, value, &timeout, nullptr, 0) < 0 && errno != EAGAIN &&
-            errno != EINTR && errno != ETIMEDOUT)
-            throw std::runtime_error("WSE DMA counter wait failed");
-#else
-        std::this_thread::yield();
-#endif
+        if (!wait_counter_change(counter, value)) throw std::runtime_error("WSE DMA counter wait failed");
     }
 }
 

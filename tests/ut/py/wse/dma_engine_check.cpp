@@ -11,7 +11,9 @@
 
 #include "dma_engine.h"
 #include "wse/dma_counter.h"
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <cassert>
 #include <future>
@@ -127,11 +129,76 @@ void check_shared_counter() {
     first.unbind();
     second.unbind();
 }
+
+void check_batcher_dma() {
+    using namespace wse;
+    constexpr size_t width = 4097, pitch = 8192, packed = 2 * width;
+    struct {
+        std::array<uint8_t, 2 * pitch> payload;
+        uint32_t counter;
+    } sram{};
+    std::array<uint8_t, 2 * pitch> gm{};
+    std::array<uint8_t, DmaEngine::RuntimeSlots * packed> batcher{};
+    std::array<uint8_t, 8> peer{};
+    for (size_t i = 0; i < gm.size(); ++i) {
+        gm[i] = 1 + i % 251;
+        sram.payload[i] = 1 + i % 239;
+    }
+    const auto local = reinterpret_cast<uint64_t>(&sram);
+    const auto global = reinterpret_cast<uint64_t>(gm.data());
+    const auto other = reinterpret_cast<uint64_t>(peer.data());
+    const auto stage = reinterpret_cast<uint64_t>(batcher.data());
+    const auto notify = reinterpret_cast<uint64_t>(&sram.counter);
+    DmaEngine engine(0, {{local, sizeof(sram), 0, 0}, {other, peer.size(), 1, 0}}, {global, gm.size()}, 1);
+    DmaDescriptor slots[DmaSlotsPerCore]{};
+    DmaCompletionWord done[DmaSlotsPerCore]{};
+    engine.bind(slots, done, {});
+
+    // Pack strided SRAM and GM rows. Completed runtime tickets still occupy their slots.
+    std::array<DmaEvent, DmaEngine::RuntimeSlots> events{};
+    std::atomic<unsigned> wakes{0};
+    auto wake = [&] {
+        ++wakes;
+    };
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto dst = stage + i * packed;
+        const DmaTransfer pack{dst, i % 2 ? global : local, 2, width, pitch, width};
+        events[i] = engine.submit(std::nullopt, pack, {dst, packed}, wake).value();
+    }
+    engine.drain_runtime();
+    assert(wakes == events.size());
+    assert(!engine.submit(std::nullopt, {global, stage, 2, width, width, pitch}, {stage, packed}));
+
+    // A full runtime queue leaves PE tickets available on the same engine.
+    const auto port = engine.port();
+    const auto copy = port.submit(port.engine, 0, {other, local, 1, peer.size(), 0, 0});
+    for (const auto event : events)
+        assert(engine.try_reap(event));
+    port.wait_source(port.engine, copy);
+    assert(std::equal(peer.begin(), peer.end(), sram.payload.begin()));
+
+    // Unpack into the opposite memory. Only payload bytes contribute to Notify.
+    for (size_t i = 0; i < 2; ++i) {
+        const auto src = stage + i * packed;
+        const DmaTransfer unpack{i ? local : global, src, 2, width, width, pitch, notify};
+        events[i] = engine.submit(std::nullopt, unpack, {src, packed}).value();
+    }
+    engine.drain_runtime();
+    assert(engine.try_reap(events[0]) && engine.try_reap(events[1]));
+    assert(sram.counter == 2 * packed);
+    for (size_t i = 0; i < gm.size(); ++i) {
+        const bool copied = i % pitch < width;
+        assert(gm[i] == 1 + i % (copied ? 239 : 251));
+        assert(sram.payload[i] == 1 + i % (copied ? 251 : 239));
+    }
+    engine.unbind();
+}
 }  // namespace
 
 int main() {
     check_byte_progress();
     check_shared_counter();
+    check_batcher_dma();
     using namespace wse;
     std::array<uint8_t, 32> src{}, foreign{};
     alignas(uint32_t) std::array<uint8_t, 32> peer{};

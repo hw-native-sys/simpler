@@ -15,6 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from .wse_logical_address import l2_address
+
 if TYPE_CHECKING:
     from .buffer import Buffer, CanonicalIdentity, FixedMemoryAddress
     from .task_interface import CallConfig, ChipCallable, TaskArgs
@@ -78,11 +80,120 @@ class FixedDeviceMemory:
     _worker: Worker
     _worker_id: int
 
+    @property
+    def worker_id(self) -> int:
+        """Logical chip selector on the owning Worker, not a native dispatch slot."""
+        return self._worker._next_level_id(self._worker_id)
+
+    @property
+    def device_id(self) -> int:
+        """Physical Device selected by this chip, independent of its logical ID."""
+        return self._worker._fixed_memory_source_device(self._worker_id, -1)
+
+    def local_allocations(self) -> dict[CanonicalIdentity, tuple[FixedMemoryAddress, CanonicalIdentity, int, int]]:
+        """Snapshot local SRAM by identity: address, window identity, byte offset and reserved bytes.
+
+        Includes alignment padding in the reservation. The snapshot does not pin allocations.
+        """
+        from .buffer import FixedMemoryAddress  # noqa: PLC0415
+
+        worker = self._worker
+        source = self.device_id
+        with worker._fixed_memory_lock:
+            origins = {
+                window.identity: worker._fixed_global_windows.get((source, core))
+                for (device, core), window in worker._fixed_sram_windows.items()
+                if device == source
+            }
+            snapshot = {}
+            for key, (buffer, origin, offset, size) in worker._fixed_allocations.items():
+                if origin not in origins:
+                    continue
+                # The allocation buffer already includes the native offset; only the logical base needs it.
+                base = origins[origin]
+                address = FixedMemoryAddress(buffer, _global_base=None if base is None else base + offset)
+                snapshot[key] = (address, origin, offset, size)
+            return snapshot
+
+    def largest_local_block(self, coreid: int) -> int:
+        """Largest aligned byte count currently available to alloc_local, including input reservations."""
+        window = self.get_base_addr(coreid=coreid)
+        with self._worker._fixed_memory_lock:
+            occupied = self._worker._fixed_intervals(window)
+        cursor = largest = 0
+        for start, end in occupied:
+            largest = max(largest, start - cursor)
+            cursor = (max(cursor, end) + 127) // 128 * 128
+        return max(largest, window.nbytes - cursor) // 128 * 128
+
     def get_base_addr(
         self, memory: str | None = None, *, coreid: int | None = None, deviceid: int | None = None
     ) -> FixedMemoryAddress:
         """Return the global window or the local application window for coreid."""
         return self._worker._get_fixed_memory_address(self._worker_id, memory, coreid, deviceid)
+
+    def get_global_addr(
+        self, memory: str | None = None, *, coreid: int | None = None, deviceid: int | None = None
+    ) -> int:
+        """Return the group's WSE logical region base without mapping foreign business memory."""
+        return self._worker._get_fixed_global_address(self._worker_id, memory, coreid, deviceid)
+
+    def get_l2_addr(self, memory: str | None = None, *, coreid: int | None = None, deviceid: int | None = None) -> int:
+        """Return the selected Device's WSE logical region base for URMA operands.
+
+        Both local and remote URMA operands use their owning Device's logical
+        addresses. The Device ID selects a directory entry; a remote operand
+        additionally requires its group rank. This is an address lookup, not a
+        mapping or allocation of remote memory.
+        """
+        return l2_address(self.get_global_addr(memory, coreid=coreid, deviceid=deviceid))
+
+    def urma_alloc(
+        self, memory: str, *, shape, dtype, coreid: int | None = None, offset: int | None = None
+    ) -> FixedMemoryAddress:
+        """Select ordinary application storage on this Device for URMA.
+
+        SRAM (memory="local") requires coreid and allocates through alloc_local().
+        GM (memory="global") requires an explicit byte offset and returns a
+        validated ordinary fixed-window view, not a new allocation or a reservation.
+        The application plans non-overlapping GM ranges and drains their users before
+        reuse. Use the returned handle's l2_addr for local or remote URMA operands;
+        the remote owner is selected by group rank. Ordinary Tensor access still
+        uses the native address. The owning region must have a WSE logical address
+        before any storage is selected or allocated. Batcher GM availability is
+        independent of this check and is never exposed by this API.
+        """
+        if memory == "local":
+            if coreid is None or offset is not None:
+                raise ValueError("SRAM requires coreid and no offset")
+            # A native window can exist without a logical directory entry.
+            # Reject before publishing an ordinary allocation that URMA cannot use.
+            self.get_l2_addr(memory="local", coreid=coreid)
+            (address,) = self.alloc_local([coreid], shape=shape, dtype=dtype)
+            return address
+        if memory != "global" or coreid is not None or offset is None:
+            raise ValueError('specify memory="global" with offset, or memory="local" with coreid')
+        if isinstance(offset, bool):
+            raise ValueError("GM byte offset must be an integer, not bool")
+        shape = tuple(shape)
+        if not shape or any(isinstance(size, bool) or operator.index(size) <= 0 for size in shape):
+            raise ValueError("GM view requires a nonempty positive Tensor shape")
+        offset = operator.index(offset)
+        self.get_l2_addr(memory="global")
+        address = self.get_base_addr(memory="global") + offset
+        # Use exactly the ordinary Tensor view checks for dtype, byte alignment
+        # and extent. No new storage identity is published.
+        address.tensor(shape, dtype)
+        return address
+
+    def urma_free(self, address: FixedMemoryAddress) -> None:
+        """Free SRAM via free_local(); GM view release is a checked no-op, not a fence.
+
+        GM backing and identity remain live. The application must drain all
+        communicating users before reusing its explicitly placed GM range.
+        """
+        if not self._worker._release_urma_gm_view(self._worker_id, address):
+            self.free_local((address,))
 
     def alloc_local(self, cores, *, shape, dtype, deviceid: int | None = None) -> tuple[FixedMemoryAddress, ...]:
         """Reserve one aligned, bounded application allocation per Core, atomically.

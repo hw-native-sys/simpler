@@ -35,6 +35,24 @@ rt_wse_tensor(uint32_t core, const TensorCreateInfo &info, DepMode mode = DepMod
     return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info, mode);
 }
 
+// The chip entry can read the view rank. A recorded Graph can only forward its parameters.
+template <class Target>
+inline void rt_wse_add_peer_tensor(Target &target, const ChipTaskArgs &args, int first) {
+    if (first < 0 || first > args.scalar_count() - 2) throw std::out_of_range("invalid WSE peer Tensor index");
+    const int ndims = args.scalar(first + 1) & 0xff;
+    if (ndims < 1 || ndims > MAX_TENSOR_DIMS || first > args.scalar_count() - (2 + ndims))
+        throw std::out_of_range("invalid WSE peer Tensor arguments");
+    for (int i = 0; i < 2 + ndims; ++i)
+        target.add_scalar(args.scalar(first + i));
+}
+
+// Keep peer views together at the end of the Graph parameters and inherit the entire sequence.
+inline void rt_wse_forward_peer_args(CoreTaskArgs &task, const GraphTaskArgs &args, int first = 0) {
+    if (first < 0 || first >= args.scalar_count()) throw std::out_of_range("invalid WSE peer Tensor index");
+    for (int i = first; i < args.scalar_count(); ++i)
+        task.add_scalar(args.scalar(i));
+}
+
 // One input and one destination view, plus optional control dependencies.
 static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args, const WseCommSpec &spec = {}) {
     auto *ctx = current_orch_context();
