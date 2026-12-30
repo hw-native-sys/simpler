@@ -13,11 +13,11 @@ import json
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.dispatch_counts import capture_counts, single_dispatch
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import (
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
     assert_front_branch_independence,
     assert_index_dependencies,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.dispatch_counts import capture_counts, single_dispatch
 
 
 @pytest.fixture

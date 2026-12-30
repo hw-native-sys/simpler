@@ -40,7 +40,7 @@ The [pinned PTO CPU model](../../../pto_isa.pin) implements `syncCore()` in
 `pto/cpu/linx/runtime.hpp`. It returns immediately without a bound
 `currentCore`; otherwise it waits for that context's `activeMask`.
 The WSE executor binds PE identity, not a PTO Core context. The
-[Core4 test wrapper](../../../tests/st/wse/host_build_graph/dsv41/common/linx_core_context.h)
+[Core4 test wrapper](../../../tests/st/wse/host_build_graph/dsv41/kernels/incore/kernel.h)
 binds one explicitly.
 
 ## Reproduction

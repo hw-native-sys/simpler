@@ -186,8 +186,8 @@ arguments. The builder selects the capacity when it creates the image.
 ```
 
 The signature reserves the sum of the platform's Tensor and Scalar limits.
-A2/A3, A5 and A6 reserve 384 slots (256 + 128). WSE reserves 1536 slots
-(1024 + 512). A single argument and a full signature use the same SO offset
+A2/A3, A5 and A6 reserve 384 slots (256 + 128). WSE reserves 4608 slots
+(4096 + 512). A single argument and a full signature use the same SO offset
 on a given platform. Only the declared directions are scanned or copied
 into the runtime's registered signature.
 Read the first `sig_count()` directions through `signature()` or `sig(i)`.

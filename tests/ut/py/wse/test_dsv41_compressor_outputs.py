@@ -24,7 +24,7 @@ def deployment():
         batch=Mock(),
         device_ids=(0,),
         placement=(),
-        mode=program.layout.NORMALIZE,
+        mode=program.NORMALIZE,
         batches=2,
         layouts=(),
         frames=(),

@@ -12,7 +12,11 @@
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import Segment, classify_uploads, reconcile
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.resource_audit import (
+    Segment,
+    classify_uploads,
+    reconcile,
+)
 
 
 def test_split_and_packed_uploads_compare_actual_subinterval_bytes():

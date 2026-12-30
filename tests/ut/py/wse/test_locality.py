@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 from simpler.task_interface import DataType
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.locality import (
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.resource_audit import (
     Access,
     Address,
     Handoff,

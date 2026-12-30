@@ -11,15 +11,11 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <type_traits>
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
 
 namespace dsv41::gate {
-struct Layout {
-    uint32_t x, source, weight, scores, reduced, collective, collective_table, bias, scratch, selection, full, selected,
-        requests, external_q, external_s, pair, dispatch, workspace;
-};
-static_assert(sizeof(Layout) == 18 * 4);
 
 template <size_t N>
 struct Table {
@@ -49,7 +45,7 @@ inline constexpr uint32_t HiddenFullBytes = 80u * HiddenChunkBytes;
 inline constexpr uint32_t SelBytes = 48u;
 inline constexpr uint32_t SelFullBytes = 8u * SelBytes;
 
-inline constexpr uint32_t InputPlanOff = 64u;
+inline constexpr uint32_t InputNotifyOff = 64u;
 inline constexpr uint32_t NotifyOff = 2048u;
 inline constexpr uint32_t HiddenGatherNotifyStride = 128u;
 inline constexpr uint32_t HiddenAgNotifyOff = NotifyOff + 4u * HiddenGatherNotifyStride;
@@ -111,4 +107,113 @@ static_assert(
     64u
 );
 static_assert(PermOff + 128u <= BaseWsBytes);
+}  // namespace dsv41::gate
+
+namespace dsv41::draft {
+constexpr unsigned Ranks = 80, Tokens = 8, Valid = 7, TopK = 3, Experts = 128;
+constexpr unsigned LocalUp = 24, SharedUp = 36, UpRanks = LocalUp + SharedUp;
+constexpr unsigned XBytes = Tokens * 64 * 2, LogitBytes = Tokens * Experts * sizeof(float);
+constexpr unsigned HiddenBytes = Tokens * (2304 + 72);
+
+struct Selection {
+    int32_t ids[TopK];
+    float weights[TopK];
+};
+struct Dispatch {
+    uint64_t count;
+    int32_t rows[Tokens];
+};
+static_assert(sizeof(Selection) == 24 && sizeof(Dispatch) == 40);
+static_assert(std::is_trivially_copyable_v<Selection> && std::is_standard_layout_v<Selection>);
+static_assert(std::is_trivially_copyable_v<Dispatch> && std::is_standard_layout_v<Dispatch>);
+
+constexpr wse::DmaLayout<Ranks> selection_blocks() {
+    wse::DmaLayout<Ranks> blocks{};
+    for (unsigned r = 0; r < Tokens; ++r)
+        blocks[r] = {0, r * static_cast<unsigned>(sizeof(Selection)), sizeof(Selection)};
+    return blocks;
+}
+
+constexpr auto Selections = selection_blocks();
+constexpr auto SumReq = wse::uniform_requirements(Ranks, LogitBytes, wse::allreduce_requirements<float>);
+constexpr auto XReq = wse::uniform_requirements(Ranks, XBytes, wse::allgather_requirements);
+constexpr auto SelectReq = wse::uniform_requirements(Ranks, 0, [](unsigned, unsigned r, unsigned) {
+    return wse::allgatherv_requirements(r, Selections);
+});
+static_assert(XReq.scratch_bytes == 0 && SelectReq.scratch_bytes == 0);
+
+using Buffers = std::array<wse::CollectiveBuffer, Ranks>;
+struct GateTables {
+    wse::CollectiveGroup<Ranks> group;
+    Buffers sum, x, selection;
+};
+struct alignas(64) GateWorkspace {
+    GateTables table;
+    alignas(64) uint8_t scratch[SumReq.scratch_bytes];
+    alignas(64) uint8_t sum_notify[wse::collective_counter_bytes(SumReq.counter_count)];
+    alignas(64) uint8_t x_notify[wse::collective_counter_bytes(XReq.counter_count)];
+    alignas(64) uint8_t select_notify[wse::collective_counter_bytes(SelectReq.counter_count)];
+    alignas(64) float partial[Tokens * Experts], logits[Tokens * Experts];
+    alignas(64) uint8_t x_shards[Ranks * XBytes];
+    alignas(64) uint8_t radix[6464];
+    alignas(64) Selection choice;
+};
+static_assert(std::is_standard_layout_v<GateWorkspace> && sizeof(GateWorkspace) <= 128 * 1024);
+}  // namespace dsv41::draft
+
+namespace dsv41::gate {
+constexpr unsigned owner(unsigned b) {
+    if (b % 30 == 0) return 36 * (b / 30);
+    unsigned counts[4] = {1, 1, 1, 0};
+    unsigned region = 0;
+    for (unsigned i = 1; i <= b; ++i) {
+        if (i == 80) ++counts[3];
+        if (i % 30 == 0) continue;
+        region = 0;
+        for (unsigned j = 1; j < 4; ++j)
+            if (counts[j] < counts[region]) region = j;
+        ++counts[region];
+    }
+    return 36 * region + counts[region] - 1 + (region == 3 && b < 80);
+}
+constexpr unsigned up_slot(unsigned b) {
+    if (b >= 90 || b % 30 == 24 || b % 30 == 25) return 4;
+    return b % 30 < 24 ? 1 + b / 30 : 0;
+}
+constexpr unsigned up_lane(unsigned b) {
+    if (b < 90 && up_slot(b) == 4) return 30 + 2 * (b / 30) + b % 30 - 24;
+    return b % 30;
+}
+constexpr unsigned score_rank(unsigned b) {
+    const auto core = owner(b);
+    return core % 36 < 20 ? (core % 36) * 4 + core / 36 : 127;
+}
+constexpr unsigned model_size(unsigned score) { return score >= 80 ? 0 : 49152 + (score < 8 ? 1536 : 0); }
+struct Work {
+    unsigned scores, reduced, collective, collective_table, scratch, full, selected, bytes;
+    constexpr Work(unsigned score, unsigned slot, unsigned lane, bool keep) :
+        scores(
+            lane || !slot ? BaseWsBytes :
+            slot == 4     ? 226240 :
+                            228992
+        ),
+        reduced(scores + 12288),
+        collective(reduced + 12288),
+        collective_table(collective + 24576),
+        scratch(collective_table + 3264),
+        full(score >= 80 ? scores : scratch + (score < 8 ? 6464 : 0)),
+        selected(full + (slot == 4 || (slot && !lane) ? HiddenFullBytes : 0)),
+        bytes(selected + (!keep && slot && slot < 4 && !lane ? 384 : 0)) {}
+};
+constexpr Work work(unsigned b, bool keep) { return {score_rank(b), up_slot(b), up_lane(b), keep}; }
+constexpr unsigned dispatch_index(unsigned b) { return (up_slot(b) - 1) * 24 + up_lane(b); }
+// Seven control words precede the Gate tables. A published shared-only rank splits the gather mask.
+constexpr bool split_control(unsigned fields, unsigned cuts, unsigned word) {
+    return fields ? cuts == 8 && word == 2 : word < cuts - 7;
+}
+constexpr unsigned control_prefix(unsigned cuts) { return 4 * (cuts < 7 ? cuts : 7); }
+constexpr unsigned field_count(unsigned score, unsigned slot, unsigned lane, bool keep) {
+    return (score < 80 ? 2 : 0) + (score < 8) + (slot != 0) +
+           (slot && slot < 4 && !lane ? 2 + keep + 2 * (slot < 3) : 0);
+}
 }  // namespace dsv41::gate

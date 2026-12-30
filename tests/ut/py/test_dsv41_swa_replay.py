@@ -14,15 +14,15 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common import layer_precision
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import recipes_attention_rows
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import tolerances as layer_precision
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import logical_wo_weights, recipes_attention_rows
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import hc_pre
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import logical_wo_weights
-from tests.st.wse.host_build_graph.dsv41.cases.gate.golden import gate
-from tests.st.wse.host_build_graph.dsv41.cases.layers import context
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa import golden
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.recipes import measure_output, report_stages
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.golden import measure_output, report_stages
+from tests.st.wse.host_build_graph.dsv41.cases.operators.engram import golden as engram
+from tests.st.wse.host_build_graph.dsv41.cases.operators.gate.golden import gate
 
 
 def test_hc_pre_rounds_exponential_before_fp32_sigmoid():
@@ -38,7 +38,7 @@ def test_hc_pre_rounds_exponential_before_fp32_sigmoid():
 def test_swa_layer_reference_contract():
     assert {"make_inputs", "reference", "measure", "check"} <= set(golden.__all__)
     assert golden.reference is layer_math.layer_reference
-    assert golden.measure is layer_precision.measure
+    assert golden.measure is layer_precision.layer_measure
     assert golden.check is layer_precision.check
 
 
@@ -58,7 +58,7 @@ def test_swa_comparisons_share_one_reference(monkeypatch, layer):
             observations["attn_coefficients"] = 42
         return {"window": 3}
 
-    monkeypatch.setattr(layer_math.engram, "apply_to_layer", apply)
+    monkeypatch.setattr(engram, "apply_to_layer", apply)
     monkeypatch.setattr(layer_math, "evaluate_swa", evaluate)
     monkeypatch.setattr(layer_math, "layer_outputs", lambda _inputs, result: result)
     stages = {}

@@ -9,13 +9,15 @@
 
 """CPU-only negative checks for DSv4.1 layer reports."""
 
+import hashlib
 import json
 from types import SimpleNamespace
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import check_layer
-from tests.st.wse.host_build_graph.dsv41.cases.layers import test_context_128k as context
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import check_layer
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.strict_chain import test_strict_chain as context
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.strict_chain.predecessor_status import accepted_for_handoff
 
 
 def test_short_reuse_evidence_cannot_certify_128k(tmp_path):
@@ -81,3 +83,24 @@ def test_sync_requires_trace_when_requested(monkeypatch):
     monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
     with pytest.raises(AssertionError, match="trace prefix"):
         check_layer(binding, 24)
+
+
+def test_handoff_decision_is_bound_to_execution_and_verification(tmp_path):
+    execution = b'{"runs":1}'
+    assert accepted_for_handoff(tmp_path, {"status": "PASS"}, execution)
+    report = dict(status="FAIL", execution_status="PASS", protocol_status="PASS", application_status="FAIL")
+    path = tmp_path / "verification.json"
+    path.write_text(json.dumps(report))
+    assert not accepted_for_handoff(tmp_path, report, execution)
+    decision = dict(
+        disposition="accepted-for-handoff",
+        execution_sha256=hashlib.sha256(execution).hexdigest(),
+        verification_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    (tmp_path / "accepted-for-handoff.json").write_text(json.dumps(decision))
+    assert accepted_for_handoff(tmp_path, report, execution)
+    assert not accepted_for_handoff(tmp_path, dict(report, protocol_status="FAIL"), execution)
+    assert not accepted_for_handoff(tmp_path, report, execution + b" ")
+    path.write_text(json.dumps(report) + "\n")
+    assert not accepted_for_handoff(tmp_path, report, execution)
+    assert report["status"] == "FAIL"

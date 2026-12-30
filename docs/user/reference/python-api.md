@@ -616,7 +616,7 @@ ChipCallable.build(
 The scene compiler selects the platform automatically. For custom builds,
 omitting `platform` or selecting A2/A3, A5 or A6 reserves 384 signature slots
 for up to 256 Tensors and 128 Scalars together. Use `platform="wsesim"` for
-1536 slots supporting up to 1024 Tensors and 512 Scalars together. Unused
+4608 slots supporting up to 4096 Tensors and 512 Scalars together. Unused
 Scalar slots cannot hold additional Tensors, and vice versa.
 
 `ArgDirection` is `SCALAR`, `IN`, `OUT`, or `INOUT`. The signature list is

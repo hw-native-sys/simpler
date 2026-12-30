@@ -13,6 +13,8 @@ import numpy as np
 from ...common.golden.cann_hc import RMS_NORM_EPS
 from ...common.golden.numerics import bf16
 
+PREDICTIONS = (17, 42, 8, 29, 6, 33, 90, 129279)
+
 
 def target():
     ids = np.array([76, 17, 42, 8, 29, 6, 33, 90], np.int32)
@@ -24,10 +26,13 @@ def target():
     return ids, table, gamma
 
 
-def classifier(x, pre_mix, gamma):
+def classifier(x, pre_mix, gamma, *, first_mismatch):
     """Fit eight distinct vocabulary prototypes to the independent CPU recurrence."""
     h = bf16(np.sum(x * pre_mix[:, :, None], axis=1, dtype=np.float32)) * gamma
     rows = bf16(h / np.sqrt(np.mean(h * h, axis=1, keepdims=True) + RMS_NORM_EPS))
     weight = np.zeros((129280, 5120), np.uint16)
-    weight[[17, 42, 8, 29, 6, 33, 90, 129279]] = (rows.view(np.uint32) >> 16).astype(np.uint16)
+    indices = list(PREDICTIONS)
+    if first_mismatch:
+        indices[0], indices[-1] = indices[-1], indices[0]
+    weight[indices] = (rows.view(np.uint32) >> 16).astype(np.uint16)
     return weight

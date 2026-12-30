@@ -31,15 +31,10 @@ constexpr unsigned Notify = 17344;
 static_assert(StatsF64Scratch + StatsReq.scratch_bytes <= Notify);
 constexpr unsigned NotifyBytes = 512;
 constexpr unsigned Packet = Notify + NotifyBytes;
-constexpr unsigned Weight = Packet + 50688;
-constexpr unsigned WeightScales = Weight + 1966080;
-constexpr unsigned GateWeight = WeightScales + 61440;
-constexpr unsigned ImageMask = GateWeight + 1024;
-constexpr unsigned KV = ImageMask + 64;
+constexpr unsigned KV = 119744;
 constexpr unsigned Rows = KV + 5120, Codes = Rows + 768, Scales = Codes + 49152;
-constexpr unsigned Windows = 0, Multipliers = 32, Buckets = 64, Offsets = 160, Count = 256, TableIds = 260;
 static_assert(64 + static_cast<unsigned>(wse::collective_counter_bytes(StatsReq.counter_count)) <= NotifyBytes);
-static_assert(Notify == 17344 && Packet == 17856 && Weight == 68544 && KV == 2097152);
+static_assert(Notify == 17344 && Packet == 17856 && Packet + 50688 == 68544);
 
 struct Directory {
     uint8_t ready[64];
@@ -51,8 +46,23 @@ struct Directory {
 constexpr unsigned DirectoryBytes = 4608;
 constexpr unsigned LookupExtra = 51200;
 static_assert(sizeof(Directory) <= DirectoryBytes);
-constexpr unsigned lookup_base(unsigned rank, bool observe) {
-    return !observe ? KV : (rank == 0 ? Scales + 1536 : Rows + 192);
-}
-constexpr unsigned table_codes(unsigned count) { return (TableIds + 4 * count + 63) / 64 * 64; }
 }  // namespace dsv41::engram::layout
+
+namespace dsv41::engram {
+constexpr unsigned LayerOwners = 80;
+constexpr unsigned owner_rank(unsigned o) { return 4 * (o % 30) + o / 30; }
+constexpr unsigned work_bytes(unsigned rank) { return layout::Packet + 50688 + (rank < 4 ? layout::LookupExtra : 0); }
+constexpr unsigned directory_offset(unsigned rank) { return (work_bytes(rank) + 127) / 128 * 128; }
+constexpr unsigned workspace_bytes(unsigned o) {
+    return owner_rank(o) < LayerOwners ? directory_offset(owner_rank(o)) + layout::DirectoryBytes : 0;
+}
+constexpr unsigned PanelBytes = 128 * 320;
+constexpr unsigned PanelGroupBytes = 8 * PanelBytes;
+constexpr unsigned ScaleOffset = 6 * PanelGroupBytes;
+constexpr unsigned GateOffset = 61440;
+constexpr unsigned TableOffset = ScaleOffset + GateOffset + 1024;
+constexpr unsigned weight_bytes(unsigned o) {
+    const auto rank = owner_rank(o);
+    return rank < LayerOwners ? TableOffset + (rank < 4 ? 48 * 264 : 0) : 0;
+}
+}  // namespace dsv41::engram

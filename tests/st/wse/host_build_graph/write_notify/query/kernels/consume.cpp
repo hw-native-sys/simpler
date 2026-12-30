@@ -10,7 +10,7 @@
  */
 #include <wse/pipe_sync.h>
 
-#include "../../../dsv41/common/peer.h"
+#include "../../../dsv41/kernels/incore/kernel.h"
 #include "intrinsic.h"
 #include "tensor.h"
 

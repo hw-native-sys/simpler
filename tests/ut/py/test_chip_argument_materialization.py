@@ -142,7 +142,7 @@ def test_materialization_rechecks_grant_after_direction_change(registered):
             materialize_task_args(args, [binding])
 
 
-@pytest.mark.parametrize(("wse", "tensors", "scalars"), [(False, 256, 128), (True, 1024, 512)])
+@pytest.mark.parametrize(("wse", "tensors", "scalars"), [(False, 256, 128), (True, 4096, 512)])
 def test_materialized_chip_storage_checks_each_limit(wse, tensors, scalars):
     owner = mint_owner_instance_id()
     device = wrap_device_malloc(0x1000, 64, owner, 1)

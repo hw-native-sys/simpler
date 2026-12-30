@@ -9,31 +9,29 @@
 
 """Host unit tests for DSv4.1 C2 Full golden alignment contracts."""
 
-import struct
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import index_projection, layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import _a5_pv, recipes_attention_rows
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_encoding import fp4_pack
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import index_keys
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import fused_query_packet
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import index_keys
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import fp4_pack, fused_query_packet
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import main_cache_encoding
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import encode_fp8
-from tests.st.wse.host_build_graph.dsv41.cases.layers import context as layer_context
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import application as l2_application
-from tests.st.wse.host_build_graph.dsv41.common.indexer_qw import (
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context as layer_context
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import inputs as l2_application
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_qw.program import (
     index_cache_basis,
     require_index_cache_basis,
 )
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
-from tests.st.wse.host_build_graph.dsv41.operators.mla_prolog.kernels.orchestration import deploy as mla_deploy
-from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration import layout as q_layout
-from tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration.deploy import Binding as QaNormBinding
+from tests.st.wse.host_build_graph.dsv41.operators.q import program as q_layout
+from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 
 
 def test_a5_partial_tile_uses_zero_for_max_only():
@@ -119,7 +117,7 @@ def test_l2_application_comparison_rules_and_wse_flags():
     assert rules["slot0_result"] == dict(atol=0.002, rtol=0.016, max_nrms=0.008)
 
     # Context binding forwards cross_page_top512 and uses WSE mHC reductions for L2, L14, and L3.
-    with patch.object(layer_context.c2, "make_inputs", return_value=sample) as c2_inputs:
+    with patch.object(l2_application, "make_inputs", return_value=sample) as c2_inputs:
         assert layer_context.make_inputs(2, "cross_page_top512") is sample
     c2_inputs.assert_called_once_with("cross_page_top512")
 
@@ -135,53 +133,81 @@ def test_l2_application_comparison_rules_and_wse_flags():
 
 
 def test_qa_norm_output_endpoints_preserve_logical_rank_order():
-    cores = (tuple(reversed(range(80))),)
+    placement = tuple(reversed(range(120)))
+    with Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph") as worker:
+        worker.init()
+        values = dict(qa=np.ones((8, 1280), "f4"), gamma=np.ones(1280, "f4"))
+        binding = qa_norm.prepare(worker, values, cores=placement, publish_bf16=False)
+        try:
+            endpoints = binding.output_endpoints
+            assert list(endpoints["qr_codes"]) == list(range(80))
+            assert list(endpoints["qr_scales"]) == list(range(80))
+            shards = q_layout.pending_source(binding)["shards"]
+            assert isinstance(shards, list) and len(shards) == 80
+            for rank, shard in enumerate(shards):
+                assert isinstance(shard, dict)
+                assert (shard["owner"], shard["row"], shard["column"]) == (rank, rank // 10, 128 * (rank % 10))
+                packet = binding.args.tensor(rank)
+                for name, field, size, offset in (("qr_codes", "payload", 128, 0), ("qr_scales", "scale", 4, 128)):
+                    ep = shard[field]
+                    assert isinstance(ep, Endpoint)
+                    assert ep == endpoints[name][rank]
+                    assert (ep.child, ep.device_id, ep.core, ep.nbytes) == (
+                        0,
+                        0,
+                        placement[30 * (rank % 4) + rank // 4],
+                        size,
+                    )
+                    assert ep.address.base == int.from_bytes(packet.buffer.body, "little") + packet.byte_offset + offset
+        finally:
+            binding["batch"].close()
 
-    def windows(size):
-        return ({core: (rank, size) for rank, core in enumerate(cores[0])},)
 
-    binding = QaNormBinding(
-        cores=cores,
-        device_ids=(0,),
-        token_count=8,
-        worker=SimpleNamespace(device_memory=lambda worker_id=0: worker_id),
-        outputs={
-            name: dict(cores=cores, windows=windows(size)) for name, size in (("qr_codes", 128), ("qr_scales", 4))
-        },
+def test_fused_q_sram_layout(tmp_path):
+    import subprocess  # noqa: PLC0415
+
+    from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
+
+    compiler = KernelCompiler("wsesim")
+    source = tmp_path / "query.cpp"
+    source.write_text(r"""
+#include "operators/indexer_qw/kernels/orchestration/layout.h"
+#include <cassert>
+using namespace dsv41::indexer_qw;
+int main() {
+    IndexInputs fields{};
+    fields.rank[7]=7;
+    fields.token[7]=3;
+    for (bool c1 : {true,false}) {
+        fields.c1=c1;
+        unsigned width=c1?128:256;
+        unsigned first=17408+64;
+        assert(fields.half()==width);
+        assert(rope_start(fields,7)==first+7*width);
+        for (unsigned t=0;t<8;++t) {
+            unsigned expected=t==3?rope_start(fields,7)+7*width:first+(t-(t>3))*width;
+            assert(half_offset(fields,7,t)==expected);
+        }
+        assert(workspace_bytes(fields,7)==rope_start(fields,7)+64*width+24576);
+    }
+}
+""")
+    binary = tmp_path / "query"
+    subprocess.run(
+        [
+            compiler.gxx15.cxx_path,
+            "-std=c++17",
+            *["-I" + p for p in compiler.get_orchestration_include_dirs("host_build_graph")],
+            "-I" + str(compiler.project_root / "tests/st/wse/host_build_graph/dsv41"),
+            str(source),
+            str(compiler.project_root / "src/common/host_build_graph/host/orchestration/orch_binding.cpp"),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+        timeout=60,
     )
-
-    def endpoint(window, *, memory, child, core, device_id):
-        rank, size = window
-        assert child == 0 and device_id == 0 and rank == cores[0].index(core)
-        return Endpoint(SimpleNamespace(nbytes=size), size, child, core, device_id)
-
-    with patch("tests.st.wse.host_build_graph.dsv41.operators.qa_norm.kernels.orchestration.deploy.endpoint", endpoint):
-        endpoints = binding.output_endpoints
-    assert list(endpoints["qr_codes"]) == list(range(80))
-    assert list(endpoints["qr_scales"]) == list(range(80))
-    assert all(isinstance(ep, Endpoint) for ep in endpoints["qr_codes"].values())
-    with patch.object(mla_deploy, "TaskHandle", object):
-        source = mla_deploy.qr_source(endpoints["qr_codes"], endpoints["qr_scales"], object())
-    shards = source["shards"]
-    assert isinstance(shards, list)
-    for rank, shard in enumerate(shards):
-        assert isinstance(shard, dict)
-        assert (shard["owner"], shard["row"], shard["column"]) == (rank, rank // 10, 128 * (rank % 10))
-
-
-def test_fused_q_sram_layout():
-    for fused, profile, width in ((False, 2, 128), (True, 3, 256)):
-        frame = q_layout.Frame(7, (3, 0), range(8), local_weight=False, transform=False, fused_q=fused)
-        assert frame.sizes["rope"] == 64 * width
-        assert frame.sizes["other"] == 7 * width
-        assert frame.sizes.get("angles", 0) == (512 if fused else 0)
-        assert frame.outputs[3] == frame.offsets["rope"] + 7 * width
-        assert set(frame.outputs.values()) == set(struct.unpack("<16I", frame.projection_control())[8:])
-        post = q_layout.POST.unpack(frame.post_control(profile, 1))
-        assert post[2] == profile
-        assert post[4] == 64 * width
-    with pytest.raises(ValueError, match="direct quantization"):
-        q_layout.Frame(7, (3, 0), range(8), local_weight=False, transform=True, fused_q=True)
+    subprocess.run([str(binary)], check=True, timeout=10)
 
 
 def test_flash_layer_uses_checkpoint_rms_epsilon():
@@ -201,12 +227,12 @@ def test_k_orchestration_signatures():
     with (
         patch.object(k, "_kernel") as kernel,
         patch.object(k.indexer_exchange, "build_core"),
-        patch.object(k.indexer_runtime, "Program"),
+        patch.object(k, "Program"),
     ):
         k.build(build_dir="build")
     post, pipeline = kernel.call_args_list
     assert post.args[2] == [k.D.IN] * 5 + [k.D.INOUT] * 5 + [k.D.SCALAR]
-    assert pipeline.args[2] == [k.D.INOUT, k.D.IN] + [k.D.SCALAR] * 11
+    assert pipeline.args[2] == [k.D.INOUT, k.D.IN, k.D.IN] + [k.D.SCALAR] * 11
 
 
 def test_a5_pre_mix_rounds_between_k16_fragments():

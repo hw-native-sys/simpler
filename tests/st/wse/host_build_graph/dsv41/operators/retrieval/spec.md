@@ -1,0 +1,109 @@
+# Retrieval and ordered selection
+
+## C2 Full
+
+The C2 Full entry calls `scan_plan`, `bind_scan_fields` and `scan_children` for
+start 1, 1023 or 131064 on the default placement. Scan consumes the Post result
+and holds no model constants. Its private workspace follows the Indexer
+segment on each owner, aligned to 128 bytes.
+
+| Storage per owner (bytes) | Short | 128K |
+| ------------------------- | ----: | ---: |
+| Root and Merge | 56960 | 192640 |
+| Other stripe | 16512 | 149632 |
+| Additional server space on owners 0 through 7 | 24576 | 24576 |
+
+The active frame starts with the 128-byte plan. Local scores, stripe
+summaries, 8192 code bytes, 512 scale bytes and Merge summaries precede
+the 512-byte aligned scratch space. The last 16384 bytes carry collective
+state. An idle FA receiver has a 128-byte plan and an idle nonreceiver
+has a 16-byte participant record followed by communication state at byte
+64. Server storage starts after the frame reservation, including alignment.
+
+## Fields and roles
+
+The layer passes `decode_fields` the first page slot, the authorized field
+count and the context mode. Short and L14 requests grant 94 fields.
+Cross-page and 128K requests grant 200. Pinned short placement moves logical owner zero to core 143 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
+the layer. All three variants require UINT8 throughout the Scan range.
+
+Scan binds 6 or 112 independent split page slices, 8 roots and 80 FA heads
+in ascending physical core order within each column. All are contiguous
+byte vectors. Page words are unsigned 32-bit indices. The eight Cache
+replicas supply the local slices for active owners below 8. A remote
+reader uses its own page slice and requests data from owner modulo 8.
+A short batch needs six remote readers. A long batch has 14 per server.
+
+The 2052-byte selection vectors encode one signed count and 512 signed IDs.
+Only the first `4 * (1 + min(512, visible))` bytes are writable. The short
+batch retains a protected host suffix of minus ones. The long batch writes
+the complete vector. The eight Merge roots are distinct from the local
+FA heads even when both live on the same core.
+
+K138 uses eight byte tensors and two scalars per block. The first scalar
+selects the token and layer groups. The second carries the communication offset and role controls. Each block uses disjoint views of its own fields.
+
+| Role | Slots 0 through 7 |
+| ---- | ----------------- |
+| Active local Merge | Frame with server, Q, W, pages, K, S, root, FA head |
+| Active local stripe | Compute frame, Q, W, pages, K, S, communication with server if receiving, FA head or server |
+| Active remote Merge | Compute frame, Q, W, pages, communication, scratch, root, FA head |
+| Active remote stripe | Compute frame, Q, W, pages, reader and gather state, scratch, FA send state, FA head or remaining FA state |
+| Idle server | Roles, K, server, S, send count, receive words, self and peer state, FA head or token |
+| Idle participant | Roles, reader flag, server address, FA flag, send count, receive words, self and peer state, FA head or token |
+
+## Ordering and lifetime
+
+A single synchronous task waits for K and Post. Its eight ordered groups
+each have 15 blocks of four PEs. All blocks enter the layer barrier before
+serving requests. Active stripes score in input order and select locally.
+Long batches gather IDs and scores before global selection. Each root
+copies once to its own FA head and sends nine prefixes in stripe order.
+The token barrier and final layer barrier complete before the next task.
+K134 reads the primary FA heads on their original cores. The layer keeps
+the workspace through communication readback. The pair owner retains all
+eight roots and 80 heads through the last dependent run and its checks.
+
+## C1 Full and Rescan
+
+L20 consumes eight split-cache replicas and the current Index Post query
+records. L24 consumes L20's ordered candidates and cache with its own
+Post results. A later reuse layer reads the most recent selection.
+The caller supplies the start, rescan flag and ownership of the split
+pages. The independent L24 caller provides all active pages. Graph-local
+owners 0 through 7 borrow the K page range from the same cache generation.
+
+For token t let v = start + t + 1. Full assigns the interval of blocks
+[floor(bs/15), floor(b(s+1)/15)) to stripe s, where b = ceil(v/8).
+Each block contains up to eight rows. The rescan partitions by the actual
+candidate count and moves a partial block to the end of its own stripe.
+Capacity bounds cover all counts up to min(b, 2048). A zero-row participant
+still joins the two gather barriers and both publication barriers. An empty
+merge can consume a candidate header without a page, Q or W.
+
+Each local page word is U32. The 120 candidate headers use 8196 bytes each.
+The 80 selection headers use 2052 bytes each. Each header stores a signed
+I32 Count followed by signed I32 IDs, contiguous and four-byte aligned.
+Each field has its own U8 allocation. An inactive reader has no page
+operand. Its slot carries a disjoint part of the local Plan that it reads.
+Full broadcasts a selection to ten local readers and candidates to fifteen
+stripes. Rescan reads the original candidate header and broadcasts only the
+new selection. The Host protects unused suffixes with -1. K138 fills any
+runtime shortfall inside its authorized prefix before publication.
+
+## Direct entry
+
+The standalone entry consumes separate split K/S roots, eight server
+workspaces, per-stripe work and active inputs, selection roots and FA
+receivers. The explicit placement describes each stripe's core, token-local
+slot, merge stripe and server rank. Shared server workspaces place the
+24576-byte server after the compute frame. A non-stripe server and an
+external FA receiver on one core share one block. External notification
+storage is private to that receiver. A separate rescan invocation may
+include K134 in the same graph. The attention inputs follow the scan fields
+and K134 receives the local selection views from the producer.
+
+The Worker owns prepared data until completion. Replay retains immutable
+inputs and resets the communication state. Rebinding invalidates the old
+batch. A replacement of the cache invalidates the old generation before
+its first write.

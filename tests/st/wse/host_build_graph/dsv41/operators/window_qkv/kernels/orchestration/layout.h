@@ -23,19 +23,11 @@ struct Table {
 };
 inline constexpr uint64_t QR_INPUT = 0;
 inline constexpr uint64_t QR_SCALES = 10240;
-inline constexpr uint64_t WQ = 10560;
-inline constexpr uint64_t SQ = 665920;
-inline constexpr uint64_t ROTATION = 686400;
-inline constexpr uint64_t QUERY = 688448;
-inline constexpr uint64_t HIDDEN = 0;
-inline constexpr uint64_t KV_CODES = 2048;
-inline constexpr uint64_t KV_SCALES = 3072;
-inline constexpr uint64_t WKV = 3136;
-inline constexpr uint64_t SKV = 68672;
-inline constexpr uint64_t KV_SUM = 70720;
-inline constexpr uint64_t KV_ROTATION = 87104;
-inline constexpr uint64_t KV_BYTES = 89152;
+inline constexpr uint64_t WQ = 0, SQ = 655360;
+inline constexpr uint64_t KV_CODES = 0, KV_SCALES = 1024;
+inline constexpr uint64_t WKV = 0, SKV = 65536;
 
+inline constexpr uint32_t SumOffset = 1088, CommOffset = 17472;
 inline constexpr uint32_t KV_RANKS = 40;
 inline constexpr uint32_t KV_PAYLOAD = 8u * 512u * sizeof(float);
 inline constexpr auto KV_REDUCE_REQ =

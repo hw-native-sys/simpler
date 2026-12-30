@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
@@ -52,6 +53,10 @@ struct Header {
     uint32_t is_recv;
     uint8_t gather_perm[4][8];
 };
+inline constexpr uint32_t ReceiveFlag = WorkspaceBytes - 4;
+inline constexpr uint32_t Representative = HeaderOff + offsetof(Header, is_rep);
+inline constexpr uint32_t GatherSize = HeaderOff + offsetof(Header, gather_n);
+static_assert(BcastTblOff + sizeof(Table<20>) <= ReceiveFlag);
 static_assert(sizeof(Header) == 64);
 static_assert(wse::uniform_requirements(9, ShardBytes, wse::gather_requirements).scratch_bytes <= GatherScratchCap);
 static_assert(

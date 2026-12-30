@@ -9,17 +9,25 @@
 
 """L25 CPU reference for the live L20/L24 handoff and four expert slots."""
 
+import argparse
 import hashlib
 import io
 import json
+import sys
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from unittest.mock import patch
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math, remote_experts
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import experts as remote_experts
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import recipes as replay
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import (
     c1_reuse_attention,
+    recipes_mx_dot,
+    recipes_wo,
     rotate,
     update_window,
     window_qkv,
@@ -31,30 +39,58 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import (
     hc_pre_rms,
     recipes_rms_norm,
 )
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.gate import select_from_logits
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode, rms_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.projection import recipes_mx_dot, recipes_wo
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.quant import quantize
-from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn_golden
-from tests.st.wse.host_build_graph.dsv41.cases.gate import golden as gate_golden
-from tests.st.wse.host_build_graph.dsv41.cases.gate import wse_views as gate_views
-from tests.st.wse.host_build_graph.dsv41.cases.layers.c1_inputs import expert_inputs, front_inputs
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.golden import make_inputs as source_inputs
-from tests.st.wse.host_build_graph.dsv41.cases.layers.predecessors import bind_selection, private_window_and_cache
-from tests.st.wse.host_build_graph.dsv41.cases.layers.production_moe import reference_experts
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import reference_experts
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16, mx_decode, quantize, rms_norm
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.tolerances import (
+    GATE_WEIGHT,
+    HC_COEFFICIENT,
+    LAYER_OUTPUT,
+    MOE_OUTPUT,
+    QKV_BF16,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import expert_inputs, front_inputs
+from tests.st.wse.host_build_graph.dsv41.cases.operators.ffn import golden as ffn_golden
+from tests.st.wse.host_build_graph.dsv41.cases.operators.gate import golden as gate_golden
+from tests.st.wse.host_build_graph.dsv41.cases.operators.gate import golden as gate_views
+from tests.st.wse.host_build_graph.dsv41.cases.operators.gate.golden import select_from_logits
+
+from .inputs import make_inputs
 
 PRECISION_CHECK = "layer_precision"
 
 
-def make_inputs(case):
-    inp = source_inputs("l20_c1_full")
-    inp.options["layer"] = 25
+# CANN Recipes 2239704f, ops/ascendc/examples/:
+# test_npu_hc_pre.py:39-79,234-243 (separate pre/post/comb outputs).
+# test_npu_moe_gating_top_k.py:155-213 (384 experts, top-k 6).
+# test_npu_kv_compress_epilog_v2.py:376-387 (512-wide MXFP8, BF16 scales).
+COEFFICIENTS = {"attn_coefficients", "ffn_coefficients"}
+MHC_OUTPUTS = COEFFICIENTS | {"ffn_pre"}
+EXACT = {"window", "selected"}
+MHC_DIFF = HC_COEFFICIENT.diff_thd
+MHC_BAD_FRACTION = HC_COEFFICIENT.pct_thd
+GATE_WEIGHT_TOLERANCE = (GATE_WEIGHT.atol, GATE_WEIGHT.rtol)
 
-    base, cache, incoming = private_window_and_cache(inp, layer=25, cache_layer=20)
-    bind_selection(inp, base, cache, incoming, id_layer=24)
-    # The input factory already quantized the rows that other ranks request
-    # with the round-up MX rule of production routing (``ep_mx``).
-    return inp
+# Rules come from the shared table: recipes operator tests first, then the
+# matching PyPTO-Lib layer/operator checks.
+QKV_TOLERANCE = (QKV_BF16.atol, QKV_BF16.rtol, QKV_BF16.max_error_ratio)
+PY_PTO_TOLERANCES = {
+    "attn_norm": QKV_TOLERANCE,
+    "qa": QKV_TOLERANCE,
+    "qr": QKV_TOLERANCE,
+    "attention": QKV_TOLERANCE,
+    "attn_residual": (1e-2, 1e-2, 0.01),
+    "ffn_norm": QKV_TOLERANCE,
+    "dispatch_input": QKV_TOLERANCE,
+}
+
+# The MoE outputs follow the rule of the MoE output of PyPTO-Lib and the layer
+# output the rule of the layer output there, as the L24 replay does. Expert
+# observations use their standalone comparator instead.
+PY_PTO_TOLERANCES.update(
+    routed_output=(MOE_OUTPUT.atol, MOE_OUTPUT.rtol, MOE_OUTPUT.max_error_ratio),
+    ffn_output=(MOE_OUTPUT.atol, MOE_OUTPUT.rtol, MOE_OUTPUT.max_error_ratio),
+    layer_output=(LAYER_OUTPUT.atol, LAYER_OUTPUT.rtol, LAYER_OUTPUT.max_error_ratio),
+)
 
 
 def logical_inputs(sample):
@@ -317,3 +353,237 @@ def output_comparisons(expected, results):
         )
         for name, checks in grouped.items()
     }
+
+
+def _compare_mhc(value, reference, delta):
+    denom = np.maximum(np.maximum(np.abs(value), np.abs(reference)), (2.0**-14) / MHC_DIFF) + 1e-9
+    relative_diff = np.where(delta < MHC_DIFF, delta, delta / denom)
+    bad = int(np.count_nonzero(relative_diff > MHC_DIFF))
+    return dict(
+        passed=bad / value.size <= MHC_BAD_FRACTION,
+        out_of_tolerance=bad,
+        elements=value.size,
+        max_relative_diff=float(relative_diff.max()),
+    )
+
+
+def compare_tensor(name, value, reference):
+    if value is None:
+        return {"pass": False, "reason": "missing observation"}
+    if value.shape != reference.shape or value.dtype != reference.dtype:
+        return {"pass": False, "reason": "shape/dtype mismatch", "actual": [list(value.shape), value.dtype.str]}
+
+    if name.startswith("slot"):
+        if name.endswith(("_hidden_codes", "_hidden_scales", "_output")):
+            kind = {"codes": "codes", "scales": "scales", "output": "result"}[name.rsplit("_", 1)[-1]]
+            result = ffn_golden.measure(value, reference, kind)
+        else:
+            result = gate_golden.measure(value, reference)
+        return {"pass": result["passed"], **result}
+
+    if name in EXACT:
+        bad = int(np.count_nonzero(value != reference))
+        return {"pass": bad == 0, "different_elements": bad}
+    if not (np.isfinite(value).all() and np.isfinite(reference).all()):
+        return {"pass": False, "reason": "non-finite values"}
+
+    value, reference = value.astype(np.float32, copy=False), reference.astype(np.float32, copy=False)
+    delta = np.abs(value - reference)
+    max_abs = float(delta.max())
+
+    if name in MHC_OUTPUTS:
+        parts = {"pre": slice(0, 4)}
+        if name in COEFFICIENTS:
+            parts.update(post=slice(4, 8), comb=slice(8, 24))
+        results = {
+            key: _compare_mhc(value[..., cols], reference[..., cols], delta[..., cols]) for key, cols in parts.items()
+        }
+        return {
+            "pass": all(result["passed"] for result in results.values()),
+            "method": "cann_recipes_data_compare",
+            "diff_thd": MHC_DIFF,
+            "pct_thd": MHC_BAD_FRACTION,
+            "max_abs": max_abs,
+            "parts": results,
+        }
+
+    if name == "weights":
+        atol, rtol = GATE_WEIGHT_TOLERANCE
+        max_error_ratio = 0.0
+        method = "cann_recipes_allclose"
+    else:
+        atol, rtol, max_error_ratio = PY_PTO_TOLERANCES[name]
+        method = "pypto_ratio_allclose"
+
+    bad = int(np.count_nonzero(delta > atol + rtol * np.abs(reference)))
+    allowed = round(max_error_ratio * value.size)
+    return {
+        "pass": bad <= allowed,
+        "method": method,
+        "atol": atol,
+        "rtol": rtol,
+        "max_error_ratio": max_error_ratio,
+        "max_abs": max_abs,
+        "out_of_tolerance": bad,
+        "allowed_out_of_tolerance": allowed,
+        "elements": value.size,
+    }
+
+
+def compare_observations(actual, expected, *, names):
+    actual, expected = dict(actual), dict(expected)
+    if "selected" in actual and "selected" in expected and actual["selected"].shape == expected["selected"].shape:
+        for side in (actual, expected):
+            order = side["selected"].argsort(axis=1, kind="stable")
+            for name in ("selected", "weights"):
+                if name in side and side[name].shape == expected[name].shape:
+                    side[name] = np.take_along_axis(side[name], order, axis=1)
+    return {name: compare_tensor(name, actual.get(name), expected[name]) for name in names}
+
+
+def compare_combine(actual, expected):
+    """Require numeric equality at each boundary when the operands are identical.
+
+    Positive and negative zero compare equal; the bits are not compared.
+    """
+    results = {}
+    for name, reference in expected.items():
+        value = actual[name]
+        if value.shape != reference.shape or value.dtype != reference.dtype:
+            results[name] = {"pass": False, "reason": "shape/dtype mismatch"}
+        elif not (np.isfinite(value).all() and np.isfinite(reference).all()):
+            results[name] = {"pass": False, "reason": "non-finite values"}
+        else:
+            different = int(np.count_nonzero(value != reference))
+            results[name] = {
+                "pass": different == 0,
+                "different_elements": different,
+                "elements": value.size,
+                "max_abs": float(np.abs(value - reference).max()),
+            }
+    return results
+
+
+def compare_layer(actual, prefix, tail, same_dispatch, remote_rows):
+    """Compare the observations with references that use different operands.
+
+    ``prefix`` and ``tail`` come from the independent CPU forward and decide
+    the outcome. ``same_dispatch`` evaluates every expert and the tail again
+    from the dispatch, the attention residual and the mHC coefficients the NPU
+    produced; it is a diagnostic and never decides the outcome. The
+    same-input combine feeds the expert rows of the NPU and the remote rows
+    that entered its combine (``remote_rows``) to the CPU combine of the
+    Golden, and must equal the routed and the FFN output of the NPU. The
+    same-input HC Post feeds the FFN output, the attention residual and the
+    FFN coefficients the NPU produced to the HC Post of the Golden and
+    compares it with the final output of the NPU. ``same_dispatch`` and
+    ``same_input_combine`` check that the NPU computes what its operands
+    imply; ``pre_dispatch`` and ``post_dispatch`` check that these operands
+    agree with the independent reference. The equality of the combine is
+    numeric: positive and negative zero compare equal.
+    """
+    names = list(tail)
+    replay_combine = layer_math.combine_experts(
+        expert_result(actual["selected"], actual["weights"], actual), remote_rows
+    )
+    stages = dict(
+        pre_dispatch=compare_observations(actual, prefix, names=prefix),
+        post_dispatch=compare_observations(actual, tail, names=names),
+        same_dispatch=compare_observations(actual, same_dispatch, names=names),
+        same_input_combine=compare_combine(actual, replay_combine),
+        hc_post_same_input={replay.HC_POST_SAME_INPUT: replay.hc_post_same_input(actual)},
+    )
+
+    attribution = dict(
+        with_same_dispatch=stages["same_dispatch"]["routed_output"],
+        independent=stages["post_dispatch"]["routed_output"],
+    )
+    return stages, attribution, replay.passed(stages, diagnostic={"same_dispatch"})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--compat-unused-indexer-imports", action="store_true")
+    args = parser.parse_args()
+
+    recipes, wse = Path.cwd().resolve(), Path(__file__).resolve().parents[8]
+    if replay.decoder_revision(recipes) != replay.RECIPES_REVISION:
+        parser.error(f"run from the Recipes checkout at {replay.RECIPES_REVISION}")
+    sources = dict(recipes=replay.decoder_source_status(recipes), wse=replay.decoder_source_status(wse))
+    args.out.mkdir(parents=True, exist_ok=False)
+
+    sample = make_inputs("l25_c1_reuse")
+    inputs = logical_inputs(sample)
+    prefix, experts, _ = evaluate_device(sample, logical=inputs)
+    expert_digests = replay.expert_input_digests(expert_inputs(sample))
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sys, "path", [path for path in sys.path if Path(path).resolve() != wse]))
+        stack.enter_context(replay.recipes_model_namespace())
+        if args.compat_unused_indexer_imports:
+            replay.optional_imports(stack)
+        import torch  # noqa: PLC0415
+        import torch_npu  # noqa: PLC0415
+        from models.deepseek_v4_1.models import modeling_deepseek  # noqa: PLC0415
+
+        wanted = recipes / "models/deepseek_v4_1/models/modeling_deepseek.py"
+        if Path(modeling_deepseek.__file__).resolve() != wanted:
+            raise RuntimeError(f"production module resolved outside the pin: {modeling_deepseek.__file__}")
+        with torch.inference_mode():
+            actual = replay.run_layer(inputs, sample)
+
+    # The acceptance reference is the independent CPU forward, from the logical
+    # inputs through the tail. The dispatch the NPU produced only enters the
+    # diagnostic reference.
+    tail = reference_post_dispatch(sample, prefix, experts)
+    remote_rows = actual["remote_rows"]
+    same_dispatch = reference_from_dispatch(sample, actual, remote_rows=remote_rows)
+    stages, attribution, passed = compare_layer(actual, prefix, tail, same_dispatch, remote_rows)
+
+    inputs.update(
+        external=sample.tensors["ep"].data,
+        requests=np.array(
+            [(slot, rank, token) for slot, route in enumerate(sample.options["slot_rows"]) for rank, token in route],
+            "i4",
+        ),
+    )
+    inputs.update(
+        {f"expert_{name}_digest": np.frombuffer(bytes.fromhex(digest), "u1") for name, digest in expert_digests.items()}
+    )
+    report = dict(
+        case="l25_c1_reuse",
+        recipes_revision=replay.RECIPES_REVISION,
+        golden_revision=replay.decoder_revision(wse),
+        source_status=sources,
+        production_source=str(wanted),
+        input_sha256=replay.input_sha256(inputs),
+        local_combine="torch_npu.npu_moe_token_unpermute with FP32 probs",
+        expert_weight_sha256=expert_digests,
+        predecessors=sample.incoming.get("provenance", []),
+        torch=torch.__version__,
+        torch_npu=torch_npu.__version__,
+        numpy=np.__version__,
+        device=torch.npu.get_device_name(0),
+        rms_norm_eps=actual.get("rms_norm_eps"),
+        results=stages,
+        routed_attribution=attribution,
+        tail_reference="independent CPU forward",
+        passed=passed,
+    )
+
+    text = json.dumps(report, indent=2) + "\n"
+    (args.out / "report.json").write_text(text, encoding="utf-8")
+    # The observations of the NPU and the references they were compared with, as the L24 replay saves them.
+    np.savez_compressed(
+        args.out / "observations.npz",
+        **{f"actual_{name}": value for name, value in actual.items() if isinstance(value, np.ndarray)},
+        **{f"expected_{name}": value for name, value in prefix.items() if isinstance(value, np.ndarray)},
+        **{f"tail_{name}": value for name, value in tail.items() if isinstance(value, np.ndarray)},
+    )
+    print(text, end="")
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

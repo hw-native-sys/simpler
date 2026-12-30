@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Dynamic peer/region tables retain explicit GM grants and native SRAM routes."""
+"""Dynamic sources retain explicit GM grants and native SRAM routes."""
 
 import json
 import os
@@ -20,8 +20,8 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.common import peer_binding, tensor_transfer
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.communication import tensor_transfer
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
 from tests.st.wse.host_build_graph.shared_sram.program import upload
@@ -34,7 +34,7 @@ pytestmark = [
 ]
 
 
-def register(worker, platform):
+def register(worker, platform, regions=False):
     kernels = Path(__file__).parent / "kernels"
     include = [str(kernels.parents[1] / "dsv41")]
     publish = worker.register(
@@ -47,14 +47,14 @@ def register(worker, platform):
             extra_include_dirs=include,
         )
     )
-    signature = [D.IN, D.IN, D.INOUT] + [D.IN] * 8
+    signature = [D.IN, D.INOUT] + [D.IN] * (8 if regions else 4) + [D.SCALAR]
     consume = worker.register(
         build_callable(
             platform,
             kernels,
             "dynamic_read_orchestration.cpp",
-            signature + [D.SCALAR] * 3,
-            [("dynamic_read.cpp", signature + [D.SCALAR] * 4)],
+            signature,
+            [("dynamic_read.cpp", signature)],
             extra_include_dirs=include,
         )
     )
@@ -64,35 +64,48 @@ def register(worker, platform):
 def candidates(entries, binding, memories, child):
     tensors = []
     for index, source in enumerate(entries):
-        if peer_binding.sram_visible(memories[child], source):
+        if tensor_transfer.sram_visible(memories[child], source):
             tensors.append(source.tensor())
         else:
-            tensors.append(binding.publications[index][child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8))
-    return (tensors + tensors)[:8]
+            tensors.append(binding.addresses[index][child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8))
+    return tensors
 
 
-def opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, gates, output):
+def source_views(sources, regions):
+    if not regions:
+        return tuple(sources)
+    return tuple(source.slice(start, length) for source in sources for start, length in ((0, 64), (128, 4)))
+
+
+def read_args(inputs, selector, output, regions, *, gated=False):
+    args = TaskArgs()
+    args.add_tensor(selector, TensorArgType.INPUT)
+    args.add_tensor(output, TensorArgType.INOUT)
+    for tensor in inputs:
+        args.add_tensor(tensor, TensorArgType.INPUT)
+    args.add_scalar(int(regions) | (2 if gated else 0))
+    return args
+
+
+def opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, gates, output, inputs):
     arrival_read, arrival_write, gate_read, gate_write = gates
     memory = worker.device_memory(worker_id=0)
     selector = memory.alloc_local([6], shape=(3,), dtype=DataType.UINT32)[0]
     target = memory.alloc_local([6], shape=(result_bytes,), dtype=DataType.UINT8)[0]
     upload(worker, selector, np.array([2, arrival_write, gate_read], dtype=np.uint32))
-    args = TaskArgs()
-    args.add_tensor((binding.tables if regions else binding.endpoints)[0], TensorArgType.INPUT)
-    args.add_tensor(selector.tensor(shapes=(3,), dtype=DataType.UINT32), TensorArgType.INPUT)
-    args.add_tensor(target.tensor(shapes=(result_bytes,), dtype=DataType.UINT8), TensorArgType.INOUT)
-    # Grant retention comes solely from bind(), with no imported Tensor operands.
-    for _ in range(8):
-        args.add_tensor(sources[0].tensor(), TensorArgType.INPUT)
-    args.add_scalar(int(regions) | 2)
-    args.add_scalar(0)
-    args.add_scalar(result_bytes)
+    args = read_args(
+        inputs,
+        selector.tensor((3,), DataType.UINT32),
+        target.tensor((result_bytes,), DataType.UINT8),
+        regions,
+        gated=True,
+    )
     config = CallConfig()
     config.enable_chip_swimlane = 2
     config.output_prefix = str(output)
 
     def root(orch, _args, _config):
-        binding.bind(orch)
+        orch.get_domain(binding.domain.ref)
         orch.submit_next_level(consume, args, config, worker=0)
 
     handle = worker.submit(worker.register(root, kind="orch"))
@@ -100,7 +113,7 @@ def opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, ga
         poller.register(arrival_read, selectors.EVENT_READ)
         assert poller.select(30), "opaque consumer never arrived at the gate"
     assert os.read(arrival_read, 1) == b"\x01"
-    # The opaque selector could choose this direct peer, absent from the task operands.
+    # All possible direct sources stay live until the gated reader completes.
     with pytest.raises(RuntimeError, match="in-flight"):
         worker.device_memory(worker_id=1).free_local([sources[1].address])
     binding.domain.release()
@@ -122,7 +135,7 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
         platform=st_platform,
         runtime="host_build_graph",
     )
-    publish, consume = register(worker, st_platform)
+    publish, consume = register(worker, st_platform, regions)
     try:
         worker.init()
         memories = [worker.device_memory(worker_id=child) for child in range(4)]
@@ -132,12 +145,7 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
             Endpoint(memory.alloc_local([2], shape=(size,), dtype=DataType.UINT8)[0], size, child, 2, devices[child])
             for child, memory in enumerate(memories)
         ]
-        records = [
-            peer_binding.Region(member, offset, source.slice(start, length))
-            for member, source in enumerate(sources)
-            for offset, start, length in ((0, 0, 64), (192, 128, 4))
-        ]
-        entries = tuple(region.endpoint for region in records) if regions else tuple(sources)
+        entries = source_views(sources, regions)
         selectors = {
             child: [memories[child].alloc_local([6], shape=(1,), dtype=DataType.UINT32)[0] for _ in range(4)]
             for child in (0, 2)
@@ -153,56 +161,38 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
 
         def root(orch, _args, _config):
             if not saved:
-                kwargs = dict(
-                    global_offset=8192,
-                    device_ids=devices,
-                    temporary_buffers=temporary,
-                    grant_allocator=partial(orch.get_or_allocate_domain, name="dynamic", retain_after_run=True),
-                )
-                if regions:
-                    binding = peer_binding.prepare_regions(
-                        worker,
-                        records,
+                saved.append(
+                    tensor_transfer.prepare_publications(
+                        entries,
                         memories,
-                        members=4,
-                        consumer_devices_by_region=[{devices[0], devices[2]}] * 8,
-                        **kwargs,
+                        [{devices[0], devices[2]}] * len(entries),
+                        devices,
+                        8192,
+                        grant_allocator=partial(orch.get_or_allocate_domain, name="dynamic", retain_after_run=True),
                     )
-                else:
-                    binding = peer_binding.prepare_peers(
-                        worker, sources, memories, consumer_devices={devices[0], devices[2]}, **kwargs
-                    )
-                saved.append(binding)
-            binding = saved[0].bind(orch)
+                )
+            binding = saved[0]
+            orch.get_domain(binding.domain.ref)
             operands = {child: candidates(entries, binding, memories, child) for child in (0, 2)}
             for index, source in enumerate(entries):
                 args = TaskArgs()
                 args.add_tensor(source.tensor(), TensorArgType.INPUT)
                 args.add_tensor(
-                    binding.publications[index][source.child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8),
+                    binding.addresses[index][source.child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8),
                     TensorArgType.INOUT,
                 )
                 config = CallConfig()
                 config.enable_chip_swimlane = 2
                 config.output_prefix = str(tmp_path / str(batch) / f"publish-{index}")
                 orch.submit_next_level(publish, args, config, worker=source.child)
-            tables = binding.tables if regions else binding.endpoints
             for child in (0, 2):
                 for choice in range(4):
-                    args = TaskArgs()
-                    args.add_tensor(tables[child], TensorArgType.INPUT)
-                    args.add_tensor(
-                        selectors[child][choice].tensor(shapes=(1,), dtype=DataType.UINT32), TensorArgType.INPUT
+                    args = read_args(
+                        operands[child],
+                        selectors[child][choice].tensor((1,), DataType.UINT32),
+                        outputs[child][choice].tensor((result_bytes,), DataType.UINT8),
+                        regions,
                     )
-                    args.add_tensor(
-                        outputs[child][choice].tensor(shapes=(result_bytes,), dtype=DataType.UINT8),
-                        TensorArgType.INOUT,
-                    )
-                    for tensor in operands[child]:
-                        args.add_tensor(tensor, TensorArgType.INPUT)
-                    args.add_scalar(int(regions))
-                    args.add_scalar(child)
-                    args.add_scalar(result_bytes)
                     config = CallConfig()
                     config.enable_chip_swimlane = 2
                     config.output_prefix = str(tmp_path / str(batch) / f"read-{child}-{choice}")
@@ -215,10 +205,7 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
             ]
             for source, value in zip(sources, values, strict=True):
                 upload(worker, source.address, np.frombuffer(value, dtype=np.uint8))
-            temporary = []
             worker.submit(root_entry).wait(timeout=90)
-            for host in temporary:
-                worker.release_buffer(host)
             for child in (0, 2):
                 for choice in range(4):
                     expected = values[choice][:64] + values[choice][128:132] if regions else values[choice]
@@ -227,7 +214,17 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
         assert binding.domain.mapping_size == (8 if regions else 4) * 4096
         expected = values[2][:64] + values[2][128:132] if regions else values[2]
         assert (
-            opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, gates, tmp_path / "opaque")
+            opaque_lifetime(
+                worker,
+                binding,
+                consume,
+                sources,
+                regions,
+                result_bytes,
+                gates,
+                tmp_path / "opaque",
+                candidates(entries, binding, memories, 0),
+            )
             == expected
         )
 
@@ -240,7 +237,7 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
         before = starts()
 
         def stale(orch, _args, _config):
-            binding.bind(orch)
+            orch.get_domain(binding.domain.ref)
 
         with pytest.raises((ValueError, RuntimeError), match="released|live|ready|unknown"):
             worker.submit(worker.register(stale, kind="orch")).wait(timeout=90)
@@ -329,7 +326,7 @@ def test_full_record_transfer_fanout_routes_pages_and_cached_release(tmp_path, s
                 operands = [t for rank, t in consumers if rank == child]
                 assert len(operands) == 4
                 for source, operand in zip(sources, operands, strict=True):
-                    if peer_binding.sram_visible(memories[child], source):
+                    if tensor_transfer.sram_visible(memories[child], source):
                         assert operand.buffer.identity == source.address.identity
                         assert operand.byte_offset == source.tensor().byte_offset
                     else:
@@ -416,7 +413,7 @@ def test_cached_direct_tables_reject_reallocated_source_identity(tmp_path, st_pl
         platform=st_platform,
         runtime="host_build_graph",
     )
-    _publish, consume = register(worker, st_platform)
+    _publish, consume = register(worker, st_platform, regions)
     try:
         worker.init()
         memories = [worker.device_memory(worker_id=i) for i in range(4)]
@@ -424,45 +421,18 @@ def test_cached_direct_tables_reject_reallocated_source_identity(tmp_path, st_pl
         sources = [Endpoint(address[0], 512, child, 2, devices[child]) for child, address in enumerate(allocations)]
         for source in sources:
             upload(worker, source.address, np.full(512, 37, dtype=np.uint8))
-        if regions:
-            records = tuple(
-                peer_binding.Region(rank, offset, source.slice(start, size))
-                for rank, source in enumerate(sources)
-                for offset, start, size in ((0, 0, 64), (192, 128, 4))
-            )
-            binding = peer_binding.prepare_regions(
-                worker,
-                records,
-                memories,
-                members=4,
-                consumer_devices_by_region=[set(devices)] * 8,
-                device_ids=devices,
-                global_offset=8192,
-            )
-        else:
-            binding = peer_binding.prepare_peers(
-                worker,
-                sources,
-                memories,
-                consumer_devices=devices,
-                device_ids=devices,
-                global_offset=8192,
-            )
+        entries = source_views(sources, regions)
+        assert all(tensor_transfer.sram_visible(memories[0], e) for e in entries)
+        operands = [entry.tensor() for entry in entries]
         size = 68 if regions else 512
         selector = memories[0].alloc_local([6], shape=(1,), dtype=DataType.UINT32)[0]
         target = memories[0].alloc_local([6], shape=(size,), dtype=DataType.UINT8)[0]
         upload(worker, selector, np.array([1], dtype=np.uint32))
-        arguments = TaskArgs()
-        arguments.add_tensor((binding.tables if regions else binding.endpoints)[0], TensorArgType.INPUT)
-        arguments.add_tensor(selector.tensor(shapes=(1,), dtype=DataType.UINT32), TensorArgType.INPUT)
-        arguments.add_tensor(target.tensor(shapes=(size,), dtype=DataType.UINT8), TensorArgType.INOUT)
-        for _ in range(8):
-            arguments.add_tensor(sources[0].tensor(), TensorArgType.INPUT)
-        for value in (int(regions), 0, size):
-            arguments.add_scalar(value)
+        arguments = read_args(
+            operands, selector.tensor((1,), DataType.UINT32), target.tensor((size,), DataType.UINT8), regions
+        )
 
         def root(orch, _args, _config):
-            binding.bind(orch)
             orch.submit_next_level(consume, arguments, worker=0)
 
         root_entry = worker.register(root, kind="orch")

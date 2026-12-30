@@ -64,6 +64,7 @@ def test_full_chip_signature(st_platform, st_device_ids, route, tensors, scalars
         else:
             worker.run(worker.register(dispatch, kind="orch"))
         expected = sum(i * i for i in range(1, tensors)) + sum(i * i for i in range(1, scalars + 1))
+        expected &= 0xFFFF_FFFF
         assert struct.unpack_from("=I", storage.shm.buf, 4 * (tensors - 1))[0] == expected
         worker.release_buffer(storage)
 

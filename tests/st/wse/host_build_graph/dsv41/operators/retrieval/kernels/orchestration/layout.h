@@ -227,3 +227,149 @@ static_assert(sizeof(CommArena) <= C1ArenaOffset);
 static_assert(PoolRootDstOffset + PoolRootDstBytes <= CommLeafBytes);
 static_assert(ServerArena::ServerReqsOffset + MaxCacheReaders * PanelReqStride <= ServerArenaBytes);
 }  // namespace dsv41::retrieval
+
+namespace dsv41::retrieval {
+// The default C2 deployment permutes stripes within each token's 15 sites.
+inline constexpr unsigned scan_slot(bool long_context, unsigned token, unsigned stripe) {
+    if (!long_context) return stripe == 0 || stripe == 14 ? 14 - stripe : stripe;
+    constexpr unsigned first[2][Stripes] = {
+        {0, 1, 2, 3, 4, 5, 7, 10, 8, 9, 14, 11, 12, 13, 6},
+        {0, 1, 2, 3, 4, 7, 6, 5, 8, 9, 14, 11, 12, 13, 10},
+    };
+    return token < 2 ? first[token][stripe] : stripe;
+}
+
+inline constexpr unsigned scan_owner(bool long_context, unsigned token, unsigned stripe) {
+    const unsigned slot = scan_slot(long_context, token, stripe);
+    return 30 * (token / 2) + 3 * (token % 2) + slot / 5 + 6 * (slot % 5);
+}
+}  // namespace dsv41::retrieval
+
+namespace dsv41::retrieval {
+inline constexpr unsigned ScanFields = 8;
+inline constexpr unsigned weight_bytes(unsigned) { return 0; }
+
+inline constexpr unsigned frame_bytes(unsigned owner, bool long_context) {
+    const bool root = owner % 30 == 0 || owner % 30 == 3;
+    if (long_context) return root ? 192640 : 149632;
+    return root ? 56960 : 16512;
+}
+
+inline constexpr unsigned workspace_bytes(unsigned owner, bool long_context) {
+    return frame_bytes(owner, long_context) + (owner < 8 ? ServerArenaBytes : 0);
+}
+}  // namespace dsv41::retrieval
+
+namespace dsv41::retrieval::c1 {
+constexpr unsigned owner(unsigned t, unsigned s) { return 30 * (t / 2) + 3 * (t % 2) + s / 5 + 6 * (s % 5); }
+
+constexpr unsigned rows(unsigned visible, unsigned s, bool rescan) {
+    const unsigned blocks = (visible + 7) / 8;
+    if (!rescan) {
+        const auto end = 8 * (blocks * (s + 1) / 15);
+        return (end < visible ? end : visible) - 8 * (blocks * s / 15);
+    }
+    const unsigned cap = blocks < 2048 ? blocks : 2048;
+    unsigned n = 0;
+    for (unsigned k = cap > 14 ? cap - 14 : 0; k <= cap; ++k) {
+        const auto r = 8 * (k * (s + 1) / 15 - k * s / 15);
+        if (r > n) n = r;
+    }
+    return n < visible ? n : visible;
+}
+
+// Plan offsets are relative to each independent frame. Scratch aligns to the absolute SRAM address.
+inline unsigned layout(
+    Plan &p, unsigned t, unsigned s, unsigned start, bool rescan, uint64_t base, unsigned ratio = 1, unsigned root = 0,
+    unsigned merge = 0, bool observe = false
+) {
+    const auto visible = (start + t + 1) / ratio, blocks = (visible + 7) / 8;
+    const auto n = rows(visible, s, rescan);
+    p.member = {
+        t, s,
+        C1 | Gather | (n ? Active : 0u) | (!s ? Merge | Root : 0u) | (rescan ? Rescan : Candidates) |
+            (s < 10 ? FaReplica : 0u) | (!rescan ? PoolReplica : 0u) | (owner(t, s) < 8 ? LocalCache : 0u),
+        visible
+    };
+    p.first = rescan ? 0 : blocks * s / 15;
+    p.end = rescan ? (n + 7) / 8 : blocks * (s + 1) / 15;
+    p.rows = n;
+    p.take = n < 512 ? n : 512;
+    p.count = visible < 512 ? visible : 512;
+    p.first_page = p.first / 16;
+    p.cache_rows = ((start + 135) / 128) * 128;
+    p.page_count = !n ? 0 : rescan ? p.cache_rows / 128 : (p.end + 15) / 16 - p.first_page;
+    p.local_blocks = rescan || ratio != 1 ? 0 : p.end - p.first;
+    p.root_stripe = root;
+    p.merge_stripe = merge;
+    p.total = 0;
+    for (unsigned i = 0; i < 15; ++i) {
+        const unsigned k = rows(visible, i, rescan);
+        p.total += k < 512 ? k : 512;
+    }
+    if (rescan) p.total = visible < 7680 ? visible : 7680;
+    unsigned cursor = 128;
+    auto reserve = [&](unsigned bytes, unsigned alignment) {
+        if (!bytes) return Absent;
+        const unsigned off = (cursor + alignment - 1) & ~(alignment - 1);
+        cursor = off + bytes;
+        return off;
+    };
+    if (merge != root && s == merge) p.header = reserve(4 * (p.count + 1), 4);
+    reserve(2 * p.local_blocks, 2);
+    if (rescan) reserve(4 * n, 4);
+    unsigned score_rows = n;
+    if (observe) {
+        score_rows = 128;
+        while (score_rows < 8 * ((((start + 8) / ratio + 7) / 8 + 14) / 15))
+            score_rows *= 2;
+    }
+    p.scores = reserve(2 * score_rows, rescan ? 4 : 2);
+    if (n && s != merge) {
+        p.ids = reserve(4 * p.take, 4);
+        p.values = reserve(2 * p.take, 2);
+        reserve(6 * p.local_blocks, 4);
+    }
+    p.codes = reserve(n ? 8192 : 0, 64);
+    p.scales = reserve(n ? 512 : 0, 1);
+    unsigned bound = n;
+    if (s == merge) {
+        const unsigned q = rescan || ratio != 1 ? 0 : blocks;
+        p.ids = p.compact_ids = reserve(4 * (p.total + q), 4);
+        p.values = p.compact_scores = reserve(2 * (p.total + q), 2);
+        for (unsigned i = 0; i < s; ++i) {
+            auto k = rows(visible, i, rescan);
+            const auto take = k < 512 ? k : 512;
+            p.ids += 4 * take;
+            p.values += 2 * take;
+        }
+        if (p.total > bound) bound = p.total;
+        if (q > bound) bound = q;
+    }
+    if (bound) {
+        p.capacity = bound <= 128 ? 128 : bound <= 1024 ? 1024 : bound <= 8192 ? 8192 : 16384;
+        const auto bytes = bound <= 128 ? 31232 : bound <= 1024 ? 40448 : bound <= 8192 ? 112128 : 194048;
+        const auto off = reserve(bytes + 384, 128);
+        p.scratch = ((base + off + 511) & ~uint64_t(511)) - base;
+    }
+    return (cursor + 127) & ~127u;
+}
+
+inline unsigned workspace_bytes(unsigned o, unsigned start, bool rescan) {
+    const unsigned t = 2 * (o / 30) + (o % 6) / 3, s = 5 * (o % 3) + (o % 30) / 6;
+    Plan p{};
+    return layout(p, t, s, start, rescan, 0) + CommLeafBytes + (o < 8 ? ServerArenaBytes : 0);
+}
+}  // namespace dsv41::retrieval::c1
+
+namespace dsv41::retrieval {
+inline constexpr unsigned remap_workspace_bytes(unsigned o) {
+    const unsigned s = 5 * (o % 3) + (o % 30) / 6;
+    return (s == 0 || s == 14 ? 56960 : 16512) + (o && o < 8 ? ServerArenaBytes : 0);
+}
+inline constexpr unsigned workspace_bytes(unsigned o, unsigned start) {
+    if (start != 1023) return workspace_bytes(o, start == 131064);
+    const bool root = o % 30 == 0 || o % 30 == 3;
+    return (root ? 70528 : 57216) + (o < 8 ? ServerArenaBytes : 0);
+}
+}  // namespace dsv41::retrieval

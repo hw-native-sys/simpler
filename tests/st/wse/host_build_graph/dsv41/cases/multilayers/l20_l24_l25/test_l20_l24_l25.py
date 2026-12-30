@@ -9,30 +9,47 @@
 
 """Run the original whole-chain case on the caller's serialized WSE resource."""
 
+import json
+import os
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter_ns
 from unittest.mock import patch
 
 import numpy as np
 import pytest
-from simpler.task_interface import TaskArgs
+from simpler import Worker, WorkerSpec
+from simpler.task_interface import CallConfig, TaskArgs
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import measure_owner
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.runner import (
-    run_with_worker,
-    selection_source,
-    verify_selection,
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import resource_audit as measurement
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import check_chain
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
+    CORES,
+    LI_GROUPS,
+    expert_owners,
+    physical_core_id,
 )
-from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, expert_owners
-from tests.st.wse.host_build_graph.dsv41.common.exchange.native import upload
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
-from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as l20
-from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as l24
-from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as l25
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs import (
+    audit_layer_arguments,
+    collect,
+    measure_owner,
+    tail_fields,
+    verify_c1_fetch,
+    verify_candidate_pool,
+    verify_indexer,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.dispatch_counts import host_counts
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.inputs import candidate_pool
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.test_l20_c1_full import (
+    fields as l20_fields,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.test_l20_c1_full import (
+    verify_scan,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import golden
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import inputs as context_1k
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program
-from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import layout
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [
@@ -70,179 +87,254 @@ def check_history(inputs, expected):
     assert selections[0] != selections[1]
 
 
-def check_misbound_source(chain):
-    worker = chain.worker
-    assert chain.completion.finalized
-    peer = selection_source(worker, chain.layers[24].stages["reindex"].arenas[0, 1])
-    key = (0, 0, 0)
-    earlier = chain.layers[20].outputs["selection_fa"]
-    latest = chain.layers[24].outputs["selection_fa"]
-    # The shared batch keeps the real directory immutable through the final read.
-    with pytest.raises(ValueError, match="overlaps retained"):
-        upload(worker, peer.address, int(earlier[key].address.base).to_bytes(8, "little"))
-    # Reverse the expected producer labels while reading the original device pointer.
-    first, second = earlier[key], latest[key]
-    with (
-        patch.dict(earlier, {key: second}),
-        patch.dict(latest, {key: first}),
-        pytest.raises(AssertionError, match="wrong L24 selection source"),
-    ):
-        verify_selection(chain, 0, 1)
-    verify_selection(chain, 0, 1)
+@pytest.fixture
+def wse_chain_work(tmp_path, monkeypatch):
+    if "DSV41_FIXTURES" not in os.environ:
+        monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    return Path(os.environ.get("DSV41_MULTI_WORK", tmp_path))
 
 
-def _check_release(chain):
-    worker = chain.worker
-    proof = chain.layers[20].candidate_publication
-    regions = (*proof.held.regions, *proof.selection.held.regions, *proof.page_owner.regions)
-    assert worker._fixed_allocations
-    chain.close()
-    assert not worker._fixed_allocations
-    storage.preflight(worker, regions)
-    for owner in (proof.held, proof.selection.held):
-        assert storage.publication(worker, owner.regions[0].starts[0]) is None
-        with pytest.raises(ValueError, match="no longer live"):
-            owner.require_published(worker)
+@pytest.fixture
+def wse_chain_worker(st_platform, st_device_ids):
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        yield worker
 
 
-def _check_failed_preparation(chain, inputs, work):
-    """A malformed L25 Combine input must not launch or leave earlier layers resident."""
-    worker = chain.worker
-    malformed = replace(inputs[25], remote_expert_outputs=inputs[25].remote_expert_outputs[:, :2])
-    with (
-        patch.object(worker, "_submit_locked", side_effect=AssertionError("partial chain reached submission")),
-        pytest.raises(ValueError, match="Combine requires remote expert outputs"),
-    ):
-        program.deploy(
-            worker,
-            {**inputs, 25: malformed},
-            built={n: layer.built for n, layer in chain.layers.items()},
-            build_dir=work / "rejected",
-            device_ids=chain.device_ids,
-        )
-    assert not worker._fixed_allocations and not storage.quarantined(worker)
-    proof = chain.layers[20].candidate_publication
-    storage.preflight(worker, (*proof.held.regions, *proof.selection.held.regions, *proof.page_owner.regions))
-
-
-def _check_candidates(producer, consumer, inputs, foreign):
-    worker = producer.worker
-    incoming = consumer.resident_inputs
-    rows = incoming["cand_pool"]
-    last = LI_GROUPS[0][-1]
-    proof = producer.candidate_publication
-    scan = producer.stages["retrieve"]
-    proof.check_plan(scan)
-    with (
-        patch.dict(scan.outputs["cand_pool"], {last: replace(rows[last], nbytes=rows[last].nbytes - 4)}),
-        pytest.raises(ValueError, match="ordered root"),
-    ):
-        proof.check_plan(scan)
-    with (
-        patch.object(worker, "copy_to", side_effect=AssertionError("candidate conflict reached upload")),
-        patch.object(worker, "_submit_locked", side_effect=AssertionError("candidate conflict reached submit")),
-    ):
-        for ids in ((), (0,), (1,), (0, 1), (1, 0)):
-            header = np.full(2049, -1, "<i4")
-            header[0] = len(ids)
-            header[1 : 1 + len(ids)] = ids
-            with pytest.raises(ValueError, match="overlaps retained"):
-                upload(worker, rows[last].address, header.tobytes())
-        mixed = dict(rows)
-        mixed[last] = replace(rows[last])
-        for bad, reason in (
-            (dict(cand_pool=mixed), "successful ordered publication"),
-            (dict(completion=foreign), "successful ordered publication"),
-            (dict(completion=None), "actual native whole-run completion"),
-        ):
-            with pytest.raises(ValueError, match=reason):
-                l24.deploy(
-                    worker,
-                    dict(vars(inputs), incoming=dict(incoming, **bad)),
-                    built=consumer.built,
-                    build_dir=consumer.build_dir,
-                    device_ids=producer.device_ids,
-                )
-    proof.verify(
-        worker,
-        producer.device_ids,
-        dict(incoming, start=inputs.options["index_start"], ratio=inputs.options["index_ratio"]),
-    )
-
-
-def _check_page_and_selection_lifetime(chain, inputs, foreign):
-    worker = chain.worker
-    published = chain.layers[20].candidate_publication
-    producer, consumer = chain.layers[24], chain.layers[25]
-    prior, incoming = producer.resident_inputs, consumer.resident_inputs
-    key = 7, 1, 4
-    pages = prior["page_bindings"]
-    selection = incoming["selection_fa"]
-    changed = dict(pages)
-    page_key = next(key for key in pages if key[0] == 7 and key[2] == 1)
-    changed[page_key] = replace(pages[page_key])
-    with (
-        patch.object(worker, "copy_to", side_effect=AssertionError("unexpected C1 upload")),
-        patch.object(worker, "_submit_locked", side_effect=AssertionError("unexpected C1 submission")),
-    ):
-        full_table = chain.layers[20].outputs["main_cache"]["pages"]["endpoints"][7]
-        assert len(pages) == 32 and full_table.nbytes == pages[page_key].nbytes == 32
-        for row in (range(8), range(7, -1, -1)):
-            payload = np.asarray(row, "<u4").tobytes()
-            with pytest.raises(ValueError, match="overlaps retained"):
-                upload(worker, full_table.address, payload)
-            with pytest.raises(ValueError, match="overlaps retained"):
-                upload(worker, pages[page_key].address, payload)
-            with pytest.raises(ValueError, match="exceeds its original fixed backing"):
-                upload(worker, pages[page_key].address, payload + bytes(4))
-        with pytest.raises(ValueError, match="overlaps retained"):
-            upload(worker, selection[key].address, bytes(2052))
-        with pytest.raises(ValueError, match="external page bindings"):
-            l24.deploy(
-                worker,
-                dict(vars(inputs[24]), incoming=dict(prior, page_bindings=changed)),
-                built=producer.built,
-                build_dir=producer.build_dir,
-                device_ids=producer.device_ids,
+def fields(binding, expected):
+    """Map original layer-prefixed output names to their retained real storage."""
+    specs = {}
+    for layer in (20, 24, 25):
+        child = binding.layers[layer]
+        values = {name[4:]: value for name, value in expected.items() if name.startswith(f"l{layer}_")}
+        ordinary = {name: value for name, value in values.items() if not name.endswith("_result")}
+        mapped = l20_fields(child, ordinary) if layer == 20 else tail_fields(child, ordinary)
+        for name in ("x", "pre_mix"):
+            mapped[name] = dict(
+                owners=list(range(80)),
+                endpoints=tuple(child.outputs[name]),
+                storage_dtype="bf16" if name == "x" else "<f4",
             )
-        replaced = dict(selection)
-        replaced[key] = replace(selection[key])
-        for bad, reason in (
-            (dict(page_bindings=changed), "external page bindings"),
-            (dict(selection_fa=replaced), "completed L24 publication"),
-            (dict(completion=foreign), "completed L24 publication"),
-            (dict(completion=None), "actual native whole-run completion"),
-        ):
-            with pytest.raises(ValueError, match=reason):
-                l25.deploy(
-                    worker,
-                    dict(vars(inputs[25]), incoming=dict(incoming, **bad)),
-                    built=consumer.built,
-                    build_dir=consumer.build_dir,
-                    device_ids=consumer.device_ids,
+        if layer == 24:
+            mapped["selected_positions"] = dict(
+                owners=[group[0] for group in LI_GROUPS],
+                endpoints=tuple(child.outputs["selected_records"]),
+                storage_dtype=values["selected_positions"].dtype.str,
+            )
+        shards = child.outputs
+        for slot in range(4):
+            name = f"slot{slot}_result"
+            endpoints = shards[name]
+            mapped[name] = dict(
+                owners=list(range(80, 120)) if slot == 3 else list(range(80)), endpoints=endpoints, storage_dtype="bf16"
+            )
+        specs.update({f"l{layer}_{name}": value for name, value in mapped.items()})
+    if set(specs) != set(expected):
+        raise ValueError(
+            f"original output mapping differs: missing={set(expected) - set(specs)}, extra={set(specs) - set(expected)}"
+        )
+    return specs
+
+
+def check(case, actual, expected):
+    """Keep the original multi-layer floating and exact comparison categories."""
+    if set(actual) != set(expected):
+        raise ValueError("actual and independent reference output names differ")
+    results, precise = {}, {}
+    for name, reference in expected.items():
+        value = actual[name]
+        if value.shape != reference.shape or value.dtype != reference.dtype:
+            results[name] = dict(passed=False, reason="shape/dtype mismatch")
+            continue
+        if golden.needs_precision_check(name):
+            precise[name] = dict(enumerate(value))
+            continue
+        if name.endswith("_result"):
+            atol, rtol = 0.002, 0.016
+        elif name.endswith("_weights") or "_weight_" in name:
+            atol, rtol = 1e-5, 1e-4
+        else:
+            results[name] = dict(passed=bool(np.array_equal(value, reference)), exact=True, elements=int(value.size))
+            if not results[name]["passed"]:
+                mismatches = np.flatnonzero(value != reference)
+                sample = mismatches[:8]
+                results[name].update(
+                    mismatches=int(mismatches.size),
+                    flat_indices=sample.tolist(),
+                    actual=value.flat[sample].tolist(),
+                    expected=reference.flat[sample].tolist(),
                 )
-    published.selection.verify(worker, producer.device_ids, incoming)
+            continue
+        owners = [
+            measure_owner(observed, wanted, atol=atol, rtol=rtol, max_nrms=0.008)
+            for observed, wanted in zip(value, reference, strict=True)
+        ]
+        results[name] = dict(
+            passed=all(row["passed"] for row in owners), owners=owners, atol=atol, rtol=rtol, max_nrms=0.008
+        )
+    errors, elements = golden.compare_precision(precise, context_1k.make_inputs(case), expected)
+    results["layer_precision"] = dict(
+        passed=not errors,
+        errors=errors,
+        elements=int(elements),
+        fields=sorted(precise),
+        activation_nrms={
+            name: float(golden.nrms(actual[name], expected[name])) for name in precise if name.endswith("_x")
+        },
+    )
+    return results
 
 
-def test_l20_l24_l25(request, wse_chain_worker, st_platform, st_device_ids, wse_chain_work):
-    work = wse_chain_work / "l20_l24_l25"
-    with run_with_worker(
-        wse_chain_worker,
-        "l20_l24_l25",
-        work,
-        chip_level=requested_chip_level(request),
-        pto_isa_root=None,
-        device_ids=st_device_ids,
-    ) as (chain, inputs, expected):
-        check_history(inputs, expected)
-        _check_controls(chain, inputs, st_platform)
-        _check_release(chain)
-        _check_failed_preparation(chain, inputs, work)
+def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
+    """Measure only native deployment, before the independent audits and rejection controls."""
+    captures = []
+
+    with (
+        measurement.collect(work, edge=True) as events,
+        patch.object(worker, "copy_from", side_effect=AssertionError("resident deployment read back Device data")),
+    ):
+        measured_submit = worker._submit_locked
+
+        def observe(handle, args, config, **options):
+            captures.append((config.output_prefix, args))
+            return measured_submit(handle, args, config, **options)
+
+        with patch.object(worker, "_submit_locked", side_effect=observe):
+            start = perf_counter_ns()
+            binding = program.deploy(worker, inputs, **kwargs)
+            cleanup.callback(binding.close)
+            audit_layer_arguments(binding, binding.args, writes_pool=True)
+            deploy_ns = perf_counter_ns() - start
+    assert not events.failed, events.failed
+    assert [event["op"] for event in events.attempts] == ["submit", "wait"]
+    assert all(row["end_ns"] <= events.attempts[0]["start_ns"] for row in events if row["op"] == "h2d")
+    submit_event, wait_event = events.attempts
+    assert submit_event["worker"] == id(worker)
+    assert submit_event["start_ns"] <= submit_event["end_ns"] <= wait_event["start_ns"]
+    assert submit_event["handle"] == wait_event["handle"] == id(binding.completion) and wait_event["finalized"]
+    assert binding.completion.finalized and binding.runs == (binding.completion,)
+    assert len(captures) == 1
+    prefix, args = captures[0]
+    assert prefix == binding.capture_prefix
+    binding.actual_prefix = prefix
+    assert set(binding.layers) == {20, 24, 25}
+    capture = Path(prefix)
+    graph = json.loads((capture / "deps.json").read_text())
+    calendar = json.loads((capture / "calendar.json").read_text())
+    assert len(calendar["cores"]) == 144
+    assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
+    assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == 2
+    assert sum(stage["kernel_ids"][0] == 134 for stage in graph["tasks"]) == 3
+    assert sum(stage["kernel_ids"][0] == 136 for stage in graph["tasks"]) == 3
+    for number, layer in binding.layers.items():
+        assert tuple(layer.runs) == binding.runs
+        assert layer.completion is binding.completion
+        if number != 20:
+            assert layer.resident_inputs["completion"] is binding.completion
+        layer.actual_roots = (args,)
+        audit_layer_arguments(layer, args, writes_pool=True)
+    counts = host_counts(work / "measurement.json")
+    assert counts["host_submissions"] == 1
+    assert counts["grouped"] == counts["singles"] == 0 and counts["h2d_calls"] > 0
+    submission = dict(
+        owner_instance_id=submit_event.get("owner_instance_id"),
+        run_id=submit_event.get("run_id"),
+    )
+    launch = dict(
+        deploy_ns=deploy_ns,
+        events=events.attempts,
+        counts=counts,
+        submit_to_completion_ns=wait_event["end_ns"] - submit_event["start_ns"],
+    )
+    launch.update(check_chain(binding, submission))
+    return binding, launch
+
+
+@contextmanager
+def run_with_worker(
+    worker,
+    case,
+    work,
+    *,
+    chip_level=0,
+    stage_placements=None,
+    built=None,
+    config=None,
+    device_ids=None,
+):
+    """Keep the chain live for controls and report Golden failures after cleanup."""
+    work = Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = context_1k.make_inputs(case)
+    expected, remote = context_1k.evaluate_chain(inputs)
+    expected["l20_cand_pool"] = candidate_pool(expected["l20_candidate_blocks"])
+    inputs = {layer: replace(sample, remote_expert_outputs=remote[layer]) for layer, sample in inputs.items()}
+    built = program.build(build_dir=work / "build") if built is None else built
+    if config is None:
+        config = CallConfig()
+        config.enable_chip_swimlane = chip_level
+    if not config.output_prefix:
+        config.output_prefix = str(work / "capture")
+    config.enable_dep_gen = True
+    with ExitStack() as cleanup:
+        binding, launch = _deploy_chain(
+            worker,
+            inputs,
+            work,
+            cleanup,
+            built=built,
+            stage_placements=stage_placements,
+            build_dir=work / "build",
+            config=config,
+            device_ids=device_ids,
+        )
+        checks = _audit(worker, case, work, binding, launch, inputs, expected)
+        yield binding, inputs, expected
+    failed = {name: result for name, result in checks.items() if not result["passed"]}
+    if failed:
+        raise AssertionError(json.dumps(failed, indent=2))
+
+
+def _audit(worker, case, work, binding, launch, inputs, expected):
+    check_combine_columns(binding)
+    specs = fields(binding, expected)
+    actual = collect(worker, binding, expected, specs=specs)
+    checks = check(case, actual, expected)
+    functional = {}
+    for layer, child in binding.layers.items():
+        stage = {}
+        if layer in (20, 24):
+            stage["indexer"] = verify_indexer(child)
+        if layer == 20:
+            stage["candidate_replicas"] = verify_candidate_pool(child)
+            stage["retrieve"] = verify_scan(child)
+        if layer == 24:
+            stage["rescan_roles"] = len(child.stages["index"]["scan_q"])
+        if stage:
+            functional[str(layer)] = stage
+        verify_c1_fetch(
+            child,
+            layer,
+            actual["l20_selected_positions" if layer == 20 else "l24_selected_positions"],
+            actual["l20_compressed_pool"][0],
+            inputs[20].attention["table"],
+        )
+    program.verify_history(binding)
+    evidence = dict(
+        case=case,
+        source_outputs=sorted(actual),
+        checks=checks,
+        functional=functional,
+        runs=len(binding.runs),
+        launch=launch,
+        peak_bytes=binding.model.peak_bytes,
+        next_global_offset=binding.next_global_offset,
+    )
+    (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    return checks
 
 
 def _check_controls(chain, inputs, platform):
-    producer, consumer = chain.layers[20], chain.layers[24]
-    check_misbound_source(chain)
     # Every layer shares the same successful completion. An empty chip callable supplies an unrelated one.
     empty = build_callable(
         platform,
@@ -258,35 +350,75 @@ def _check_controls(chain, inputs, platform):
     finally:
         chain.worker.unregister(handle)
     assert foreign.finalized and foreign is not chain.completion
-    _check_candidates(producer, consumer, inputs[24], foreign)
-    _check_page_and_selection_lifetime(chain, inputs, foreign)
-    assert consumer.resident_inputs["index_cache_basis"] == producer.layer_contract["index_cache_basis"]
+    for n in (24, 25):
+        with (
+            patch.dict(chain.layers[n].resident_inputs, completion=foreign),
+            pytest.raises(ValueError, match="completion"),
+        ):
+            program.verify_history(chain)
+    for n in (24, 25):
+        with patch.dict(chain.layers[n].resident_inputs, pool=object()), pytest.raises(ValueError, match="history"):
+            program.verify_history(chain)
     options = dict(inputs[20].options)
     del options["index_history_basis"]
     with pytest.raises(ValueError, match="index K history"):
-        l20.deploy(
-            chain.worker,
-            dict(vars(inputs[20]), options=options),
-            built=producer.built,
-            build_dir=producer.build_dir,
-            device_ids=chain.device_ids,
-        )
+        program.full.prepare(chain.worker, dict(vars(inputs[20]), options=options), built=chain.built)
     changed = dict(inputs[24].options, li_hadamard_transpose=np.zeros((128, 128), "<u2"))
+    incoming = dict(index_cache_basis=program.index.index_cache_basis(inputs[20].options))
     with pytest.raises(ValueError, match="index K history"):
-        l24.deploy(
-            chain.worker,
-            dict(vars(inputs[24]), options=changed, incoming=consumer.resident_inputs),
-            built=consumer.built,
-            build_dir=consumer.build_dir,
-            device_ids=chain.device_ids,
+        program.reindex.prepare(
+            chain.worker, dict(vars(inputs[24]), options=changed, incoming=incoming), built=chain.built
         )
-
     zeros = np.zeros((1, 1), dtype=np.float32)
     for atol, rtol in ((0.002, 0.016), (1e-5, 1e-4)):
         assert measure_owner(zeros, zeros, atol=atol, rtol=rtol, max_nrms=0.008)["passed"]
         for difference in (1e-16, np.inf, np.nan):
             changed = np.full_like(zeros, difference)
             assert not measure_owner(changed, zeros, atol=atol, rtol=rtol, max_nrms=0.008)["passed"]
+
+
+def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work, st_platform):
+    with run_with_worker(
+        wse_chain_worker,
+        "l20_l24_l25",
+        wse_chain_work / "l20_l24_l25",
+        chip_level=requested_chip_level(request),
+        device_ids=st_device_ids,
+    ) as (chain, inputs, expected):
+        check_history(inputs, expected)
+        _check_controls(chain, inputs, st_platform)
+        # A same-shape earlier selection is still a different generation.
+        wrong = chain.layers[20].outputs["selection_fa"]
+        with (
+            patch.dict(chain.layers[25].resident_inputs, selection_fa=wrong),
+            pytest.raises(ValueError, match="L24 selection"),
+        ):
+            program.verify_history(chain)
+        with (
+            patch.dict(chain.layers[24].resident_inputs, completion=object()),
+            pytest.raises(ValueError, match="completion"),
+        ):
+            program.verify_history(chain)
+        with patch.dict(chain.layers[24].resident_inputs, cand_pool=()), pytest.raises(ValueError, match="candidate"):
+            program.verify_history(chain)
+        with (
+            patch.dict(chain.layers[20].outputs, x=chain.layers[24].outputs["x"]),
+            pytest.raises(ValueError, match="original Combine"),
+        ):
+            program.verify_history(chain)
+        program.verify_history(chain)
+    assert not wse_chain_worker._fixed_allocations
+    malformed = replace(inputs[25], remote_expert_outputs=inputs[25].remote_expert_outputs[:, :2])
+    with (
+        patch.object(wse_chain_worker, "_submit_locked", side_effect=AssertionError("partial chain reached launch")),
+        pytest.raises(ValueError, match="EP returns"),
+    ):
+        program.deploy(
+            wse_chain_worker, {**inputs, 25: malformed}, built=chain.built[1], build_dir=wse_chain_work / "rejected"
+        )
+    assert not wse_chain_worker._fixed_allocations
+    with pytest.raises(ValueError, match="closed"):
+        program.verify_history(chain)
 
 
 def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, wse_chain_work):
@@ -308,27 +440,92 @@ def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, w
         chip_level=requested_chip_level(request),
         stage_placements=placements,
     ) as (chain, _, _):
+        program.verify_history(chain)
         for layer, layouts in placements.items():
-            stages = chain.layers[layer].stages
-            assert tuple(core for _, core in stages["wo_projection"]["placement"]) == tuple(
-                layouts["wo_projection"][interleaved_owner(rank)] for rank in range(80)
-            )
+            assert chain.layers[layer].stages["placements"] == layouts
             for stage in ("gate", "ffn"):
-                assert stages[stage]["owners"] == expert_owners(placement=layouts[stage])
-        _check_release(chain)
+                assert chain.layers[layer].stages[stage]["owners"] == expert_owners(placement=layouts[stage])
+    assert not wse_chain_worker._fixed_allocations
 
 
-def test_rejected_sram_plan_releases_chain(wse_chain_worker, st_device_ids, tmp_path):
-    worker = wse_chain_worker
-    initial = set(worker._fixed_allocations)
-    inputs = context_1k.make_inputs("l20_l24_l25")
-    _, remote = context_1k.evaluate_chain(inputs)
-    inputs = {i: replace(sample, remote_expert_outputs=remote[i]) for i, sample in inputs.items()}
-    built = program.build(build_dir=tmp_path)
-    with (
-        patch.object(layout, "CODE_OFFSET", 0),
-        patch.object(worker, "_submit_locked", side_effect=AssertionError("invalid SRAM plan reached launch")),
-        pytest.raises(ValueError, match="exceeds the application boundary"),
-    ):
-        program.deploy(worker, inputs, built=built, build_dir=tmp_path, device_ids=st_device_ids)
-    assert set(worker._fixed_allocations) == initial
+def check_combine_row(ep, root, row, core, device, size):
+    """Verify the resident row against the address actually passed to the Entry."""
+    assert (ep.device_id, ep.child, ep.core) == (device, 0, core), "wrong physical source"
+    assert ep.nbytes == size, "wrong extent"
+    assert ep.address.base == root + row * size, "wrong shard or offset"
+
+
+def check_combine_reservation(core, layers, segments, extent):
+    """K136 notification storage precedes every per-layer workspace on a receiver."""
+    cursor = 32768 * layers
+    for _, _, owner, weight, offset, size in segments:
+        if owner == core and not weight:
+            assert offset == (cursor + 127) // 128 * 128 and size > 0, "unexpected workspace gap"
+            cursor = offset + size
+    assert cursor == extent, "workspace fields end at a different byte"
+
+
+def check_combine_columns(binding):
+    """Check each Gate, Down and HC source and every K136 destination before readback."""
+    from simpler.task_interface import DataType, TensorArgType  # noqa: PLC0415
+
+    from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import expert_owners  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (  # noqa: PLC0415
+        native_span,  # noqa: PLC0415
+    )
+
+    model = binding.model
+    layers = tuple(model.projections)
+    dense = tuple(36 * (r % 4) + r // 4 for r in range(80))
+    sizes = {
+        "FFN.packed.routed": 3072,
+        "FFN.packed.shared": 2048,
+        "Gate.selection": 48,
+        "Gate.selected": 384,
+        "HCFFN.post_z": 4096,
+        "HCFFN.ffn_coeff": 768,
+        "Combine.remote": 3072,
+        "Combine.landing": 1024,
+        "Combine.x": 4096,
+        "Combine.pre_mix": 128,
+    }
+    expected = set()
+    for n in layers:
+        stages = model.placements.get(n, {})
+        experts = expert_owners(placement=stages.get("ffn"))
+        gates = expert_owners(placement=stages.get("gate"))
+        hc = stages.get("hc_ffn")
+        owners = dense if hc is None else tuple(hc[30 * (i % 4) + i // 4] for i in range(80))
+        spare = iter(c for c in gates if c not in owners)
+        scores = tuple(c if c in gates else next(spare) for c in owners)
+        roles = {
+            "FFN.packed.routed": experts[:80],
+            "FFN.packed.shared": experts[80:],
+            "Gate.selection": scores[:8],
+            "Gate.selected": gates[:90:30],
+            "HCFFN.post_z": owners,
+            "HCFFN.ffn_coeff": owners,
+        }
+        for name in sizes:
+            expected.update((n, name, c) for c in roles.get(name, dense))
+    reservations = set()
+    for index, col in enumerate(model.columns, 1):
+        if col.name == "layer_workspace" and col.core in dense:
+            _, extent = native_span(model.args.tensor(index))
+            check_combine_reservation(col.core, len(layers), model.segments, extent)
+            reservations.add(col.core)
+        if col.name not in sizes:
+            continue
+        tensor = model.args.tensor(index)
+        start, extent = native_span(tensor)
+        tag = TensorArgType.INPUT if col.name == "Combine.remote" else TensorArgType.OUTPUT_EXISTING
+        assert model.args.tag(index) == tag and DataType(tensor.dtype) == DataType.UINT8
+        size = sizes[col.name]
+        assert col.stride == size and extent == size * len(col.layers), "wrong Combine column extent"
+        assert tensor.buffer.identity == col.tensor.buffer.identity
+        for row, n in enumerate(col.layers):
+            key = (n, col.name, col.core)
+            assert key in expected, f"unexpected Combine source {key}"
+            expected.remove(key)
+            check_combine_row(model.rows[key], start, row, col.core, model.device, size)
+    assert not expected and reservations == set(dense), "incomplete Combine columns"

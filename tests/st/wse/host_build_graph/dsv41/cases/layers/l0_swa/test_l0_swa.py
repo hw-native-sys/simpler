@@ -9,23 +9,24 @@
 """Check the full L0 graph using the original layer outputs and a single Host submission."""
 
 import json
-import uuid
-from dataclasses import replace
+import os
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType, TaskArgs
 
-from simpler_setup.tools.wse.group_trace import generate_group_trace
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import assert_front_branch_independence
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import collect
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
+    assert_front_branch_independence,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, FA_GROUPS, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs import collect
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa import golden
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l0_swa.runner import audit_launch, check_graphs
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -56,7 +57,7 @@ def test_whole_layer(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     config = CallConfig()
     config.enable_dep_gen = True
     config.output_prefix = str(tmp_path / "capture")
-    built = program.build(build_dir=tmp_path / "build")
+    built = program.build(build_dir=tmp_path / "build", with_engram=case == "with_engram")
     stage_placements = None
     if remapped:
         cores = tuple(physical_core_id(i) for i in range(CORES))
@@ -88,86 +89,121 @@ def test_whole_layer(case, tmp_path, st_platform, st_device_ids, monkeypatch):
             binding.batch.close()
 
 
-def _check_precision(actual, expected, *, changed):
-    limits = {f"slot{i}_result": n for i, n in enumerate((1257, 1474, 1394, 1483))} if changed else {}
-    checks = golden.check(actual, expected)
-    assert len(checks) == 110 and limits.keys() <= checks.keys()
-    for name, result in checks.items():
-        if not result["passed"]:
-            assert name in limits, (name, result)
-            (owner,) = result["owners"]
-            assert owner["bad"] <= limits[name] and owner["nrms"] <= result["max_nrms"], (name, result)
+def audit_launch(binding, arguments):
+    roots = program.validate_fields(binding, arguments)
+    assert len(roots["Window"]) == len(roots["compact"]) == 80
+    # Each gathered query and writable history belong to the same physical receiver.
+    front = binding.stages["mla"]["roots"]
+    receivers = sorted(physical_core_id(owner) for group in FA_GROUPS for owner in group)
+    for j, core in enumerate(receivers):
+        window, query = front["Window"][j], front["compact"][j]
+        assert window.core == query.core == core
+        assert roots["Window"][j] == window.tensor(shapes=(256, 544))
+        assert roots["compact"][j] == query.tensor(shapes=(32, 512), dtype=DataType.BFLOAT16)
+    for j, group in enumerate(FA_GROUPS):
+        result = binding.stages["fa"]["result"][j]
+        assert result.core == physical_core_id(group[0])
+        assert roots["fa_result"][j] == result.tensor()
+    assert len(roots["ModelWeights"]) == len(roots["layer_workspace"]) == 120
+    assert len(roots["fa_result"]) == 16
+    assert arguments.scalar_count() == 0
+    # Swap two same-shaped windows or the two halves of the first attention result.
+    for first, name in ((0, "Window"), (1770, "fa_result")):
+        wrong = TaskArgs()
+        for j in range(arguments.tensor_count()):
+            src = first + 1 if j == first else first if j == first + 1 else j
+            wrong.add_tensor(arguments.tensor(src), arguments.tag(j))
+        with pytest.raises(ValueError, match=name):
+            program.validate_fields(binding, wrong)
 
 
-def test_changed_input(tmp_path, st_platform, st_device_ids, monkeypatch):
-    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
-    monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")
-    monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
-    original = golden.make_inputs("l0_swa")
-    operands, gamma = original.front
-    changed_x = bf16(operands[0] * np.float32(0.875) + np.float32(0.0625))
-    changed = replace(original, front=((changed_x, *operands[1:]), gamma))
-    expected, changed_expected = golden.reference(original), golden.reference(changed)
-    built = program.build(build_dir=tmp_path / "build")
-    worker_options = dict(
-        spec=WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph"
+def check_graphs(work, *, engram=False):
+    graph_checks = {
+        str(path.relative_to(work)): assert_front_branch_independence(path)
+        for path in sorted((work / "capture").rglob("deps.json"))
+    }
+    assert len(graph_checks) == 1, "one dependency graph is required for L0"
+    for name in graph_checks:
+        doc = json.loads((work / name).read_bytes())
+        indexes = {kid: str(t["task_id"]) for t in doc["tasks"] for kid in t["kernel_ids"] if kid > 0}
+        # Standalone K26 uses a single group even when every attention source is local.
+        calendar = json.loads((work / name).with_name("calendar.json").read_bytes())
+        groups = [g["group_id"] for g in calendar["groups"] if str(g["task"]) == indexes[26]]
+        assert groups == [0], groups
+        assert 136 not in indexes
+        assert (104 in indexes) == engram
+        if engram:
+            edges = [(str(edge["pred"]), str(edge["succ"])) for edge in doc["edges"] if edge["source"] == "explicit"]
+            assert edges.count((indexes[104], indexes[201])) == 1
+    (work / "graph-checks.json").write_text(json.dumps(graph_checks, indent=2) + "\n")
+
+
+def run_case(case, work, *, platform, device_id, chip_level=0):
+    work.mkdir(parents=True, exist_ok=True)
+    inputs = golden.make_inputs(case)
+    expected = context.reference(inputs)
+    built = program.build(build_dir=work / "build", with_engram=case == "with_engram")
+    config = CallConfig()
+    config.enable_chip_swimlane = chip_level
+    config.enable_dep_gen = True
+    config.output_prefix = str(work / "capture")
+    with Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph") as worker:
+        worker.init()
+        with patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit:
+            binding = program.deploy(worker, inputs, built=built, config=config)
+        try:
+            submit.assert_called_once()
+            audit_launch(binding, submit.call_args.args[1])
+            assert binding.completion.finalized and len(binding.runs) == 1
+            assert len(binding.layout["ModelWeights"]) == CORES
+            actual = _read_results(worker, binding, expected)
+            checks = golden.check(actual, expected)
+            check_graphs(work, engram="engram_y" in expected)
+            evidence = dict(
+                layer=inputs.options["layer"],
+                case=case,
+                checks=checks,
+                functional=dict(attention_sources=True, gate_ffn_devices=True),
+                output_names=sorted(actual),
+                runs=len(binding.runs),
+                chip_swimlane_level=int(config.enable_chip_swimlane),
+            )
+            (work / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")
+            failures = {name: result for name, result in checks.items() if not result["passed"]}
+            assert not failures, failures
+            return evidence
+        finally:
+            binding.batch.close()
+
+
+@pytest.mark.parametrize("context_name", ["short", "128k"])
+def test_context(context_name, tmp_path, st_platform, st_device_ids, monkeypatch, request):
+    from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.strict_chain.test_strict_chain import (  # noqa: PLC0415
+        verify_run,
     )
 
-    def run(worker, handle, binding, name, *, compiled_for=None):
-        capture = tmp_path / name
-        config = CallConfig()
-        config.output_prefix = str(capture)
-        config.enable_dep_gen = True
-        config.enable_chip_swimlane = 2
-        with (
-            patch.object(worker, "copy_to", wraps=worker.copy_to) as copies,
-            patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
-        ):
-            program.complete(binding, program.launch(worker, handle, binding, config, compiled_for=compiled_for))
-        copies.assert_not_called()
-        submit.assert_called_once()
-        audit_launch(binding, submit.call_args.args[1])
-        program.output_bindings(binding)
-        assert_front_branch_independence(capture / "deps.json")
-        trace = generate_group_trace(capture)["metadata"]
-        assert trace["status"] == "complete", trace["diagnostics"]
-        assert trace["dispatches"] == 1 and trace["barrier_rounds"] > 0
-        assert trace["member_waits"] > 0 and trace["kernel_intervals"] > 0
+    root = Path(os.environ.get("DSV41_LAYER_WORK", tmp_path)) / "standalone" / context_name
+    monkeypatch.setenv("DSV41_FIXTURES", str(root / "fixtures"))
+    monkeypatch.setenv("DSV41_RUN_ROOT", str(root))
+    name = "l0_swa"
+    case = name if context_name == "short" else name + "_128k"
+    if context_name == "128k":
+        visible = golden.make_inputs(case).sliding[0]
+        lengths = np.arange(131065, 131073)
+        np.testing.assert_array_equal(visible, (lengths[:, None] - 128 + np.arange(128)) % 256)
+    level = requested_chip_level(request)
+    evidence = run_case(case, root / name, platform=st_platform, device_id=st_device_ids[0], chip_level=level)
+    verify_run(root, 0, context_name, True, evidence, level)
 
-    with Worker(**worker_options) as worker:
-        worker.init()
-        binding = program.prepare(worker, original, built=built)
-        manifest = binding.bindings._layout()
-        handle = worker.register(program.compile(built, binding.bindings, binding.stages))
-        try:
-            run(worker, handle, binding, "original")
-            first = _read_results(worker, binding, expected)
-            _check_precision(first, expected, changed=False)
-            run(worker, handle, binding, "replay")
-            replay = _read_results(worker, binding, expected)
-            for name in first:
-                np.testing.assert_array_equal(replay[name], first[name], err_msg=name)
-            compiled_for = binding
-            binding = program.prepare(worker, changed, built=built)
-            assert binding.bindings._layout() == manifest
-            run(worker, handle, binding, "rebind", compiled_for=compiled_for)
-            rebound = _read_results(worker, binding, changed_expected)
-            _check_precision(rebound, changed_expected, changed=True)
-            assert not np.array_equal(rebound["window"], first["window"])
-        finally:
-            binding.batch.close()
-            worker.unregister(handle)
-    with Worker(**worker_options) as worker:
-        worker.init()
-        binding = program.prepare(worker, changed, built=built)
-        handle = worker.register(program.compile(built, binding.bindings, binding.stages))
-        try:
-            run(worker, handle, binding, "fresh")
-            fresh = _read_results(worker, binding, changed_expected)
-            _check_precision(fresh, changed_expected, changed=True)
-            for name in fresh:
-                np.testing.assert_array_equal(rebound[name], fresh[name], err_msg=name)
-        finally:
-            binding.batch.close()
-            worker.unregister(handle)
+
+def example(case, run, compare):
+    inputs = golden.make_inputs(case)
+    expected = context.reference(inputs)
+    actual = run(inputs)
+    for name, value in expected.items():
+        if name in ("weights", "c2_state") or "_weight_" in name:
+            compare(actual[name], value, atol=1e-5, rtol=1e-4, max_nrms=0.008)
+        elif name == "engram_y" or name.endswith("_result"):
+            compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
+        else:
+            compare(actual[name], value)

@@ -11,7 +11,6 @@
 #pragma once
 #include <array>
 #include <cstdint>
-#include <type_traits>
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
 
@@ -37,12 +36,4 @@ constexpr unsigned WorkspaceRequired = NotifyOff + NotifyBytes;
 constexpr unsigned WorkspaceBytes = 16384;
 static_assert(WorkspaceRequired <= WorkspaceBytes);
 
-struct Control {
-    uint32_t rank, owner, device, projection;
-    uint32_t wt, partial, result, row;
-    uint32_t lanes, comm, notify, extent;
-    uint32_t reserved[4];
-};
-static_assert(sizeof(Control) == 64);
-static_assert(std::is_trivially_copyable_v<Control> && std::is_standard_layout_v<Control>);
 }  // namespace dsv41::weights

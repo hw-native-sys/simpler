@@ -8,19 +8,43 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "deploy.h"
-#include "../../../../operators/sampling/kernels/orchestration/deploy.h"
+#include "orchestration.h"
+
+#include "../../../../operators/sampling/kernels/orchestration/orchestration.h"
+
+// ── Entry Contracts ───────────────────
 
 namespace {
 using namespace dsv41;
 constexpr unsigned DraftTensors = 5 * hc_head::HiddenRanks + 4 * vocab::Ranks;
 constexpr unsigned TargetTensors = DraftTensors + vocab::Ranks + 1;
-constexpr unsigned Scalars = core_words(vocab::Ranks);
+constexpr unsigned Scalars = vocab::Ranks / 8;
 
+template <bool Target>
+void entry(const ChipTaskArgs &root);
+}  // namespace
+
+extern "C" OrchestrationConfig target_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = TargetTensors + Scalars};
+}
+extern "C" OrchestrationConfig draft_config(const ChipTaskArgs &) {
+    return {.expected_arg_count = DraftTensors + Scalars};
+}
+
+// ── Program Entries ───────────────────
+
+extern "C" void target_entry(const ChipTaskArgs &root) { entry<true>(root); }
+extern "C" void draft_entry(const ChipTaskArgs &root) { entry<false>(root); }
+
+// ── Argument Decoding ─────────────────
+
+namespace {
 template <bool Target>
 void entry(const ChipTaskArgs &root) {
     if (root.tensor_count() != (Target ? TargetTensors : DraftTensors) || root.scalar_count() != Scalars)
         throw std::invalid_argument("invalid combined LM head arguments");
+
+    // The shared E0..879 prefix ends at K255 scratch. Target adds K254 scratch and its root result.
     output_head::HiddenShards x{}, pre{}, gamma{}, h{}, z{};
     output_head::VocabShards weight{}, logits{}, replicas{}, workspace{};
     output_head::Cores cores{};
@@ -39,7 +63,7 @@ void entry(const ChipTaskArgs &root) {
     decode(replicas);
     decode(workspace);
     for (unsigned rank = 0; rank < vocab::Ranks; ++rank)
-        cores[rank] = physical_core_id(root, 0, rank, interleaved_owner(rank));
+        cores[rank] = static_cast<uint8_t>(root.scalar<uint64_t>(rank / 8) >> (8 * (rank % 8)));
 
     output_head::preflight(x, pre, gamma, weight, h, z, logits, workspace, cores, &replicas);
     sampling::Shards sampling_work{};
@@ -51,14 +75,13 @@ void entry(const ChipTaskArgs &root) {
         // K254 may neither overwrite a live head view nor alias its counters.
         for (unsigned rank = 0; rank < vocab::Ranks; ++rank) {
             auto disjoint = [&](const Tensor &view) {
-                const auto window = rt_wse_local_sram(cores[rank]);
-                orchestration::workspace_offset(
-                    window, view, sampling_work[rank], view.nbytes(), sizeof(sampling::Workspace), 1
-                );
-                if (!rank)
-                    orchestration::workspace_offset(
-                        window, view, predictions, view.nbytes(), sizeof(sampling::Result), 1
-                    );
+                const auto start = view.buffer.addr + view.start_offset;
+                auto overlaps = [&](const Tensor &other) {
+                    const auto base = other.buffer.addr + other.start_offset;
+                    return start < base + other.nbytes() && base < start + view.nbytes();
+                };
+                if (overlaps(sampling_work[rank]) || (!rank && overlaps(predictions)))
+                    throw std::invalid_argument("Sampling overlaps active head data");
             };
             if (rank < hc_head::HiddenRanks)
                 for (const auto *view : {&x[rank], &pre[rank], &gamma[rank], &h[rank], &z[rank]})
@@ -71,12 +94,3 @@ void entry(const ChipTaskArgs &root) {
     if constexpr (Target) sampling::deploy(logits, predictions, sampling_work, cores);
 }
 }  // namespace
-
-extern "C" OrchestrationConfig target_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = TargetTensors + Scalars};
-}
-extern "C" OrchestrationConfig draft_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = DraftTensors + Scalars};
-}
-extern "C" void target_entry(const ChipTaskArgs &root) { entry<true>(root); }
-extern "C" void draft_entry(const ChipTaskArgs &root) { entry<false>(root); }

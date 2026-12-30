@@ -12,7 +12,11 @@ from dataclasses import replace
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame, check_lifetimes, gm_cursor_lines
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.resource_audit import (
+    Frame,
+    check_lifetimes,
+    gm_cursor_lines,
+)
 
 FRAME = Frame(device=3, core=11, role="reduce", offset=256, nbytes=144, reserved=256, peak=512, capacity=1024)
 FIELDS = {"scratch": (0, 52), "out": (64, 64), "directory": (128, 16)}

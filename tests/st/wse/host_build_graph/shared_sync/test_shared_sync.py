@@ -9,15 +9,17 @@
 """Ready/ack protects same-domain peer SRAM reads and two-round source reuse."""
 
 import json
-import struct
 
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_peers
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import (
+    Endpoint,
+    prepare_publications,
+    sram_visible,
+)
 from tests.st.wse.host_build_graph.shared_sync import program
 
 pytestmark = [
@@ -90,20 +92,14 @@ def test_dsv41_peer_binding_uses_native_same_domain_sram_without_publication(st_
         memories = [worker.device_memory(worker_id=child) for child in range(4)]
         address = memories[0].alloc_local((2,), shape=(128,), dtype=DataType.UINT8)[0]
         source = Endpoint(address, 128, 0, 2, st_device_ids[0])
-        binding = prepare_peers(
-            worker, [source], memories, consumer_devices=st_device_ids, device_ids=st_device_ids, global_offset=8192
-        )
-        assert binding.publications == (None,)
-        for payload in binding.payloads:
-            sram, published, extent, device, core, direct, reserved = struct.unpack("<QQQIIII", payload)
-            assert (sram, published, extent, device, core, direct, reserved) == (
-                address.base,
-                0,
-                128,
-                st_device_ids[0],
-                2,
-                1,
-                0,
-            )
+        visible = tuple((sram_visible(memory, source),) for memory in memories)
+        assert all(row[0] for row in visible)
+        publication = prepare_publications([source], memories, [st_device_ids], st_device_ids, global_offset=8192)
+        assert publication.addresses == (None,)
+        assert publication.domain is None and publication.next_global_offset == 8192
+        for memory in memories:
+            window = memory.get_base_addr(deviceid=source.device_id, coreid=source.core)
+            assert window.identity == memories[0].get_base_addr(coreid=2).identity
+            assert window.base <= address.base <= window.base + window.nbytes - source.nbytes
     finally:
         worker.close()

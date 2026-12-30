@@ -18,7 +18,7 @@
 namespace wse {
 
 struct ChipArgLimits {
-    static constexpr int kMaxTensorArgs = 1024;
+    static constexpr int kMaxTensorArgs = 4096;
     static constexpr int kMaxScalarArgs = 512;
     static constexpr int kMaxSignatureArgs = kMaxTensorArgs + kMaxScalarArgs;
 

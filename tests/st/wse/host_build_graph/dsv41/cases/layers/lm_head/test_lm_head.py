@@ -16,18 +16,19 @@ import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, RunPreparationRefused, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
-from simpler.wse import SramBinding
+from simpler.wse import SramBinding, exclusive
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden import vocabulary
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import from_bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.weights_reference import from_bf16
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.lm_head import application
-from tests.st.wse.host_build_graph.dsv41.cases.lm_head.runner import compare, run_case
-from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import DEFAULT_CORE_IDS
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.layers.lm_head import golden, inputs
+from tests.st.wse.host_build_graph.dsv41.cases.operators.lm_head.golden import compare
+from tests.st.wse.host_build_graph.dsv41.cases.operators.lm_head.inputs import make_inputs
 from tests.st.wse.host_build_graph.dsv41.layers.lm_head import program
-from tests.st.wse.host_build_graph.dsv41.operators.lm_head.kernels.orchestration.deploy import BOUNDARIES, WIDTHS
+from tests.st.wse.host_build_graph.dsv41.operators.dspark_target_hidden import program as hidden
+from tests.st.wse.host_build_graph.dsv41.operators.lm_head import program as projection
+from tests.st.wse.host_build_graph.dsv41.operators.lm_head.program import BOUNDARIES, WIDTHS
 from tests.st.wse.host_build_graph.dsv41.operators.sampling.program import read_result
 
 pytestmark = [
@@ -35,62 +36,65 @@ pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(1),
-    pytest.mark.usefixtures("dsv41_compilation_cache"),
 ]
 
 
-@pytest.mark.parametrize("case", application.cases)
+@pytest.mark.parametrize("case", inputs.cases)
 def test_lm_head(case, tmp_path, st_platform, st_device_ids):
-    run_case(case, tmp_path, st_platform, st_device_ids, program=program)
+    sample = make_inputs(case)
+    expected = golden.reference(sample)
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        with projection.prepare(worker, sample) as binding:
+            golden.check_operands(binding)
+            config = CallConfig()
+            config.enable_dep_gen = True
+            config.output_prefix = str(tmp_path / "capture")
+            chip = projection.build(build_dir=tmp_path / "build")
+            actual = projection.run(binding, chip, config)
+            calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
+            assert {job["task"] for row in calendar["cores"] for job in row} == {0}
+            assert [i for i, row in enumerate(calendar["cores"]) if row] == sorted(
+                core for _, core, _ in binding.placement
+            )
+            for name, value in expected.items():
+                compare(actual[name], value, atol=0.002, rtol=0.016, max_nrms=0.008)
 
 
 def test_target_projection_bf16(tmp_path, st_platform, st_device_ids):
-    x = np.full((8, 4, 5120), 2**-13, np.float32)
-    x[:, 1, -256:] *= -1
-    pre = np.eye(4, dtype=np.float32)[np.arange(8) % 2]
-    gamma = np.ones(5120, np.float32)
-    weight = np.zeros((129280, 5120), np.uint16)
-    weight[1071:1073, 0] = 0x4110  # 9.0
-    weight[1072, 1] = 0x3A80  # 2**-10, below the BF16 rounding point at 9.0
+    x, pre, gamma, weight = inputs.rounding_data()
     chip = program.build_head(target=True, build_dir=tmp_path)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         p, h, z = program.run_head(worker, x, pre, gamma, weight, target=True, chip=chip, debug=True)
         assert not worker._fixed_allocations
         np.testing.assert_array_equal(p, np.full(8, 1071, dtype=np.int32), strict=True)
-        golden, _, _ = vocabulary.reference_head(x, pre, gamma, weight, target=True)
-        np.testing.assert_array_equal(golden, p, strict=True)
+        prediction, _, _ = golden.reference_head(x, pre, gamma, weight, target=True)
+        np.testing.assert_array_equal(prediction, p, strict=True)
         # 9 + (5 ± 1)/128 alternates between rounding up and a midpoint rounding to even.
         weight[1072, 1] = 0x3D20
         weight[1072, -1] = 0x3C00
         rounded, _, _ = program.run_head(worker, x, pre, gamma, weight, target=True, chip=chip)
-        assert not worker._fixed_allocations and not storage.quarantined(worker)
+        with exclusive(worker):
+            assert not worker._fixed_allocations
     np.testing.assert_array_equal(rounded, np.array([1072, 1071] * 4, dtype=np.int32), strict=True)
-    golden, _, _ = vocabulary.reference_head(x, pre, gamma, weight, target=True)
-    np.testing.assert_array_equal(golden, rounded, strict=True)
+    prediction, _, _ = golden.reference_head(x, pre, gamma, weight, target=True)
+    np.testing.assert_array_equal(prediction, rounded, strict=True)
     # The sign change in stream 1 makes the one-hot pre_mix selection observable.
     expected = x[np.arange(8), np.arange(8) % 2]
     np.testing.assert_array_equal(h, expected)
     np.testing.assert_array_equal(z, np.sign(expected))
 
 
-def head_data():
-    rng = np.random.default_rng(1218)
-    x = rng.normal(0, 0.5, (8, 4, 5120)).astype(np.float32)
-    pre = rng.uniform(0, 1, (8, 4)).astype(np.float32)
-    gamma = rng.uniform(0.75, 1.25, 5120).astype(np.float32)
-    return x, pre, gamma, vocabulary.make_inputs("full_vocabulary")["w"]
-
-
 @pytest.mark.parametrize("remap", [False, True])
 def test_draft_head(tmp_path, st_platform, st_device_ids, remap):
-    x, pre, gamma, weight = head_data()
+    x, pre, gamma, weight = inputs.head_data()
     placement = (143, *DEFAULT_CORE_IDS[1:-1], 142) if remap else None
     x[0] = 0
     x[1] = 2**-13
     pre[1] = [1, 0, 0, 0]
     gamma[:] = 1
-    expected, h_ref, z_ref = vocabulary.reference_head(x, pre, gamma, weight, target=False)
+    expected, h_ref, z_ref = golden.reference_head(x, pre, gamma, weight, target=False)
     np.testing.assert_array_equal(z_ref[0], 0)
     np.testing.assert_array_equal(z_ref[1], 1)
     if remap:
@@ -112,8 +116,8 @@ def test_draft_head(tmp_path, st_platform, st_device_ids, remap):
 
 
 def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
-    x, pre, gamma, weight = head_data()
-    expected, h_ref, z_ref = vocabulary.reference_head(x, pre, gamma, weight, target=True)
+    x, pre, gamma, weight = inputs.head_data()
+    expected, h_ref, z_ref = golden.reference_head(x, pre, gamma, weight, target=True)
     placement = (143, *DEFAULT_CORE_IDS[1:-1], 142)
     config = CallConfig()
     config.enable_dep_gen = True
@@ -124,7 +128,6 @@ def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
         with program.prepare_head(worker, x, pre, gamma, weight, target=True, chip=chip, placement=placement) as (
             batch,
             entry,
-            calls,
             views,
             args,
         ):
@@ -155,7 +158,7 @@ def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
 
             monkeypatch.setattr(batch, "wait", wait_once)
             run = batch.launch(entry, args, config)
-            calls.complete(run, batch=batch, retry_timeout=True)
+            program.wait_head(batch, run)
             assert waits == [run, run]
             np.testing.assert_array_equal(read_result(worker, result), expected, strict=True)
 
@@ -195,10 +198,7 @@ def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
 @pytest.mark.parametrize("unconfirmed", [False, True])
 def test_target_failed_wait(tmp_path, st_platform, st_device_ids, monkeypatch, unconfirmed):
     """Inject the terminal outcome at the real device fence before any prediction read."""
-    x = np.ones((8, 4, 5120), np.float32)
-    pre = np.full((8, 4), 0.25, np.float32)
-    gamma = np.ones(5120, np.float32)
-    weight = np.zeros((129280, 5120), np.uint16)
+    x, pre, gamma, weight = inputs.uniform_data()
     cause = RuntimeError("injected terminal failure")
     error = RunReclamationUnconfirmed(cause) if unconfirmed else cause
     terminal = []
@@ -223,21 +223,22 @@ def test_target_failed_wait(tmp_path, st_platform, st_device_ids, monkeypatch, u
                 program.run_head(worker, x, pre, gamma, weight, target=True, chip=chip)
         assert caught.value is error
         assert len(terminal) == 1
-        assert storage.quarantined(worker) == unconfirmed
+        assert not getattr(worker, "_dsv41_lost_registration", ())
+        assert (getattr(worker, "_dsv41_pending", None) is not None) == unconfirmed
         if unconfirmed:
             assert worker._fixed_allocations
+            with pytest.raises(RuntimeError, match="teardown"):
+                hidden.extract(worker, x, chip=None)
             with pytest.raises(RuntimeError, match="cleanup is unconfirmed"), SramBinding(worker):
                 pytest.fail("unconfirmed SRAM reused")
         else:
-            assert not worker._fixed_allocations
+            with exclusive(worker):
+                assert not worker._fixed_allocations
 
 
 def test_target_preflight(tmp_path, st_platform, st_device_ids):
     """Reject the last projection or sampling shard before even initializing K253 tables."""
-    x = np.ones((8, 4, 5120), np.float32)
-    pre = np.full((8, 4), 0.25, np.float32)
-    gamma = np.ones(5120, np.float32)
-    weight = np.zeros((129280, 5120), np.uint16)
+    x, pre, gamma, weight = inputs.uniform_data()
     chip = program.build_head(target=True, build_dir=tmp_path)
     draft = program.build_head(target=False, build_dir=tmp_path)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
@@ -245,7 +246,6 @@ def test_target_preflight(tmp_path, st_platform, st_device_ids):
         with program.prepare_head(worker, x, pre, gamma, weight, target=True, chip=chip) as (
             batch,
             entry,
-            calls,
             views,
             args,
         ):
@@ -270,6 +270,7 @@ def test_target_preflight(tmp_path, st_platform, st_device_ids):
                     worker.submit(entry, bad, CallConfig()).wait(timeout=300)
                 np.testing.assert_array_equal(read(worker, first, "u1", (first.nbytes,)), 0)
             run = batch.launch(entry, args, CallConfig())
-            calls.complete(run, batch=batch)
+            batch.wait(run, timeout=1200)
             np.testing.assert_array_equal(read_result(worker, views["result"][0]), 0)
-        assert not worker._fixed_allocations and not storage.quarantined(worker)
+        with exclusive(worker):
+            assert not worker._fixed_allocations

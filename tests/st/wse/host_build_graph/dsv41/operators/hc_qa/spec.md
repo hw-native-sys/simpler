@@ -1,0 +1,69 @@
+# HC normalization and QA projection
+
+The independent program uses `build` and `prepare`. One submission binds
+80 writable frames followed by 80 read-only model records, 80 x shards and
+80 pre_mix copies. Each column uses rank order. Rank r runs on local core
+floor(r/4) in region r%4 unless the supplied placement maps that owner elsewhere.
+The 13 scalar words hold the group, RMS epsilon bits, resident mask and ten
+packed core words. The batch owns allocations through wait and readback.
+Borrowed operands must remain live until the last reader finishes.
+
+MLA supplies the same four fields through `hc_qa::Fields` and calls
+`orchestrate_norm` and `orchestrate_projection` in its graph. Both tasks use
+80 blocks of four PEs with synchronous start. Projection depends on Norm.
+Hidden delivery can consume Norm without waiting for projection.
+
+## Read-only model storage
+
+Each physical QA core holds a 193920-byte record. K201 takes bytes [0,24704)
+as its fourth tensor. FN occupies the first 24576 bytes, followed by 64 BF16
+gamma values. K1 takes [24704,193856) as its second tensor. All offsets below
+are bytes from the start of this second view.
+
+| Field | Offset | Consumer |
+| ----- | -----: | -------- |
+| scales | 0 | K1 coefficient finalization |
+| base | 64 | K1 coefficient finalization |
+| WQA panels 0 through 8 | 192 | K1 panel index 9 × PE + panel |
+| WSCALE | 147648 | K1 offset 128 × (10 × PE + panel) within the scale field |
+| WQA panel 9 | 152768 | K1 offset 4096 × PE within the last field |
+
+Every PE reads ten 4096-byte panels in order. Each panel has 64 valid rows and
+64 zero rows. Each scale row ends with two bytes of value 127. The final 64
+record bytes are alignment padding. Both weight views end their lifetime
+as task inputs at their respective task completion. The model allocation
+remains read-only across repeated runs.
+
+## Workspace and handoff
+
+The 215040-byte UINT8 frame is private to one rank. The first 4096 bytes
+receive x and the next 128 bytes receive pre_mix when the corresponding
+resident mask bit is set. K201 uses alltoallv for remote operands and local
+loads and stores for same-core operands. Clear bits read the input views
+directly. An active Engram producer may write the first 4096 bytes as the
+x input. In that case K201 binds [4096,215040) for writes and [0,4096)
+for x reads. K201 measures the table and output offsets from this shorter
+view, with its temporary area at 83968. K1 uses the full frame. All blocks of a task use the same dtype in each slot.
+
+K201 gathers and broadcasts FP32 statistics, writes the 1024-byte Norm shard
+at 5248 and publishes the local CUBE rows at 70592 and scales at 71616.
+The Host initializes the unused half of each 128-byte row to zero and the
+two unused scale bytes per row to 127. K1 reads these rows and statistics,
+reduces FP32 projections, then writes 768 bytes of coefficients at 48832
+and 20480 bytes of BF16 QA at 49600. The frame remains live through the
+last consumers of residual, Norm, QA and coefficients. Communication tables
+and counters start at 71680. The 126976-byte temporary area begins at 88064.
+A new placement or set of resident endpoints requires fresh work frames.
+
+## Draft and resident readers
+
+Draft supplies both activations to K201 as resident inputs. Mask 3 keeps
+the input transfers and block barrier before normalization. TensorMap
+tracks both producers. K1 and K229 each depend on K201. A standalone
+normalization publication names its Worker, completion and 80 actual
+endpoints. A replacement launch invalidates the preceding publication.
+The producer retains the allocation until the final consumer releases it.
+
+The vocabulary head uses K253 on 80 cores followed by K255 on 120.
+K253 PE 0 collects statistics before summing in rank order. K255 PE 0
+collects hidden shards and the four PEs transpose them for local K2.

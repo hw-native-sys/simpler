@@ -23,13 +23,10 @@ from simpler.task_interface import RunPreparationRefused, TaskArgs
 from simpler.worker import RunHandle, RunReclamationUnconfirmed, Worker
 from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.indexer_runtime import Registration
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
 from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
-from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration.latent_binding import validate_latent_k64
+from tests.st.wse.host_build_graph.dsv41.operators.k.program import validate_latent_k64
 
 DEVICES = (3,)
 LABELS = (1, 0, 34, 3, 4, 5, 6, 7)
@@ -90,10 +87,10 @@ def _producer(worker):
         for field, at, width in (("latent", 0, 1024), ("state", 2048, 512)):
             address = SimpleNamespace(base=8192 * (rank + 1) + at, nbytes=width)
             fields[rank, field] = Endpoint(address, width, child, 36 * (rank % 4) + rank // 4, DEVICES[0])
-        writes.append(storage.region("latent", fields[rank, "latent"].address, 512))
-        writes.append(storage.Region("kg", (fields[rank, "state"].address.base - 512,), 2048))
+        writes.append(k.region("latent", fields[rank, "latent"].address, 512))
+        writes.append(k.Region("kg", (fields[rank, "state"].address.base - 512,), 2048))
     root = TaskArgs()
-    for index in range(c2.deploy.SCALARS):
+    for index in range(c2.SCALARS + 10):
         root.add_scalar(int(index == 2))
     with _binding(worker) as batch:
         producer = c2.Deployment(
@@ -103,7 +100,7 @@ def _producer(worker):
             roles=(),
             frames=(),
             fields=fields,
-            options=dict(owners=tuple(range(8)), main=False),
+            options=dict(owners=tuple(range(8)), main=False, batches=1),
             arguments=root,
             writer_masks=(),
             indirect=(),
@@ -114,8 +111,8 @@ def _producer(worker):
             metadata=dict(permit=None, generation=None, revision=0),
         )
 
-        producer.image = storage.Image(worker, (storage.Region("C2 weight", (512,), 128),), batch=batch)
-        storage.activate_batch(batch, (producer.image,))
+        producer.image = k.CacheGeneration(worker, (k.Region("C2 weight", (512,), 128),), batch=batch)
+        batch.callback(producer.image.close)
         producer.original = producer._signature()
     return producer
 
@@ -160,10 +157,14 @@ def test_one_byte_replacement_and_legal_replay(rank, offset):
     producer = _producer(worker)
     run, old = _issued(producer)
     base = old["addresses"][rank].base
-    storage.begin_writes(worker, [storage.Region("tail", (base + 512,), 1)])
+    generation = old["publication"].generation
+    k.require_disjoint((*generation.regions, k.Region("tail", (base + 512,), 1)))
     validate_latent_k64(worker, old, 120, DEVICES)
-    writes = [storage.Region("changed byte", (base + offset,), 1)]
-    storage.begin_writes(worker, writes)
+    writes = [k.Region("changed byte", (base + offset,), 1)]
+    with pytest.raises(ValueError, match="overlaps"):
+        k.require_disjoint((*generation.regions, *writes))
+    generation.begin(worker, 1, writes)
+    generation.complete(worker, revision=1)
     _reject_before_k(worker, old)
     with pytest.raises(ValueError, match="generation"):
         producer.resident_outputs(run)
@@ -198,16 +199,22 @@ def test_no_lazy_publication_after_a_write_before_first_observation():
     producer = _producer(worker)
     run = producer.launch(worker.entry)
     producer.wait(run)
-    storage.begin_writes(worker, [storage.region("changed state", producer.fields[7, "state"].address, 1)])
+    assert producer._output_run is not None
+    image = producer._output_run[1]["state"]
+    with pytest.raises(ValueError, match="overlaps"):
+        k.require_disjoint((*image.regions, k.region("changed state", producer.fields[7, "state"].address, 1)))
+    image.begin(worker, 1, [k.region("changed state", producer.fields[7, "state"].address, 1)])
+    image.complete(worker, revision=1)
     with pytest.raises(ValueError, match="generation"):
         producer.resident_outputs(run)
 
 
 def _reader(worker, generation):
-    with _binding(worker) as batch:
+    with ExitStack() as pending:
         generation.require(worker, 1)
-        generation.retain(worker, batch)
-        generation.retire_with(batch)
+        generation.retain(worker, pending)
+        with _binding(worker) as batch:
+            batch.callback(pending.pop_all().close)
     plan = k.Binding(
         worker=worker,
         arguments=TaskArgs(),
@@ -237,16 +244,8 @@ def _reader(worker, generation):
         latent_image=generation,
     )
 
-    plan.root = SimpleNamespace(
-        batch=batch,
-        tasks=(plan.arguments,),
-        children=(0,),
-        images=(),
-        reader_cleanup=ExitStack(),
-        validate=Mock(),
-        abi=Mock(),
-    )
-    return plan, Registration(plan, object(), worker.entry)
+    plan.root = plan.arguments
+    return plan, k.Registration(plan, worker.entry)
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -255,9 +254,10 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
     producer = _producer(worker)
     run = producer.launch(worker.entry)
     base = producer.fields[0, "latent"].address.base
-    live = [storage.Region("first", (base,), 1)]
-    with pytest.raises(ValueError, match="in-flight"):
-        storage.preflight(worker, live)
+    live = [k.Region("first", (base,), 1)]
+    assert producer._output_run is not None
+    with pytest.raises(ValueError, match="generation"):
+        producer._output_run[1]["latent"].check(worker, 0, live)
     run.wait()
     source = producer.resident_outputs(run)["latent_k64"]
     generation = validate_latent_k64(worker, source, 120, DEVICES)
@@ -268,8 +268,8 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
         producer.launch(worker.entry)
     assert worker.submits == 2
     with pytest.raises(ValueError, match="reader"):
-        storage.begin_writes(worker, live)
-    storage.preflight(worker, [storage.Region("tail", (base + 512,), 1)])
+        generation.begin(worker, 1, live)
+    k.require_disjoint((*generation.regions, k.Region("tail", (base + 512,), 1)))
     if fail:
         consumer._error = RuntimeError("consumer failure")
         with pytest.raises(RuntimeError, match="consumer failure"):
@@ -285,13 +285,12 @@ def test_in_flight_writer_and_consumer_protect_only_live_prefixes(fail):
         return
     plan.batch.close()
     assert generation.readers == 0
-    delayed = Uploads(worker, (), DEVICES)
-    delayed.protect(generation)
+    delayed = source["publication"]
     with pytest.raises(ValueError, match="generation"):
         producer.launch(worker.entry)
     _, current = _issued(_producer(worker))
     with pytest.raises(ValueError, match="generation"):
-        delayed.initialize()
+        delayed.require(worker, "latent", source)
     validate_latent_k64(worker, current, 120, DEVICES)
     with pytest.raises(ValueError, match="generation"):
         plan.launch(entry)
@@ -310,7 +309,7 @@ def test_failed_production_never_issues_a_result(confirmed):
     assert failure.value is run._error
     with pytest.raises(type(run._error)):
         producer.resident_outputs(run)
-    assert storage.quarantined(worker)
+    assert producer.batch._state == "quarantined"
 
 
 def test_interrupted_producer_wait_preserves_pending_ranges():
@@ -321,8 +320,9 @@ def test_interrupted_producer_wait_preserves_pending_ranges():
     with pytest.raises(TimeoutError):
         producer.resident_outputs(run)
     assert not run.finalized
-    with pytest.raises(ValueError, match="in-flight"):
-        storage.preflight(worker, producer.writes)
+    assert producer._output_run is not None
+    with pytest.raises(ValueError, match="generation"):
+        producer._output_run[1]["latent"].check(worker, 0, producer.writes)
     source = producer.resident_outputs(run)["latent_k64"]
     validate_latent_k64(worker, source, 120, DEVICES)
     assert run.finalized and worker.submits == 1
@@ -339,8 +339,7 @@ def test_confirmed_submission_failure_invalidates_old_run_and_releases_updates()
     _reject_before_k(worker, old)
     with pytest.raises(ValueError, match="completion"):
         producer.resident_outputs(first)
-    storage.preflight(worker, producer.writes)
-    assert not storage.quarantined(worker)
+    assert producer.batch._state == "closed" and not producer._active
     worker.rejection = None
     with pytest.raises(ValueError, match="generation"):
         producer.launch(worker.entry)
@@ -354,15 +353,15 @@ def test_c2_static_image_excludes_writers_until_retirement():
     with pytest.raises(RuntimeError, match="busy"), _binding(worker):
         pytest.fail("competing plan acquired the prepared Worker")
     for offset in (0, 127):
-        with pytest.raises(ValueError, match="reader"):
-            storage.begin_writes(worker, [storage.Region("weight", (512 + offset,), 1)])
+        with pytest.raises(ValueError, match="overlaps"):
+            k.require_disjoint((*producer.image.regions, k.Region("weight", (512 + offset,), 1)))
     run = producer.launch(worker.entry)
     producer.wait(run)
     producer.output_bindings()
     producer.resident_outputs(run)
     assert run.wait.call_count == 1
     producer.batch.close()
-    storage.begin_writes(worker, [storage.Region("weight", (512,), 128)])
+    assert producer.image.closed
     with pytest.raises(ValueError, match="generation"):
         producer.validate()
 
@@ -376,7 +375,7 @@ def test_replacement_requires_binding_wait_after_raw_wait():
         _producer(worker)
     first.wait(run)
     replacement = _producer(worker)
-    storage.preflight(worker, first.writes)
+    assert first.image.closed
     with pytest.raises(ValueError, match="generation"):
         first.resident_outputs(run)
     _, issued = _issued(replacement)
@@ -399,9 +398,8 @@ def test_c2_preserves_original_error_on_unconfirmed_reclamation(on_submit):
         with pytest.raises(RuntimeError, match="failed graph") as observed:
             producer.wait(run)
     assert observed.value is failure
-    assert storage.quarantined(worker)
-    assert producer.image.readers == 1
-    with pytest.raises(RuntimeError, match="teardown"):
-        storage.preflight(worker, producer.writes)
+    assert producer.batch._state == "quarantined"
+    assert not producer.image.closed
+    assert all(image.pending for image, _ in producer._active)
     with pytest.raises(RuntimeError, match="teardown"), _binding(worker):
         pytest.fail("unconfirmed Worker admitted another binding")

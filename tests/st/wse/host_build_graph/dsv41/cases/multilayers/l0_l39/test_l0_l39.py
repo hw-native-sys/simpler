@@ -12,27 +12,24 @@
 import hashlib
 import json
 import os
+from collections import Counter, defaultdict
 from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
 
 import numpy as np
 import pytest
+from simpler import Worker, WorkerSpec
 
-from tests.st.wse.build_profile import L0_L39_CONFIG
+from simpler_setup.runtime_builder import RuntimeBuilder
+from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_history import fixture, with_index_history
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.mix import owner_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference, make_inputs
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.sram import audit_receivers, audit_sram
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import owner_norm
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.inputs import make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.golden import nrms
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
-from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import native_span
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import same_span
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39 import program
 from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39.program import deploy, schedule
 
 pytestmark = [
@@ -43,50 +40,227 @@ pytestmark = [
 ]
 
 
-def _handoff(previous, current):
-    operands = current.stages["front"]["hc"]["operands"]
-    engram = current.stages.get("engram")
-    for rank, (x, pre) in enumerate(zip(previous.outputs["x"], previous.outputs["pre_mix"], strict=True)):
-        assert native_span(operands[rank][1]) == (pre.address.base, pre.nbytes)
-        if engram is not None and not engram.all_masked:
-            assert engram.residual[rank] is x
-            x = engram.outputs["y"][rank]
-        assert native_span(operands[rank][0]) == (x.address.base, x.nbytes)
+@pytest.fixture(autouse=True)
+def chain_fixtures(tmp_path, monkeypatch):
+    if "DSV41_FIXTURES" not in os.environ:
+        monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
 
 
-def _check_reuse(model, step, layer):
-    """Short histories have identical IDs across generations. Check the actual readers."""
-    fa = layer.stages["attention"]
-    homes = model.caches[step.cache].main_cache["pool"]["home_tensors"]
-    tasks = fa["tasks"]
-    assert tasks.tensor(tasks.tensor_count() - 1) == homes[0], step
+@pytest.fixture(scope="module")
+def wse_backbone_profile(tmp_path_factory):
+    selected = os.environ.get("DSV41_PROFILE")
+    if selected:
+        profile = json.loads(Path(selected).read_text())
+        if profile.get("config_sha256") == digest(L0_L39_CONFIG):
+            for path, sha in profile["binaries"].items():
+                if digest(path) != sha:
+                    raise ValueError("selected runtime binary differs from its recorded SHA256: " + path)
+            return profile
+    root = tmp_path_factory.mktemp("dsv41-l0-l39-144core")
+    return build_profile(L0_L39_CONFIG, root)
 
-    scan = model.scans[step.selection]
-    if step.family == "c1_reuse":
-        expected = scan.outputs["selection_fa"]
-        assert fa["endpoints"].keys() == expected.keys()
-        for key, row in fa["endpoints"].items():
-            assert same_span(row["selection"], expected[key]), (step, key)
-    else:
-        readers = set()
-        for (token, half, lane), row in fa["plans"].bindings.items():
-            source = row["source"]
-            if source is None:
+
+@pytest.fixture(name="wse_backbone_worker")
+def _backbone_worker(st_platform, st_device_ids, wse_backbone_profile):
+    previous = RuntimeBuilder._LIB_DIR
+    worker = None
+    try:
+        RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
+        worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
+        worker.init()
+        assert worker.device_memory().get_base_addr(coreid=143).nbytes == (160 << 20) - (2 << 20)
+        yield worker
+    finally:
+        try:
+            if worker is not None:
+                worker.close()
+        finally:
+            RuntimeBuilder._LIB_DIR = previous
+
+
+def _usage(ranges, capacity, reserve):
+    """Charge whole aligned allocations, including unused header tails."""
+    end = used = 0
+    for start, size, name in sorted([*ranges, (capacity - reserve, reserve, "runtime")]):
+        assert start >= end and size > 0, (name, start, size, end)
+        end = start + size
+        assert end <= capacity, (name, end, capacity)
+        used += size
+    return used
+
+
+def audit_reuse(values, calendar):
+    """Prove each overlapping reuse follows every prior user in the completion DAG."""
+    ancestors = []
+    for task, waits in enumerate(calendar["waits"]):
+        parents = set(waits)
+        for parent in waits:
+            assert 0 <= parent < task, (task, parent)
+            parents.update(ancestors[parent])
+        ancestors.append(parents)
+
+    # Both QR slices retain the root base, including the scale view at byte 10240.
+    accesses = {v["address"]: set() for v in values}
+    for task in calendar["bindings"]:
+        for block in task["blocks"]:
+            for view in block["views"]:
+                if view["base"] in accesses:
+                    accesses[view["base"]].add(task["task"])
+
+    slots = {}
+    for v in sorted(values, key=lambda item: item["first_task"]):
+        first, last = v["first_task"], v["last_task"]
+        remaining = accesses[v["address"]]
+        users = {task for task in remaining if first <= task <= last}
+        assert first < last and {first, last} <= users, (v, users)
+        remaining.difference_update(users)
+        prior = slots.setdefault(v["core"], [])
+        for other, readers in prior:
+            if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
+                missing = readers - ancestors[first]
+                assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
+        prior.append((v, users))
+    assert not any(accesses.values()), "receiver access outside its recorded lifetime"
+
+
+def check_capture(document, steps, capture):
+    """No K230 may become a predecessor of the next layer, even indirectly."""
+    by_id = sorted(document["tasks"], key=lambda t: int(t["task_id"]))
+    tasks = [int(t["task_id"]) for t in by_id]
+    assert tasks == list(range(len(tasks)))
+    kernels = [t["kernel_ids"][0] for t in by_id]
+    parents = defaultdict(set)
+    for edge in document["edges"]:
+        a, b = int(edge["pred"]), int(edge["succ"])
+        assert 0 <= a < b < len(tasks)
+        parents[b].add(a)
+    combines = [i for i, k in enumerate(kernels) if k == 136]
+    assert len(combines) == len(steps)
+    taps = [i + 1 for step, i in zip(steps, combines, strict=True) if capture and step.layer in (36, 37, 38)]
+    assert [i for i, k in enumerate(kernels) if k == 230] == taps
+    for tap in taps:
+        assert parents[tap] == {tap - 1}
+        assert all(tap not in incoming for incoming in parents.values())
+
+
+def audit_sram(model, directory):
+    """Charge original reservations and the injected pools once, including alignment and counter bytes."""
+    trace = json.loads((directory / "wse_sram.json").read_bytes())
+    profile = json.loads(L0_L39_CONFIG.read_text())
+    capacity = profile["hardware"]["sram_bytes_per_core"]
+    reserve = profile["runtime"]["sram_reserve_bytes_per_core"]
+    used = []
+    layout = sorted(trace["hbg_layout"], key=lambda x: x["core"])
+    assert [p["core"] for p in layout] == [36 * r + c for r in range(4) for c in range(30)]
+    for p in layout:
+        assert p["application_bytes"] + reserve == capacity
+        assert p["pool_reserved"] == p["pool_bytes"] == 43392
+        assert 0 <= p["counter_bytes"] <= 43392
+        ranges = [(p["pool_base"] - p["application_base"], 43392, "pool")]
+        for entry in p["fixed_ranges"]:
+            if entry["kind"] == "bound_input":
                 continue
-            expected = scan.outputs["selection_fa"][token, half, lane]
-            # K134 binds the live prefix of the published header, so compare spans instead of object identity.
-            live = 4 * (scan.frames[token, 0].count + 1)
-            assert (source.device_id, source.child, source.core) == (
-                expected.device_id,
-                expected.child,
-                expected.core,
-            ), (step, token, half, lane)
-            assert (source.address.base, source.nbytes) == (expected.address.base, live), (step, token, half, lane)
-            readers.add(token)
-        assert readers == set(range(8)), step
+            assert entry["base"] == p["application_base"] + entry["offset"]
+            assert 0 < entry["bytes"] <= entry["reserved"] and not (entry["offset"] % 128 or entry["reserved"] % 128)
+            ranges.append((entry["offset"], entry["reserved"], entry["kind"]))
+        used.append(_usage(ranges, capacity, reserve))
+    assert trace["device_id"] == model.device
+    return dict(cores=used, peak_bytes=max(used), min_free_bytes=capacity - max(used), reserve_bytes=reserve)
 
 
-def _matched_reference(local, step, layer, inp, remote):
+def audit_receivers(directory, model):
+    trace = json.loads((directory / "wse_sram.json").read_bytes())
+    pools = {p["core"]: p for p in trace["hbg_pools"]}
+    values = trace["intermediates"]
+    expected = Counter()
+    for query, kv, _ in model.projections.values():
+        expected.update((c, 2048) for c in kv)
+        expected.update((c, 10560) for c in query)
+        expected.update((c, 32768) for c in range(144) if c % 36 < 30 and c % 3 != 2)
+    assert len(values) == 184 * len(model.steps)
+    assert Counter((v["core"], v["bytes"]) for v in values) == expected
+    for v in values:
+        p = pools[v["core"]]
+        assert p["bytes"] == 43392
+        assert v["address"] == p["base"] + v["offset"]
+        assert 0 <= v["offset"] and v["offset"] + v["reserved"] <= 43392
+    calendar = json.loads((directory / "calendar.json").read_bytes())
+    audit_reuse(values, calendar)
+    _check_bindings(model, calendar)
+    dependencies = directory / "deps.json"
+    if dependencies.exists():
+        check_capture(json.loads(dependencies.read_bytes()), model.steps, model.capture)
+    reused = sum(bool(v["reused_from"]) for v in values)
+    assert reused > 0
+    return dict(count=len(values), reused=reused, peak=max(v["peak"] for v in values))
+
+
+def _check_bindings(model, calendar):
+    """Match actual task operands to the producer's physical row, including equal-content generations."""
+
+    def addresses(block):
+        return {v["base"] + v["offset"] for v in block["views"]}
+
+    bindings = calendar["bindings"]
+    owners = defaultdict(list)
+    for task in bindings:
+        for block in task["blocks"]:
+            for addr in addresses(block):
+                owners[addr].append(task["task"])
+    previous = None
+    last = -1
+    captures = []
+    for step in model.steps:
+        n = step.layer
+        x = model.endpoints(n, "Combine.x")
+        combine = min(owners[x[0].address.base])
+        blocks = bindings[combine]["blocks"]
+        assert len(blocks) == 120
+        # Core 128 supplies three ordered 1024-byte rows. Each row has four contiguous argument views.
+        (sender,) = (b for b in blocks[80:] if b["core"] == 128)
+        base = model.rows[n, "FFN.packed.routed", 128].address.base
+        assert [(v["base"] + v["offset"], v["bytes"]) for v in sender["views"]] == [
+            (base + 1024 * slot + 256 * part, 256) for slot in range(3) for part in range(4)
+        ]
+        for b, ep in zip(blocks[:80], x, strict=True):
+            assert b["core"] == ep.core and ep.address.base in addresses(b)
+        if previous is not None:
+            # K201 reads pre_mix directly. K104 receives x when Engram is active.
+            mix = model.endpoints(previous, "Combine.pre_mix")
+            inputs = model.endpoints(previous, "Combine.x")
+            hc = min(i for i in owners[mix[0].address.base] if i > last)
+            assert hc < combine
+            for b, ep in zip(bindings[hc]["blocks"], mix, strict=True):
+                assert ep.address.base in addresses(b)
+            reader = hc - 1 if n in model.engram else hc
+            for b, ep in zip(bindings[reader]["blocks"], inputs, strict=True):
+                assert ep.address.base in addresses(b)
+        if model.capture and n in (36, 37, 38):
+            capture = combine + 1
+            captures.append(capture)
+            feature = model.endpoints(n, "Capture.F")
+            for b, src, dst in zip(bindings[capture]["blocks"], x, feature, strict=True):
+                assert b["core"] == src.core == dst.core
+                assert addresses(b) == {src.address.base, dst.address.base}
+        if step.cache is not None:
+            # The K134 block reading each selection must reference the right generation of the same pool.
+            result = model.rows[n, "fa_result", 0]
+            fa = min(owners[result.address.base])
+            all_views = set().union(*(addresses(b) for b in bindings[fa]["blocks"]))
+            assert model.caches[step.cache].address.base in all_views
+            name = "C2.fa" if n < 20 else "C1.fa"
+            for t in range(8):
+                for lane in range(1, 5 if model.long_history and n >= 20 else 2):
+                    c = 36 * (t // 2) + 3 * (t % 2) + 6 * lane
+                    assert model.rows[step.selection, name, c].address.base in all_views
+        previous, last = n, combine
+    for tap in captures:
+        assert calendar["waits"][tap] == [tap - 1]
+        assert not any(tap in waits for waits in calendar["waits"])
+    assert len(captures) == (3 if model.capture else 0)
+
+
+def _matched_reference(local, step, model, inp, remote):
     """Mirror the SWA/C2 front reduction only on the post-run pass. Preserve the CPU recurrence."""
     if step.layer >= 20:
         return local.advance(step, inp, remote)[1], None
@@ -108,8 +282,8 @@ def _matched_reference(local, step, layer, inp, remote):
     with patch.object(layer_math, hc.__name__, with_owner_norm):
         _, expected = local.advance(step, inp, remote)
     ((original, norm),) = norms
-    shards = layer.stages["front"]["hc"].output_endpoints["norm"]
-    actual = np.concatenate([read(layer.worker, shards[i], "bf16", (8, 64)) for i in range(80)], axis=1)
+    shards = [e.slice(5248, 1024) for e in model.endpoints(step.layer, "HCQA.work")]
+    actual = np.concatenate([read(model.worker, shards[i], "bf16", (8, 64)) for i in range(80)], axis=1)
     np.testing.assert_array_equal(actual, norm, err_msg=f"L{step.layer} HC Norm")
     if np.array_equal(original, norm):
         return expected, None
@@ -119,22 +293,30 @@ def _matched_reference(local, step, layer, inp, remote):
     return expected, baseline.advance(step, inp, remote)[1]
 
 
-def _check(step, layer, expected, independent, baseline=None):
+def _check(step, model, expected, independent, baseline=None):
     def collect(name, dtype, shape):
-        return np.stack([read(layer.worker, ep, dtype, shape) for ep in layer.outputs[name]])
+        return np.stack([read(model.worker, ep, dtype, shape) for ep in model.endpoints(step.layer, "Combine." + name)])
 
     x = collect("x", "bf16", (32, 64))
     pre = collect("pre_mix", "<f4", (8, 4))
-    choices = collect("selected", "<i4", (6,))
+    choices = np.stack(
+        [
+            read(model.worker, ep.slice(0, 24), "<i4", (6,))
+            for ep in model.endpoints(step.layer, "Gate.selection", (0, 36, 72, 108, 1, 37, 73, 109))
+        ]
+    )
     assert x.shape == (80, 32, 64) and pre.shape == (80, 8, 4)
     assert np.isfinite(x).all() and np.isfinite(pre).all()
     assert np.array_equal(pre, np.broadcast_to(pre[0], pre.shape))
     ids_ok = None
     if step.family in ("c1_full", "c1_reindex", "c2_full"):
         ids_ok = True
-        roots = tuple(layer.outputs["selected_positions"][group[0]] for group in LI_GROUPS)
+        roots = tuple(
+            model.rows[step.layer, "C2.root" if step.layer < 20 else "C1.fa", physical_core_id(group[0])]
+            for group in LI_GROUPS
+        )
         for root, ids in zip(roots, expected["ids"], strict=True):
-            header = read(layer.worker, root, "<i4", (513,))
+            header = read(model.worker, root, "<i4", (513,))
             ids_ok &= bool(header[0] == len(ids) and np.array_equal(header[1 : 1 + len(ids)], ids))
     owner_errors = np.array([nrms(actual, ref) for actual, ref in zip(x, expected["x"], strict=True)])
     worst_owner = int(owner_errors.argmax())
@@ -161,58 +343,6 @@ def _check(step, layer, expected, independent, baseline=None):
         report["unsharded_x_nrms"] = float(nrms(x, baseline["x"]))
         report["unsharded_pre_nrms"] = float(nrms(pre[0], baseline["pre_mix"]))
     return report, (x.reshape(80, 8, 4, 64).transpose(1, 2, 0, 3).reshape(8, 4, 5120), pre[0])
-
-
-def _long_history(step, root):
-    inp = make_inputs(step, root)
-    if step.layer >= 20:
-        # Keep the private sliding window. Extend only the compressed history past TopK.
-        inp.options["index_start"] = 640
-        table = np.array([4, 0, 3, 2, 5, 1], dtype="<u4")
-        pool = np.tile(inp.attention["pool"], (3, 1))
-        pool[:, :256] = np.random.default_rng(step.layer).integers(0, 256, (768, 256), dtype="u1")
-        inp.attention.update(pool=pool, table=table if step.layer == 20 else table[::-1].copy())
-        if inp.index is not None:
-            history = fixture(inp.options["index_seed"], 1, 640)
-            inp.index.update(history=history, main_page_table=table.tolist(), external_pool_slots=len(pool))
-            inp = with_index_history(inp)
-    return inp
-
-
-def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
-    """Use real rescans and inspect the KV records fetched by L37 on both halves of every head."""
-    # Include SWA and C2 Full to supply the other branches of the compiled root.
-    steps = tuple(schedule()[i] for i in (0, 2, 20, 24, 36, 37))
-    remote = np.zeros((8, 3, 5120), np.float32)
-    samples = ((_long_history(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
-    worker = wse_backbone_worker
-    with (
-        patch.object(program, "schedule", return_value=steps),
-        deploy(worker, samples, device_ids=st_device_ids, build_dir=tmp_path / "build") as model,
-    ):
-        audit_sram(model, L0_L39_CONFIG)
-        main = model.caches[20].main_cache
-        pool = main["pool"]
-        source = Endpoint(pool["addresses"][0], pool["nbytes"], 0, 0, st_device_ids[0])
-        values = read(worker, source, "u1", pool["shape"])
-        table = main["table"]
-        readers = model.layers[-1].stages["attention"]["endpoints"]
-
-        def records(layer, owner):
-            root = model.scans[layer].output_addresses["selected_positions"][owner]
-            header = read(worker, root, "<i4", (513,))
-            ids = header[1:]
-            assert header[0] == len(np.unique(ids)) == 512
-            assert np.all((0 <= ids) & (ids < len(values)))
-            return values[table[ids // 128] * 128 + ids % 128]
-
-        for token, group in enumerate(LI_GROUPS):
-            latest = records(36, group[0])
-            assert not np.array_equal(latest, records(24, group[0]))
-            for half in range(2):
-                for lane, expected in enumerate(np.split(latest, 4), start=1):
-                    ep = readers[token, half, lane]["records"]
-                    np.testing.assert_array_equal(read(worker, ep, "u1", expected.shape), expected)
 
 
 def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
@@ -255,7 +385,12 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     ):
         assert model.run.finalized
         submit.assert_called_once()
-        assert len(model.layers) == 40 and len(model.peak_bytes) == 120
+        assert (
+            len(model.steps) == 40
+            and model.args.tensor_count() == 3193
+            and not model.args.scalar_count()
+            and len(model.peak_bytes) == 120
+        )
         assert set(model.caches) == {2, 8, 14, 20}
         assert set(model.scans) == {2, 8, 14, 20, 24, 28, 32, 36}
         receivers = audit_receivers(root / "dispatch", model)
@@ -264,56 +399,17 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
             submissions=submit.call_count,
             elapsed=monotonic() - start,
             sram_bound=max(model.peak_bytes.values()),
-            fixed_and_runtime=(160 << 20) - model.application_bytes,
-            **audit_sram(model, L0_L39_CONFIG),
+            fixed_and_runtime=(2 << 20) + 43392,
+            **audit_sram(model, root / "dispatch"),
         )
         (root / "summary.json").write_text(json.dumps(summary) + "\n")
         # Read only after the unique terminal wait. A second CPU pass consumes each
         # observed input with the exact same external returns as the native program.
         with (root / "layers.jsonl").open("w") as log:
-            for step, layer, (inp, remote, independent) in zip(model.steps, model.layers, inputs, strict=True):
-                if step.layer:
-                    _handoff(model.layers[step.layer - 1], layer)
-                if step.family.endswith("_reuse"):
-                    _check_reuse(model, step, layer)
-                expected, baseline = _matched_reference(local, step, layer, inp, remote)
-                record, local.boundary = _check(step, layer, expected, independent, baseline)
+            for step, (inp, remote, independent) in zip(model.steps, inputs, strict=True):
+                expected, baseline = _matched_reference(local, step, model, inp, remote)
+                record, local.boundary = _check(step, model, expected, independent, baseline)
                 print(json.dumps(record, allow_nan=False), file=log, flush=True)
                 records.append(record)
-    assert not worker._fixed_allocations
+    assert model.closed
     assert all(row["passed"] for row in records), [row for row in records if not row["passed"]]
-
-
-def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
-    """Exercise the rescan branch and check every captured residual before release."""
-    steps = tuple(schedule()[i] for i in (0, 2, 20, 36, 37, 38, 39))
-    worker = wse_backbone_worker
-    remote = np.zeros((8, 3, 5120), np.float32)
-    samples = ((make_inputs(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
-    x = bf16(np.random.default_rng(73).standard_normal((8, 4, 5120), dtype=np.float32))
-    mix = np.zeros((8, 4), np.float32)
-    mix[:, 0] = 1
-    with (
-        patch.object(program, "schedule", return_value=steps),
-        patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit,
-        deploy(
-            worker,
-            samples,
-            device_ids=st_device_ids,
-            build_dir=tmp_path / "build",
-            boundary=(x, mix),
-            capture_hidden=True,
-        ) as model,
-    ):
-        submit.assert_called_once()
-        audit_sram(model, L0_L39_CONFIG)
-        actual, pre, f = model.target_outputs()
-        for step, layer in zip(steps[-4:], model.layers[-4:], strict=True):
-            current = np.concatenate([read(worker, e, "bf16", (8, 4, 64)) for e in layer.outputs["x"]], axis=2)
-            if step.layer == 39:
-                np.testing.assert_array_equal(actual, current)
-                np.testing.assert_array_equal(pre, read(worker, layer.outputs["pre_mix"][0], "<f4", (8, 4)))
-            else:
-                start = (step.layer - 36) * 5120
-                np.testing.assert_array_equal(f[:, start : start + 5120], bf16(current.mean(axis=1)))
-    assert not worker._fixed_allocations

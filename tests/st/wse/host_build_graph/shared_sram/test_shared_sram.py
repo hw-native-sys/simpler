@@ -234,8 +234,6 @@ def test_local_allocations_are_shared_atomic_and_revocable(tmp_path, st_device_i
 def test_peer_input_binding_preserves_identity_and_reserves_live_range(
     tmp_path, st_device_ids, st_platform, monkeypatch
 ):
-    from tests.st.wse.host_build_graph.dsv41.common.host_binding import bind_input  # noqa: PLC0415
-
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
     worker = Worker(
@@ -248,24 +246,22 @@ def test_peer_input_binding_preserves_identity_and_reserves_live_range(
         producer, consumer = [worker.device_memory(worker_id=i) for i in (0, 1)]
         origin = producer.get_base_addr(coreid=3)
         tensor = origin.tensor(shapes=(128,), dtype=DataType.FLOAT32)
-        bound = bind_input(consumer, tensor, shape=(128,), dtype=DataType.FLOAT32)
+        bound = consumer.bind_input(tensor, shape=(128,), dtype=DataType.FLOAT32)
         assert bound is tensor
         assert bound.buffer.identity == tensor.buffer.identity
         allocated = consumer.alloc_local([3], deviceid=st_device_ids[0], shape=(128,), dtype=DataType.FLOAT32)
         assert allocated[0].base >= origin.base + 512
         scalar_window = producer.get_base_addr(coreid=4)
         scalar = scalar_window.tensor(shapes=(1,), dtype=DataType.FLOAT32)
-        assert bind_input(consumer, scalar, shape=(1,), dtype=DataType.FLOAT32) is scalar
+        assert consumer.bind_input(scalar, shape=(1,), dtype=DataType.FLOAT32) is scalar
         aligned = consumer.alloc_local([4], deviceid=st_device_ids[0], shape=(128,), dtype=DataType.FLOAT32)
         assert aligned[0].base % 128 == 0
         assert aligned[0].base >= scalar_window.base + 4
         consumer.free_local(aligned)
         with pytest.raises(ValueError):
-            bind_input(consumer, tensor, shape=(64,), dtype=DataType.FLOAT32)
-        host = np.arange(128, dtype=np.float32)
-        pending = bind_input(consumer, host, shape=(128,), dtype=DataType.FLOAT32)
-        assert pending["source"] is host
-        assert set(pending) == {"source", "shape", "dtype", "strides"}
+            consumer.bind_input(tensor, shape=(64,), dtype=DataType.FLOAT32)
+        with pytest.raises(ValueError):
+            consumer.bind_input(tensor, shape=(128,), dtype=DataType.UINT32)
         consumer.free_local(allocated)
     finally:
         worker.close()

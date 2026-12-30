@@ -15,16 +15,17 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from simpler.device_memory import FixedDeviceMemory
+from simpler.task_interface import CallConfig, RunPreparationRefused
+from simpler.worker import RunReclamationUnconfirmed
+from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import resident_layer_graphs
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import runner
-from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, interleaved_owner, physical_core_id
-from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import deploy as chain
-from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import graph
-from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.kernels.orchestration.layout import FIELDS
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import deploy as retrieval
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import resident_layer_graphs
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import test_l20_l24_l25 as runner
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.multilayers.decode_dspark import program as decode
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program as chain
 
 
 def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
@@ -34,7 +35,11 @@ def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
         edges.append(dict(pred=source, succ=target, source="explicit"))
 
     for layer in (25, 24, 20):
-        variants = graph.KERNEL_VARIANTS[{20: "c1_full", 24: "c1_reindex", 25: "c1_reuse"}[layer]]
+        variants = {14: 246, 238: 252, 244: 245}
+        if layer == 20:
+            variants[101] = 247
+        family = {20: "c1_full", 24: "c1_reindex", 25: "c1_reuse"}[layer]
+        assert chain.KERNEL_VARIANTS[family] == variants
         branches = [(201, 1, 14, 17, 216, 134, 101, 136), (201, 229, 18, 20, 221, 134)]
         if layer != 25:
             branches.append((201, 60, 138, 134) if layer == 20 else (201, 138, 134))
@@ -68,10 +73,8 @@ def test_remapped_collectives_have_one_membership_per_cross_device_slot():
     layouts = {
         n: {"wo_projection": tuple(cores[(7 * owner + n) % CORES] for owner in range(CORES))} for n in (20, 24, 25)
     }
-    groups = chain._tail_groups(layouts)
-    assert len({wo for wo, _ in groups.values()}) == 3
-    assert {hc for _, hc in groups.values()} == {3}
-    assert all(wo not in (2, 3, 4, 7) for wo, _ in groups.values())
+    groups = chain._tail_groups(chain._layer_placements(layouts))
+    assert groups == {20: (6, 3), 24: (5, 3), 25: (1, 3)}
     same = list(layouts[20]["wo_projection"])
     same[0], same[1] = same[1], same[0]
     layouts[25]["wo_projection"] = tuple(same)
@@ -87,8 +90,7 @@ def test_same_layer_wo_and_hc_share_a_single_use_group():
         reordered[0], reordered[1] = reordered[1], reordered[0]
         placements[layer] = {"wo_projection": shifted, "hc_ffn": tuple(reordered)}
     groups = chain._tail_groups(chain._layer_placements(placements))
-    assert all(wo == hc for wo, hc in groups.values())
-    assert {wo for wo, _ in groups.values()} == {6, 5, 1}
+    assert groups == {20: (6, 6), 24: (5, 5), 25: (1, 1)}
 
 
 def test_reject_excess_group_memberships_before_preparing_layers():
@@ -96,7 +98,7 @@ def test_reject_excess_group_memberships_before_preparing_layers():
         n: {"wo_projection": _shifted_placement(j), "hc_ffn": _shifted_placement(j + 3)}
         for j, n in enumerate((20, 24, 25), start=1)
     }
-    worker = Mock()
+    worker = _worker()
     with pytest.raises(ValueError, match="available cross-Device Groups"):
         chain.deploy(worker, dict.fromkeys(placements), built={}, build_dir=None, stage_placements=placements)
     assert not worker.mock_calls
@@ -107,33 +109,52 @@ class Sample:
     remote_expert_outputs: object = None
 
 
+def _worker():
+    worker = Mock(level=2, _config=dict(platform="wsesim", runtime="host_build_graph", device_id=0))
+    worker.device_memory.return_value = Mock(spec=FixedDeviceMemory)
+    worker._submission_lease.side_effect = nullcontext
+    worker._source_context_failed = False
+    worker._dsv41_pending = None
+    worker._dsv41_lost_registration = []
+    return worker
+
+
 def _case(monkeypatch, tmp_path, worker):
-    monkeypatch.setattr(runner.context_1k, "make_inputs", lambda _: {20: Sample()})
-    monkeypatch.setattr(runner.context_1k, "evaluate_chain", lambda _: ({"l20_candidate_blocks": None}, {20: None}))
+    samples = {n: Sample() for n in (20, 24, 25)}
+    monkeypatch.setattr(runner.context_1k, "make_inputs", lambda _: samples)
+    monkeypatch.setattr(
+        runner.context_1k, "evaluate_chain", lambda _: ({"l20_candidate_blocks": None}, dict.fromkeys(samples))
+    )
     monkeypatch.setattr(runner, "candidate_pool", lambda _: None)
-    return runner.run_with_worker(worker, "test", tmp_path, built={})
+    return runner.run_with_worker(worker, "l20_l24_l25", tmp_path, built={})
 
 
-def test_failed_deployment_audit_releases_worker(monkeypatch, tmp_path):
-    worker = Mock()
-    region = storage.Region("retained", (1024,), 256)
+@pytest.mark.parametrize("failure", ["arguments", "trace"])
+def test_failed_deployment_audit_releases_worker(monkeypatch, tmp_path, failure):
+    worker = _worker()
+    released = Mock()
     bindings = []
 
     def deploy(*args, **kwargs):
-        held = storage.Reservation(worker, (region,))
-        binding = Mock()
-        binding.close.side_effect = held.close
+        with SramBinding(worker) as batch:
+            batch.callback(released)
+        binding = Mock(close=Mock(wraps=batch.close))
         bindings.append(binding)
         return binding
 
-    monkeypatch.setattr(runner.program, "deploy", deploy)
-    events = SimpleNamespace(failed=["bad trace"])
+    monkeypatch.setattr(chain, "deploy", deploy)
+    audit = Mock(side_effect=AssertionError("bad trace") if failure == "arguments" else None)
+    monkeypatch.setattr(runner, "audit_layer_arguments", audit)
+    events = SimpleNamespace(failed=["bad trace"] if failure == "trace" else [])
     monkeypatch.setattr(runner.measurement, "collect", lambda *args, **kwargs: nullcontext(events))
-    for _ in range(2):
+    for attempt in (1, 2):
         with pytest.raises(AssertionError, match="bad trace"), _case(monkeypatch, tmp_path, worker):
             pytest.fail("invalid trace reached the caller")
         bindings[-1].close.assert_called_once_with()
-        storage.preflight(worker, (region,))
+        assert audit.call_count == released.call_count == attempt
+        with SramBinding(worker) as retry:
+            pass
+        retry.close()
 
 
 def test_golden_failure_follows_controls_and_cleanup(monkeypatch, tmp_path):
@@ -152,111 +173,247 @@ def test_golden_failure_follows_controls_and_cleanup(monkeypatch, tmp_path):
     assert events == ["controls", "release"]
 
 
-def test_activation_handoff_requires_original_combine():
-    batch = object()
-    combine = Mock(batch=batch)
-    combine.outputs = {
-        name: tuple(
-            Endpoint(Mock(nbytes=FIELDS[name][1]), FIELDS[name][1], 0, physical_core_id(interleaved_owner(r)), 0)
-            for r in range(80)
-        )
-        for name in ("x", "pre_mix")
-    }
-    previous = SimpleNamespace(batch=batch, stages={"combine": combine}, outputs=dict(combine.outputs))
-    resident = chain._resident(previous)
-    for name, source in resident.items():
-        assert source["completion"] is previous
-        assert source["endpoints"] is combine.outputs[name]
-        previous.outputs[name] = source["endpoints"][::-1]
-        with pytest.raises(ValueError, match="original Combine"):
-            chain._resident(previous)
-        previous.outputs[name] = source["endpoints"]
-    previous.batch = object()
-    with pytest.raises(ValueError, match="original Combine"):
-        chain._resident(previous)
+def _check_decode_rejected(worker, reason):
+    pending = worker._dsv41_pending
+    lost = worker._dsv41_lost_registration.copy()
+    calls = worker.mock_calls.copy()
+    with pytest.raises(RuntimeError, match=f"{reason} requires Worker teardown"):
+        decode.run(worker, None, [], {}, build_dir=None)
+    assert worker.mock_calls == calls
+    assert worker._dsv41_pending is pending
+    assert worker._dsv41_lost_registration == lost
 
 
-def test_pending_candidates_are_batch_local():
-    batch = SimpleNamespace(worker=object())
-    scan = Mock(spec=retrieval.Deployment, batch=batch, device_ids=(0,), outputs={"cand_pool": {0: object()}})
-    scan.candidate_cache = {}
-    scan.frames = {(t, 0): SimpleNamespace(visible=1017 + t) for t in range(8)}
-    scan.signature = scan._signature()
-    inputs = dict(
-        candidate_scan=scan, start=1016, index_cache=scan.candidate_cache, cand_pool=scan.outputs["cand_pool"]
-    )
-    projection = SimpleNamespace(batch=batch)
-    retrieval._candidates(batch.worker, scan.device_ids, inputs, projection)
-    with pytest.raises(ValueError, match="pending candidates"):
-        retrieval._candidates(batch.worker, scan.device_ids, inputs, SimpleNamespace(batch=object()))
-    for replacement in (dict(index_cache={}), dict(cand_pool={})):
-        with pytest.raises(ValueError, match="pending candidates"):
-            retrieval._candidates(batch.worker, scan.device_ids, dict(inputs, **replacement), projection)
-    with pytest.raises(ValueError, match="rescan history"):
-        retrieval._candidates(batch.worker, scan.device_ids, dict(inputs, start=0), projection)
+def _prepared_chain(worker, batch):
+    """Use three different Combine generations and only the producer's candidate rows."""
+    model = chain.Chain(worker, 0, 1016, False)
+    model.pool = Endpoint(SimpleNamespace(nbytes=1024 * 320), 1024 * 320, 0, 0, 0)
 
+    def rows(n, name, cores, size):
+        for c in cores:
+            model.rows[n, name, c] = Endpoint(SimpleNamespace(nbytes=size), size, 0, c, 0)
 
-@pytest.mark.parametrize("failure", [None, "submit", "wait", "unconfirmed"])
-def test_shared_fence(monkeypatch, failure):
-    worker, batch, run = Mock(), Mock(), Mock()
-    tasks, handle = (object(),), object()
-    producer = Mock()
-    layers = {20: producer, 24: Mock(), 25: Mock()}
-    producer.config_for.return_value = producer.config
-    for layer in layers.values():
-        layer.stages = {"attention": Mock(), "combine": Mock()}
-    binding = chain.Binding(worker, (0,), layers)
-    binding.batch = batch
-    binding.calls.keep(handle)
-    events = []
-    cache = producer.indexed.cache
-    cache.sources = Mock(spec=chain.full.Caches)
-    for name in ("begin_updates", "submitted", "finish_updates"):
-        monkeypatch.setattr(chain.cache_producers, name, Mock(return_value={}))
-    publications = []
+    for n in (20, 24, 25):
+        rows(n, "Combine.x", chain.DENSE, 4096)
+        rows(n, "Combine.pre_mix", chain.DENSE, 128)
     for n in (20, 24):
-        span = storage.Region(str(n), (n * 1024,), 256)
-        layers[n].indexed.scan.fixed_writes = (span,)
-        held = storage.Reservation(worker, (span,), publications=1)
-        publications.append(Mock(held=held))
+        rows(n, "C1.fa", chain.FA, 2052)
+    rows(20, "C1.candidate", chain.CORES, 8196)
+    rows(20, "Cache.split_k", range(8), 65536)
+    rows(20, "Cache.split_s", range(8), 4096)
+    rows(20, "Cache.split_pages", range(8), 32)
+    binding = chain.full.Binding(worker, batch, model.args, {}, model.segments, (b"", []))
+    binding.model = model
+    chain.bind_history(binding, upload=Mock())
+    return binding
 
-    def launch(h, args, config, *, before_submit=None):
+
+def test_activation_handoff_requires_original_combine(monkeypatch):
+    worker = _worker()
+    with SramBinding(worker) as batch:
+        binding = _prepared_chain(worker, batch)
+        for n in (20, 24):
+            previous = binding.layers[n]
+            resident = chain._resident(previous)
+            for name in ("x", "pre_mix"):
+                source = resident[name]
+                assert source["completion"] is previous
+                assert source["endpoints"] is previous.outputs[name]
+                for core, endpoint in zip(chain.DENSE, source["endpoints"], strict=True):
+                    assert endpoint is binding.model.rows[n, f"Combine.{name}", core]
+                with monkeypatch.context() as change:
+                    change.setitem(previous.outputs, name, source["endpoints"][::-1])
+                    with pytest.raises(ValueError, match="original Combine"):
+                        chain._resident(previous)
+            with monkeypatch.context() as change:
+                change.setattr(previous, "batch", object())
+                with pytest.raises(ValueError, match="original Combine"):
+                    chain._resident(previous)
+    batch.close()
+
+
+def test_pending_candidates_are_batch_local(monkeypatch):
+    worker = _worker()
+    with SramBinding(worker) as batch:
+        binding = _prepared_chain(worker, batch)
+        chain.verify_history(binding)
+        consumer = binding.layers[24]
+        with monkeypatch.context() as change:
+            change.setattr(consumer, "batch", object())
+            with pytest.raises(ValueError, match="producer batch"):
+                chain.verify_history(binding)
+        for name in ("index_cache", "cand_pool"):
+            with monkeypatch.context() as change:
+                change.setitem(consumer.resident_inputs, name, {})
+                with pytest.raises(ValueError, match="pending candidates"):
+                    chain.verify_history(binding)
+        with monkeypatch.context() as change:
+            change.setitem(consumer.resident_inputs, "start", 0)
+            with pytest.raises(ValueError, match="rescan history"):
+                chain.verify_history(binding)
+        for key in ("split_k", "split_s", "split_pages"):
+            with monkeypatch.context() as change:
+                change.setitem(consumer.resident_inputs["index_cache"], key, ())
+                with pytest.raises(ValueError, match="index cache"):
+                    chain.verify_history(binding)
+        with monkeypatch.context() as change:
+            source = binding.layers[20].outputs["selection_fa"]
+            change.setitem(binding.layers[25].resident_inputs, "selection_fa", source)
+            with pytest.raises(ValueError, match="L24 selection"):
+                chain.verify_history(binding)
+    batch.close()
+
+
+@pytest.mark.parametrize(
+    ("failure", "confirmed", "submitted"),
+    [
+        (None, True, True),
+        ("submit", True, False),
+        ("wait", True, True),
+        ("unconfirmed", False, True),
+        ("lost acknowledgement", False, False),
+        ("cleanup pending", False, True),
+    ],
+    ids=["None", "submit", "wait", "unconfirmed", "lost-ack", "pending-cleanup"],
+)
+def test_shared_fence(monkeypatch, failure, confirmed, submitted):
+    worker = _worker()
+    release = Mock()
+    with SramBinding(worker) as batch:
+        batch.callback(release)
+        binding = _prepared_chain(worker, batch)
+    config = CallConfig()
+    run = Mock(finalized=False, _cleanup_published=False, _finalization_abandoned=False)
+    monkeypatch.setattr(chain.full, "ChipCallable", Mock())
+    events = []
+    publication = binding.publication
+    upload = publication.upload
+    cache = binding.stages["cache"]
+    finish = Mock(wraps=cache["finish_updates"])
+    monkeypatch.setitem(cache, "finish_updates", finish)
+
+    def submit(handle, args, selected, *, before_l2_launch):
         events.append("launch")
-        assert (h, args, config) == (handle, tasks[0], producer.config)
-        if before_submit is not None:
-            before_submit()
+        assert (handle, args, selected) == (worker.register.return_value, binding.args, config)
+        before_l2_launch(set(), {})
+        upload.assert_called_once_with()
+        assert publication.phase == "writing"
         if failure == "submit":
-            raise RuntimeError("submit")
+            raise RunPreparationRefused("submit")
+        if failure == "lost acknowledgement":
+            raise RuntimeError(failure)
         return run
 
-    def wait(**kwargs):
+    def wait(*, timeout):
         events.append("wait")
-        for publication in publications:
-            assert publication.held.writing is not None
-            publication.seal.assert_not_called()
+        assert publication.phase == "submitted"
+        release.assert_not_called()
+        finish.assert_not_called()
+        assert binding.completion is None
+        assert all(layer.completion is None for layer in binding.layers.values())
+        run.finalized = True
+        if failure == "unconfirmed":
+            raise RunReclamationUnconfirmed(RuntimeError("unconfirmed"))
+        run._cleanup_published = confirmed
         if failure:
             raise RuntimeError(failure)
 
-    batch.launch.side_effect = launch
+    worker._submit_locked.side_effect = submit
     run.wait.side_effect = wait
-    if failure == "unconfirmed":
-        batch.close.side_effect = RuntimeError("unconfirmed")
     if failure:
-        cache.phase = "aborted"
-        with pytest.raises(RuntimeError, match=failure):
-            chain._submit(binding, handle, tasks, publications)
-        for publication in publications:
-            publication.seal.assert_not_called()
-            assert publication.held.remaining == -1
-        assert storage.reclamation_pending(worker) == (failure == "unconfirmed")
-        assert cache.sources.release.call_count == int(failure != "unconfirmed")
-        chain.cache_producers.finish_updates.assert_called_once()
-        assert chain.cache_producers.finish_updates.call_args.kwargs["confirmed"] == (failure != "unconfirmed")
+        error = {"submit": RunPreparationRefused, "unconfirmed": RunReclamationUnconfirmed}.get(failure, RuntimeError)
+        message = "retained" if failure == "unconfirmed" else failure
+        with pytest.raises(error, match=message) as caught:
+            chain.full.execute(binding, config)
+        assert binding.completion is None
+        assert all(layer.completion is None for layer in binding.layers.values())
+        finish.assert_called_once_with(run if submitted else None, caught.value, confirmed=confirmed)
+        with pytest.raises(ValueError, match="closed C1 history"):
+            chain.verify_history(binding)
+        if not confirmed:
+            assert publication.phase == "quarantined"
+            assert worker._dsv41_pending is not None
+            _check_decode_rejected(worker, "reclamation")
+            assert not worker._dsv41_lost_registration
+            release.assert_not_called()
+            with pytest.raises(RuntimeError, match="unconfirmed"), SramBinding(worker):
+                pytest.fail("unconfirmed chain released the worker")
+        else:
+            assert publication.phase == "aborted"
+            release.assert_called_once_with()
+            with SramBinding(worker) as retry:
+                pass
+            retry.close()
     else:
-        chain._submit(binding, handle, tasks, publications)
-        for publication in publications:
-            publication.held.require_published(worker)
-            publication.seal.assert_called_once_with()
-        chain.cache_producers.finish_updates.assert_called_once_with(cache, run)
-    assert events == (["launch"] if failure == "submit" else ["launch", "wait"])
-    batch.launch.assert_called_once()
+        chain.full.execute(binding, config)
+        finish.assert_called_once_with(run)
+        assert publication.phase == "complete"
+        assert binding.completion is run
+        chain.verify_history(binding)
+        for layer in binding.layers.values():
+            assert layer.completion is run
+            assert layer.resident_inputs["completion"] is run
+        for core, endpoint in zip(chain.FA, chain.selection(binding, 25), strict=True):
+            assert endpoint is binding.model.rows[24, "C1.fa", core]
+            assert endpoint is not binding.model.rows[20, "C1.fa", core]
+        release.assert_not_called()
+        binding.close()
+        release.assert_called_once_with()
+        with pytest.raises(ValueError, match="closed C1 history"):
+            chain.verify_history(binding)
+    if confirmed:
+        assert worker._dsv41_pending is None
+        worker.unregister.assert_called_once_with(worker.register.return_value)
+    else:
+        worker.unregister.assert_not_called()
+    assert events == (["launch", "wait"] if submitted else ["launch"])
+    worker._submit_locked.assert_called_once()
+
+
+@pytest.mark.parametrize("failure", ["reclamation", "registration"])
+def test_chain_rejects_unsettled_worker(failure):
+    worker = _worker()
+    handle = object()
+    if failure == "reclamation":
+        worker._dsv41_pending = (object(), handle)
+    else:
+        worker._dsv41_lost_registration = [(handle, "RuntimeError", "foreign registration")]
+    pending = worker._dsv41_pending
+    lost = worker._dsv41_lost_registration.copy()
+    with pytest.raises(RuntimeError, match=f"{failure} requires Worker teardown"):
+        chain.deploy(worker, {}, built={}, build_dir=None)
+    assert not worker.mock_calls
+    assert worker._dsv41_pending is pending
+    assert worker._dsv41_lost_registration == lost
+
+
+@pytest.mark.parametrize("additional_failure", [None, "wait", "close"])
+def test_unregister_failure_blocks_reuse(monkeypatch, additional_failure):
+    worker = _worker()
+    released = Mock(side_effect=RuntimeError("close failed") if additional_failure == "close" else None)
+    with SramBinding(worker) as batch:
+        batch.callback(released)
+        binding = _prepared_chain(worker, batch)
+    monkeypatch.setattr(chain.full, "ChipCallable", Mock())
+    run = Mock(finalized=True, _cleanup_published=True, _finalization_abandoned=False)
+    worker._submit_locked.return_value = run
+    wait_error = RuntimeError("wait failed")
+    unregister_error = RuntimeError("unregister failed")
+    if additional_failure == "wait":
+        run.wait.side_effect = wait_error
+    worker.unregister.side_effect = unregister_error
+    with pytest.raises(RuntimeError) as caught:
+        chain.full.execute(binding, CallConfig())
+    assert caught.value is (wait_error if additional_failure == "wait" else unregister_error)
+    assert binding.completion is None
+    released.assert_called_once_with()
+    assert (worker._dsv41_pending is not None) == (additional_failure == "close")
+    handle = worker.register.return_value
+    lost = [(handle, "RuntimeError", "unregister failed")]
+    assert worker._dsv41_lost_registration == lost
+    reason = "reclamation" if additional_failure == "close" else "registration"
+    _check_decode_rejected(worker, reason)
+    with pytest.raises(RuntimeError, match=f"{reason} requires Worker teardown"):
+        chain.deploy(worker, {}, built={}, build_dir=None)
+    assert worker._dsv41_lost_registration == lost
+    worker.unregister.assert_called_once_with(handle)

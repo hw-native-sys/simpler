@@ -11,9 +11,7 @@
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-
-from .quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import F4, bf16, pack_fp4, quantize
 
 
 def activations(seed):
@@ -99,3 +97,153 @@ def skew_sample(up):
             quantize(a, "ocp_e4m3") if len(route) else (np.empty(a.shape, "u1"), np.empty((0, a.shape[1] // 32), "u1"))
         )
     return dict(options=options, expert_weights=weights, shards=shards)
+
+
+SWIGLU_LIMIT = 10.0
+
+
+def unpack_fp4(packed):
+    packed = np.asarray(packed).view(np.uint8)
+    codes = np.empty(packed.shape[:-1] + (packed.shape[-1] * 2,), dtype=np.uint8)
+    codes[..., 0::2] = packed & 0x0F
+    codes[..., 1::2] = (packed >> 4) & 0x0F
+    return codes
+
+
+def dequant_fp4(packed, scales):
+    """[N, K/2] nibbles + [N, K/32] E8M0 -> exact FP32 [N, K]."""
+    codes = unpack_fp4(packed)
+    power = np.exp2(np.asarray(scales, dtype=np.int32) - 127).astype(np.float32)
+    grouped = F4[codes].reshape(*codes.shape[:-1], -1, 32) * power[..., None]
+    return grouped.reshape(codes.shape).astype(np.float32)
+
+
+def _fma_f32(a, b, accumulator):
+    return (np.float64(a) * np.float64(b) + accumulator).astype(np.float32)
+
+
+def _silu(gate):
+    # kt-kernel operators/amx/la/amx.hpp, exp_avx512.
+    exponent = np.minimum(-gate, np.float32(88)) * np.float32(1.44269504089)
+    integral = np.rint(exponent)
+    fraction = exponent - integral
+    coefficients = np.array(
+        [1, 0.6931471805, 0.2402265069, 0.0555041087, 0.0096181291, 0.0013333558],
+        dtype=np.float32,
+    )
+    polynomial = np.full_like(fraction, coefficients[-1])
+    for coefficient in coefficients[-2::-1]:
+        polynomial = _fma_f32(polynomial, fraction, coefficient)
+    return gate / (np.float32(1) + np.ldexp(polynomial, integral.astype(np.int32)))
+
+
+def _gemv(x, weight):
+    # kt-kernel operators/amx/fp4-moe.hpp, fp4_mat_vec_kgroup.
+    # Each lane accumulates one pair from every MX32 group, then reduces
+    # across lanes in the order of _mm512_reduce_add_ps.
+    accumulators = np.zeros((len(x), len(weight), 16), dtype=np.float32)
+    for start in range(0, x.shape[-1], 32):
+        group = slice(start, start + 32)
+        products = x[:, None, group] * weight[None, :, group]
+        accumulators += products[..., ::2] + products[..., 1::2]
+
+    while accumulators.shape[-1] > 1:
+        half = accumulators.shape[-1] // 2
+        accumulators = accumulators[..., :half] + accumulators[..., half:]
+    return accumulators[..., 0]
+
+
+def expert_rows(x, w1, s1, w3, s3, w2, s2, limit=SWIGLU_LIMIT):
+    """Rows of one expert for BF16-valued activations x [R, K] held in an FP32 container."""
+    gate = bf16(_gemv(x, dequant_fp4(w1, s1)))
+    up = bf16(_gemv(x, dequant_fp4(w3, s3)))
+
+    gate, up = np.minimum(gate, limit), np.clip(up, -limit, limit)
+    hidden = bf16(_silu(gate) * up)
+    return bf16(_gemv(hidden, dequant_fp4(w2, s2)))
+
+
+def checkpoint_weights(seed, expert, *, weights=weights):
+    """FP4 weights in the existing fixture layout, keyed by remote expert ID."""
+    down_widths = np.diff(16 * (320 * np.arange(37) // 36))
+    projections = {}
+    for part, name in enumerate(("w1", "w3", "w2")):
+        widths = down_widths if part == 2 else [64] * 36
+        k = 2304 if part == 2 else 5120
+
+        # Slot 3 in the WSE fixture denotes shared FP8. Use the routed FP4
+        # generator and place the remote expert ID in the seed instead.
+        blocks = [weights(seed + expert, 0, rank, part, int(width), k) for rank, width in enumerate(widths)]
+        codes = np.concatenate([q for q, _ in blocks])
+        scales = np.concatenate([s for _, s in blocks])
+        packed = np.frombuffer(pack_fp4(codes), "u1").reshape(len(codes), k // 2)
+        projections[name] = packed, scales
+    return projections
+
+
+def expert_outputs(x, expert_ids, seed, *, weights=weights):
+    """Unweighted rows of the remote experts, [token, expert - 3, hidden].
+
+    A token that is not routed to an expert keeps a zero row. The WSE
+    simulation injects the same rows into the combine stage.
+    """
+    rows = np.zeros((len(expert_ids), 3, x.shape[-1]), dtype=np.float32)
+    for expert in np.unique(expert_ids[expert_ids >= 3]):
+        tokens = np.flatnonzero((expert_ids == expert).any(axis=1))
+        projections = checkpoint_weights(seed, int(expert), weights=weights)
+        rows[tokens, expert - 3] = expert_rows(
+            x[tokens],
+            *projections["w1"],
+            *projections["w3"],
+            *projections["w2"],
+        )
+    return rows
+
+
+def reference_experts(inputs, dispatch):
+    """Evaluate the four slots through the last device output with the FFN operator Golden.
+
+    The projection functions are the defaults of the FFN operator Golden, so a
+    layer and the FFN operator compare their device output with one reference.
+    """
+    from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import expert_inputs  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.ffn import golden as ffn_golden  # noqa: PLC0415
+
+    expert = expert_inputs(inputs)
+    outputs = {}
+    for slot, result in enumerate(dispatch.slots):
+        hq, hs, value = ffn_golden.expert_rows(expert, slot, result.codes, result.scales)
+        outputs.update(
+            {
+                f"slot{slot}_rows": result.rows,
+                f"slot{slot}_codes": result.codes,
+                f"slot{slot}_scales": result.scales,
+                f"slot{slot}_hidden_codes": hq,
+                f"slot{slot}_hidden_scales": hs,
+                f"slot{slot}_output": value,
+            }
+        )
+    return outputs
+
+
+def moe_outputs(inputs, front):
+    """Dispatch and expert rows of a layer whose front ended at the gate.
+
+    ``front`` supplies the dispatch input, choices and weights handed to
+    the routing operator.
+    """
+    # The rows other ranks request are inputs of the fixture. The input
+    # factory quantizes them once with the round-up rule of production routing.
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.gate import golden as gate_golden  # noqa: PLC0415
+
+    dispatch = gate_golden.reference_dispatch(
+        dict(local=front["dispatch_input"], external_mx=inputs.ep_mx, options=inputs.options),
+        front["choices"],
+        front["weights"],
+    )
+    experts = reference_experts(inputs, dispatch)
+    return dict(
+        experts,
+        expert=[experts[f"slot{slot}_output"] for slot in range(4)],
+        mapping=[list(map(tuple, result.rows)) for result in dispatch.slots],
+    )

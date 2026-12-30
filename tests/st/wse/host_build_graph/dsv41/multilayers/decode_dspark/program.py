@@ -19,6 +19,41 @@ from ...operators.embedding.program import build as build_embedding
 from ..dspark_drafter import program as drafter
 from ..l0_l39.program import deploy
 
+# ── Execution ─────────────────────────
+
+
+def run(worker, ids, samples, weights, *, build_dir, draft_config=None, eos=None, budget=None, position_limit=None):
+    """Publish results only after the Target and every required Draft batch retires."""
+    if getattr(worker, "_dsv41_pending", None) is not None:
+        raise RuntimeError("unconfirmed Decode reclamation requires Worker teardown")
+    if getattr(worker, "_dsv41_lost_registration", ()):
+        raise RuntimeError("unconfirmed Decode registration requires Worker teardown")
+    ids = require_ids(ids)
+    root = Path(build_dir)
+    embedding = build_embedding(root / "embedding")
+    head = build_head(target=True, build_dir=root / "head")
+
+    boundary = embed(worker, ids, weights["embedding"], valid_rows=ROWS, chip=embedding)
+    with deploy(
+        worker, samples, device_ids=None, build_dir=root / "target", boundary=boundary, capture_hidden=True
+    ) as model:
+        x, pre_mix, f = model.target_outputs()
+        peak = max(model.peak_bytes.values())
+
+    p, h, z = run_head(worker, x, pre_mix, *weights["head"], target=True, chip=head, debug=True)
+    decision = accept(ids, p, eos=eos, budget=budget, position_limit=position_limit)
+
+    draft = None
+    if not decision.finished:
+        block = drafter.prepare(decision.anchor, f, decision.n)
+        with drafter.deploy(worker, build_dir=root / "draft") as request:
+            draft = drafter.run(request, block, weights["draft"], config=draft_config)
+
+    return dict(predictions=p, decision=decision, features=f, h=h, z=z, draft=draft, peak_bytes=peak)
+
+
+# ── Results ───────────────────────────
+
 
 class Decision(NamedTuple):
     matched: int
@@ -71,25 +106,3 @@ def accept(ids, predictions, *, eos=None, budget=None, position_limit=None):
             length, reason = int(count), kind
     emitted = predictions[:length].copy()
     return Decision(matched, emitted, reason)
-
-
-def run(worker, ids, samples, weights, *, build_dir, draft_config=None, eos=None, budget=None, position_limit=None):
-    """Publish results only after the Target and every required Draft batch retires."""
-    ids = require_ids(ids)
-    root = Path(build_dir)
-    embedding = build_embedding(root / "embedding")
-    head = build_head(target=True, build_dir=root / "head")
-    boundary = embed(worker, ids, weights["embedding"], valid_rows=ROWS, chip=embedding)
-    with deploy(
-        worker, samples, device_ids=None, build_dir=root / "target", boundary=boundary, capture_hidden=True
-    ) as model:
-        x, pre_mix, f = model.target_outputs()
-        peak = max(model.peak_bytes.values())
-    p, h, z = run_head(worker, x, pre_mix, *weights["head"], target=True, chip=head, debug=True)
-    decision = accept(ids, p, eos=eos, budget=budget, position_limit=position_limit)
-    draft = None
-    if not decision.finished:
-        block = drafter.prepare(decision.anchor, f, decision.n)
-        with drafter.deploy(worker, build_dir=root / "draft") as request:
-            draft = drafter.run(request, block, weights["draft"], config=draft_config)
-    return dict(predictions=p, decision=decision, features=f, h=h, z=z, draft=draft, peak_bytes=peak)

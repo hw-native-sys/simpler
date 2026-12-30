@@ -8,116 +8,163 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "../../../../operators/dspark_projection/kernels/orchestration/deploy.h"
-#include "../../../../operators/embedding/kernels/orchestration/deploy.h"
-#include "../../../../operators/ffn/kernels/orchestration/draft.h"
-#include "../../../../layers/lm_head/kernels/orchestration/deploy.h"
-#include "attention0.h"
-#include "attention1.h"
-#include "attention2.h"
+#include "../../../../operators/dspark_projection/kernels/orchestration/orchestration.h"
+#include "../../../../operators/embedding/kernels/orchestration/orchestration.h"
+#include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
+#include "../../../../layers/lm_head/kernels/orchestration/orchestration.h"
+#include "../../../../layers/dspark_swa/kernels/orchestration/orchestration.h"
 
+// ── Entry Contracts ───────────────────
 namespace dsv41::drafter {
-struct Region {
-    unsigned core, offset, length;
-    TensorArgType access;
-};
-constexpr Region Regions[] = {
-#include "regions.inc"
+constexpr unsigned DraftFields = 4048;
+using draft::Shards;
+struct Experts {
+    Shards gate_w, bias, external, up_w, down_w, remote, remote_ids, selected, dispatch, packed, hidden, down, x,
+        pre_mix, gate_workspace, ffn_workspace;
+    unsigned local, requests;
 };
 
-inline void validate_regions(const ChipTaskArgs &root) {
-    if (root.tensor_count() != std::size(Regions) || root.scalar_count() != 30)
-        throw std::invalid_argument("invalid Draft signature");
-    for (unsigned slot = 0; slot < std::size(Regions); ++slot) {
-        const auto &region = Regions[slot];
-        const auto &tensor = root.tensor(slot).ref();
-        const auto sram = rt_wse_local_sram(region.core);
-        if (tensor.dtype != DataType::UINT8 || tensor.ndims != 1 || !tensor.is_contiguous ||
-            tensor.nbytes() != region.length || uint64_t(region.offset) + region.length > sram.bytes ||
-            tensor.buffer.addr + tensor.start_offset != sram.base + region.offset)
-            throw std::invalid_argument("invalid Draft SRAM region");
-    }
-}
+struct Fields {
+    unsigned n;
+    std::array<unsigned, 8> ids;
+    projection::Cores dense;
+    embedding::Cores cores;
+    Shards features, projection_w, gamma, c, projection_ws, head_gamma, h, z;
+    embedding::Shards table, embedding_ws, x, mix, head_w, logits, head_ws;
+    std::array<dspark_swa::Layer, 3> layers;
+    std::array<Experts, 3> moe;
 
-// Public producer and consumer views share the same bounded Root segment.
-template <size_t N>
-static std::array<Tensor, N> shards(
-    const ChipTaskArgs &root, const std::array<unsigned, N> &slots, const std::array<unsigned, N> &starts,
-    const std::array<unsigned, N> &lengths
-) {
-    std::array<Tensor, N> result;
-    for (unsigned rank = 0; rank < N; ++rank) {
-        const auto &window = root.tensor(slots[rank]).ref();
-        if (Regions[slots[rank]].access == TensorArgType::OUTPUT_EXISTING &&
-            (starts[rank] || lengths[rank] != window.nbytes()))
-            throw std::invalid_argument("Draft score shard must cover its output");
-        if (!lengths[rank] || uint64_t(starts[rank]) + lengths[rank] > window.nbytes())
-            throw std::invalid_argument("Draft shard outside local SRAM");
-        result[rank] = window.slice(0, starts[rank], starts[rank] + lengths[rank]);
+    template <class Stage>
+    void experts(unsigned i, Stage stage) const {
+        const auto &results = layers[i].tail.hc.results;
+        const auto &e = moe[i];
+        stage(
+            dense, results.post_z, results.xffn, results.ffn_coeff, e.gate_w, e.bias, e.external, e.up_w, e.down_w,
+            e.remote, e.remote_ids, e.selected, e.dispatch, e.packed, e.hidden, e.down, e.x, e.pre_mix,
+            e.gate_workspace, e.ffn_workspace, e.local, e.requests
+        );
     }
-    return result;
-}
+};
+
+void decode(Fields &f, const ChipTaskArgs &root);
 }  // namespace dsv41::drafter
 
+// ── Program Entries ───────────────────
+
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = int(std::size(dsv41::drafter::Regions)) + 30};
+    return {.expected_arg_count = dsv41::drafter::DraftFields + 30};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     using namespace dsv41;
-    using drafter::shards;
-    drafter::validate_regions(root);
-    embedding::Cores cores{};
-    projection::Cores dense{};
-    std::array<bool, PhysicalCoreCount> used{};
-    for (unsigned rank = 0; rank < cores.size(); ++rank) {
-        const auto slot = interleaved_owner(rank);
-        const auto core = physical_core_id(root, 0, rank, slot);
-        if (core >= used.size() || used[core]) throw std::invalid_argument("invalid Draft placement");
-        used[core] = true;
-        cores[rank] = core;
-        if (rank < dense.size()) dense[rank] = core;
-    }
-    const auto n = root.scalar<unsigned>(15);
-    std::array<unsigned, 8> ids{};
-    for (unsigned r = 0; r < 8; ++r)
-        ids[r] = root.scalar<unsigned>(16 + r);
-    std::array<unsigned, 3> local{}, requests{};
-    for (unsigned i = 0; i < 3; ++i) {
-        local[i] = root.scalar<unsigned>(24 + 2 * i);
-        requests[i] = root.scalar<unsigned>(25 + 2 * i);
-    }
-#include "views.inc"
-    if (n == 0 || n > 8) throw std::invalid_argument("invalid Draft history length");
-    projection::preflight(projection_f, projection_w, projection_gamma, projection_c, projection_workspace, dense, n);
-    embedding::preflight(embedding_table, embedding_workspace, embedding_x, embedding_mix, cores, 7, ids);
-    std::array<Tensor, 80> first_x, first_mix;
-    std::copy_n(embedding_x.begin(), 80, first_x.begin());
-    std::copy_n(embedding_mix.begin(), 80, first_mix.begin());
-    auto submit0 = dspark_swa::preflight0(root, first_x, first_mix, projection_c, post_z[0], xffn[0], ffn_coeff[0], n);
-    auto submit1 = dspark_swa::preflight1(root, x[0], pre_mix[0], projection_c, post_z[1], xffn[1], ffn_coeff[1], n);
-    auto submit2 = dspark_swa::preflight2(root, x[1], pre_mix[1], projection_c, post_z[2], xffn[2], ffn_coeff[2], n);
-    auto experts = [&](auto stage, unsigned i) {
-        stage(
-            dense, post_z[i], xffn[i], ffn_coeff[i], gate_w[i], bias[i], external[i], up_w[i], down_w[i], remote[i],
-            remote_ids[i], selected[i], dispatch[i], packed[i], hidden[i], down[i], x[i], pre_mix[i], gate_workspace[i],
-            ffn_workspace[i], local[i], requests[i]
-        );
-    };
+    auto fields = std::make_unique<drafter::Fields>();
+    auto &f = *fields;
+    drafter::decode(f, root);
+    projection::preflight(f.features, f.projection_w, f.gamma, f.c, f.projection_ws, f.dense, f.n);
+    embedding::preflight(f.table, f.embedding_ws, f.x, f.mix, f.cores, 7, f.ids);
     for (unsigned i = 0; i < 3; ++i)
-        experts(draft_moe::validate, i);
-    output_head::preflight(x[2], pre_mix[2], head_gamma, head_w, head_h, head_z, head_logits, head_workspace, cores);
+        f.experts(i, draft::validate);
+    const auto &last = f.moe.back();
+    output_head::preflight(last.x, last.pre_mix, f.head_gamma, f.head_w, f.h, f.z, f.logits, f.head_ws, f.cores);
 
-    projection::deploy(projection_f, projection_w, projection_gamma, projection_c, projection_workspace, dense, n);
-    embedding::deploy(embedding_table, embedding_workspace, embedding_x, embedding_mix, cores, 7, ids);
-    // The legacy attention stages share one group declaration per physical
-    // membership for the whole Run. New tasks use their Tensor dependencies.
-    orchestration::Composition legacy;
-    submit0(legacy);
-    experts(draft_moe::submit, 0);
-    submit1(legacy);
-    experts(draft_moe::submit, 1);
-    submit2(legacy);
-    experts(draft_moe::submit, 2);
-    output_head::deploy(x[2], pre_mix[2], head_gamma, head_w, head_h, head_z, head_logits, head_workspace, cores);
+    projection::deploy(f.features, f.projection_w, f.gamma, f.c, f.projection_ws, f.dense, f.n);
+    embedding::deploy(f.table, f.embedding_ws, f.x, f.mix, f.cores, 7, f.ids);
+    dspark_swa::Groups groups;
+    for (unsigned i = 0; i < 3; ++i) {
+        dspark_swa::orchestrate(std::ref(groups), f.layers[i]);
+        f.experts(i, draft::submit);
+    }
+    output_head::deploy(last.x, last.pre_mix, f.head_gamma, f.head_w, f.h, f.z, f.logits, f.head_ws, f.cores);
 }
+
+// ── Argument Decoding ─────────────────
+namespace dsv41::drafter {
+void decode(Fields &f, const ChipTaskArgs &root) {
+    if (root.tensor_count() != DraftFields || root.scalar_count() != 30)
+        throw std::invalid_argument("invalid Draft signature");
+    f.n = root.scalar<unsigned>(15);
+    if (!f.n || f.n > 8) throw std::invalid_argument("invalid Draft history length");
+    for (unsigned i = 0; i < 8; ++i)
+        f.ids[i] = root.scalar<unsigned>(16 + i);
+    dspark_swa::Placement placement{};
+    const dspark_swa::Row single{root, 0, 1};
+    std::array<embedding::Shards, 3> attention;
+    for (unsigned r = 0; r < 120; ++r) {
+        const unsigned o = 30 * (r % 4) + r / 4;
+        const auto core = unsigned((root.scalar<uint64_t>(r / 8) >> (8 * (r % 8))) & 255);
+        if (core != 36 * (r % 4) + r / 4) throw std::invalid_argument("invalid Draft placement");
+        f.cores[r] = placement[o] = core;
+        const auto score = vocab::score_bytes(r), table = 640 * score;
+        f.logits[r] = single.bytes(o, core, score);
+        f.embedding_ws[r] = single.bytes(200 + r, core, 24576);
+        f.head_ws[r] = single.bytes(320 + r, core, 196608);
+        f.x[r] = single.bytes(2856 + r, core, 4096);
+        f.mix[r] = single.bytes(2976 + r, core, 128);
+        if (r < 80) {
+            f.dense[r] = core;
+            f.projection_ws[r] = single.bytes(120 + r, core, 16384);
+            f.c[r] = single.bytes(2776 + r, core, 1024);
+            f.h[r] = single.bytes(3096 + r, core, 1024);
+            f.z[r] = single.bytes(3176 + r, core, 1024);
+            f.features[r] = single.bytes(3400 + r, core, 245760);
+        }
+        const auto swa_bytes = dspark_swa::model_bytes(r);
+        const auto stride = swa_bytes + (r < 80 ? (247296 + draft::up_bytes(r) + 127) / 128 * 128 : 0);
+        const auto model = single.bytes(3928 + r, core, 3 * stride + 2 * table + (r < 80 ? 1966336 : 0));
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto start = i * stride;
+            attention[i][r] = model.slice(0, start, start + swa_bytes);
+            if (r >= 80) continue;
+            const auto base = start + swa_bytes, up = base + 16896, down = up + draft::up_bytes(r);
+            auto &e = f.moe[i];
+            e.gate_w[r] = model.slice(0, base, base + 16384);
+            e.bias[r] = model.slice(0, base + 16384, up);
+            e.up_w[r] = model.slice(0, up, down);
+            e.down_w[r] = model.slice(0, down, down + 230400);
+        }
+        unsigned offset = 3 * stride;
+        if (r < 80) {
+            f.projection_w[r] = model.slice(0, offset, offset + 1966080);
+            f.gamma[r] = model.slice(0, offset + 1966080, offset + 1966208);
+            offset += 1966208;
+        }
+        f.table[r] = model.slice(0, offset, offset + table);
+        offset += table;
+        if (r < 80) {
+            f.head_gamma[r] = model.slice(0, offset, offset + 128);
+            offset += 128;
+        }
+        f.head_w[r] = model.slice(0, offset, offset + table);
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        auto &e = f.moe[i];
+        auto &layer = f.layers[i];
+        layer.c = f.c;
+        e.local = root.scalar<unsigned>(24 + 2 * i);
+        e.requests = root.scalar<unsigned>(25 + 2 * i);
+        const dspark_swa::Row row{root, i, 3};
+        for (unsigned r = 0; r < 80; ++r) {
+            const auto core = f.dense[r];
+            layer.front.hc.x[r] = i ? f.moe[i - 1].x[r] : f.x[r];
+            layer.front.hc.pre_mix[r] = i ? f.moe[i - 1].pre_mix[r] : f.mix[r];
+            e.gate_workspace[r] = row.bytes(2296 + r, core, 131072);
+            e.ffn_workspace[r] = row.bytes(2376 + r, core, 65536);
+            const auto route = row.bytes(2456 + r, core, 232, true);
+            e.selected[r] = route.slice(0, 0, 192);
+            e.dispatch[r] = route.slice(0, 192, 232);
+            e.packed[r] = row.bytes(2536 + r, core, r < 60 ? 42240 : 64, true);
+            const auto result = row.bytes(2616 + r, core, 40064);
+            e.hidden[r] = result.slice(0, 0, 38016);
+            e.down[r] = result.slice(0, 38016, 40064);
+            const auto out = row.bytes(2696 + r, core, 4224);
+            e.x[r] = out.slice(0, 0, 4096);
+            e.pre_mix[r] = out.slice(0, 4096, 4224);
+            e.external[r] = row.bytes(3480 + r, core, 5280);
+            const auto remote = row.bytes(3560 + r, core, 3168);
+            e.remote[r] = remote.slice(0, 0, 3072);
+            e.remote_ids[r] = remote.slice(0, 3072, 3168);
+        }
+        dspark_swa::decode_fields(layer, row, {440, 1200, 3256, 3640, 3720}, placement, f.n, attention[i]);
+    }
+}
+}  // namespace dsv41::drafter

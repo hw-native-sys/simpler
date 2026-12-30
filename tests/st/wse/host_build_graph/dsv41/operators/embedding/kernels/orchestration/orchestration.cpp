@@ -8,17 +8,24 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "deploy.h"
+#include "orchestration.h"
+
+// ── Entry Contracts ───────────────────
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 504}; }
+
+// ── Program Entries ───────────────────
+
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     using namespace dsv41::embedding;
     if (args.tensor_count() != 480 || args.scalar_count() != 24)
         throw std::invalid_argument("invalid embedding signature");
+
+    // Each owner receives its table, private state and two outputs. S15 limits the eight padded IDs.
     Shards table, workspace, x, mix;
     Cores cores{};
     for (unsigned r = 0; r < 120; ++r) {
-        cores[r] = dsv41::physical_core_id(args, 0, r, dsv41::interleaved_owner(r));
+        cores[r] = static_cast<uint8_t>(args.scalar<uint64_t>(r / 8) >> (8 * (r % 8)));
         table[r] = args.tensor(4 * r + 0).ref();
         workspace[r] = args.tensor(4 * r + 1).ref();
         x[r] = args.tensor(4 * r + 2).ref();

@@ -15,7 +15,6 @@
 #include <type_traits>
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
-#include "../../../../common/peer_binding.h"
 namespace dsv41::ffn {
 template <size_t N>
 struct GroupHeader {
@@ -90,11 +89,6 @@ struct Layout {
 };
 static_assert(sizeof(Layout) == 42 * 4);
 
-struct CombineSources {
-    peer::Endpoint packed[4], selection[8], post_z, coefficients, remote;
-};
-static_assert(std::is_standard_layout_v<CombineSources> && std::is_trivially_copyable_v<CombineSources>);
-static_assert(sizeof(CombineSources) == 15 * sizeof(peer::Endpoint));
 // C++ orchestration resolves the physical inputs once. K136 only consumes local rows.
 struct CombineInputs {
     uint64_t packed[3], post_z, coefficients, remote;
@@ -137,4 +131,75 @@ inline constexpr unsigned OutputBytes = XBytes + 8 * 4 * sizeof(float);
 inline constexpr unsigned CoefficientScratch = 4 * 24 * sizeof(float);
 inline constexpr unsigned SharedScratch = 8 * 64 * 2;
 inline constexpr unsigned CombineFrameBytes = OutputBytes + SharedScratch;
+}  // namespace dsv41::ffn
+
+#include "../../../gate/kernels/orchestration/layout.h"
+
+namespace dsv41::draft {
+constexpr wse::DmaLayout<Ranks> hidden_blocks() {
+    wse::DmaLayout<Ranks> blocks{};
+    unsigned offset = 0;
+    for (unsigned r = 0; r < UpRanks; ++r) {
+        unsigned bytes = Tokens * (r < LocalUp ? 99 : 66);
+        blocks[r] = {0, offset, bytes};
+        offset += bytes;
+    }
+    return blocks;
+}
+constexpr auto Hidden = hidden_blocks();
+constexpr auto HiddenReq = wse::uniform_requirements(Ranks, 0, [](unsigned, unsigned r, unsigned) {
+    return wse::allgatherv_requirements(r, Hidden);
+});
+static_assert(HiddenReq.scratch_bytes == 0);
+struct FfnTables {
+    wse::CollectiveGroup<Ranks> group;
+    Buffers hidden;
+};
+struct alignas(64) FfnWorkspace {
+    FfnTables table;
+    alignas(64) uint8_t hidden_notify[wse::collective_counter_bytes(HiddenReq.counter_count)];
+    alignas(64) uint8_t panel[Tokens * 99];
+    alignas(64) uint8_t panels[2 * HiddenBytes];
+};
+static_assert(std::is_standard_layout_v<FfnWorkspace> && sizeof(FfnWorkspace) <= 64 * 1024);
+}  // namespace dsv41::draft
+
+namespace dsv41::ffn {
+constexpr unsigned expert_core(unsigned b) { return gate::owner(b); }
+constexpr unsigned up_bytes_for(unsigned slot) { return !slot ? 0 : slot == 4 ? 675840 : 522240; }
+constexpr unsigned weight_bytes(unsigned b) {
+    return gate::model_size(gate::score_rank(b)) + up_bytes_for(gate::up_slot(b)) + (b < 80 ? 235008 : 304128);
+}
+constexpr unsigned extra_counts(unsigned b) {
+    const unsigned up = gate::up_slot(b);
+    return b < 80 ? 3 - (up && up < 4) : unsigned(up != 4);
+}
+struct ExpertWork {
+    unsigned activation = 0, hidden, q[4]{}, s[4]{}, count[4]{}, local[4]{}, bytes;
+    constexpr ExpertWork(unsigned b, bool keep, unsigned capacity = 16, bool preloaded = false) :
+        hidden(ffn_ws_bytes(capacity, b % 30 == 0)),
+        bytes(hidden) {
+        const auto slot = gate::up_slot(b);
+        if (slot) bytes += align64(capacity * (slot == 4 ? 66 : 99));
+        const unsigned first = b < 80 ? 0 : 3, last = b < 80 ? 3 : 4;
+        for (unsigned i = first; i < last; ++i) {
+            q[i] = bytes;
+            s[i] = bytes + capacity * 2304;
+            bytes += capacity * 2376;
+        }
+        for (unsigned i = first; i < last; ++i)
+            if (!preloaded && slot != i + 1) {
+                count[i] = bytes;
+                bytes += keep ? 192 : 64;
+            }
+        if (!keep)
+            for (unsigned i = first; i < last; ++i) {
+                local[i] = bytes;
+                bytes += capacity * (i == 3 ? 256 : 128);
+            }
+    }
+};
+constexpr unsigned workspace_bytes(unsigned b, bool keep = false) {
+    return gate::work(b, keep).bytes + ExpertWork(b, keep).bytes;
+}
 }  // namespace dsv41::ffn

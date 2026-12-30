@@ -17,8 +17,8 @@ import numpy as np
 import pytest
 from simpler.task_interface import DataType
 
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.reuse import _pages
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import _pages
 
 
 @pytest.mark.parametrize("resident", (False, True, "pending"))

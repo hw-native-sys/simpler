@@ -7,15 +7,182 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Logical window and two-level output projections on the fixed BS=8 inputs."""
+"""CPU arithmetic diagnostic for the deployed FP32 Cube and online FA schedules."""
 
 from pathlib import Path
 
 import numpy as np
 
-from .numerics import F4, bf16, decode_fp8, mx_decode, mx_quantize
-from .projection import logical_wo_weights, panel_dot, project_kv, recipes_wo, wo_capture
-from .quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import generated
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import window_sample as sample
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import (
+    F4,
+    bf16,
+    decode_fp8,
+    mx_decode,
+    mx_quantize,
+    quantize,
+)
+
+
+def qa_projection(codes, scales, weight, weight_scale):
+    activation = mx_decode(codes, scales)
+    weight = mx_decode(weight, weight_scale)
+    result = np.zeros((len(activation), len(weight)), dtype="<f4")
+    for start in range(0, activation.shape[1], 64):
+        panel = slice(start, start + 64)
+        result += activation[:, panel] @ weight[:, panel].T
+    return bf16(result)
+
+
+def recipes_mx_dot(activation, weight):
+    """Project decoded MX operands; weight is [N,K].
+
+    Shared by the WO-A, WO-B and hc_qa references. The dot product is
+    accumulated in double precision and rounded to FP32 once, as ``hc_pre``
+    does for its projection, so the result does not depend on the reduction
+    order of the host BLAS. No product alignment, truncation or accumulation
+    order of a device is modelled.
+    """
+    activation = np.asarray(activation)
+    weight = np.asarray(weight)
+    if activation.ndim != 2 or weight.ndim != 2 or activation.shape[1] != weight.shape[1]:
+        raise ValueError("incompatible projection operands")
+    product = activation.astype(np.float64) @ weight.astype(np.float64).T
+    return product.astype(np.float32)
+
+
+def project_kv(activation, codes, scales):
+    weight = mx_decode(codes, scales)
+    result = np.zeros((len(activation), len(weight)), dtype="<f4")
+    for start in range(0, activation.shape[1], 128):
+        k = slice(start, start + 128)
+        result += panel_dot(activation[:, k], weight[:, k])
+    return result
+
+
+def panel_dot(left, weight):
+    """Local MX Cube. Operands are already decoded; weights are [N,K]."""
+    if left.ndim != 2 or weight.ndim != 2 or left.shape[1] != weight.shape[1]:
+        raise ValueError("incompatible projection operands")
+    right = np.ascontiguousarray(weight.T, dtype=np.float32)
+    total = np.zeros((len(left), len(weight)), dtype=np.float32)
+    for start in range(0, left.shape[1], 128):
+        panel = np.zeros_like(total)
+        for k in range(start, min(start + 128, left.shape[1])):
+            panel += left[:, k, None] * right[k]
+        total += panel
+    return total
+
+
+def sharded_dot(left, weight):
+    """FP32 SUM follows increasing rank, each owning one contiguous K160."""
+    if left.shape[1] != 5120:
+        raise ValueError("D83 expects 32 K160 shards")
+    total = np.zeros((len(left), len(weight)), dtype=np.float32)
+    for start in range(0, 5120, 160):
+        total += panel_dot(left[:, start : start + 160], weight[:, start : start + 160])
+    return total
+
+
+def online_attention(q, kv, sinks):
+    """Same ordered logical records as FA, independently decoded by its reference."""
+    nheads, width = q.shape
+    peak = sinks.copy()
+    den = np.ones(nheads, dtype=np.float32)
+    acc = np.zeros_like(q)
+    for key in kv:
+        terms = (q * key).reshape(nheads, width // 32, 32)
+        tiles = np.add.accumulate(terms, axis=2)[:, :, -1]
+        value = np.add.accumulate(tiles, axis=1)[:, -1] * np.float32(width**-0.5)
+        new_peak = np.maximum(value, peak)
+        old = np.exp((peak - new_peak).astype(np.float64)).astype(np.float32)
+        weight = np.exp((value - new_peak).astype(np.float64)).astype(np.float32)
+        acc = acc * old[:, None] + key * weight[:, None]
+        den = old * den + weight
+        peak = new_peak
+    return acc * (np.float32(1) / den)[:, None]
+
+
+def tiled_online_attention(q, pools, sinks):
+    """K32 dot products and K128 tiles with BF16 probabilities for PV."""
+
+    split_sparse = len(pools) == 2
+    peak = sinks.copy()
+    denominator = np.ones_like(sinks)
+    accumulator = np.zeros_like(q)
+    for pool_index, pool in enumerate(pools):
+        for start in range(0, len(pool), 128):
+            values = pool[start : start + 128]
+            scores = np.empty((len(q), len(values)), dtype=np.float32)
+            for j, key in enumerate(values):
+                terms = (q * key).reshape(len(q), -1, 32)
+                groups = np.add.accumulate(terms, axis=2)[:, :, -1]
+                scores[:, j] = np.add.accumulate(groups, axis=1)[:, -1] * np.float32(q.shape[1] ** -0.5)
+            next_peak = np.maximum(peak, scores.max(axis=1))
+            correction = np.exp((peak - next_peak).astype("f8")).astype("f4")
+            probability = np.exp((scores - next_peak[:, None]).astype("f8")).astype("f4")
+            partial = np.zeros_like(q)
+            for mass, key in zip(bf16(probability).T, values):
+                partial += mass[:, None] * key
+
+            if split_sparse:
+                # In split_attention the window rank adds the sink before its
+                # first visible record. Other ranks start from a zero mass.
+                first_window = pool_index == 0 and start == 0
+                tile_mass = correction.copy() if first_window else np.zeros_like(sinks)
+                for mass in probability.T:
+                    tile_mass += mass
+                # The scalar merger uses one FP32 rounding for multiply-add.
+                denominator = (
+                    tile_mass if first_window else (denominator.astype("f8") * correction + tile_mass).astype("f4")
+                )
+                accumulator = (accumulator.astype("f8") * correction[:, None] + partial).astype("f4")
+            else:
+                denominator = denominator * correction + np.add.accumulate(probability, axis=1)[:, -1]
+                accumulator = accumulator * correction[:, None] + partial
+            peak = next_peak
+    if split_sparse:
+        return accumulator / denominator[:, None]
+    return accumulator * (np.float32(1) / denominator)[:, None]
+
+
+def wo_capture(root):
+    """Map the two NZ projection matrices and their MX scales without loading activations."""
+
+    def file(name, shape):
+        return np.memmap(root / name, mode="r", dtype="u1", shape=shape)
+
+    return dict(
+        wa=file("D99/w_nz.bin", (8, 32, 4096, 32)),
+        sa=file("D99/w_scale.bin", (8, 64, 1024, 2)),
+        wb=file("D102/w_nz.bin", (160, 8192, 32)),
+        sb=file("D102/w_scale.bin", (128, 5120, 2)),
+    )
+
+
+def logical_wo_weights(capture):
+    """Convert NZ weights and paired scale bytes to logical projection rows."""
+    return dict(
+        wa=capture["wa"].transpose(0, 1, 3, 2).reshape(8, 1024, 4096),
+        sa=capture["sa"].transpose(0, 2, 1, 3).reshape(8, 1024, 128),
+        wb=capture["wb"].transpose(0, 2, 1).reshape(5120, 8192),
+        sb=capture["sb"].transpose(1, 0, 2).reshape(5120, 256),
+    )
+
+
+def recipes_wo(x, wa, sa, wb, sb):
+    """Concatenate Wo-A's quantized group outputs before the Recipes Wo-B projection.
+
+    Both projections round the FP64 dot product to FP32 once. Wo-A's result is rounded to BF16
+    and quantized to MX32 before the eight groups are concatenated.
+    """
+    groups = []
+    for group in range(8):
+        mid = bf16(recipes_mx_dot(x[:, group], mx_decode(wa[group], sa[group])))
+        groups.append(mx_decode(*quantize(mid, "ocp_e4m3")))
+    activation = np.concatenate(groups, axis=1)
+    return bf16(recipes_mx_dot(activation, mx_decode(wb, sb)))
 
 
 def read_bf16(path, shape):
@@ -158,3 +325,134 @@ def wo(config, fa, cos, sin):
     weights = logical_wo_weights(wo_capture(root))
     decoded = mx_decode(*quantize(x, "ocp_e4m3"))
     return recipes_wo(decoded, **weights)
+
+
+def run_mixed_quant_sparse_mla(
+    engine,
+    inputs,
+    *,
+    ori_indices,
+    cmp_indices,
+    seqused_ori_kv,
+    seqused_cmp_kv,
+    pass_seqused_to_metadata=False,
+):
+    """Run mixed_quant_sparse_flash_mla with caller-supplied bounds, tables and selection."""
+    torch = engine.torch
+    tokens, heads, dim = inputs["q"].shape
+    window = engine.tensor(inputs["window"].reshape(-1, 128, 1, 544))
+    pool = engine.tensor(inputs["pool"].reshape(-1, 128, 1, 320))
+    ori = ori_indices.reshape(tokens, 1, -1)
+    cmp_t = (
+        cmp_indices.reshape(tokens, 1, -1).to(torch.int32)
+        if hasattr(cmp_indices, "to")
+        else engine.tensor(cmp_indices.reshape(tokens, 1, -1), torch.int32)
+    )
+    ori_lengths = engine.tensor((ori >= 0).sum(-1), torch.int32)
+    cmp_lengths = (cmp_t >= 0).sum(-1).to(torch.int32)
+    cu = engine.tensor(np.arange(tokens + 1), torch.int32)
+    tables = torch.ops.cann_ops_transformer.ds41
+    metadata_kwargs = dict(
+        ori_topk_length=ori_lengths,
+        cmp_topk_length=cmp_lengths,
+        cu_seqlens_q=cu,
+        num_heads_q=heads,
+        num_heads_kv=1,
+        head_dim=dim,
+        quant_mode=1,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        has_ori_kv=True,
+        has_cmp_kv=True,
+    )
+    if pass_seqused_to_metadata:
+        metadata_kwargs.update(seqused_ori_kv=seqused_ori_kv, seqused_cmp_kv=seqused_cmp_kv)
+    metadata = tables.mixed_quant_sparse_flash_mla_metadata(**metadata_kwargs).to(window.device)
+    cmp_table = inputs["table"]
+    value, _ = tables.mixed_quant_sparse_flash_mla(
+        q=engine.tensor(inputs["q"], torch.bfloat16),
+        ori_kv=window,
+        cmp_kv=pool,
+        ori_sparse_indices=engine.tensor(ori, torch.int32),
+        cmp_sparse_indices=cmp_t,
+        ori_block_table=engine.tensor(np.broadcast_to(np.arange(len(window)), (tokens, len(window))), torch.int32),
+        cmp_block_table=engine.tensor(np.broadcast_to(cmp_table, (tokens, len(cmp_table))), torch.int32),
+        cu_seqlens_q=cu,
+        seqused_ori_kv=seqused_ori_kv,
+        seqused_cmp_kv=seqused_cmp_kv,
+        ori_topk_length=ori_lengths,
+        cmp_topk_length=cmp_lengths,
+        sinks=engine.tensor(inputs["sink"]),
+        quant_mode=1,
+        softmax_scale=dim**-0.5,
+        layout_q="TND",
+        layout_kv="PA_BBND",
+        return_softmax_lse=False,
+        metadata=metadata,
+    )
+    return engine.host(value)
+
+
+def execute(engine, inputs):
+    torch = engine.torch
+    tokens = len(inputs["q"])
+    ori = inputs["visible"].reshape(tokens, 1, -1)
+    cmp_ids = inputs["ids"].reshape(tokens, 1, -1)
+    # The fixture indexes the whole logical pool. Give the kernel its bounds,
+    # including valid locations that do not appear in this token's Top-K.
+    ori_span = engine.tensor(np.maximum(ori.max(axis=(1, 2)) + 1, 1), torch.int32)
+    cmp_span = engine.tensor(np.maximum(cmp_ids.max(axis=(1, 2)) + 1, 1), torch.int32)
+    attention = run_mixed_quant_sparse_mla(
+        engine,
+        inputs,
+        ori_indices=ori,
+        cmp_indices=cmp_ids,
+        seqused_ori_kv=ori_span,
+        seqused_cmp_kv=cmp_span,
+    )
+    return {"attention": attention}, {}
+
+
+def cache_sample(root):
+    return dict(
+        table=np.load(root / "cmp_block_table.npy").ravel().astype("<u4"),
+        pool=np.load(root / "cmp_kv.npy").reshape(-1, 320),
+    )
+
+
+def make_sample(directory):
+    root = generated(directory)
+    q, window, visible, sink = sample(dict(swa_sample=str(root)))
+    raw = np.load(root / "cmp_sparse_indices.npy").reshape(8, 512)
+    ids = [row[row >= 0].astype("<i4") for row in raw]
+    counts = np.load(root / "cmp_topk_length.npy").reshape(8)
+    np.testing.assert_array_equal(counts, [len(row) for row in ids])
+    return dict(
+        q=q,
+        window=window,
+        visible=visible,
+        sink=sink.ravel(),
+        ids=ids,
+        **cache_sample(root),
+    )
+
+
+def result(inputs):
+    q = (inputs["q"].astype("<u4") << 16).view("<f4")
+    fa = attend(q, inputs["window"], inputs["visible"], inputs["sink"], inputs["pool"], inputs["table"], inputs["ids"])
+    return fa
+
+
+def reuse_inputs(case, ratio):
+    inputs = make_sample("c2" if ratio == 2 else "c1")
+    if case == "full_640":
+        rng = np.random.default_rng(4128)
+        ids = [rng.permutation(512).astype("<i4") for _ in range(8)]
+        pool = np.tile(inputs["pool"], (512 // len(inputs["pool"]) + 1, 1))[:512].copy()
+        inputs.update(
+            ids=ids,
+            pool=pool,
+            table=np.array([2, 0, 3, 1], "<u4"),
+            visible=np.tile(np.arange(128, dtype="<i4"), (8, 1)),
+        )
+    return inputs

@@ -11,9 +11,10 @@
 #pragma once
 #include <stdint.h>
 namespace qa_norm_layout {
-inline constexpr uint64_t gamma = 0, gamma_bytes = 256;
-inline constexpr uint64_t qr = 448, qr_bytes = 256;
-inline constexpr uint64_t qr_codes = 256, qr_codes_bytes = 128;
-inline constexpr uint64_t qr_scales = 384, qr_scales_bytes = 4;
-static_assert(qr_codes + qr_codes_bytes == qr_scales);
+inline constexpr unsigned gamma_bytes = 256;
+inline constexpr unsigned qr_bytes = 256;
+inline constexpr unsigned qr_codes_bytes = 128;
+inline constexpr unsigned qr_scales_bytes = 4;
+inline constexpr unsigned packet_bytes = qr_codes_bytes + qr_scales_bytes;
+constexpr unsigned result_bytes(bool publish) { return packet_bytes + (publish ? qr_bytes : 0); }
 }  // namespace qa_norm_layout
