@@ -113,26 +113,26 @@ def test_native_pto_domain_ready_consumed_successive_tasks(
         worker.init()
         memories = [worker.device_memory(worker_id=child) for child in range(4)]
         inputs = [memory.alloc_local([2], shape=SHAPE, dtype=DataType.FLOAT32)[0] for memory in memories]
-        payloads = [memory.alloc_local([2], shape=(32, 32), dtype=DataType.FLOAT32)[0] for memory in memories]
+        payloads = [memory.alloc_local([6], shape=(32, 32), dtype=DataType.FLOAT32)[0] for memory in memories]
         outputs = [memory.alloc_local([6], shape=SHAPE, dtype=DataType.FLOAT32)[0] for memory in memories]
         peer_tensors = [
             memory.bind_input(
-                payloads[(child + 1) % 4].tensor(shapes=(32, 32), dtype=DataType.FLOAT32),
+                payloads[(child - 1) % 4].tensor(shapes=(32, 32), dtype=DataType.FLOAT32),
                 shape=(32, 32),
                 dtype=DataType.FLOAT32,
             )
             for child, memory in enumerate(memories)
         ]
         for child, tensor in enumerate(peer_tensors):
-            assert tensor.buffer.identity == payloads[(child + 1) % 4].identity
+            assert tensor.buffer.identity == payloads[(child - 1) % 4].identity
             assert len(tensor.buffer.body) == 8
-            assert int.from_bytes(tensor.buffer.body, "little") + tensor.byte_offset == payloads[(child + 1) % 4].base
+            assert int.from_bytes(tensor.buffer.body, "little") + tensor.byte_offset == payloads[(child - 1) % 4].base
         bindings = []
         for child in range(4):
             args = TaskArgs()
             args.add_tensor(inputs[child].tensor(shapes=SHAPE, dtype=DataType.FLOAT32), TensorArgType.INPUT)
-            args.add_tensor(payloads[child].tensor(shapes=(32, 32), dtype=DataType.FLOAT32), TensorArgType.INOUT)
-            args.add_tensor(peer_tensors[child], TensorArgType.INPUT)
+            args.add_tensor(peer_tensors[child], TensorArgType.INOUT)
+            args.add_tensor(payloads[child].tensor(shapes=(32, 32), dtype=DataType.FLOAT32), TensorArgType.INPUT)
             args.add_tensor(outputs[child].tensor(shapes=SHAPE, dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
             for device in devices:
                 args.add_scalar(device)
@@ -157,7 +157,7 @@ def test_native_pto_domain_ready_consumed_successive_tasks(
             worker.submit(launch_entry).wait(timeout=120)
             for child in range(4):
                 np.testing.assert_array_equal(download(worker, outputs[child], SHAPE), expected[(child + 1) % 4])
-                np.testing.assert_array_equal(download(worker, payloads[child], (32, 32)), expected[child][1])
+                np.testing.assert_array_equal(download(worker, payloads[child], (32, 32)), expected[(child + 1) % 4][1])
             verify_evidence(output, devices, separate)
         worker.unregister(entry)
     finally:

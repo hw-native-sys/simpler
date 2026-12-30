@@ -64,7 +64,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     p_d.add_output(d);
     sconv.f32 = 1.0f;
     p_d.add_scalar(sconv.u64);
-    rt_submit_wse_task(FUNC_ADD_SCALAR, p_d, {.placement = {{4}}});
+    rt_submit_wse_task(FUNC_ADD_SCALAR, p_d, {.placement = {{3}}});
 
     // task2: e = c + 2
     CoreTaskArgs p_e;
@@ -72,7 +72,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     p_e.add_output(e);
     sconv.f32 = 2.0f;
     p_e.add_scalar(sconv.u64);
-    rt_submit_wse_task(FUNC_ADD_SCALAR, p_e, {.placement = {{5}}});
+    rt_submit_wse_task(FUNC_ADD_SCALAR, p_e, {.placement = {{3}}});
 
     // task3: f = d * e  (write into the external output tensor)
     CoreTaskArgs p_mul;

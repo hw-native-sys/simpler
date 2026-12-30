@@ -37,18 +37,18 @@ def run_case(output, platform="wsesim", device=0):
         memory = worker.device_memory()
         indices = memory.get_base_addr(coreid=2) + 64
         mask = memory.get_base_addr(coreid=2) + 96
-        remote = memory.get_base_addr(coreid=6) + 128
+        data = memory.get_base_addr(coreid=2) + 128
         last_core = memory.get_base_addr(coreid=DEFAULT_CORES - 1)
         observed = last_core + (last_core.nbytes - 16)
         output_global = memory.get_base_addr(memory="global")
         worker.copy_to(indices, array("i", [4, 2147483647, -2147483648, 12, 2147483647, -2147483648, 12, 2147483647]))
         worker.copy_to(mask, array("B", [1, 0, 0, 1, 0, 0, 1, 0]))
-        worker.copy_to(remote, array("f", [*range(1, 9), *([0] * 8)]))
+        worker.copy_to(data, array("f", [*range(1, 9), *([0] * 8)]))
         args = TaskArgs()
         for address, count, dtype, role in [
             (indices, 8, DataType.INT32, TensorArgType.INPUT),
             (mask, 8, DataType.UINT8, TensorArgType.INPUT),
-            (remote, 16, DataType.FLOAT32, TensorArgType.INOUT),
+            (data, 16, DataType.FLOAT32, TensorArgType.INOUT),
             (observed, 4, DataType.UINT32, TensorArgType.OUTPUT_EXISTING),
         ]:
             args.add_tensor(address.tensor(shapes=(count,), dtype=dtype), role)
@@ -59,7 +59,7 @@ def run_case(output, platform="wsesim", device=0):
         worker.submit(worker.register(entry), args, config).wait(timeout=60)
         for address, expected, code in [
             (output_global, [2, 0, 0, 4, 0, 0, 4, 0], "f"),
-            (remote + 32, [0, 2, 0, 4, 0, 0, 0, 0], "f"),
+            (data + 32, [0, 2, 0, 4, 0, 0, 0, 0], "f"),
             (observed, [3, 3, 2, 12], "I"),
         ]:
             actual = array(code, [0]) * len(expected)

@@ -46,8 +46,8 @@ def build(platform, member="sync_start_member.cpp"):
 def task_args(worker, sync, blocks, second_core, probe, producer_count=0, *, row_width=1):
     args = TaskArgs()
     buffers = []
-    for owner, count in zip((second_core, 2, 3), (row_width, 4 * row_width, 1), strict=True):
-        view = layout_view(worker, 4 * count, core=owner)
+    for index, count in enumerate((row_width, 4 * row_width, 1)):
+        view = layout_view(worker, 4 * count, memory="global" if index == 0 else "local", core=3)
         copy_to(worker, view, torch.full((count,), -1.0))
         args.add_tensor(view.tensor(shapes=(count,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         buffers.append(view)

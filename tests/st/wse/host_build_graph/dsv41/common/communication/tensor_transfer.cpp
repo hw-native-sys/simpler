@@ -34,6 +34,9 @@ extern "C" void kernel_entry(int64_t *args) {
     const unsigned phase = args[2];
     if (phase > 1 || !source.shapes[0] || source.shapes[0] != target.shapes[0]) __builtin_trap();
     wse::SramView local;
-    if (!wse::make_sram_view(args, phase == 0 ? source : target, local, get_core_id(args))) __builtin_trap();
+    // Direct copies and publication read local SRAM. A granted GM import writes local SRAM.
+    const auto core = get_core_id(args);
+    if (!wse::make_sram_view(args, source, local, core) && (!phase || !wse::make_sram_view(args, target, local, core)))
+        __builtin_trap();
     tensor_transfer::copy_span(dst, src, source.shapes[0], static_cast<unsigned>(get_pe_id(args)));
 }

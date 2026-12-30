@@ -25,11 +25,11 @@ T *data(int64_t argument) {
 
 extern "C" void kernel_entry(int64_t *args) {
     using namespace pto;
-    auto *remote = data<float>(args[1]);
-    auto *local = data<float>(args[2]);
+    auto *payload = data<float>(args[1]);
+    auto *target = data<float>(args[2]);
     Row<const int32_t> index_source(data<int32_t>(args[0]));
-    Row<const float> source(remote), prefetch_source(remote + 16);
-    Row<float> prefetch_result(local), result(reinterpret_cast<float *>(args[3]));
+    Row<const float> source(payload), prefetch_source(payload + 16);
+    Row<float> prefetch_result(target), result(reinterpret_cast<float *>(args[3]));
 
     VecTileM16<int32_t, 1, 8> indices, byte_offsets;
     VecTileM16<float, 1, 8> values, prefetched;
@@ -37,10 +37,10 @@ extern "C" void kernel_entry(int64_t *args) {
     TMULS(byte_offsets, indices, static_cast<int32_t>(sizeof(float)));
     MGATHER(values, source, byte_offsets);
     TSTORE(result, values);
-    MSCATTER_ADD(reinterpret_cast<uint64_t>(remote + 8), byte_offsets, values, 8);
+    MSCATTER_ADD(reinterpret_cast<uint64_t>(payload + 8), byte_offsets, values, 8);
 
     TLOAD(prefetched, prefetch_source);
     TSTORE(prefetch_result, prefetched);
-    std::memcpy(local + 8, remote, 2 * sizeof(float));
-    local[10] = *static_cast<volatile float *>(remote + 7);
+    std::memcpy(target + 8, payload, 2 * sizeof(float));
+    target[10] = *static_cast<volatile float *>(payload + 7);
 }

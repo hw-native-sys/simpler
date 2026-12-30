@@ -19,14 +19,14 @@ extern "C" __attribute__((visibility("default"))) uint32_t wse_kernel_mode() {
 extern "C" void kernel_entry(int64_t *args) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(args[0]);
     const int32_t block = get_block_idx(args), blocks = get_block_num(args);
-    wse::SramView view;
+    uint64_t address, bytes;
     if (get_thread_num(args) != 1 || get_pe_id() != -1 || get_core_id() != get_core_id(args) || block < 0 ||
         block >= blocks || tensor.dtype != DataType::UINT32 || tensor.ndims != 1 || tensor.strides[0] != 1 ||
-        !wse::make_sram_view(args, tensor, view)) {
+        !wse::tensor_span(tensor, address, bytes)) {
         report_kernel_error(args, 1);
         return;
     }
-    auto *values = reinterpret_cast<uint32_t *>(view.address);
+    auto *values = reinterpret_cast<uint32_t *>(address);
     const uint64_t size = tensor.shapes[0];
     const uint32_t bias = static_cast<uint32_t>(args[1]);
     for (uint64_t i = size * block / blocks; i < size * (block + 1) / blocks; ++i)

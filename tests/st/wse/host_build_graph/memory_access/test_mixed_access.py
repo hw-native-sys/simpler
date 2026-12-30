@@ -36,16 +36,16 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
     try:
         memory = worker.device_memory()
         indices = memory.get_base_addr(coreid=2) + 64
-        remote = memory.get_base_addr(coreid=6) + 128
-        local = memory.get_base_addr(coreid=2) + 256
+        data = memory.get_base_addr(coreid=2) + 128
+        target = memory.get_base_addr(coreid=6) + 256
         global_output = memory.get_base_addr(memory="global") + 512
         worker.copy_to(indices, array("i", INDICES))
-        worker.copy_to(remote, array("f", [*range(1, 9), *([0] * 8), *range(20, 28)]))
+        worker.copy_to(data, array("f", [*range(1, 9), *([0] * 8), *range(20, 28)]))
         args = TaskArgs()
         for window, elements, dtype, role in [
             (indices, 8, DataType.INT32, TensorArgType.INPUT),
-            (remote, 24, DataType.FLOAT32, TensorArgType.INOUT),
-            (local, 11, DataType.FLOAT32, TensorArgType.OUTPUT_EXISTING),
+            (data, 24, DataType.FLOAT32, TensorArgType.INOUT),
+            (target, 11, DataType.FLOAT32, TensorArgType.OUTPUT_EXISTING),
         ]:
             args.add_tensor(window.tensor(shapes=(elements,), dtype=dtype), role)
         args.add_scalar(global_output.base)
@@ -55,8 +55,8 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
         worker.run(worker.register(callable_), args, config)
         for window, expected in [
             (global_output, [2, 7, 2, 4, 8, 1, 4, 2]),
-            (remote + 32, [1, 6, 0, 8, 0, 0, 7, 8]),
-            (local, [*range(20, 28), 1, 2, 8]),
+            (data + 32, [1, 6, 0, 8, 0, 0, 7, 8]),
+            (target, [*range(20, 28), 1, 2, 8]),
         ]:
             values = array("f", [0]) * len(expected)
             worker.copy_from(values, window)
@@ -92,15 +92,14 @@ def verify_capture(output):
         else:
             totals[name, event["locality"], event["op"]] += traffic_bytes(event)
     expected = {
-        ("TLOAD", "local", "read"): 32,
-        ("MGATHER", "remote", "read"): 32,
-        ("MSCATTER_ADD", "remote", "read"): 32,
-        ("MSCATTER_ADD", "remote", "write"): 32,
+        ("TLOAD", "local", "read"): 64,
+        ("MGATHER", "local", "read"): 32,
+        ("MSCATTER_ADD", "local", "read"): 32,
+        ("MSCATTER_ADD", "local", "write"): 32,
         ("TSTORE", "global", "write"): 32,
-        ("TSTORE", "local", "write"): 32,
-        ("TLOAD", "remote", "read"): 32,
-        ("C++", "remote", "read"): 12,
-        ("C++", "local", "write"): 12,
+        ("TSTORE", "remote", "write"): 32,
+        ("C++", "local", "read"): 12,
+        ("C++", "remote", "write"): 12,
     }
     if tile_only:
         expected = {
@@ -111,10 +110,10 @@ def verify_capture(output):
     if trace["mode"] == "remote":
         expected = {key: value for key, value in expected.items() if key[1] == "remote"}
     assert totals == expected, (totals, expected)
-    assert trace["remote_bytes"] == (None if tile_only else {"read": 108, "write": 32})
-    expected_calls = ["MGATHER", "MSCATTER_ADD", "TLOAD"]
+    assert trace["remote_bytes"] == (None if tile_only else {"read": 0, "write": 44})
+    expected_calls = ["TSTORE"]
     if trace["mode"] != "remote":
-        expected_calls += ["TLOAD", "TSTORE", "TSTORE"]
+        expected_calls += ["TLOAD", "MGATHER", "MSCATTER_ADD", "TLOAD", "TSTORE"]
     assert sorted(calls.values()) == sorted(expected_calls)
     for event in events:
         if event["instruction"] in ("MGATHER", "MSCATTER_ADD"):

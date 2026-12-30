@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Exercise PE consumption of DMA pulls and pushes within one Device."""
+"""Exercise producer-issued DMA pushes and receiver notifications within one Device."""
 
 import json
 from array import array
@@ -89,13 +89,14 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=2):
     raw = json.loads((output / "chip_swimlane_records.json").read_text())
     submissions = sorted((r for r in raw["dma_records"] if r["phase"] == "submit"), key=lambda r: r["pe_id"])
     assert [(r["core_id"], r["pe_id"], r["rows"], r["row_bytes"]) for r in submissions] == [
-        (6, 2, 3, 64),
-        (6, 3, 1, 64),
+        (2, 2, 3, 64),
+        (2, 3, 1, 64),
     ]
     for request in submissions:
+        assert (request["src_core"], request["dst_core"]) == (2, 6)
         assert (
             request["completion_sync_offset"]
-            == sync["dma_offset"] + 6 * sync["dma_bytes_per_core"] + request["slot"] * 8
+            == sync["dma_offset"] + 2 * sync["dma_bytes_per_core"] + request["slot"] * 8
         )
         assert request["dst_counter_offset"] == 448
         assert request["notify_op"] == "add_bytes"
@@ -127,7 +128,7 @@ def write_annotations(output):
     add("Consumed B", "activation", 6, 704, 64)
     add("Independent result", "activation", 6, 768, 4)
 
-    annotations = {"regions": regions, "expected_remote_read_bytes": 256, "expected_remote_write_bytes": 0}
+    annotations = {"regions": regions, "expected_remote_read_bytes": 0, "expected_remote_write_bytes": 256}
     (output / "memory_annotations.json").write_text(json.dumps(annotations, indent=2) + "\n")
 
 

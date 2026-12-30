@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Exercise local and remote SRAM reads, a strided remote write, and scalar tails in one SS-to-Group run."""
+"""Exercise local SRAM reads and remote stores, a strided remote write, and scalar tails in one SS-to-Group run."""
 
 import json
 import shutil
@@ -33,8 +33,8 @@ def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
         platform,
         HERE / "kernels",
         "orchestration.cpp",
-        [D.IN, D.OUT, D.OUT, D.OUT],
-        [("producer.cpp", [D.IN, D.OUT]), ("consumer.cpp", [D.IN, D.OUT, D.OUT])],
+        [D.IN, D.OUT, D.OUT, D.OUT, D.OUT],
+        [("producer.cpp", [D.IN, D.OUT, D.OUT]), ("consumer.cpp", [D.IN, D.OUT])],
     )
     weights = array("f", range(-4, 5))
     padding = array("f", [12345.0, -54321.0])
@@ -88,7 +88,7 @@ def verify_capture(output):
     records = json.loads((output / "chip_swimlane_records.json").read_text())
     assert measured["capture_id"] == records["metadata"]["memory_capture_id"]
     assert measured["complete"]
-    assert measured["remote_bytes"] == {"read": 36, "write": 36}
+    assert measured["remote_bytes"] == {"read": 0, "write": 72}
     bounds = {
         (r["kind"], r["task_id"], r["block_idx"], r["core_id"], r["pe_id"]): r["monotonic_ns"]
         for r in records["pe_records"]
@@ -98,7 +98,7 @@ def verify_capture(output):
     transfers = [
         ((0, 0, 2, 2), (2, 64), (2, 128)),
         ((1, 0, 2, 2), (2, 128), (6, 256)),
-        ((1, 1, 6, 3), (2, 128), (6, 192)),
+        ((1, 1, 6, 3), (6, 128), (6, 192)),
     ]
     expected = []
     for lane, source, destination in transfers:
@@ -107,6 +107,7 @@ def verify_capture(output):
                 continue
             tail = 40 if (owner, base) == (6, 256) else 32
             expected.extend([(lane, op, owner, base, 32), (lane, op, owner, base + tail, 4)])
+    expected.extend([((0, 0, 2, 2), "write", 6, 128, 32), ((0, 0, 2, 2), "write", 6, 160, 4)])
     actual = []
     host = []
     for r in measured["accesses"]:
@@ -144,12 +145,12 @@ def verify_operations(output):
         for r in remote
         if r["instruction"] in ("TLOAD", "TSTORE")
     )
-    assert tiles == [("TLOAD", 6, 3, "core-2", 128, 32, "X"), ("TSTORE", 2, 2, "core-6", 256, 32, "Y2")]
+    assert tiles == [("TSTORE", 2, 2, "core-6", 128, 32, "X6"), ("TSTORE", 2, 2, "core-6", 256, 32, "Y2")]
     if memory["remote_bytes"] is not None:
         scalars = sorted((r["operation"], r["offset"], r["bytes"]) for r in remote if r["instruction"] == "scalar")
-        assert scalars == [("read", 160, 4), ("write", 296, 4)]
-        assert memory["remote_bytes"] == {"read": 36, "write": 36}
-    print("Verified remote read/write and row-strided TSTORE with an untouched 8-byte gap.")
+        assert scalars == [("write", 160, 4), ("write", 296, 4)]
+        assert memory["remote_bytes"] == {"read": 0, "write": 72}
+    print("Verified producer stores and row-strided TSTORE with an untouched 8-byte gap.")
 
 
 @pytest.mark.manual(["wsesim"])

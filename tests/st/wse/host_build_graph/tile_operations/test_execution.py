@@ -81,7 +81,12 @@ def prepare(worker, tensors):
     args = TaskArgs()
     buffers = []
     for i, t in enumerate(tensors):
-        b = layout_view(worker, t.nbytes, core=i % DEFAULT_CORES)
+        # Every block reads the same matrix, including blocks on different Cores.
+        b = (
+            layout_view(worker, t.nbytes, memory="global")
+            if i == 0
+            else layout_view(worker, t.nbytes, core=i % DEFAULT_CORES)
+        )
         buffers.append(b)
         copy_to(worker, b, t)
         args.add_tensor(

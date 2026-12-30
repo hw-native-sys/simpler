@@ -9,12 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 5}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 6}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
     task.add_inout(args.tensor(1).ref());
-    for (unsigned i = 0; i < 3; ++i)
+    for (unsigned i = 0; i < 4; ++i)
         task.add_scalar(args.scalar(i));
     const auto stage = args.scalar<uint32_t>(2);
     const uint32_t core = (stage == 2 || stage == 3) ? 6 : 2;

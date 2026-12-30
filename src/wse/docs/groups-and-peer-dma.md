@@ -190,7 +190,7 @@ departure that prevents a later barrier reports the Group ID, epoch, task and
 physical Device/Core/PE of the member that left. Recreate the Worker before
 submitting again after an execution failure.
 
-## Compare direct TLOAD and DMA Pull on one Device
+## Read one DMA Push on two PEs
 
 With DynamoRIO configured, capture the shared source and both readers in one run.
 
@@ -200,15 +200,16 @@ python -m pytest 'tests/st/wse/host_build_graph/groups/test_paired_read.py::test
 ```
 
 Task 0 on Core 2 publishes two 64-byte rows at SRAM offsets 128 and 256.
-Task 1 on Core 114 reads both rows directly on PE 2 and via DMA on PE 3.
-DMA writes local offsets 256 and 352 before PE 3 loads the local copy.
-The first Group barrier publishes the data and the second protects reuse
-until both readers finish. A Block barrier alternates which reader goes last.
-Neither task waits for the other task to complete.
+Its two PEs synchronize before PE 3 pushes both rows to offsets 256 and
+352 on Core 114. On Core 114, PEs 2 and 3 both wait for the local byte
+counter and read the same staged copy. The first
+Group barrier publishes the source and the second protects reuse.
+A Block barrier alternates which reader goes last.
 
-Over three iterations, expect 384 bytes of remote reads per path in
-`memory_accesses.json`. In `merged_swimlane.json`, check
-`metadata.barrier_evidence` for six Group rounds and three Block rounds.
+Over three iterations, expect zero remote TLOAD reads and 384
+bytes of remote DMA writes in `memory_accesses.json`. In `merged_swimlane.json`,
+check `metadata.barrier_evidence` for six Group rounds and three Block
+rounds on each Core.
 
 ## Observation and DMA
 
@@ -253,8 +254,8 @@ synchronize in a Group on their Device. Separate task phases use completion
 dependencies. In either case, bind the actual source Tensor and retain it through
 the last read. Use a direct PTO load when the consumer needs no local staging.
 
-[Peer DMA](sram.md#asynchronous-dma-pulls-and-pushes) supports producer pushes and
-consumer pulls. The issuer calls `dma_wait_source` to consume its ticket.
+[Peer DMA](sram.md#asynchronous-dma-pushes-and-gm-prefetches) uses producer pushes.
+Only home-GM prefetch is issued by the receiver. The issuer calls `dma_wait_source` to consume its ticket.
 A receiver can use `dma_subscribe` and `dma_wait_notify` on a destination-local counter
 to wait for the total number of expected payload bytes. See the
 [implementation status](groups-and-peer-dma-implementation.md).
@@ -275,7 +276,7 @@ explicit WSE Group/BlockGroup and DMA source and notification waits.
 operations on four Devices, Cores 2/6 and PEs 1/3, with remapped child indices,
 three invocations through the same buffers and empty PE work. A producer
 publishes a matrix to shared GM in a producer dispatch. Host completion orders
-the consumer dispatch, which pulls the data by DMA into its own Local SRAM.
+the consumer dispatch, which prefetches the data from home GM into local SRAM.
 Device-local Groups synchronize local PEs; Host completion gates buffer reuse.
 `memory_access/test_masked_access.py` checks disabled invalid indices and
 repeated active gather/scatter lanes. Logical traffic includes each repeat.

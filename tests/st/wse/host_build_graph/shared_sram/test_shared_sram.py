@@ -12,6 +12,7 @@ import json
 import os
 import selectors
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
@@ -132,7 +133,10 @@ def test_two_round_native_pto_all_to_all(tmp_path, st_device_ids, st_platform, m
                         half = 0 if index < 4 else 1
                         np.testing.assert_array_equal(actual[index], template[half * 4 : (half + 1) * 4] + marker)
                     observed = _download(worker, binding.observations[rank] + round_id * 320, (4, 10), np.uint64)
-                    expected_addresses = [s.base for row in binding.sources for s in row] + [binding.gm.base + 8192, 29]
+                    expected_addresses = [binding.inboxes[rank].base + i * 2048 for i in range(8)] + [
+                        binding.gm.base + 8192,
+                        29,
+                    ]
                     np.testing.assert_array_equal(observed, np.tile(expected_addresses, (4, 1)))
             np.testing.assert_array_equal(_download(worker, binding.counters, (2,), np.uint64), [8 * (run + 1)] * 2)
         dispatches = _assert_exchange_calendars(tmp_path / "capture")
@@ -156,18 +160,18 @@ def test_two_round_native_pto_all_to_all(tmp_path, st_device_ids, st_platform, m
                     "pe_per_core": 4,
                     "source_cores": [0, 29],
                     "whole_input_shape": [8, 128],
-                    "input_slicing": "C++ view: rows 0:4 -> Core0, rows 4:8 -> Core29",
+                    "input_slicing": "rows 0:4 on Core0, rows 4:8 on Core29",
                     "device_dispatches": dispatches,
                     "core_tasks_per_device_dispatch": 10,
                     "shared_gm_control_bytes": 16,
                     "group_ids_used": [],
                     "runs": 2,
                     "rounds_per_run": 2,
-                    "source_addresses": [[address.base for address in row] for row in binding.sources],
+                    "landing_addresses": [address.base for address in binding.inboxes],
                     "gm_selftest_address": binding.gm.base + 8192,
                     "gm_payload_relay_bytes": 0,
                     "local_input_staging_bytes": 0,
-                    "route": "PTO TLOAD from original shared SRAM",
+                    "route": "PTO TSTORE to each destination, local TLOAD",
                     "compared_values": 4 * 2 * 2 * 12 * 4 * 128,
                     "reuse_dependency": "all consumers round 0 -> all producers round 1",
                 },
@@ -267,26 +271,26 @@ def test_peer_input_binding_preserves_identity_and_reserves_live_range(
         worker.close()
 
 
+def _open_pipe(stack):
+    pair = os.pipe()
+    for fd in pair:
+        stack.callback(os.close, fd)
+    return pair
+
+
 def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, st_device_ids, st_platform, monkeypatch):
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
-    directory = Path(__file__).parent / "kernels"
-    callable_ = build_callable(
-        st_platform,
-        directory,
-        "hold_orch.cpp",
-        [D.IN, D.OUT, D.SCALAR, D.SCALAR],
-        [("hold.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR])],
-    )
-    arrival_read, arrival_write = os.pipe()
-    gate_read, gate_write = os.pipe()
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
-    handle = worker.register(callable_)
-    try:
+    with ExitStack() as stack:
+        arrival_read, arrival_write = _open_pipe(stack)
+        gate_read, gate_write = _open_pipe(stack)
+        worker = Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+            platform=st_platform,
+            runtime="host_build_graph",
+        )
+        stack.callback(worker.close)
+        handle = program.register_copy(worker, st_platform)
         worker.init()
         memories = [worker.device_memory(worker_id=i) for i in range(4)]
         allocation = memories[0].alloc_local([0], shape=(128,), dtype=DataType.FLOAT32)
@@ -296,12 +300,11 @@ def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, s
         outputs = [m.get_base_addr(coreid=29) for m in memories]
 
         def pipeline(orch, _args, _config):
+            inboxes = [output + 512 for output in outputs]
+            for inbox in inboxes:
+                orch.submit_next_level(handle, program.copy_args(source, inbox, 0), worker=0)
             for rank in range(4):
-                args = TaskArgs()
-                _tensor(args, source, (128,))
-                _tensor(args, outputs[rank], (128,), output=True)
-                args.add_scalar(arrival_write)
-                args.add_scalar(gate_read)
+                args = program.copy_args(inboxes[rank], outputs[rank], 29, arrival=arrival_write, gate=gate_read)
                 orch.submit_next_level(handle, args, worker=rank)
 
         run = worker.submit(worker.register(pipeline, kind="orch"))
@@ -324,39 +327,28 @@ def test_live_peer_source_cannot_be_freed_until_all_consumers_retire(tmp_path, s
         memories[0].free_local(allocation)
         with pytest.raises(ValueError):
             memories[1].bind_input(stale, shape=(128,), dtype=DataType.FLOAT32)
-    finally:
-        worker.close()
-        for fd in (arrival_read, arrival_write, gate_read, gate_write):
-            os.close(fd)
 
 
 def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st_device_ids, st_platform, monkeypatch):
     profile = build_profile(L25_CONFIG, tmp_path / "runtime")
     monkeypatch.setattr(RuntimeBuilder, "_LIB_DIR", Path(profile["lib_dir"]))
-    directory = Path(__file__).parent / "kernels"
-    callable_ = build_callable(
-        st_platform,
-        directory,
-        "hold_orch.cpp",
-        [D.IN, D.OUT, D.SCALAR, D.SCALAR],
-        [("hold.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR])],
-    )
-    arrivals = [os.pipe() for _ in range(4)]
-    gates = [os.pipe() for _ in range(4)]
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
-    handle = worker.register(callable_)
+    with ExitStack() as stack:
+        arrivals = [_open_pipe(stack) for _ in range(4)]
+        gates = [_open_pipe(stack) for _ in range(4)]
+        worker = Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
+            platform=st_platform,
+            runtime="host_build_graph",
+        )
+        stack.callback(worker.close)
+        handle = program.register_copy(worker, st_platform)
 
-    def arrived(index):
-        with selectors.DefaultSelector() as selector:
-            selector.register(arrivals[index][0], selectors.EVENT_READ)
-            assert selector.select(timeout=30), f"native task {index} did not reach its gate"
-            assert os.read(arrivals[index][0], 1) == b"R"
+        def arrived(index):
+            with selectors.DefaultSelector() as selector:
+                selector.register(arrivals[index][0], selectors.EVENT_READ)
+                assert selector.select(timeout=30), f"native task {index} did not reach its gate"
+                assert os.read(arrivals[index][0], 1) == b"R"
 
-    try:
         worker.init()
         memories = [worker.device_memory(worker_id=index) for index in range(4)]
         source = memories[0].alloc_local([29], shape=(128,), dtype=DataType.FLOAT32)
@@ -366,24 +358,24 @@ def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st
         gm = memories[0].get_base_addr(memory="global")
         config = CallConfig()
         config.enable_chip_swimlane = 1
+        inboxes = [memories[child].get_base_addr(coreid=29) + 8192 for child in (3, 1)]
 
         def args(input_address, output_address, index):
-            value = TaskArgs()
-            _tensor(value, input_address, (128,))
-            _tensor(value, output_address, (128,), output=True)
-            value.add_scalar(arrivals[index][1])
-            value.add_scalar(gates[index][0])
-            return value
+            return program.copy_args(
+                input_address, output_address, 29, arrival=arrivals[index][1], gate=gates[index][0]
+            )
 
         def pipeline(orch, _args, _config):
             orch.submit_next_level(handle, args(gm, source[0], 0), config, worker=0, completion=complete[0])
             readers = []
+            for inbox in inboxes:
+                # Both hops use the source geometry to infer the edge.
+                orch.submit_next_level(handle, program.copy_args(source_alias, inbox, 29), worker=0)
             for index, target in enumerate((3, 1), 1):
-                # No add_dep(producer): source geometry must provide this edge.
                 readers.append(
                     orch.submit_next_level(
                         handle,
-                        args(source_alias, outputs[index - 1], index),
+                        args(inboxes[index - 1], outputs[index - 1], index),
                         config,
                         worker=target,
                         completion=complete[index],
@@ -431,11 +423,6 @@ def test_automatic_peer_dependencies_and_explicit_last_reader_reuse(tmp_path, st
             for read, _write in gates:
                 assert os.read(read, 1) == b"G"
         memories[0].free_local(source)
-    finally:
-        worker.close()
-        for pipe in arrivals + gates:
-            for descriptor in pipe:
-                os.close(descriptor)
 
 
 def test_standalone_l2_reads_own_sram_and_rejects_unstarted_peers(tmp_path, st_device_ids, st_platform, monkeypatch):
@@ -452,8 +439,9 @@ def test_standalone_l2_reads_own_sram_and_rejects_unstarted_peers(tmp_path, st_d
     selected = st_device_ids[0] // 4 * 4 + 2
     devices = list(range(selected // 4 * 4, selected // 4 * 4 + 4))
     worker = Worker(WorkerSpec(2, device_id=selected), platform=st_platform, runtime="host_build_graph")
-    handle = worker.register(callable_)
     try:
+        handle = worker.register(callable_)
+        copy = program.register_copy(worker, st_platform)
         worker.init()
         memory = worker.device_memory()
         template = np.arange(512, dtype=np.float32).reshape(4, 128)
@@ -466,6 +454,10 @@ def test_standalone_l2_reads_own_sram_and_rejects_unstarted_peers(tmp_path, st_d
                 address = memory.get_base_addr(deviceid=selected, coreid=core) + 8192 + slot * template.nbytes
                 data = template + np.float32(10000 * device + 1000 * core)
                 upload(worker, address, data)
+                if core != 29:
+                    inbox = memory.get_base_addr(coreid=29) + slot * template.nbytes
+                    worker.run(copy, program.copy_args(address, inbox, core, 512))
+                    address = inbox
                 _tensor(args, address, (4, 128))
                 expected.append(data)
         gm = memory.get_base_addr(memory="global")

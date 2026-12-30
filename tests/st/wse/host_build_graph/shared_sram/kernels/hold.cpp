@@ -17,19 +17,24 @@
 
 extern "C" void kernel_entry(int64_t *args) {
     if (pto::get_thread_idx() != 0) return;
-    char token = 'R';
-    if (write(static_cast<int>(args[2]), &token, 1) != 1) throw std::runtime_error("arrival pipe failed");
-    pollfd gate{static_cast<int>(args[3]), POLLIN, 0};
-    if (poll(&gate, 1, 30000) != 1 || read(gate.fd, &token, 1) != 1) throw std::runtime_error("consumer gate failed");
+    if (args[2] >= 0) {
+        char token = 'R';
+        if (write(static_cast<int>(args[2]), &token, 1) != 1) throw std::runtime_error("arrival pipe failed");
+        pollfd gate{static_cast<int>(args[3]), POLLIN, 0};
+        if (poll(&gate, 1, 30000) != 1 || read(gate.fd, &token, 1) != 1)
+            throw std::runtime_error("consumer gate failed");
+    }
     const auto &source = *reinterpret_cast<const Tensor *>(args[0]);
     const auto &destination = *reinterpret_cast<const Tensor *>(args[1]);
-    pto::global_tensor<float, pto::RowMajor<1, 128>> from(
-        reinterpret_cast<float *>(source.buffer.addr) + source.start_offset
-    );
-    pto::global_tensor<float, pto::RowMajor<1, 128>> to(
-        reinterpret_cast<float *>(destination.buffer.addr) + destination.start_offset
-    );
-    pto::Tile<pto::Location::Vec, float, 1, 128> tile;
-    pto::TLOAD(tile, from);
-    pto::TSTORE(to, tile);
+    for (uint32_t i = 0; i < source.shapes[0]; i += 128) {
+        pto::global_tensor<float, pto::RowMajor<1, 128>> from(
+            reinterpret_cast<float *>(source.buffer.addr) + source.start_offset + i
+        );
+        pto::global_tensor<float, pto::RowMajor<1, 128>> to(
+            reinterpret_cast<float *>(destination.buffer.addr) + destination.start_offset + i
+        );
+        pto::Tile<pto::Location::Vec, float, 1, 128> tile;
+        pto::TLOAD(tile, from);
+        pto::TSTORE(to, tile);
+    }
 }

@@ -409,8 +409,10 @@ as soon as the right 512 bytes arrive. The Host rejects overlapping outputs and
 reads with uncovered bytes. It never substitutes writer completion for
 a missing notification.
 
-With `WseLaunchSpec::block_args`, each ordinary Block waits only for
-deliveries intersecting its own inputs. Blocks on different Cores can
+An ordinary Block must read each data-driven input on its receiving Core.
+Admission rejects remote counter waits, including a shared argument list
+spanning several Cores. With `WseLaunchSpec::block_args`, each ordinary
+Block waits only for deliveries intersecting its own inputs. Blocks on different Cores can
 start independently. Blocks on one Core check their own inputs and run in
 calendar order, even when they use different PEs. If Block 0
 reads the right half above and Block 1 reads all of `x`, the right write
@@ -501,8 +503,8 @@ push can outlive its issuing row.
 For a replacement writer with no outstanding users the executor adds no
 wait. Remaining writers share the union of the outstanding requirements.
 
-1. If only one managed push remains, use its existing destination arrival
-   as credit. Its latch requires both Block exit and delivery. Kernel
+1. If only one managed push remains, the receiver publishes a shared
+   completion word after both Block exit and delivery. Kernel
    `dma_with_notify` can publish earlier and cannot supply that credit.
 2. If the remaining Blocks cover exactly one compute Task, use its
    completion word when present. For a distributed Task or a Task with
@@ -531,8 +533,7 @@ The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sra
 cover shared views, gated readers, repeated reuse, DMA completion and a
 fitting Task layout. For each remaining handoff, `calendar.json` reports
 the old `storage_id`, `contributors`, `waiters` and the word in `releases`.
-The `arrival` role identifies the transfer, destination counter and byte
-target. Match `completion` and `release` word offsets against `calendar_sync`
+Match `completion` and `release` word offsets against `calendar_sync`
 operations in the swimlane. Fully covered handoffs have no entry.
 In `wse_sram.json`, each intermediate reports `landing` and `reused_from`.
 A landing slot always has an empty reuse list.
@@ -679,7 +680,32 @@ exclusive operation after confirmed cleanup retires the old binding.
   operation reports unconfirmed reclamation, keep resources alive and
   call `worker.close()` directly for teardown.
 
-## Asynchronous DMA pulls and pushes
+## Asynchronous DMA pushes and GM prefetches
+
+Each PE reads application SRAM only on its own Device and Core. A producer
+can write another Core's landing slot with TSTORE or push from local SRAM
+with DMA. A mapped address permits addressing the destination and does
+not authorize loading it. GM reads follow the existing visibility rules.
+
+WSEsim checks DMA endpoints before enqueue. For kernels built by the WSE
+compiler, GCC callbacks check the effective addresses of inlined LINX loads,
+gathers, scalar and atomic loads, and bulk copies. Passing an address alone
+is valid. After a read fault, the same invocation cannot submit DMA,
+initialize or publish an SA counter, or issue a notified store. Both
+`wse::tstore_with_notify` and `pto::TSTORE_WITH_NOTIFY` check for a pending
+fault before writing the destination. The executor checks again at kernel
+return.
+
+For sub-byte elements, pass a packed byte tile to either helper because a
+four-bit TSTORE reads the destination byte. The checks cannot undo
+earlier stores, retract operations issued by another PE, or
+instrument arbitrary external libraries and inline assembly. Rebuild both
+single-thread and multi-thread kernel images for the checked entry point.
+
+Default Linux and macOS builds use GCC's kernel-address callbacks for loads
+and memory intrinsics. Explicit ASan and TSan builds require the Linux
+sanitizer runtime and linker. They forward instrumented loads to the
+sanitizer after checking the WSE address.
 
 At Worker initialization wsesim starts one DMA thread per configured Core.
 All four PEs submit to their Core's engine. Each PE owns two descriptor slots
@@ -688,18 +714,18 @@ in the Core's runtime reserve. The SRAM report lists each pool as
 in `sync_memory`. Engines sleep while idle and are joined before the Worker
 releases its memory.
 
-A kernel includes `wse/dma.h`. Exactly one endpoint must be in the issuing
-Core's application SRAM. The same `DmaTransfer{dst, src, ...}` describes both
-directions. The runtime resolves both addresses against the admitted windows.
+A kernel includes `wse/dma.h` and submits a `DmaTransfer{dst, src, ...}`.
+Only the Core that owns an SRAM source can send it. A receiver can
+prefetch from its home GM, for example to stage an off-chip KV page.
 
 | Issuer | Source | Destination | Operation |
 | ------ | ------ | ----------- | --------- |
 | Producer | Local SRAM | Peer SRAM | Push |
-| Consumer | Peer SRAM | Local SRAM | Pull |
 | Consumer | Home GM | Local SRAM | Prefetch |
 
-Push and pull can access active peer Cores on any Device in the issuing
-Device's GM domain. One SRAM endpoint must belong to the issuing Core.
+An SRAM push can target an active peer Core on any Device in the
+issuer's GM domain. The engine rejects remote SRAM sources before
+reserving a ticket, even if the two Devices use the same Core ID.
 A raw counter must reside in the destination Core's application SRAM.
 A sender can also use an SA key registered by a receiver on the same Device.
 Mapped foreign GM remains
@@ -713,14 +739,13 @@ Bind the actual source and destination Tensors and preserve their lifetimes.
 The issuer keeps the source stable until `dma_wait_source(args, ticket)`
 returns. This call consumes the ticket and frees its descriptor under the
 engine lock. WSESim conservatively waits for the entire transfer, including
-any counter update. A pull or prefetch destination is readable on return.
-A push can
-signal the consumer directly through a counter in the destination Core's
+any counter update. A prefetched page is readable on return.
+A push can signal the consumer directly through a counter in the destination Core's
 application SRAM. The receiver can consume the data before the issuer waits
 for its event.
 
-This example reads three 64-byte rows starting 256 bytes apart into three
-adjacent local rows.
+This producer pushes three local 64-byte rows starting 256 bytes apart
+into three adjacent rows on a peer Core.
 
 ```cpp
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
@@ -748,7 +773,7 @@ key or a key on the wrong Core fails before the DMA takes a slot.
 For a raw DMA counter, set `notify_address` to the absolute address of a
 naturally aligned `uint32_t` in the same application SRAM window as `dst`.
 The counter must be disjoint from all payload rows. A stride
-gap can hold a counter if all four bytes fit. Push, pull and GM prefetch
+gap can hold a counter if all four bytes fit. SRAM pushes and GM prefetches
 use the same rule. The tag-free submission path needs only a `DmaTransfer`.
 
 After each copy the engine atomically adds the number of bytes just written
@@ -804,7 +829,7 @@ and future rounds from satisfying earlier waits. Reset only after all producers
 and consumers have finished, or use distinct counters for overlapping rounds.
 
 The [DMA exchange scene](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py)
-exercises two PEs on Core 6 reading Core 2. Chip swimlane capture shows the
+exercises two PEs on Core 2 pushing to Core 6. Chip swimlane capture shows the
 submitting PE and the executing DMA. Memory capture records the transferred
 rows and the subsequent local Tile reads separately. These CPU timestamps
 describe the observed run; chip bandwidth and latency require a timing model.
@@ -1033,8 +1058,8 @@ inspect requests submitted by that PE.
 
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
-include every row. A home-GM source contributes to its GM domain's read traffic. A source in
-another Core's SRAM contributes to remote reads. A push contributes a local read and a remote write.
+include every row. A home-GM source contributes to its GM domain's read traffic. An SRAM push contributes
+a local read and a remote write.
 The replay shows each DMA request from its measured engine start through completion and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
@@ -1046,9 +1071,9 @@ the kernel sync base. `notify_bytes` reports the total contribution of
 the request across all copies. Kernel sync words have a separate address space.
 
 The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.
-Core 6 / PE 3 reads X on Core 2 with a 32-byte TLOAD and a 4-byte scalar
-read. Core 2 / PE 2 writes the other Core's output with a strided TSTORE and
-a scalar write. Both remote totals are 36 B. Check the byte ranges,
+Core 2 / PE 2 pushes X to Core 6 before the consumer reads it locally.
+The second remote store uses a strided TSTORE and a scalar write.
+The capture reports 72 B of remote writes and no remote reads. Check the byte ranges,
 the untouched eight-byte gap and the issuing PE tracks with the workload's
 acceptance commands.
 

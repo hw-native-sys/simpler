@@ -70,8 +70,8 @@ static void check_busy_pe(const int64_t *args, const TestTables &t) {
     const auto base = wse::detail::validate_windows(args, group, t.aa);
     const auto r = group.rank();
     const auto peer = (r + 1) % 8;
-    auto ticket = wse::dma_submit(args, {base[r] + 500000, base[peer], 1, 4, 4, 4});
-    // A completed but unconsumed pull still owns one of this PE's two slots.
+    auto ticket = wse::dma_submit(args, {base[peer] + 500000, base[r], 1, 4, 4, 4});
+    // A completed but unconsumed push still owns one of this PE's two slots.
     while (!wse::dma_test(args, ticket)) {}
     expect_invalid([&] {
         wse::alltoall(args, group, t.aa, 16);

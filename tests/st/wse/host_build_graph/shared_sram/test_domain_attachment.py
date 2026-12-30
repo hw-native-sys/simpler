@@ -22,7 +22,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L25_CONFIG, build_profile
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
-from tests.st.wse.host_build_graph.shared_sram.program import upload
+from tests.st.wse.host_build_graph.shared_sram.program import copy_args, register_copy, upload
 from tests.st.wse.host_build_graph.shared_sram.test_shared_sram import _download, _tensor
 
 pytestmark = [
@@ -192,7 +192,7 @@ def test_unrelated_workers_and_cross_domain_sram_are_isolated(tmp_path, st_devic
         directory,
         "producer_orch.cpp",
         [D.IN, D.OUT, D.OUT, D.SCALAR, D.SCALAR],
-        [("producer.cpp", [D.IN, D.OUT, D.OUT, D.SCALAR])],
+        [("producer.cpp", [D.IN] + [D.OUT] * 5 + [D.SCALAR])],
     )
     handle = second.register(producer)
     try:
@@ -211,7 +211,7 @@ def test_unrelated_workers_and_cross_domain_sram_are_isolated(tmp_path, st_devic
         upload(second, gm, np.full(512, 551, dtype=np.float32))
         args = TaskArgs()
         args.add_tensor(source, TensorArgType.INPUT)
-        args.add_tensor(target.tensor(shapes=(4, 128), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+        args.add_tensor(target.tensor(shapes=(4, 4, 128), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         args.add_tensor(gm.tensor(shapes=(4, 128), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(99)
         args.add_scalar(0)
@@ -253,8 +253,9 @@ def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids
         platform=st_platform,
         runtime="host_build_graph",
     )
-    handle = worker.register(callable_)
     try:
+        handle = worker.register(callable_)
+        copy = register_copy(worker, st_platform)
         worker.init()
         memories = [worker.device_memory(worker_id=i) for i in range(4)]
         auxiliary = _attach(
@@ -262,14 +263,13 @@ def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids
         )
         assert auxiliary["exited_before_finalize"] and auxiliary["written"] == 512
         args = TaskArgs()
+        sends = []
         for core in (0, 29):
-            for device in st_device_ids:
-                args.add_tensor(
-                    memories[1]
-                    .get_base_addr(deviceid=device, coreid=core)
-                    .tensor(shapes=(4, 128), dtype=DataType.FLOAT32),
-                    TensorArgType.INPUT,
-                )
+            for rank, device in enumerate(st_device_ids):
+                source = memories[1].get_base_addr(deviceid=device, coreid=core)
+                inbox = memories[1].get_base_addr(coreid=29) + 32768 + 2048 * len(sends)
+                sends.append((rank, copy_args(source, inbox, core, 512)))
+                _tensor(args, inbox, (4, 128))
         args.add_tensor(
             memories[1].get_base_addr(memory="global").tensor(shapes=(4, 4, 128), dtype=DataType.FLOAT32),
             TensorArgType.INPUT,
@@ -280,6 +280,8 @@ def test_peer_sram_survives_native_producer_process_exit(tmp_path, st_device_ids
         args.add_tensor(observed.tensor(shapes=(4, 10), dtype=DataType.UINT64), TensorArgType.OUTPUT_EXISTING)
 
         def consume(orch, _args, _config):
+            for rank, send in sends:
+                orch.submit_next_level(copy, send, worker=rank)
             orch.submit_next_level(handle, args, worker=1)
 
         worker.submit(worker.register(consume, kind="orch")).wait(timeout=60)
@@ -348,20 +350,26 @@ def test_eight_device_domain_admits_288_windows_and_reads_each_device(
                 [("exchange.cpp", [D.IN] * 9 + [D.OUT] * 2)],
             )
         )
+        copy = register_copy(worker, st_platform)
         worker.init()
         memory = worker.device_memory(worker_id=0)
         args = TaskArgs()
+        sends = []
         expected = np.arange(8 * 512, dtype=np.float32).reshape(8, 4, 128)
         for rank, device in enumerate(st_device_ids):
             source = memory.get_base_addr(deviceid=device, coreid=35)
             upload(worker, source, expected[rank])
-            _tensor(args, source, (4, 128))
+            inbox = memory.get_base_addr(coreid=29) + 2048 * rank
+            sends.append(copy_args(source, inbox, 35, 512))
+            _tensor(args, inbox, (4, 128))
         _tensor(args, memory.get_base_addr(memory="global"), (4, 4, 128))
         result = memory.get_base_addr(coreid=29) + 16384
         _tensor(args, result, (12, 4, 128), output=True)
         _tensor(args, memory.get_base_addr(coreid=29) + 131072, (4, 10), output=True, dtype=DataType.UINT64)
 
         def consume(orch, _args, _config):
+            for rank, send in enumerate(sends):
+                orch.submit_next_level(copy, send, worker=rank)
             orch.submit_next_level(entry, args, worker=0)
 
         worker.submit(worker.register(consume, kind="orch")).wait(timeout=90)

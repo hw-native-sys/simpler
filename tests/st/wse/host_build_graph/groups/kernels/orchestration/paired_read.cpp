@@ -17,10 +17,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs producer, readers;
     // Both tasks must reach the same barriers. The source is published and retired by Group 0.
     producer.add_no_dep(args.tensor(0).ref());
+    producer.add_no_dep(args.tensor(1).ref());
     producer.add_scalar(args.scalar<uint32_t>(0));
     const auto writer = rt_submit_wse_task(0, producer, {.placement = {{2, {2, 3}}}, .group_ids = {0}}).task_id();
 
-    readers.add_no_dep(args.tensor(0).ref());
     readers.add_inout(args.tensor(1).ref());
     readers.add_output(args.tensor(2).ref());
     if (args.scalar<uint32_t>(1)) readers.set_dependencies(&writer, 1);

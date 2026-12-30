@@ -17,7 +17,7 @@ import pytest
 import torch
 from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CallConfig, DataType, RunPreparationRefused, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
@@ -38,17 +38,24 @@ def build_predicate(platform):
     )
 
 
-@pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize(("enabled", "level"), [(False, 1), (False, 2), (True, 2)])
-def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
-    worker = Worker(WorkerSpec(2, device_id=0), platform=st_platform, runtime="host_build_graph")
+@pytest.mark.parametrize(
+    ("enabled", "level", "gate_core"),
+    [
+        pytest.param(False, 1, 0, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(False, 2, 0, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(True, 2, 0, marks=pytest.mark.manual(["wsesim"])),
+        pytest.param(True, 2, 2, id="remote-gate"),
+    ],
+)
+def test_predicate_fixed_sram(tmp_path, st_platform, st_device_ids, enabled, level, gate_core):
+    worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
     worker.init()
     try:
         handle = worker.register(build_predicate(st_platform))
         values = [torch.full((16,), -1.0), torch.full((16,), -1.0), torch.full((16,), -1, dtype=torch.int32)]
         windows, args = [], TaskArgs()
         for index, value in enumerate(values):
-            window = layout_view(worker, value.nbytes, core=index)
+            window = layout_view(worker, value.nbytes, core=(0, 1, gate_core)[index])
             copy_to(worker, window, value)
             args.add_tensor(
                 window.tensor(shapes=(16,), dtype=DataType.INT32 if index == 2 else DataType.FLOAT32),
@@ -59,9 +66,20 @@ def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
         config = CallConfig()
         config.enable_chip_swimlane = level
         config.output_prefix = str(tmp_path)
-        worker.run(handle, args, config)
-        for value, window in zip(values, windows, strict=True):
+        if gate_core != 0:
+            with pytest.raises(RunPreparationRefused):
+                worker.run(handle, args, config)
+            assert (tmp_path / "wse_prepare_error.txt").read_text().strip() == "WSE predicate cannot read remote SRAM"
+            assert not (tmp_path / "wse_events.jsonl").exists()
+        else:
+            worker.run(handle, args, config)
+        for value, window in zip(values, windows):
             copy_from(worker, value, window)
+            release_view(worker, window)
+        worker.unregister(handle)
+        if gate_core != 0:
+            assert all(torch.all(value == -1) for value in values)
+            return
         expected = 999.0 if enabled else 42.0
         assert values[0][0].item() == values[1][0].item() == expected
         assert values[2][0].item() == int(enabled)
@@ -87,8 +105,5 @@ def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
         assert skipped_blocks.isdisjoint(placement(e) for e in intervals)
         assert done[0] < done[2] < done[3]
         assert done[1] < done[2]
-        for window in windows:
-            release_view(worker, window)
-        worker.unregister(handle)
     finally:
         worker.close()

@@ -18,11 +18,15 @@ class SaHandle {
 public:
     // The receiving Core owns this key across Tasks in one Device Run.
     void init(uintptr_t counter_addr, uint32_t initial_bytes = 0) const {
+        check_sram_reads();
         port_.init(port_.context, core_, counter_addr, initial_bytes);
     }
 
     // Any sender can publish valid payload bytes after a synchronous store completes.
-    void publish(uintptr_t counter_addr, uint32_t bytes) const { port_.publish(port_.context, counter_addr, bytes); }
+    void publish(uintptr_t counter_addr, uint32_t bytes) const {
+        check_sram_reads();
+        port_.publish(port_.context, counter_addr, bytes);
+    }
 
     // Only the receiving Core can subscribe. The target is an absolute byte count.
     void subscribe(uintptr_t counter_addr, uint32_t expected, uint32_t event_id) const {

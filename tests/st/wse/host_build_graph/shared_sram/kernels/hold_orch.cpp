@@ -9,12 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 4}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 5}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
     task.add_output(args.tensor(1).ref());
     task.add_scalar(args.scalar(0));
     task.add_scalar(args.scalar(1));
-    rt_submit_wse_task(0, task, {.placement = {{29, {0}}}});
+    rt_submit_wse_task(0, task, {.placement = {{args.scalar<uint32_t>(2), {0}}}});
 }

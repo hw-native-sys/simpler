@@ -533,6 +533,6 @@ Each counter slot needs eight bytes for the arrival and target words.
 
 WSE registration checks the orchestration entry, context binding and cleanup
 exports. DeviceRunner loads `wse_create_run_with_gm_windows`. The kernel loader
-checks the simulator family and resolves `kernel_entry`. Multi-thread kernels
-also require `wse_linx_bind_kernel`.
+checks the simulator family and resolves `kernel_entry`. Both kernel modes
+require `wse_bind_checked_kernel`.
 These interfaces have no version suffix or fallback.

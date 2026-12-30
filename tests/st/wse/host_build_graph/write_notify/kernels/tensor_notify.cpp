@@ -36,6 +36,16 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     if (direct) launch.placement = {{6, {3}}};
     const auto sender = rt_submit_wse_task(0, writer, launch).task_id();
     if (rt_is_fatal() || direct) return;
+    if (mode == 13 || mode == 14) {
+        CoreTaskArgs remote;
+        remote.add_input(x);
+        remote.add_output(args.tensor(1).ref());
+        if (mode == 14) remote.launch_spec.set_block_num(2);
+        WseLaunchSpec placement{.placement = {{3}}};
+        if (mode == 14) placement.placement.emplace_back(2);
+        rt_submit_wse_task(1, remote, placement);
+        return;
+    }
     if (mode >= 9 && mode != 15 && mode != 16) {
         // Both views have exactly the same reader, including in the
         // failure cases where one writer under- or over-contributes.

@@ -49,13 +49,13 @@ def verify_lifetime(platform, devices):
         target = worker.device_memory(worker_id=consumer)
         page = os.sysconf("SC_PAGE_SIZE")
         padding = (page - 4096 + 512) // 4
-        memory.alloc_local([2], shape=(padding,), dtype=DataType.INT32)
-        target.alloc_local([6], shape=(padding,), dtype=DataType.INT32)
-        source = memory.alloc_local([2], shape=(1024,), dtype=DataType.INT32)[0]
-        output = target.alloc_local([6], shape=(1024,), dtype=DataType.INT32)[0]
+        memory.alloc_local([6], shape=(padding,), dtype=DataType.INT32)
+        target.alloc_local([2], shape=(padding,), dtype=DataType.INT32)
+        source = memory.alloc_local([6], shape=(1024,), dtype=DataType.INT32)[0]
+        output = target.alloc_local([2], shape=(1024,), dtype=DataType.INT32)[0]
         for address in (source, output):
             assert address.base // page != (address.base + 4095) // page
-        record = target.alloc_local([6], shape=(4,), dtype=DataType.UINT64)[0]
+        record = memory.alloc_local([6], shape=(4,), dtype=DataType.UINT64)[0]
         values = np.arange(1024, dtype=np.int32) + 42
         upload(worker, source, values)
         upload(worker, output, np.full(1024, -999, dtype=np.int32))
@@ -63,7 +63,7 @@ def verify_lifetime(platform, devices):
         args = program.arguments(binding, source, 3, words=values.size)
 
         def root(orch, _args, _config):
-            orch.submit_next_level(entry, args, worker=consumer)
+            orch.submit_next_level(entry, args, worker=0)
 
         handle = worker.submit(worker.register(root, kind="orch"))
         with selectors.DefaultSelector() as poller:
@@ -71,7 +71,7 @@ def verify_lifetime(platform, devices):
             assert poller.select(30), "native DMA submission was not observed"
         pid = int.from_bytes(os.read(arrival_read, 8), sys.byteorder)
         assert pid, "DMA completed before the test released the engine"
-        assert pid == worker._chip_pids[consumer]
+        assert pid == worker._chip_pids[0]
         with pytest.raises(RuntimeError, match="in.flight|in flight|referenced|busy"):
             memory.free_local([source])
         with pytest.raises(TimeoutError):

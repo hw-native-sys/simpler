@@ -47,7 +47,11 @@ def probe_args(worker, blocks, mode, native, token, owner):
     buffers = []
     args = TaskArgs()
     for index, tensor in enumerate(tensors):
-        buffer = layout_view(worker, tensor.nbytes, core=owner if index < 2 else 0)
+        buffer = (
+            layout_view(worker, tensor.nbytes, memory="global")
+            if index == 0
+            else layout_view(worker, tensor.nbytes, core=owner if index == 1 else DEFAULT_CORES - 1)
+        )
         copy_to(worker, buffer, tensor)
         args.add_tensor(
             buffer.tensor(shapes=tuple(tensor.shape), dtype=DataType.UINT64 if index == 2 else DataType.FLOAT32),
@@ -91,7 +95,7 @@ def check_probe(worker, path, buffers, tensors, mode, native, token, owner):
                 block,
                 core,
                 pe,
-                owner,
+                (1 << 32) - 1,
                 owner,
                 buffers[0].base,
                 buffers[1].base + (stage * blocks + block) * 4096,
@@ -249,7 +253,7 @@ def test_deployment_sram_counter(tmp_path, st_platform):
         handle = worker.register(build_deployed_counter(st_platform))
         for iteration, variant in enumerate((0, 1, 0)):
             base = iteration * 17
-            args, buffers, tensors = counter.prepare(worker, base, variant, owners=(2, 0))
+            args, buffers, tensors = counter.prepare(worker, base, variant, owners=(1 - variant, 0))
             path = tmp_path / str(iteration)
             worker.run(handle, args, config_for(path))
             placements = [[0, 0], [0, 1], [1, 2], [1, 3]]
@@ -270,7 +274,7 @@ def test_deployment_sram_counter(tmp_path, st_platform):
                 ]
                 assert len(owners) == 1
                 ownership.append(owners[0])
-            assert ownership == [0, 2, 0]
+            assert ownership == [0, 1 - variant, 0]
             (path / "counter-deployment.json").write_text(
                 json.dumps(
                     {
@@ -297,7 +301,7 @@ def test_deployment_timeout_ownership_and_close(tmp_path, st_platform):
     try:
         worker.init()
         handle = worker.register(build_deployed_counter(st_platform))
-        args, buffers, tensors = counter.prepare(worker, 29, 1, gated=True)
+        args, buffers, tensors = counter.prepare(worker, 29, 1, gated=True, owners=(0, 2))
         path = tmp_path / "wait"
         run = worker.submit(handle, args, config_for(path))
         assert gate.wait_probe()

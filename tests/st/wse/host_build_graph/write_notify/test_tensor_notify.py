@@ -446,6 +446,8 @@ def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
         pytest.param(18, "kernel must consume its DMA tickets", id="port-ticket"),
         pytest.param(19, "DMA port requires the executing PE", id="port-wrong-pe"),
         pytest.param(17, "notification exceeds its view", id="store-overpayment"),
+        pytest.param(13, "Tensor wait must use a local counter", id="remote-reader"),
+        pytest.param(14, "Tensor wait must use a local counter", id="remote-shared-reader"),
     ],
 )
 def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode, reason):
@@ -454,6 +456,10 @@ def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode
         handle = worker.register(_program(st_platform))
         memory = worker.device_memory()
         buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
-        with pytest.raises(RunPreparationRefused if mode in (6, 7) else RuntimeError):
+        with pytest.raises(RunPreparationRefused if mode in (6, 7, 13, 14) else RuntimeError):
             worker.submit(handle, byte_args(buffers, mode, 0, 0), capture_config(tmp_path)).wait(timeout=30)
-        assert reason in capfd.readouterr().err
+        if mode in (13, 14):
+            assert reason in (tmp_path / "wse_prepare_error.txt").read_text()
+            assert not (tmp_path / "wse_events.jsonl").exists()
+        else:
+            assert reason in capfd.readouterr().err

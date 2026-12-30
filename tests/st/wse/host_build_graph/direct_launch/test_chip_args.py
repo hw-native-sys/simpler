@@ -83,7 +83,7 @@ def test_fixed_sram_arguments_above_common_limit(st_platform, st_device_ids):
         worker.init()
         entry = worker.register(program)
         values = [torch.full((128 * 128,), v) for v in (0.0, 2.0, 3.0, -1.0)]
-        windows = [layout_view(worker, value.nbytes, core=i) for i, value in enumerate(values)]
+        windows = [layout_view(worker, value.nbytes, core=3) for value in values]
         try:
             for window, value in zip(windows, values, strict=True):
                 copy_to(worker, window, value)

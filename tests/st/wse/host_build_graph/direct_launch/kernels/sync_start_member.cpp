@@ -37,15 +37,8 @@ extern "C" void kernel_entry(int64_t *args) {
 
     float base = 10.0f;
     if (args[4]) {
-        // This Block receives the SS result by address only. Its Tensor descriptor belongs to a different task.
-        Tensor seed = tensor;
-        seed.buffer.addr = static_cast<uint64_t>(args[4]);
-        seed.buffer.size = sizeof(float);
-        seed.start_offset = 0;
-        seed.shapes[0] = 1;
-        wse::SramView view;
-        if (!wse::make_sram_view(args, seed, view)) throw std::runtime_error("missing SS result in SRAM access map");
-        base = *reinterpret_cast<const float *>(view.address) + 3.0f;
+        // The SS publishes the shared seed in GM before both Blocks start.
+        base = *reinterpret_cast<const float *>(args[4]) + 3.0f;
     }
     out[block * 2 + lane] = base + 10 * block + lane;
 }

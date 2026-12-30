@@ -851,8 +851,8 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
         }
         if (want_entry_table)
             wse::kernel_modes(entry_table.data(), table_len)[callable->child_func_id(i)] = static_cast<uint32_t>(mode);
-        auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_linx_bind_kernel"));
-        auto func = mode == WseKernelMode::SINGLE_THREAD ? body : (body && bind ? bind(body) : nullptr);
+        auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_bind_checked_kernel"));
+        auto func = body && bind ? bind(body) : nullptr;
         if (!func) {
             LOG_ERROR(
                 "Child kernel #%d lacks its %s entry or kernel body; rebuild it for wsesim", i,

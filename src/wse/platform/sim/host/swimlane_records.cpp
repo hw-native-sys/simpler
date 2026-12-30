@@ -259,7 +259,8 @@ bool write_swimlane_records(
         out << ",\"calendar_sync\":[";
         bool first_record = true;
         const uint32_t workers = cores * WSE_PE_PER_CORE;
-        for (uint32_t lane = 0; lane < workers + cores; ++lane) {
+        // The last set of lanes captures asynchronous receiver publications.
+        for (uint32_t lane = 0; lane < workers + 2 * cores; ++lane) {
             uint64_t count = 0;
             const auto *records = sync_records(run, lane, &count);
             for (uint64_t i = 0; i < count; ++i) {
@@ -269,7 +270,7 @@ bool write_swimlane_records(
                                                                           "add";
                 out << (first_record ? "" : ",\n") << "{\"seq\":" << r.sequence
                     << ",\"monotonic_ns\":" << r.monotonic_ns
-                    << ",\"core_id\":" << (lane < workers ? lane / WSE_PE_PER_CORE : lane - workers)
+                    << ",\"core_id\":" << (lane < workers ? lane / WSE_PE_PER_CORE : (lane - workers) % cores)
                     << ",\"pe_id\":" << (lane < workers ? std::to_string(lane % WSE_PE_PER_CORE) : "null")
                     << ",\"task_id\":" << r.task;
                 if (r.block != UINT32_MAX) out << ",\"block_idx\":" << r.block;

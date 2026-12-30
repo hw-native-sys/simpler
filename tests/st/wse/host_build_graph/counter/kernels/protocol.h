@@ -60,10 +60,12 @@ inline void counter_protocol(int64_t *args, int role) {
         row[1] = pe;
         if (producer) {
             if (!await_counter(&words[1], (g - 1) * consumers)) return;
-            payload[pe] = base + g * 100 + pe;
-            row[3] = base + __atomic_fetch_add(&words[0], uint64_t{1}, __ATOMIC_ACQ_REL);
-            row[4] = row[3] + 1;
-            row[5] = payload[pe];
+            const auto value = base + g * 100 + pe;
+            payload[pe] = value;
+            const auto previous = base + __atomic_fetch_add(&words[0], uint64_t{1}, __ATOMIC_ACQ_REL);
+            row[3] = previous;
+            row[4] = previous + 1;
+            row[5] = value;
             if (!await_counter(&words[1], g * consumers)) return;
         } else {
             if (!await_counter(&words[0], g * producers)) return;
@@ -71,8 +73,9 @@ inline void counter_protocol(int64_t *args, int role) {
             for (uint32_t p = 0; p < wse::PE_PER_CORE; ++p)
                 sum += payload[p];
             row[5] = sum;
-            row[3] = __atomic_fetch_add(&words[1], uint64_t{1}, __ATOMIC_ACQ_REL);
-            row[4] = row[3] + 1;
+            const auto previous = __atomic_fetch_add(&words[1], uint64_t{1}, __ATOMIC_ACQ_REL);
+            row[3] = previous;
+            row[4] = previous + 1;
         }
     }
     const auto finished = __atomic_add_fetch(words + 3, uint64_t{1}, __ATOMIC_ACQ_REL);

@@ -32,6 +32,7 @@ inline bool dma_has_tickets(const int64_t *args) {
 }
 }  // namespace detail
 
+// Issue SRAM pushes on the source Core and home-GM prefetches on the destination Core.
 inline DmaEvent dma_submit(const int64_t *args, const DmaTransfer &transfer) {
     const auto &port = dma_port(args);
     return port.submit(port.engine, get_pe_id(), transfer);
@@ -98,7 +99,7 @@ inline bool dma_test(const int64_t *args, DmaEvent event) {
 }
 
 // Consumes the ticket. WSESim conservatively completes the transfer before
-// releasing the source. A pull's local destination is also readable on return.
+// releasing the source. A home-GM prefetch is readable locally on return.
 inline void dma_wait_source(const int64_t *args, DmaEvent event) {
     const auto &port = dma_port(args);
     port.wait_source(port.engine, event);

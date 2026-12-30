@@ -48,7 +48,13 @@ def run_graph(worker, handle, path, instances, *, graph_variant=None, first_core
         for inputs, golden in instances:
             tensors = inputs + [torch.full_like(value, -999.0) for value in golden]
             for index, tensor in enumerate(tensors):
-                view = layout_view(worker, tensor.nbytes, core=first_core + len(views))
+                # Shared inputs and intermediate matrices are consumed on several Cores.
+                view = layout_view(
+                    worker,
+                    tensor.nbytes,
+                    core=first_core + len(views),
+                    memory="local" if index == len(tensors) - 1 else "global",
+                )
                 views.append(view)
                 copy_to(worker, view, tensor)
                 args.add_tensor(

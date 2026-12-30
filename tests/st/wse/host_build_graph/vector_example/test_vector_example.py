@@ -48,7 +48,8 @@ def vector_args(worker, seed=0):
     values = [a, b, *[torch.full((count,), -1000.0 - seed) for _ in range(4)]]
     windows, args = [], TaskArgs()
     for index, value in enumerate(values):
-        window = layout_view(worker, value.nbytes, core=index)
+        # The fan-out reads c on Core 3. Both branches write to the join on Core 2.
+        window = layout_view(worker, value.nbytes, core=(3, 3, 2, 3, 2, 2)[index])
         copy_to(worker, window, value)
         windows.append(window)
         args.add_tensor(

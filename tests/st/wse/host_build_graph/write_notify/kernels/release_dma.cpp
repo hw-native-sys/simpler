@@ -21,7 +21,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs receive;
     receive.add_input(args.tensor(0).ref(), args.tensor(0).ref());
     receive.add_output(packet);
-    receive.add_scalar(0, 1);
+    receive.add_scalar(0, mode == 1 ? -1 : 1);
     rt_submit_wse_task(0, receive, {.placement = {{2}}});
 
     const auto first = rt_wse_tensor(6, info);
@@ -30,10 +30,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         const auto work = !i ? first : rt_wse_tensor(6, info);
         const auto &input = i ? args.tensor(i).ref() : packet;
         CoreTaskArgs writer, forward;
-        const bool orphan = !i && mode == 1;
-        writer.add_input(packet, orphan ? args.tensor(0).ref() : input);
+        writer.add_input(packet, input);
         writer.add_output(work);
-        writer.add_scalar(mode > 1 && i == 1 ? mode : 0, orphan ? -1 : 0);
+        writer.add_scalar(mode > 1 && i == 1 ? mode : 0, 0);
         rt_submit_wse_task(0, writer, {.placement = {{6}}});
         // A delayed first send leaves two live outputs at the second writer.
         if (mode < 0 && !i) continue;
