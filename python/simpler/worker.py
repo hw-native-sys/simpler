@@ -13887,7 +13887,8 @@ class Worker:
         self._fixed_windows: dict[tuple[int, int, int], Buffer] = {}
         self._fixed_sram_windows: dict[tuple[int, int], Buffer] = {}
         self._fixed_memory_lock = threading.RLock()
-        self._fixed_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
+        self._bound_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
+        self._fixed_input_leases = weakref.WeakKeyDictionary()
         self._fixed_allocations: dict[CanonicalIdentity, tuple[Buffer, CanonicalIdentity, int, int]] = {}
         # First-fit only needs reservations from the same physical window.
         # Its aliases share one identity, even across L3 device mappings.
@@ -14786,7 +14787,8 @@ class Worker:
             self._fixed_allocations.clear()
             self._fixed_by_window.clear()
             self._run_local_allocations.clear()
-            self._fixed_input_ranges.clear()
+            self._bound_input_ranges.clear()
+            self._fixed_input_leases.clear()
             self._gm_source_references.clear()
             self._child_alloc.clear()
             self._source_attachments.clear()
@@ -14961,7 +14963,17 @@ class Worker:
                 with self._child_prov_lock:
                     self._child_alloc.allow_mapped_worker(buffer.identity, target)
 
-    def _bind_fixed_input(self, worker_id: int, tensor, shape, dtype, strides):
+    @property
+    def _fixed_input_ranges(self):
+        """Include temporary owners without merging their lifetimes with permanent bindings."""
+        with self._fixed_memory_lock:
+            return self._bound_input_ranges.union(*self._fixed_input_leases.values())
+
+    def _release_fixed_inputs(self, owner):
+        with self._fixed_memory_lock:
+            self._fixed_input_leases.pop(owner, None)
+
+    def _bind_fixed_input(self, worker_id: int, tensor, shape, dtype, strides, *, owner=None):
         api = "device_memory().bind_input"
         if tuple(tensor.shapes) != shape or tensor.dtype != getattr(dtype, "value", dtype):
             raise ValueError("input Tensor shape/dtype differs from binding contract")
@@ -14989,7 +15001,8 @@ class Worker:
                 if offset > window.nbytes or extent > window.nbytes - offset:
                     raise ValueError("input Tensor exceeds its live application allocation")
             self._check_local_window_access(identity, offset, extent)
-            self._fixed_input_ranges.add((identity, offset, extent))
+            ranges = self._bound_input_ranges if owner is None else self._fixed_input_leases.setdefault(owner, set())
+            ranges.add((identity, offset, extent))
         return tensor
 
     def _alloc_fixed_local(

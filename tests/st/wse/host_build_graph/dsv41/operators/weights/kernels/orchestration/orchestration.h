@@ -11,6 +11,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include "layout.h"
 #include <array>
 #include <cstring>
@@ -22,7 +23,6 @@ namespace dsv41::weights {
 
 // ── Business Types ────────────────────
 using simpler::hbg::Tensor;
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 struct Fields {
     std::array<Tensor, Ranks> models, workspace, norm;
@@ -31,12 +31,12 @@ struct Fields {
     bool projection;
     Tensor result;
 };
-inline Tasks reduce(const Groups &graph, const Fields &f, const Tasks &ready);
+inline TaskId reduce(const Groups &graph, const Fields &f, std::optional<TaskId> transfer = std::nullopt);
 inline Fields decode(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar);
 
 // ── Business Orchestration ────────────
 template <class Index>
-inline Tasks project(const Groups &graph, const Index &index, const Tasks &ready) {
+inline TaskId project(const Groups &graph, const Index &index) {
     Fields f{};
     f.projection = true;
     f.group = 3;
@@ -50,19 +50,18 @@ inline Tasks project(const Groups &graph, const Index &index, const Tasks &ready
         f.workspace[r] = index.workspace[o].slice(0, 0, WorkspaceBytes + Payload * (1 + (o == index.w_owner)));
         f.norm[r] = index.norm[r];
     }
-    return reduce(graph, f, ready);
+    return reduce(graph, f);
 }
 
-inline Tasks
-orchestrate(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, Tasks ready = {}) {
+inline void orchestrate(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
     if (scalar >= root.scalar_count()) throw std::invalid_argument("missing W exchange flag");
     const bool transfer = root.scalar<unsigned>(scalar++) != 0;
     auto f = decode(root, tensor, scalar);
+    std::optional<TaskId> delivery;
     if (transfer)
-        ready = {
-            indexer_exchange::submit(root, tensor, scalar, ready, {}, std::vector<Tensor>(f.norm.begin(), f.norm.end()))
-        };
-    return reduce(graph, f, ready);
+        delivery =
+            indexer_exchange::submit(root, tensor, scalar, {}, {}, std::vector<Tensor>(f.norm.begin(), f.norm.end()));
+    reduce(graph, f, delivery);
 }
 
 // ── Field Decoding ────────────────────
@@ -119,7 +118,7 @@ struct ReductionPlan {
     void prepare(unsigned owner);
 };
 
-inline Tasks reduce(const Groups &graph, const Fields &f, const Tasks &ready) {
+inline TaskId reduce(const Groups &graph, const Fields &f, std::optional<TaskId> transfer) {
     const unsigned group = f.group, owner = f.home;
     const auto device = rt_wse_device_id();
     std::vector<wse::GroupEndpoint> members;
@@ -152,7 +151,6 @@ inline Tasks reduce(const Groups &graph, const Fields &f, const Tasks &ready) {
         }
         const auto win = rt_wse_local_sram(core);
         for (auto &view : v) {
-            view.manual_dep = true;
             field_offset(
                 win.base, win.bytes, view.buffer.addr + view.start_offset * get_element_size(view.dtype), view.nbytes(),
                 view.nbytes(), 4
@@ -185,10 +183,10 @@ inline Tasks reduce(const Groups &graph, const Fields &f, const Tasks &ready) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Ranks);
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
+    if (transfer) invocation.set_dependencies(&*transfer, 1);
     auto task = rt_submit_wse_task(f.kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("weights reduction submission failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 // The owner leads the reduction. Clear counters and publish tables only on uninitialized ranks.

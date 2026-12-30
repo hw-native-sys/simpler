@@ -12,6 +12,7 @@
 
 #include <array>
 #include <functional>
+#include <optional>
 #include "orchestration_api.h"
 #include "../../../../common/communication/indexer_exchange.h"
 #include <cstring>
@@ -23,10 +24,10 @@
 
 namespace dsv41::k {
 using simpler::hbg::Tensor;
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 inline constexpr unsigned Kernel = 132;
+constexpr unsigned kernel_id(bool fused) { return fused ? 250 : Kernel; }
 
 inline constexpr unsigned weight_bytes(unsigned o, unsigned transform = 0) {
     return o >= 8 ? 0 : o ? 16384 : 16640 + 32768 * (transform == 1);
@@ -75,30 +76,57 @@ struct KeyFrames {
 inline uint32_t page_word(const Tensor &table, DataType dtype, unsigned pages, unsigned start);
 }  // namespace stage
 
-inline Tasks
-submit_pipeline(const Groups &, const ChipTaskArgs &, unsigned &, unsigned &, const Tasks &, bool shared = false);
-inline Tasks submit_post(const ChipTaskArgs &, unsigned &, unsigned &, const Tasks &);
-
+inline TaskId submit_pipeline(
+    const Groups &, const ChipTaskArgs &, unsigned &, unsigned &, std::optional<TaskId>, bool shared = false
+);
+inline void submit_post(const ChipTaskArgs &, unsigned &, unsigned &);
 inline std::vector<Tensor> delivery_targets(const ChipTaskArgs &args, unsigned first);
 
 // ── Business Orchestration ────────────
 
-// Delivery and publication are separate optional tasks. LI supplies the actual delivery predecessor.
-inline Tasks orchestrate(
-    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const Tasks &ready,
-    bool pipeline, bool delivery = false, const std::vector<Tensor> &produced = {}
+// Exchanges deliver and publish indirect records. A resident latent needs no delivery.
+inline void orchestrate(
+    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, bool pipeline,
+    bool delivery = false, bool fixture = false, bool writeback = false
 ) {
+    std::optional<TaskId> publication;
+    std::vector<Tensor> produced;
+    if (fixture) {
+        if (delivery) {
+            if (scalar + 7 > unsigned(args.scalar_count()) || args.scalar<unsigned>(scalar + 5) != 1)
+                throw std::invalid_argument("expected one latent producer");
+            const auto dst = tensor + args.scalar<unsigned>(scalar + 3) + args.scalar<unsigned>(scalar + 4);
+            if (dst >= unsigned(args.tensor_count())) throw std::invalid_argument("missing latent destination");
+            produced.push_back(args.tensor(dst).ref());
+        }
+        publication = indexer_exchange::submit(args, tensor, scalar);
+    }
+    if (!pipeline) {
+        if (delivery || writeback) throw std::invalid_argument("invalid K delivery or publication");
+        if (!fixture) submit_post(args, tensor, scalar);
+        return;
+    }
+    const unsigned key_first = tensor, controls = scalar;
     if (delivery) {
-        if (!pipeline || scalar + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("invalid K delivery");
+        if (scalar + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("invalid K delivery");
         unsigned next_tensor = tensor + 24 + 24 * args.scalar<unsigned>(scalar + 6), next_scalar = scalar + 10;
-        auto delivered =
-            indexer_exchange::submit(args, next_tensor, next_scalar, ready, produced, delivery_targets(args, tensor));
-        auto key = submit_pipeline(graph, args, tensor, scalar, {delivered});
+        std::vector<TaskId> sources;
+        if (publication) sources.push_back(*publication);
+        publication =
+            indexer_exchange::submit(args, next_tensor, next_scalar, sources, produced, delivery_targets(args, tensor));
         tensor = next_tensor;
         scalar = next_scalar;
-        return key;
     }
-    return pipeline ? submit_pipeline(graph, args, tensor, scalar, ready) : submit_post(args, tensor, scalar, ready);
+    unsigned first = key_first, start = controls;
+    const auto key = submit_pipeline(graph, args, first, start, publication);
+    if (!delivery) {
+        tensor = first;
+        scalar = start;
+    }
+    if (writeback) {
+        const unsigned owner = args.scalar<unsigned>(controls + 3);
+        indexer_exchange::submit(args, tensor, scalar, {key}, {args.tensor(key_first + 3 * owner).ref()});
+    }
 }
 
 // ── Field Decoding ────────────────────
@@ -128,8 +156,8 @@ inline void bind_graph(KeyInputs &f, const Row &row) {
 // ── Leaf Tasks ────────────────────────
 
 // K132 consumes the compressor's padded shards. Scan waits for all writes, including rank 7 after broadcast.
-inline Tasks submit_key(
-    const Groups &graph, const Tasks &ready, const KeyInputs &f, const std::array<Tensor, 8> &work,
+inline void submit_key(
+    const Groups &graph, TaskId compressed, const KeyInputs &f, const std::array<Tensor, 8> &work,
     const std::array<Tensor, 8> &weights, unsigned start, unsigned rows = 4
 ) {
     constexpr unsigned group = 0;
@@ -176,10 +204,7 @@ inline Tasks submit_key(
         auto &b = blocks[rank];
         auto &v = fields[rank];
 
-        // The compressed prefix and all three replica views rely on explicit graph edges.
         v = {work[rank], f.x[rank], weights[rank], f.split_k[rank], f.split_s[rank], f.combined_k[rank]};
-        for (auto &t : v)
-            t.manual_dep = true;
         const auto win = rt_wse_local_sram(rank);
         const auto addr = address(v[0], DataType::UINT8, workspace_bytes(rank, rows, f.transform));
         address(v[1], DataType::BFLOAT16, 16384);
@@ -231,10 +256,9 @@ inline Tasks submit_key(
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(8);
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
-    auto task = rt_submit_wse_task(f.key_kernel, invocation, launch);
+    invocation.set_dependencies(&compressed, 1);
+    rt_submit_wse_task(f.key_kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("cache submission failed");
-    return {task.task_id()};
 }
 
 namespace stage {
@@ -329,7 +353,7 @@ inline void KeyFrames::install_collectives(
 }
 }  // namespace stage
 
-inline Tasks submit_post(const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const Tasks &ready) {
+inline void submit_post(const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar) {
     if (tensor + 10 > args.tensor_count() || scalar + 2 > args.scalar_count())
         throw std::invalid_argument("short K post");
     const auto mode = args.scalar<unsigned>(scalar++), core = args.scalar<unsigned>(scalar++);
@@ -345,14 +369,13 @@ inline Tasks submit_post(const ChipTaskArgs &args, unsigned &tensor, unsigned &s
     launch.placement.emplace_back(core);
     launch.block_args.push_back(&block);
     invocation.launch_spec.set_block_num(1);
-    invocation.set_dependencies(ready.data(), ready.size());
-    auto task = rt_submit_wse_task(0, invocation, launch);
+    rt_submit_wse_task(0, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K post submission failed");
-    return {task.task_id()};
 }
 
-inline Tasks submit_pipeline(
-    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const Tasks &ready, bool shared
+inline TaskId submit_pipeline(
+    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
+    std::optional<TaskId> publication, bool shared
 ) {
     if (scalar + 10 > args.scalar_count()) throw std::invalid_argument("short K pipeline");
     const auto first = scalar;
@@ -391,7 +414,6 @@ inline Tasks submit_pipeline(
         auto &v = fields[rank];
         for (unsigned i = 0; i < 3; ++i) {
             v[i] = args.tensor(tensor + 3 * rank + i).ref();
-            v[i].manual_dep = true;
         }
         if (v[0].dtype != DataType::UINT8 || v[1].dtype != DataType::BFLOAT16 || v[1].nbytes() != 16384)
             throw std::invalid_argument("invalid K workspace or padded input");
@@ -430,9 +452,9 @@ inline Tasks submit_pipeline(
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(8);
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
+    if (publication) invocation.set_dependencies(&*publication, 1);
     auto task = rt_submit_wse_task(kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K pipeline submission failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 }  // namespace dsv41::k

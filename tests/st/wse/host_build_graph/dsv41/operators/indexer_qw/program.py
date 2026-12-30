@@ -27,18 +27,18 @@ from ..weights import program as weights
 # ── Program Build ─────────────────────
 
 
-def index_children(*, build_dir, mixed=False, fused_q=False):
+def index_children(*, build_dir, mixed=False, fused_q=False, compiled=None):
     """Build QB and Post with the same five slots. Mixed graphs bind the fused path to K249."""
     root = Path(build_dir)
     result = [
-        (130, q.build_core(build_dir=root / "q", fused_q=fused_q)),
+        (130, q.build_core(build_dir=root / "q", fused_q=fused_q, compiled=compiled)),
         (131, weights.build_core(build_dir=root / "weights")),
     ]
 
     if mixed and fused_q:
         raise ValueError("Mixed graphs require direct K130 and fused K249")
     if mixed:
-        result.append((249, q.build_core(build_dir=root / "fused", fused_q=True)))
+        result.append((249, q.build_core(build_dir=root / "fused", fused_q=True, compiled=compiled)))
     return result
 
 

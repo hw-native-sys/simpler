@@ -23,10 +23,8 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     auto *ws = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
     const bool receiver = args[3];
-    const auto &delivery = *reinterpret_cast<const Tensor *>(args[1]);
-    const auto *remote = reinterpret_cast<const uint8_t *>(delivery.buffer.addr + delivery.start_offset);
     if (pe == 0) {
-        const auto *plan = receiver ? ws + 64u : remote;
+        const auto *plan = ws + 64u;
         const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<120> *>(plan);
         const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
         const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4u);

@@ -22,12 +22,6 @@ void decode(const ChipTaskArgs &, MlaInputs &);
 }  // namespace
 
 namespace {
-Tasks incoming(const ChipTaskArgs &root) {
-    Tasks deps;
-    for (unsigned i = 0; i < root.explicit_dep_count(); ++i)
-        deps.push_back(root.explicit_dep(i));
-    return deps;
-}
 bool before(const wse::GroupEndpoint &a, const wse::GroupEndpoint &b) {
     return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
 }
@@ -54,7 +48,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     };
     auto fields = std::make_unique<MlaInputs>();
     decode(args, *fields);
-    orchestrate(groups, *fields, incoming(args));
+    orchestrate(groups, *fields);
 }
 
 // ── Argument Decoding ─────────────────

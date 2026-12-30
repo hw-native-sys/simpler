@@ -48,6 +48,13 @@ def _check_branches(trace, *, compensated):
         for chain in ((201, 1, 14, 226, query, 216), (201, 229, 18, 20, 221)):
             for source, target in zip(chain[:-1], chain[1:], strict=True):
                 assert source in ancestors[target], (path, source, target)
+                if target not in (216, 221):
+                    assert any(
+                        edge["source"] == "tensormap"
+                        and kernels[str(edge["pred"])] == source
+                        and kernels[str(edge["succ"])] == target
+                        for edge in graph["edges"]
+                    ), (path, source, target)
         assert 229 not in ancestors[1] and 1 not in ancestors[229], path
         # The full-die gathers reuse Cores from both branches.
         for q in (1, 14, 226, query):

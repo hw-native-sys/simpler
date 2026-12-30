@@ -60,12 +60,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         if (rt_is_fatal()) throw std::runtime_error("C2 group declaration failed");
         groups[id] = std::move(members);
     };
-    Tasks ready;
-    for (uint32_t i = 0; i < root.explicit_dep_count(); ++i)
-        ready.push_back(root.explicit_dep(i));
-    std::sort(ready.begin(), ready.end());
-    ready.erase(std::unique(ready.begin(), ready.end()), ready.end());
-    orchestrate_reuse(graph, *fields, root.tensor(Pool).ref(), ready);
+    fields->fa.pool = root.tensor(Pool).ref();
+    orchestrate_reuse(graph, *fields);
 }
 
 // ── Argument Decoding ─────────────────

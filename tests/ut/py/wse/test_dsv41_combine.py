@@ -67,14 +67,17 @@ def test_combine_rejects_reordered_selections():
 @pytest.mark.parametrize("layers", [1, 3])
 @pytest.mark.parametrize("scratch", [0, 384])
 def test_combine_only_reserves_required_fields(layers, scratch):
-    first = layers * 32768
-    segments = [(20, "wo", 11, False, first, 5248 + scratch)]
-    end = first + 5248 + scratch
-    check_combine_reservation(11, layers, segments, end)
+    prefix = [(layer, "combine", 11, False, 32768) for layer in (20, 24, 25)[:layers]]
+    stage = (20, "wo", 11, False, 5248 + scratch)
+    budgets = [*prefix, stage]
+    end = layers * 32768 + 5248 + scratch
+    check_combine_reservation(11, layers, budgets, end)
     with pytest.raises(AssertionError, match="fields end"):
-        check_combine_reservation(11, layers, segments, end + 128)
-    with pytest.raises(AssertionError, match="workspace gap"):
-        check_combine_reservation(11, layers, [(20, "wo", 11, False, first - 128, 5248)], end)
+        check_combine_reservation(11, layers, budgets, end + 128)
+    with pytest.raises(AssertionError):
+        check_combine_reservation(11, layers, [stage, *prefix], end)
+    with pytest.raises(AssertionError):
+        check_combine_reservation(11, layers, [*prefix[:-1], (20, "combine", 11, False, 32640), stage], end - 128)
 
 
 def test_combine_rejects_missing_packed_down_sync():

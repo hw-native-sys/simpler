@@ -56,11 +56,11 @@ def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None):
     )
 
 
-def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensated_wo_a=False):
+def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensated_wo_a=False, compiled=None):
     compiler = KernelCompiler(platform)
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
-    return CoreCallable.build(
+    core = CoreCallable.build(
         signature=[D.INOUT] + [D.IN] * 2 + [D.INOUT] * 5 + [D.SCALAR] * 8,
         binary=compiler.compile_incore(
             str(
@@ -74,6 +74,9 @@ def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, co
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
+    if compiled is not None:
+        compiled[101, compensated_wo_a] = core
+    return core
 
 
 # ── Request Preparation ───────────────

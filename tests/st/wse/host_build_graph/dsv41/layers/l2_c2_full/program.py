@@ -30,6 +30,7 @@ from ...operators.engram import program as engram
 from ...operators.ffn import program as ffn
 from ...operators.gate import program as gate
 from ...operators.indexer_qw import program as index
+from ...operators.k.program import check_retained_write
 from ...operators.mla_prolog import program as mla_program
 from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention
@@ -146,13 +147,10 @@ def preflight(worker, regions):
         raise RuntimeError("unconfirmed C2 reclamation requires Worker teardown")
     if quarantined(worker):
         raise RuntimeError("unconfirmed C2 registration requires Worker teardown")
-    held = getattr(worker, "_c2_resident", None)
     for address, size in regions:
         if size <= 0 or size > address.nbytes:
             raise ValueError("invalid C2 write span")
-        start = address.base
-        if held is not None and any(start < end and low < start + size for low, end in held.spans):
-            raise ValueError("write overlaps retained C2 storage")
+        check_retained_write(worker, address.base, size)
 
 
 def check_pool(worker, inputs, *, replacing=False):
@@ -260,7 +258,7 @@ def activate(binding, prepared, registration):
     pool = prepared.main["pool"]
     preflight(binding.worker, ((home + pool.byte_offset, prod(pool.shapes)),))
     prepared.producer.retain()
-    binding.stages["cache"]["publish"]()
+    binding.stages["cache"]["publish"](producer=prepared.producer)
     return FullSession(binding, prepared, handle)
 
 

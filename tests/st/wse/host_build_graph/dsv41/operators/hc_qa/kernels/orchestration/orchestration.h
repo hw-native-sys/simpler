@@ -87,31 +87,48 @@ struct Placement {
     auto key() const { return std::tie(device, core); }
 };
 
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 struct Fields {
     std::array<Tensor, 80> frame, weights, x, pre_mix;
     std::array<unsigned, 80> cores;
     unsigned group, epsilon, mask;
-    bool track_inputs = false;
 };
+
+using Shards = std::array<Tensor, compact::RANKS>;
+
+template <class Row, class Residual>
+inline void bind_activation(Fields &f, const Row &row, const Residual *previous, Shards &residual) {
+    // K201 imports x and pre_mix into the frame when the source is a resident Combine.
+    f.mask = previous ? 3 : 0;
+    for (unsigned r = 0; r < compact::RANKS; ++r) {
+        f.x[r] = previous ? previous->x[r] : row("first.x", f.cores[r]);
+        f.pre_mix[r] = previous ? previous->mix[r] : row("first.pre_mix", f.cores[r]);
+        residual[r] = previous ? f.frame[r].slice(0, 0, 4096) : f.x[r];
+    }
+}
+
+inline void bind_engram(Fields &f, Shards &residual, Shards &input, Shards &output) {
+    // Engram writes x directly into the K201 frame. Only pre_mix may still need a transfer.
+    input = f.x;
+    f.mask &= ~1u;
+    for (unsigned r = 0; r < compact::RANKS; ++r)
+        output[r] = residual[r] = f.x[r] = f.frame[r].slice(0, 0, 4096);
+}
 
 namespace detail {
 inline constexpr unsigned Owners = 80, Projection = 1, Norm = 201;
-inline Tasks submit_stage(const Groups &graph, const Fields &fields, bool normalizing, const Tasks &deps);
+inline void submit_stage(const Groups &graph, const Fields &fields, bool normalizing);
 }  // namespace detail
 
 // ── Business Orchestration ────────────
 
-// The caller orders K201 after its input producers. K229 consumes norm while K1 reads the packed activations.
-inline Tasks orchestrate_norm(const Groups &graph, const Fields &fields, const Tasks &deps) {
-    return detail::submit_stage(graph, fields, true, deps);
-}
+// K229 consumes Norm while K1 reads the packed activations and statistics.
+inline void orchestrate_norm(const Groups &graph, const Fields &fields) { detail::submit_stage(graph, fields, true); }
 
 // K1 depends on K201. Keep the frame live for QA normalization and the layer's coefficient readers.
-inline Tasks orchestrate_projection(const Groups &graph, const Fields &fields, const Tasks &deps) {
-    return detail::submit_stage(graph, fields, false, deps);
+inline void orchestrate_projection(const Groups &graph, const Fields &fields) {
+    detail::submit_stage(graph, fields, false);
 }
 
 // ── Leaf Tasks ────────────────────────
@@ -134,7 +151,7 @@ struct Communication {
     void write_inputs(unsigned mask, const RankViews &views);
 };
 
-inline Tasks submit_stage(const Groups &graph, const Fields &fields, bool normalizing, const Tasks &deps) {
+inline void submit_stage(const Groups &graph, const Fields &fields, bool normalizing) {
     const auto device = rt_wse_device_id();
     const auto group = fields.group, mask = fields.mask;
     if (group >= WSE_GROUP_COUNT || mask & ~3u) throw std::invalid_argument("invalid HC QA Group or mask");
@@ -156,7 +173,7 @@ inline Tasks submit_stage(const Groups &graph, const Fields &fields, bool normal
             members.push_back({device, core, pe});
         auto &v = views[rank];
         v[0] = fields.frame[rank];
-        v[0].manual_dep = true;
+
         const auto win = rt_wse_local_sram(core);
         const auto &weight = fields.weights[rank];
         if (weight.nbytes() != compact::WEIGHT_BYTES || weight.ndims != 1 || v[0].ndims != 1)
@@ -166,15 +183,14 @@ inline Tasks submit_stage(const Groups &graph, const Fields &fields, bool normal
         const auto frame_off = frame_offset(win.base, win.bytes, addr, v[0].nbytes(), compact::FRAME_BYTES, 64);
         comm.bind(rank, device, core, frame_off, win.base);
 
-        // Engram writes x into the first 4096 bytes. K201 reads it separately and shifts only its INOUT view.
+        // K201 reads Engram x separately. K1 starts after Norm, which has independent readers.
         auto &block = blocks[rank];
         const auto &x = fields.x[rank];
         const bool in_frame = normalizing && x.buffer.addr + x.start_offset * get_element_size(x.dtype) == addr;
-        const uint32_t prefix = in_frame ? 4096u : 0u;
-        if (in_frame) {
-            if (mask & 1u) throw std::invalid_argument("resident transfer overlaps Engram output");
+        const uint32_t prefix = normalizing ? (in_frame ? 4096u : 0u) : compact::STATISTICS;
+        if (prefix) {
+            if (in_frame && (mask & 1u)) throw std::invalid_argument("resident transfer overlaps Engram output");
             v[0] = fields.frame[rank].slice(0, prefix, compact::FRAME_BYTES);
-            v[0].manual_dep = true;
         }
         block.add_inout(v[0]);
         if (normalizing) {
@@ -197,7 +213,6 @@ inline Tasks submit_stage(const Groups &graph, const Fields &fields, bool normal
                     if (source < addr + compact::FRAME_BYTES && addr < source + size && (bit || source != addr))
                         throw std::invalid_argument("invalid HC QA frame alias");
                 }
-                t.manual_dep = !fields.track_inputs;
             }
             v[3] = weight.slice(0, 0, compact::PROJECTION);
             block.add_input(v[1], v[2], v[3]);
@@ -223,10 +238,8 @@ inline Tasks submit_stage(const Groups &graph, const Fields &fields, bool normal
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Owners);
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(deps.data(), deps.size());
-    auto task = rt_submit_wse_task(normalizing ? Norm : Projection, invocation, launch);
+    rt_submit_wse_task(normalizing ? Norm : Projection, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit hc_qa task");
-    return {task.task_id()};
 }
 
 inline void Communication::bind(unsigned rank, uint32_t device, unsigned core, uint32_t frame_off, uint64_t base) {

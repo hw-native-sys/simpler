@@ -48,10 +48,7 @@ extern "C" void gate_fields_entry(const ChipTaskArgs &root) {
         rt_define_wse_domain_group(id, std::move(members));
         if (rt_is_fatal()) throw std::runtime_error("Gate group declaration failed");
     };
-    std::vector<TaskId> ready;
-    for (uint32_t i = 0; i < root.explicit_dep_count(); ++i)
-        ready.push_back(root.explicit_dep(i));
-    dsv41::gate::stage::orchestrate(graph, f, ready);
+    dsv41::gate::stage::orchestrate(graph, f);
 }
 
 // ── Argument Decoding ─────────────────

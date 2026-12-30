@@ -27,8 +27,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         throw std::invalid_argument("invalid K14 entry");
     unsigned tensor = 0, scalar = 0;
     Groups graph;
-    Tasks deps;
-    for (unsigned i = 0; i < args.explicit_dep_count(); ++i)
-        deps.push_back(args.explicit_dep(i));
-    qa_norm::orchestrate(graph, args, tensor, scalar, deps);
+    qa_norm::orchestrate(graph, args, tensor, scalar);
 }

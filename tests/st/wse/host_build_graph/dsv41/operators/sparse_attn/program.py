@@ -21,6 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
 from ..hc_qa.program import allocate_frames, bf16_bytes, device_id, physical_core_id, placement_override
+from ..k.program import cache_uploads, check_retained_write, region
 
 CORES = 120
 RETICLES = 4
@@ -62,7 +63,7 @@ def compiler_with_flags(platform="wsesim", *extra_flags):
     return Compiler(platform)
 
 
-def fa_children(*, build_dir, c2_reuse=False, swa=False, draft=False, c1=False, kernel=134):
+def fa_children(*, build_dir, c2_reuse=False, swa=False, draft=False, c1=False, kernel=134, compiled=None):
     """Build K134 for the layer entry. L3 selects the reuse variant at compile time."""
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = compiler_with_flags("wsesim", *(["-DDSV41_C2_REUSE_MLA"] if c2_reuse else []))
@@ -73,7 +74,10 @@ def fa_children(*, build_dir, c2_reuse=False, swa=False, draft=False, c1=False, 
         build_dir=str(build_dir),
     )
     signature = [D.INOUT] + [D.IN] * 2 + [D.INOUT] + [D.IN] * 3 + [D.INOUT, D.INOUT] + [D.SCALAR] * 15
-    return [(kernel, CoreCallable.build(signature=signature, binary=binary))]
+    core = CoreCallable.build(signature=signature, binary=binary)
+    if compiled is not None:
+        compiled[134, c2_reuse] = core
+    return [(kernel, core)]
 
 
 def build_device(binding, work_dir, *, platform="wsesim", pto_isa_root=None, c2_reuse_mla=None):
@@ -663,6 +667,11 @@ def _validate_rescan(inputs, cores):
             raise ValueError("Scan and FA are on different cores")
 
 
+def pool_write(worker, address, size):
+    """Reserve the GM destination through page and pool uploads."""
+    return cache_uploads(worker, (region("attention pool", address, size),))
+
+
 def _hold_pool(batch, inputs, pool):
     worker = batch.worker
     offset = inputs.get("global_offset", 0)
@@ -670,9 +679,6 @@ def _hold_pool(batch, inputs, pool):
     if offset < 0 or offset + pool.nbytes > gm.nbytes:
         raise ValueError("invalid attention pool capacity")
     address = gm + offset
-    held = getattr(worker, "_attention_pool", None)
-    if held and held.batch._state != "closed" and address.base < held.end and held.base < address.base + pool.nbytes:
-        raise ValueError("attention pool overlaps retained reader")
     source = SimpleNamespace(
         batch=batch,
         base=address.base,
@@ -685,13 +691,16 @@ def _hold_pool(batch, inputs, pool):
         operands=[],
         initialized=[],
     )
-    worker._attention_pool = source
 
     def release():
-        if worker._attention_pool is source:
-            worker._attention_pool = None
+        with worker._fixed_memory_lock:
+            if getattr(worker, "_attention_pool", None) is source:
+                worker._attention_pool = None
 
     batch.callback(release)
+    with worker._fixed_memory_lock:
+        check_retained_write(worker, source.base, source.end - source.base)
+        worker._attention_pool = source
     return source
 
 

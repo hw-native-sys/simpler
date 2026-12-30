@@ -283,10 +283,12 @@ def test_activation_fields(worker, tmp_path, request):
             (244, 120),
             (136, 120),
         ]
-        assert [(int(edge["pred"]), int(edge["succ"]), edge["source"]) for edge in graph["edges"]] == [
-            (0, 1, "explicit"),
-            (1, 2, "explicit"),
-        ]
+        gate_id, expert_id, combine_id = (int(task["task_id"]) for task in graph["tasks"])
+        assert {(int(edge["pred"]), int(edge["succ"]), edge["source"]) for edge in graph["edges"]} == {
+            (gate_id, expert_id, "tensormap"),
+            (gate_id, combine_id, "tensormap"),
+            (expert_id, combine_id, "tensormap"),
+        }
         views = ffn.expert_outputs(fields)
         ids = np.stack([read(worker, e, "<i4", (6,)) for e in views["selected"]])
         weights = np.stack([read(worker, e, "<f4", (6,)) for e in views["weights"]])

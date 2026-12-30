@@ -42,6 +42,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         rt_define_wse_domain_group(id, ordered);
         if (rt_is_fatal()) throw std::runtime_error("invalid Scan group");
     };
-    const auto selected = retrieval::orchestrate(groups, scan, {}, {});
-    if (attention) sparse_attn::orchestrate(groups, fa, selected);
+    retrieval::orchestrate(groups, scan);
+    if (attention) sparse_attn::orchestrate(groups, fa);
 }

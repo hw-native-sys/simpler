@@ -22,7 +22,7 @@ struct IndexInputs {
     std::array<Tensor, 120> ht;
     unsigned rope_bytes() const { return transform ? 16384 : 64 * half(); }
     bool managed = false;
-    unsigned kernel = 130;
+    bool fused_index = false;
     bool independent = false;
     std::array<unsigned, 120> placement;
     std::array<unsigned, 64> query_owner;
@@ -31,7 +31,6 @@ struct IndexInputs {
     unsigned w_owner = 0;
     std::array<Tensor, 120> sine, cosine;
     unsigned half() const { return c1 ? 128 : 256; }
-    const ChipTaskArgs *root;
     std::array<Tensor, 120> models, workspace, scan_q, scan_w, angles;
     std::array<Tensor, 80> norm;
     std::array<Tensor, 64> qr;

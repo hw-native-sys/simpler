@@ -23,6 +23,7 @@ from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program as full
+from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as c1
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc
@@ -80,9 +81,18 @@ def test_frame_inputs_exclude_dynamic_gaps_and_follow_the_transferred_stack(work
             native = full.resident_outputs(binding, acceptance={})
         finally:
             owner.release()
+    request = dict(
+        options=dict(layer=20, index_ratio=1, index_start=8),
+        attention=dict(pool=np.zeros((256, 320), np.uint8), table=np.arange(2, dtype="<u4")),
+    )
     lease = native["lease"]
     try:
         lease.verify(worker, native)
+        for offset in (0, 128):
+            with pytest.raises(ValueError, match="retained C2 storage"):
+                c1.validate_request(worker, (0,), request, 20, offset)
+        for offset in (192, 4096):
+            assert c1.validate_request(worker, (0,), request, 20, offset).base == home.base + offset
         with pytest.raises(ValueError, match="selection lease"):
             lease.verify(worker, dict(native, pool_run_id="other"))
         for address in boundaries:
@@ -92,6 +102,7 @@ def test_frame_inputs_exclude_dynamic_gaps_and_follow_the_transferred_stack(work
             full.upload(worker, address, b"x")
     finally:
         lease.release()
+    assert c1.validate_request(worker, (0,), request, 20, 128).base == home.base + 128
     with pytest.raises(ValueError, match="expired"):
         lease.verify(worker, native)
     for address in boundaries:

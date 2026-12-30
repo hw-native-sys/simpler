@@ -24,19 +24,15 @@ from simpler.wse import SramBinding
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
-from ...layers.l0_swa.program import checked_children
 from ...layers.l20_c1_full import program as full
 from ...layers.l24_c1_reindex import program as reindex
 from ...layers.l25_c1_reuse import program as reuse
 from ...operators.ffn import program as ffn
 from ...operators.indexer_qw import program as index
 from ...operators.wo_projection import program as projection
+from .. import VARIANTS, ProgramKernels, require_variants, stage_column, write_variants
 
-KERNEL_VARIANTS = {
-    "c1_full": {14: 246, 238: 252, 244: 245, 101: 247},
-    "c1_reindex": {14: 246, 238: 252, 244: 245},
-    "c1_reuse": {14: 246, 238: 252, 244: 245},
-}
+C1_VARIANTS = ((20, VARIANTS["c1_full"]), (24, VARIANTS["c1_reindex"]), (25, VARIANTS["c1_reuse"]))
 STAGES = ("wo_input", "wo_projection", "hc_ffn", "gate", "ffn")
 CORES = full.CORES
 DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
@@ -49,11 +45,15 @@ def build(*, build_dir, single=False):
     """K247 and K101 are distinct WO-A implementations in the same graph."""
     root = Path(build_dir)
     root.mkdir(parents=True, exist_ok=True)
-    ids = KERNEL_VARIANTS["c1_full"]
-    children = [(ids.get(k, k), core) for k, core in full.children(root / "full", keep=True)]
+    variants = dict(C1_VARIANTS[:1] if single else C1_VARIANTS)
+    compiled = {}
+    ids = variants[20].registrations
+    children = [(ids.get(k, k), core) for k, core in full.children(root / "full", keep=True, compiled=compiled)]
     if not single:
-        children.append((101, projection.build_field_core(build_dir=root / "wo", compensated_wo_a=False)))
-    return checked_children(children)
+        v = variants[24]
+        wo = projection.build_field_core(build_dir=root / "wo", compensated_wo_a=v.compensated_wo, compiled=compiled)
+        children.append((v.registrations[101], wo))
+    return ProgramKernels.build(children, variants.values(), compiled)
 
 
 def compile_chain(root, model, children):
@@ -98,7 +98,7 @@ class Chain:
     placements: dict = field(default_factory=dict)
     groups: dict = field(default_factory=dict)
     projections: dict = field(default_factory=dict)
-    segments: list = field(default_factory=list)
+    budgets: list = field(default_factory=list)
     rows: dict = field(default_factory=dict)
     columns: list = field(default_factory=list)
     args: TaskArgs = field(default_factory=TaskArgs)
@@ -172,10 +172,6 @@ def _specs(start):
     yield "Window.shard", o, u, (136,), 256
     yield "MLA.hidden", o, u, (2048,)
     yield "MLA.qr", o, u, (10560,), 10624
-    yield "WO.pack", o, u, (41984,)
-    yield "WO.local", m, u, (313344,)
-    yield "WO.reduce", m, u, (149504,)
-    yield "WO.attention", o, b, (8, 64)
     for name, size in (
         ("HCFFN.post_z", 4096),
         ("HCFFN.xffn", 1024),
@@ -244,10 +240,9 @@ def _order(name, cores):
         "QANorm.packet",
         "first.x",
         "first.pre_mix",
-        "WO.attention",
     ) or name.startswith(("HCFFN.", "Combine.")):
         order = DENSE
-        if (name == "WO.attention" or name.startswith("HCFFN.")) and set(cores) != set(order):
+        if name.startswith("HCFFN.") and set(cores) != set(order):
             return sorted(cores)
     elif name in ("QKV.kv", "MLA.hidden"):
         order = tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
@@ -263,8 +258,6 @@ def _order(name, cores):
 
 
 def _column(name, core, tag, dtype, shape, rows, start, pitch=None):
-    if name == "WO.local":
-        shape = (len(next(iter(rows.values()))),)
     if name == "fa_records":
         shape = (128 if start == 1016 else 9 + FA.index(core) // 10, 320)
         pitch = (prod(shape) + 127) // 128 * 128
@@ -316,28 +309,6 @@ def _layer(batch, values, number, sites):
     return fields, plans, (physical(query), physical(kv), pack)
 
 
-def _segments(model, plans, core, weights):
-    # Place all Combine notification targets before any other workspace on these cores.
-    data = bytearray()
-    if not weights and core in DENSE:
-        data.extend(bytes(32768 * len(plans)))
-    for n, stages in plans.items():
-        for stage, (images, sizes) in stages.items():
-            value = (images if weights else sizes).get(core)
-            if not value:
-                continue
-            if weights and not isinstance(value, bytes):
-                raise TypeError(f"{stage} requires a read-only weight image")
-            offset = (len(data) + 127) // 128 * 128
-            data.extend(bytes(offset - len(data)))
-            size = len(value) if weights else value
-            data.extend(value if weights else bytes(size))
-            model.segments.append((n, stage, core, weights, offset, size))
-    if not data:
-        raise ValueError(f"empty model or workspace on core {core}")
-    return bytes(data)
-
-
 def prepare(batch, model, values, placements):
     model.placements = placements
     model.groups = _tail_groups(placements)
@@ -365,8 +336,8 @@ def prepare(batch, model, values, placements):
         raise ValueError(f"unbound C1 graph fields {tuple(fields)}")
     if model.columns[359].name != "HCQA.work":
         raise ValueError("C1 column 360 must belong to HCQA")
-    if not model.remapped and model.start == 1016 and base != 3414:
-        raise ValueError(f"expected 3414 C1 SRAM columns, got {len(model.columns)}")
+    if not model.remapped and model.start == 1016 and base != 3190:
+        raise ValueError(f"expected 3190 C1 SRAM columns, got {len(model.columns)}")
     _allocate(batch, model)
     if model.transform:
         model.args.add_scalar(model.transform)
@@ -381,11 +352,15 @@ def _append_columns(model, fields, plans):
                 )
             )
             for core in owners:
-                data = _segments(model, plans, core, name == "ModelWeights")
+                data = stage_column(
+                    model.budgets,
+                    plans,
+                    core,
+                    name == "ModelWeights",
+                    ffn.COMBINE_WORKSPACE_BYTES if core in DENSE else 0,
+                )
                 model.columns.append(Column(name, core, tag, dtype, (len(data),), len(data), (-1,), data))
             continue
-        if name == "WO.attention" and set(fields[name]) - set(DENSE):
-            dtype, shape = T.UINT8, (1024,)
         by_core = fields.pop(name)
         for core in _order(name, by_core):
             model.columns.append(_column(name, core, tag, dtype, shape, by_core[core], model.start, *pitch))
@@ -418,7 +393,11 @@ def _allocate(batch, model):
         offset = address.base - window.base
         if offset < 0 or offset % 128 or offset + col.size > window.nbytes:
             raise ValueError("invalid C1 SRAM allocation")
-        if col.name == "layer_workspace" and core in DENSE and offset + 32768 * len(model.projections) > 1 << 27:
+        if (
+            col.name == "layer_workspace"
+            and core in DENSE
+            and offset + ffn.COMBINE_WORKSPACE_BYTES * len(model.projections) > 1 << 27
+        ):
             raise ValueError("Combine notification offsets exceed 27 bits")
         model.peak_bytes[core] = max(model.peak_bytes.get(core, 0), offset + col.size)
         shape, strides = _geometry(col)
@@ -639,8 +618,9 @@ def deploy(
     if worker.level != 2 or device_ids is not None and tuple(device_ids) != (device,):
         raise ValueError("expected one C1 Worker")
     layers = (20,) if set(inputs) == {20} else (20, 24, 25)
-    if set(inputs) != set(layers) or (len(layers) == 3) != (101 in dict(built)):
+    if set(inputs) != set(layers):
         raise ValueError("C1 layers and children disagree")
+    kernels = require_variants(built, (v for n, v in C1_VARIANTS if n in layers))
     start = 8 if len(layers) == 1 else 1016
     values = {n: dict(inputs[n] if isinstance(inputs[n], dict) else vars(inputs[n])) for n in layers}
     model = Chain(worker, device, start, bool(placements))
@@ -667,17 +647,15 @@ def deploy(
     offset = source["attention"].get("pool_offset")
     if offset is None:
         offset = global_offset
-    gm = worker.device_memory().get_base_addr(memory="global")
-    if type(offset) is not int or offset < 0 or offset % 64 or offset + pool.nbytes > gm.nbytes:
-        raise ValueError("invalid C1 GM region")
+    home = full.pool_address(worker, offset, pool.nbytes)
     with SramBinding(worker) as batch:
-        model.pool = Endpoint(gm + offset, pool.nbytes, 0, 0, device)
-        model.args.add_tensor((gm + offset).tensor(pool.shape, T.UINT8), Tag.INOUT)
+        model.pool = Endpoint(home, pool.nbytes, 0, 0, device)
+        model.args.add_tensor(home.tensor(pool.shape, T.UINT8), Tag.INOUT)
         prepare(batch, model, values, placements)
-        binary = compile_chain(Path(build_dir), model, built)
-        binding = full.Binding(worker, batch, model.args, {}, model.segments, binary)
+        binary = compile_chain(Path(build_dir), model, kernels)
+        binding = full.Binding(worker, batch, model.args, {}, model.budgets, binary)
         binding.model = model
-        bind_history(binding, lambda: full.input_pool(batch, gm + offset, pool))
+        bind_history(binding, lambda: full.upload_pool(batch, home, pool))
     full.execute(binding, config)
     try:
         verify_history(binding)
@@ -801,13 +779,28 @@ def _write_layout(path, model):
         print("constexpr unsigned Transform =", model.transform, ";", file=out)
         print("constexpr bool Remapped =", str(model.remapped).lower(), ";", file=out)
         print("constexpr unsigned External =", 1 + len(model.columns), ";", file=out)
+        variants = {n: v for n, v in C1_VARIANTS if n in model.projections}
+        write_variants(out, variants.values())
         print("constexpr Deployment Layers[] = {", file=out)
         for n, (query, kv, pack) in model.projections.items():
             start = model.start
             sites = model.placements.get(n, {})
             deployments = tuple(array(sites.get(stage, CORES)) for stage in STAGES)
             print(
-                array((n, start, array(query), array(kv), array(pack), *deployments, *model.groups[n])) + ",", file=out
+                array(
+                    (
+                        n,
+                        start,
+                        f"{variants[n].family}_variant",
+                        array(query),
+                        array(kv),
+                        array(pack),
+                        *deployments,
+                        *model.groups[n],
+                    )
+                )
+                + ",",
+                file=out,
             )
         print("};", file=out)
         print("constexpr Column Columns[] = {", file=out)
@@ -831,7 +824,7 @@ def _write_layout(path, model):
                 + ",",
                 file=out,
             )
-        print("};\nconstexpr Segment Segments[] = {", file=out)
-        for n, stage, core, weight, offset, size in model.segments:
-            print(array((n, f'"{stage}"', core, int(weight), offset, size)) + ",", file=out)
+        print("};\nconstexpr StageBudget Budgets[] = {", file=out)
+        for n, stage, core, weight, size in model.budgets:
+            print(array((n, f'"{stage}"', core, int(weight), size)) + ",", file=out)
         print("};\n}", file=out)

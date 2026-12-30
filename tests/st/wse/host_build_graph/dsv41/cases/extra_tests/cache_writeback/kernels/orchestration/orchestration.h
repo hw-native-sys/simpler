@@ -38,9 +38,9 @@ inline unsigned replica(uint64_t cores, unsigned physical) {
 // ── Business Orchestration ────────────
 
 // Each probe observes the final row on every split and combined replica before the next batch writes.
-inline k::Tasks orchestrate(
-    const k::Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const k::Tasks &incoming,
-    unsigned frame, uint64_t replicas, unsigned count
+inline TaskId submit_probe(
+    const k::Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, TaskId key, unsigned frame,
+    uint64_t replicas, unsigned count
 ) {
     const unsigned start = scalar, begin = tensor;
     if (start + 7 > unsigned(args.scalar_count())) throw std::invalid_argument("short cache probe");
@@ -90,7 +90,6 @@ inline k::Tasks orchestrate(
         const auto core = cores[owner] = 36 * (owner / 30) + owner % 30;
         core_to_rank[core] = static_cast<int>(owner);
         frames[owner] = args.tensor(begin + fields + owner).ref();
-        frames[owner].manual_dep = true;
         const auto win = rt_wse_local_sram(core);
         const auto ws = frames[owner].buffer.addr + frames[owner].start_offset;
         if (frames[owner].nbytes() < FrameBytes) throw std::invalid_argument("invalid cache workspace");
@@ -305,10 +304,10 @@ inline k::Tasks orchestrate(
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Count);
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(incoming.data(), incoming.size());
+    invocation.set_dependencies(&key, 1);
     auto task = rt_submit_wse_task(Kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("cache probe submission failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 // ── Leaf Tasks ────────────────────────

@@ -28,7 +28,7 @@ extern "C" void dsv41_compressor_61(const ChipTaskArgs &root) {
         rt_define_wse_domain_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("compressor group definition failed");
     };
-    dsv41::c2_compressor::orchestrate(group, root, tensor, scalar, {});
+    dsv41::c2_compressor::submit_direct(group, root, tensor, scalar);
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("extra compressor fields");
 }

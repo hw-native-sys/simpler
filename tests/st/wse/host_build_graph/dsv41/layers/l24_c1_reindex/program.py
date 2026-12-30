@@ -77,13 +77,20 @@ def prepare_in_graph(batch, inputs, placement=None):
     return fields, plan_fields(values, placement, query, kv, pack), query, kv
 
 
-def bind_host_split(batch, source, capacity):
-    args = TaskArgs()
-    memory = batch.worker.device_memory()
+def validate_split(source, capacity):
+    replicas = []
     for name, width in (("split_k", 64), ("split_s", 4)):
         data = np.asarray(source[name])
         if data.dtype != np.uint8 or data.shape != (capacity, width):
             raise ValueError(f"invalid L20 {name} replica")
+        replicas.append(data)
+    return replicas
+
+
+def bind_host_split(batch, replicas):
+    args = TaskArgs()
+    memory = batch.worker.device_memory()
+    for data in replicas:
         addresses = memory.alloc_local(tuple(range(8)), shape=data.shape, dtype=DataType.UINT8)
         batch.callback(memory.free_local, addresses)
         payload = data.tobytes()
@@ -101,15 +108,14 @@ def prepare(worker, inputs, *, built, device_ids=None, global_offset=160 << 20):
     incoming = values["incoming"]
     index.require_index_cache_basis(incoming.get("index_cache_basis"), opts)
     home = c1.validate_request(worker, device_ids, values, 24, global_offset)
+    replicas = validate_split(incoming["read_only_cache"], 128 if opts["index_start"] == 8 else 131072)
     placement = c1.positions(values, rescan=True)
     query, kv = c1.projection(placement, values)
     with SramBinding(worker) as batch:
         stages = dict(mla=mla.bind_mla_fields(batch, values, query, kv))
-        pool = c1.input_pool(batch, home, incoming["pool"])
+        pool = home.tensor(incoming["pool"].shape, DataType.UINT8)
         table = incoming["table"]
-        stages["host_split"] = bind_host_split(
-            batch, incoming["read_only_cache"], 128 if opts["index_start"] == 8 else 131072
-        )
+        stages["host_split"] = bind_host_split(batch, replicas)
         stages["index"] = index.bind_index_fields(batch, values, placement, query)
         stages["scan"] = retrieval.bind_scan_fields(batch, values, placement)
         stages["fa"] = attention.bind_fa_fields(
@@ -120,6 +126,7 @@ def prepare(worker, inputs, *, built, device_ids=None, global_offset=160 << 20):
         plans = plan_fields(values, placement, query, kv, pack)
         count = 2315 if opts["index_start"] == 8 else 2699
         args, layout = c1.bind_layer(batch, stages, plans, pool, writer=False, count=count)
+        c1.upload_pool(batch, home, incoming["pool"])
     binding = c1.Binding(worker, batch, args, stages, layout, built)
     binding.resident_inputs = incoming
     binding.next_global_offset = global_offset + incoming["pool"].nbytes

@@ -62,11 +62,12 @@ class Program:
     platform: str = "wsesim"
 
     def chip(self, batches, *, cache=False):
+        if cache:
+            raise ValueError("C1 cache writeback requires K prefixes from a composed program")
         return ChipCallable.build(
             platform=self.platform,
             signature=[D.INOUT, D.IN, D.IN] * 80
             + [D.IN] * (80 * (batches - 1))
-            + [D.INOUT] * int(cache)
             + [D.SCALAR] * (SCALARS + 10 * batches),
             func_name="dsv41_compressor_60",
             config_name="aicpu_orchestration_config",
@@ -110,9 +111,12 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     return Program(core, binary, platform)
 
 
-def c1_children(*, build_dir):
+def c1_children(*, build_dir, compiled=None):
     root = Path(build_dir)
-    return [*children(build_dir=root / "compress"), *k_children(build_dir=root / "key", fused_k=False)]
+    return [
+        *children(build_dir=root / "compress"),
+        *k_children(build_dir=root / "key", fused_k=False, compiled=compiled),
+    ]
 
 
 # ── Resource Planning ─────────────────

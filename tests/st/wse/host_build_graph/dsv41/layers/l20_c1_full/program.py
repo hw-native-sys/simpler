@@ -25,6 +25,7 @@ from ...common.communication.tensor_transfer import Endpoint
 from ...operators.c1_compressor import program as compressor
 from ...operators.ffn import program as ffn
 from ...operators.indexer_qw import program as index
+from ...operators.k import program as key
 from ...operators.mla_prolog import program as mla
 from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention
@@ -33,14 +34,16 @@ from ..l0_swa.program import checked_children
 # ── Program Build ─────────────────────
 
 
-def children(root, *, keep=False):
+def children(root, *, keep=False, compiled=None):
     return [
-        *mla.mla_children(build_dir=root / "front", compensated=True),
-        *compressor.c1_children(build_dir=root / "cache"),
-        *index.index_children(build_dir=root / "index"),
+        *mla.mla_children(build_dir=root / "front", compensated=True, compiled=compiled),
+        *compressor.c1_children(build_dir=root / "cache", compiled=compiled),
+        *index.index_children(build_dir=root / "index", compiled=compiled),
         *retrieval.scan_children(build_dir=root / "scan", c1=True),
-        *attention.fa_children(build_dir=root / "fa", c2_reuse=False, c1=True),
-        *ffn.local_tail_children(build_dir=root, compensated_wo_a=True, compensated_projection=True, keep=keep),
+        *attention.fa_children(build_dir=root / "fa", c2_reuse=False, c1=True, compiled=compiled),
+        *ffn.local_tail_children(
+            build_dir=root, compensated_wo_a=True, compensated_projection=True, keep=keep, compiled=compiled
+        ),
     ]
 
 
@@ -124,7 +127,7 @@ class Binding:
     batch: object
     args: object
     stages: dict
-    layout: dict | list[tuple[int, str, int, bool, int, int]]
+    layout: dict | list[tuple[int, str, int, bool, int]]
     built: tuple
     layers: dict[int, "Binding"] = field(default_factory=dict, init=False)
     completion: RunHandle | None = None
@@ -136,6 +139,7 @@ class Binding:
     layer_contract: dict = field(default_factory=dict)
     capture_prefix: str = ""
     next_global_offset: int = 0
+    pool: Endpoint | None = None
 
     @property
     def headers(self):
@@ -172,8 +176,6 @@ def validate_request(worker, device_ids, inputs, number, offset):
     options = inputs["options"]
     if options["layer"] != number or options["index_ratio"] != 1 or options["index_start"] not in (8, 131064):
         raise ValueError("invalid standalone C1 layer or context")
-    if type(offset) is not int or offset < 0 or offset % 64:
-        raise ValueError("C1 pool requires a nonnegative 64-byte-aligned offset")
     capacity = 256 if options["index_start"] == 8 else 131072
     source = inputs["attention"] if number == 20 else inputs["incoming"]
     pool = source["pool"]
@@ -181,20 +183,26 @@ def validate_request(worker, device_ids, inputs, number, offset):
         raise ValueError("invalid C1 compressed pool extent")
     if not np.array_equal(source["table"], inputs["attention"]["table"]):
         raise ValueError("C1 main page order differs from the producer")
+    return pool_address(worker, offset, pool.nbytes)
+
+
+def pool_address(worker, offset, size):
+    """Check the GM write before a new SRAM batch retires the producer."""
+    if type(offset) is not int or offset < 0 or offset % 64:
+        raise ValueError("C1 pool requires a nonnegative 64-byte-aligned offset")
     home = worker.device_memory().get_base_addr(memory="global")
-    if offset + pool.nbytes > home.nbytes:
+    if offset + size > home.nbytes:
         raise ValueError("C1 pool exceeds GM")
-    return home + offset
+    address = home + offset
+    require_available(worker)
+    if size <= 0:
+        raise ValueError("empty C1 pool")
+    key.check_retained_write(worker, address.base, size)
+    return address
 
 
-def input_pool(batch, home, pool):
-    buffer = batch.worker.create_buffer(pool.nbytes)
-    try:
-        buffer.host_view()[:] = pool.tobytes()
-        batch.worker.copy_to(home, buffer)
-    finally:
-        batch.worker.release_buffer(buffer)
-    return home.tensor(pool.shape, DataType.UINT8)
+def upload_pool(batch, home, pool):
+    key.upload(batch.worker, home, pool.tobytes())
 
 
 def plan_fields(inputs, placement, query, kv, pack):
@@ -390,6 +398,8 @@ def execute(binding, config):
         config.output_prefix = binding.capture_prefix + "-layer"
     cache = binding.stages.get("cache")
     try:
+        if binding.pool is not None:
+            key.check_retained_write(worker, binding.pool.address.base, binding.pool.nbytes)
         binding.program = ChipCallable.build(
             platform="wsesim",
             signature=[tags[args.tag(i)] for i in range(args.tensor_count())] + [D.SCALAR] * args.scalar_count(),

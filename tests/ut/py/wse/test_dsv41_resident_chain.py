@@ -10,7 +10,7 @@
 """The three layer views describe one submission and one terminal fence."""
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -25,6 +25,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import test_l20_l24_l25 as runner
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.multilayers.decode_dspark import program as decode
+from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39 import program as backbone
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program as chain
 
 
@@ -32,14 +33,12 @@ def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
     tasks, edges = [], []
 
     def edge(source, target):
-        edges.append(dict(pred=source, succ=target, source="explicit"))
+        edges.append(dict(pred=source, succ=target, source="explicit" if source[:2] == target[:2] else "tensormap"))
 
     for layer in (25, 24, 20):
         variants = {14: 246, 238: 252, 244: 245}
         if layer == 20:
             variants[101] = 247
-        family = {20: "c1_full", 24: "c1_reindex", 25: "c1_reuse"}[layer]
-        assert chain.KERNEL_VARIANTS[family] == variants
         branches = [(201, 1, 14, 17, 216, 134, 101, 136), (201, 229, 18, 20, 221, 134)]
         if layer != 25:
             branches.append((201, 60, 138, 134) if layer == 20 else (201, 138, 134))
@@ -53,14 +52,71 @@ def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
     edge("20:60", "24:138")
     edge("20:138", "24:138")
     edge("24:138", "25:134")
-    edge("20:60", "25:134")
     doc = dict(runtime="host_build_graph", tasks=tasks, edges=edges)
     assert set(resident_layer_graphs(doc)) == {20, 24, 25}
-    with pytest.raises(AssertionError, match="missing explicit resident edge"):
+    with pytest.raises(AssertionError, match="missing resident edge"):
         resident_layer_graphs(dict(doc, edges=edges[:-1]))
+    with pytest.raises(AssertionError, match="inferred from data"):
+        resident_layer_graphs(dict(doc, edges=[*edges[:-1], dict(edges[-1], source="explicit")]))
     next(t for t in tasks if t["task_id"] == "20:101")["kernel_ids"] = [101]
     with pytest.raises(AssertionError, match="wrong WO-A"):
         resident_layer_graphs(doc)
+
+
+@pytest.fixture
+def kernel_build(monkeypatch, tmp_path):
+    # Exercise the real selectors and native signatures without compiling device code.
+    def compile_incore(compiler, source, **kwargs):
+        flags = compiler._sim_incore_compile_flags(kwargs.get("core_type", ""))
+        return f"{source} {flags}".encode()
+
+    monkeypatch.setattr(chain.KernelCompiler, "__init__", lambda self, platform: None)
+    monkeypatch.setattr(chain.KernelCompiler, "_sim_incore_compile_flags", lambda self, core_type: [])
+    monkeypatch.setattr(chain.KernelCompiler, "get_orchestration_include_dirs", lambda self, runtime: [])
+    monkeypatch.setattr(chain.KernelCompiler, "compile_incore", compile_incore)
+    return tmp_path
+
+
+def test_chain_rejects_missing_compensated_projection_before_preparing_inputs(kernel_build):
+    built = chain.build(build_dir=kernel_build)
+    missing = replace(built, children=tuple(pair for pair in built.children if pair[0] != 247))
+    with pytest.raises(ValueError, match="247"):
+        chain.deploy(_worker(), {20: {}, 24: {}, 25: {}}, built=missing, build_dir=None)
+
+
+def test_reject_full_chain_with_single_layer_kernels(kernel_build):
+    built = chain.build(build_dir=kernel_build, single=True)
+    with pytest.raises(ValueError, match="missing .*101"):
+        chain.deploy(_worker(), {20: {}, 24: {}, 25: {}}, built=built, build_dir=None)
+
+
+def test_chain_rejects_swapped_wo_before_registration(kernel_build):
+    built = chain.build(build_dir=kernel_build)
+    cores = dict(built.children)
+    cores[101], cores[247] = cores[247], cores[101]
+    worker = _worker()
+    with pytest.raises(ValueError, match="K101"):
+        chain.deploy(
+            worker, {20: {}, 24: {}, 25: {}}, built=replace(built, children=tuple(cores.items())), build_dir=None
+        )
+    worker.register.assert_not_called()
+
+
+@pytest.mark.parametrize("a,b", [(101, 247), (17, 137), (130, 249), (132, 250), (134, 251), (245, 248)])
+def test_backbone_rejects_same_abi_swap_at_build(kernel_build, monkeypatch, a, b):
+    build = backbone.ProgramKernels.build
+
+    def swap(children, variants, compiled):
+        cores = dict(children)
+        left, right = cores[a], cores[b]
+        assert left.sig_count == right.sig_count
+        assert all(left.sig(i) == right.sig(i) for i in range(left.sig_count))
+        cores[a], cores[b] = right, left
+        return build(list(cores.items()), variants, compiled)
+
+    monkeypatch.setattr(backbone.ProgramKernels, "build", staticmethod(swap))
+    with pytest.raises(ValueError, match=f"K{a}"):
+        backbone._children(kernel_build, tuple(backbone.VARIANTS.values()), capture=False, lookup=False)
 
 
 def _shifted_placement(shift):
@@ -202,7 +258,7 @@ def _prepared_chain(worker, batch):
     rows(20, "Cache.split_k", range(8), 65536)
     rows(20, "Cache.split_s", range(8), 4096)
     rows(20, "Cache.split_pages", range(8), 32)
-    binding = chain.full.Binding(worker, batch, model.args, {}, model.segments, (b"", []))
+    binding = chain.full.Binding(worker, batch, model.args, {}, model.budgets, (b"", []))
     binding.model = model
     chain.bind_history(binding, upload=Mock())
     return binding

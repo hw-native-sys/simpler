@@ -54,7 +54,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         groups[id] = std::move(members);
     };
 
-    k::Tasks ready;
+    std::optional<TaskId> publication;
     if (compressed) {
         // K.X is the only writable prefix. Row owners follow physical placement, not logical K rank.
         std::vector<simpler::hbg::Tensor> prefixes;
@@ -74,23 +74,23 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                     ++i;
                 if (i == 8) throw std::invalid_argument("prefix owner outside K group");
                 const auto &x = root.tensor(first + 3 * i + 1).ref();
-                prefixes.push_back(x.slice(0, 0, rows, 1, true));
+                prefixes.push_back(x.slice(0, 0, rows));
             }
             first += 145;
             controls += 10 + 7 + (root.scalar<unsigned>(controls + 6) ? 0 : 8);
         }
-        if (rows == 8) ready = c1_compressor::orchestrate(graph, root, tensor, scalar, ready, prefixes);
-        else ready = c2_compressor::orchestrate(graph, root, tensor, scalar, ready, prefixes);
+        if (rows == 8) publication = c1_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
+        else publication = c2_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
     }
     for (unsigned b = 0; b < batches; ++b) {
         unsigned frame = tensor + 3 * root.scalar<unsigned>(scalar + 3);
-        ready = k::submit_pipeline(graph, root, tensor, scalar, ready, true);
-        ready = compressor_writeback::orchestrate(graph, root, tensor, scalar, ready, frame, replicas, rows);
+        const auto key = k::submit_pipeline(graph, root, tensor, scalar, publication, true);
+        publication = compressor_writeback::submit_probe(graph, root, tensor, scalar, key, frame, replicas, rows);
     }
     // Projection can run independently. Scan joins publication and Post.
     if (scan) {
         indexer_qw::IndexInputs index;
-        const auto post = indexer_qw::orchestrate_host(graph, root, tensor, scalar, index);
+        indexer_qw::orchestrate_host(graph, root, tensor, scalar, index);
         retrieval::ScanInputs search;
         const auto sites = root.scalar<uint64_t>(scalar + 3);
         for (unsigned i = 0; i < 8; ++i) {
@@ -110,7 +110,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
             search.scan_q[o] = index.scan_q[producer];
             search.scan_w[o] = index.scan_w[producer];
         }
-        retrieval::orchestrate(graph, search, ready, post);
+        retrieval::orchestrate(graph, search, publication);
     }
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("extra cache fields");

@@ -21,7 +21,6 @@ namespace dsv41::engram {
 
 // ── Business Types ────────────────────
 
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 struct Fields {
@@ -89,9 +88,8 @@ constexpr unsigned field_alignment(unsigned rank, unsigned slot) {
     return slot == 6 ? alignof(uint64_t) : alignof(uint32_t);
 }
 
-// One K104 writes the layer's HC input. The caller passes its task dependency to K201
-// and retains the same y for K234. Graph construction does not complete either read.
-inline Tasks orchestrate(const Groups &graph, const Fields &fields, const Tasks &deps) {
+// In a layer, K201 reads the y shards written by K104. K234 reads the same shards as the residual.
+inline void orchestrate(const Groups &graph, const Fields &fields) {
     const auto device = rt_wse_device_id();
     const unsigned group = fields.group;
     if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("Invalid Engram group");
@@ -149,10 +147,9 @@ inline Tasks orchestrate(const Groups &graph, const Fields &fields, const Tasks 
             sizes[11] = TableOffset - ScaleOffset;
         }
 
-        // The enclosing graph orders the shared residual. Within a block all views must be disjoint.
+        // K104 consumes the previous Combine shard and writes the HC input prefix.
         std::array<unsigned, 12> offsets{};
         for (unsigned i = 0; i < v.size(); ++i) {
-            v[i].manual_dep = true;
             offsets[i] = checked_offset(
                 window, v[i], sizes[i], i == 1 ? fields.x[0].dtype : DataType::UINT8, field_alignment(rank, i)
             );
@@ -191,10 +188,8 @@ inline Tasks orchestrate(const Groups &graph, const Fields &fields, const Tasks 
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(blocks.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(deps.data(), deps.size());
-    auto task = rt_submit_wse_task(104, invocation, launch);
+    rt_submit_wse_task(104, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit engram task");
-    return {task.task_id()};
 }
 
 template <class Window>

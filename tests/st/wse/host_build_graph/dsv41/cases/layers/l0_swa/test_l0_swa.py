@@ -133,8 +133,8 @@ def check_graphs(work, *, engram=False):
         assert 136 not in indexes
         assert (104 in indexes) == engram
         if engram:
-            edges = [(str(edge["pred"]), str(edge["succ"])) for edge in doc["edges"] if edge["source"] == "explicit"]
-            assert edges.count((indexes[104], indexes[201])) == 1
+            edges = {(str(edge["pred"]), str(edge["succ"])) for edge in doc["edges"] if edge["source"] == "tensormap"}
+            assert (indexes[104], indexes[201]) in edges
     (work / "graph-checks.json").write_text(json.dumps(graph_checks, indent=2) + "\n")
 
 

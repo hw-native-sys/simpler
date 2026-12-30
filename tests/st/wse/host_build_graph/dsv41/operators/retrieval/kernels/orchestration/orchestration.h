@@ -19,12 +19,12 @@
 
 #include "orchestration_api.h"
 #include <functional>
+#include <optional>
 #include "layout.h"
 
 // ── Business Types ────────────────────
 
 namespace dsv41::retrieval {
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 using simpler::hbg::Tensor;
 
@@ -47,18 +47,15 @@ struct ScanInputs {
 };
 
 namespace c2 {
-inline Tasks dispatch(const Groups &graph, const ScanInputs &in, const Tasks &ready);
+inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<TaskId> probe);
 }  // namespace c2
 
 // ── Business Orchestration ────────────
 
-// K132 supplies the split cache and Post supplies Q and weights. K134 waits on the returned
-// task IDs for all 80 local headers. The pair owner retains eight roots and 80 headers through the last L3 read.
-inline Tasks orchestrate(const Groups &graph, const ScanInputs &in, Tasks key, const Tasks &post) {
-    key.insert(key.end(), post.begin(), post.end());
-    std::sort(key.begin(), key.end());
-    key.erase(std::unique(key.begin(), key.end()), key.end());
-    return c2::dispatch(graph, in, key);
+// A standalone writeback probe publishes replicas through its private DMA table.
+// Layer scans read the split cache and Post outputs directly through their Views.
+inline void orchestrate(const Groups &graph, const ScanInputs &in, std::optional<TaskId> probe = std::nullopt) {
+    c2::dispatch(graph, in, probe);
 }
 
 // ── Field Decoding ────────────────────
@@ -135,9 +132,9 @@ decode_c1(ScanInputs &in, const ChipTaskArgs &root, unsigned first, unsigned cou
 template <class Row>
 void bind_graph(ScanInputs &in, const Row &row) {
     in.start = row.start;
-    in.c1 = row.layer >= 20;
+    in.c1 = row.variant.c1();
     in.long_context = row.start == 131064;
-    in.rescan = in.c1 && row.layer != 20;
+    in.rescan = row.variant.rescan();
     in.borrow_pages = true;
     for (unsigned o = 0; o < 120; ++o) {
         const auto core = 36 * (o / 30) + o % 30;
@@ -250,7 +247,7 @@ inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks, unsi
 inline void connect_token(Block *blocks, unsigned device);
 inline void external_roles(const ScanInputs &, std::vector<Block> &, WseLaunchSpec &, std::vector<Block> &, unsigned);
 
-inline Tasks dispatch(const Groups &graph, const ScanInputs &in, const Tasks &ready) {
+inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<TaskId> probe) {
     const auto device = rt_wse_device_id();
     std::vector<Block> blocks(120);
     WseLaunchSpec launch;
@@ -286,10 +283,9 @@ inline Tasks dispatch(const Groups &graph, const ScanInputs &in, const Tasks &re
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.block_args.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
-    const auto task = rt_submit_wse_task(138, invocation, launch);
+    if (probe) invocation.set_dependencies(&*probe, 1);
+    rt_submit_wse_task(138, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K138 submission failed");
-    return {task.task_id()};
 }
 
 inline uint64_t address(const Tensor &v) { return v.buffer.addr + v.start_offset * get_element_size(v.dtype); }
@@ -466,7 +462,7 @@ inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     if (in.c1) {
         const auto &candidate = in.candidate[o];
         offset(candidate, b.core, 8196, 4);
-        v[6] = in.rescan ? candidate : candidate.slice(0, 0, 4 * (1 + std::min(2048u, (p.member.visible + 7) / 8)));
+        v[6] = candidate.slice(0, 0, 4 * (1 + std::min(2048u, (p.member.visible + 7) / 8)));
     } else if (!slot) {
         offset(in.roots[t], b.core, 2052, 4);
         v[6] = in.roots[t].slice(0, 0, 4 * (1 + p.count));
@@ -502,7 +498,6 @@ inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     v[0] = ws.slice(0, prefix, size);
     b.frame_off += prefix;
     for (unsigned i = 0; i < 8; ++i) {
-        v[i].manual_dep = true;
         if (!i) b.args.add_inout(v[i]);
         else if (!(mask & (1u << i)) && ((i == 6 && !in.rescan) || (i == 7 && has_head))) b.args.add_output(v[i]);
         else b.args.add_input(v[i]);
@@ -621,9 +616,6 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
         if (slot) v[6] = ws.slice(0, fa, slot < 10 ? frame : fa + 4);
         if (slot >= 10) v[7] = ws.slice(0, fa + 4, frame);
     }
-    // The outer graph supplies the K132 and Post dependencies for these indirect accesses.
-    for (auto &view : v)
-        view.manual_dep = true;
     auto &args = b.args;
     for (unsigned i = 0; i < ScanFields; ++i) {
         if (i == 7 && slot < 10) args.add_output(v[i]);
@@ -810,7 +802,6 @@ inline void external_roles(
                 b.views[r == 0 ? 1 : 2 + r] = in.split_k[rank].slice(0, 64 * (rows * r / 6), 64 * (rows * (r + 1) / 6));
         }
         for (unsigned i = 0; i < 8; ++i) {
-            b.views[i].manual_dep = true;
             if ((!server || i >= 3) && receive) b.args.add_inout(b.views[i]);
             else if (!i) b.args.add_inout(b.views[i]);
             else b.args.add_input(b.views[i]);

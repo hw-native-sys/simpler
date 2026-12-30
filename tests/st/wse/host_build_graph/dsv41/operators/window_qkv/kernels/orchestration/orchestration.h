@@ -19,6 +19,7 @@
 #include "../../../qa_norm/kernels/orchestration/orchestration.h"
 #include "../../../window_cache/kernels/orchestration/orchestration.h"
 namespace dsv41::window_qkv {
+constexpr unsigned kernel_id(bool compensated) { return compensated ? 137 : 17; }
 
 // ── Business Types ────────────────────
 using window_cache::frame_offset;
@@ -28,7 +29,6 @@ struct Placement {
     auto key() const { return std::tie(device, core); }
 };
 
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 namespace L = ::layout;
@@ -39,7 +39,7 @@ struct Columns {
 
 struct Fields : qa_norm::Fields,
                 window_cache::Fields {
-    bool compensated = true, separate = false, managed = false, track_hidden = false;
+    bool compensated = true, separate = false;
     std::array<Tensor, 80> qa_gamma;
     std::array<Tensor, 64> query_weight;
     std::array<Tensor, 40> kv_weight;
@@ -60,8 +60,8 @@ constexpr unsigned workspace_bytes(unsigned) { return window_cache::layout::Work
 
 // ── Business Orchestration ────────────
 
-// MLA supplies the graph edges. K14 packets feed QR delivery on the query branch.
-inline Tasks normalize(const Groups &, const Fields &f, const std::array<Tensor, 80> &qa, const Tasks &deps) {
+// K14 packets feed QR delivery on the query branch.
+inline void normalize(const Groups &, const Fields &f, const std::array<Tensor, 80> &qa) {
     std::array<Tensor, 80> gamma;
     for (unsigned r = 0; r < 80; ++r) {
         if (f.separate) gamma[r] = f.qa_gamma[r];
@@ -71,25 +71,20 @@ inline Tasks normalize(const Groups &, const Fields &f, const std::array<Tensor,
             gamma[r] = f.models[it - f.deployment.cores.begin()].slice(0, 0, 256);
         }
     }
-    return qa_norm::normalize(f, qa, gamma, deps);
+    qa_norm::normalize(f, qa, gamma);
 }
 
 // K18 copies the reduced sum back into each KV record. The first 32 projection
 // ranks borrow that slice for K20 along with core-ordered rotation and local gamma.
-inline Tasks compute(const Groups &, const Fields &f, const Tasks &deps) {
+inline void compute(const Groups &graph, const Fields &f) {
     std::array<Tensor, 32> sums, rotations, gamma;
     for (unsigned rank = 0; rank < 32; ++rank) {
         sums[rank] = f.kv[f.deployment.kv_index(rank)].slice(0, L::SumOffset, L::CommOffset);
         rotations[rank] = f.rotation[24 * (rank % 4) + 16 + f.deployment.shard_index(rank) % 8];
         gamma[rank] = f.separate ? f.gamma[rank] : f.models[f.deployment.kv[rank]].slice(0, 67584, 67840);
     }
-    return window_cache::compute(f, sums, rotations, gamma, deps);
-}
-
-// K221 consumes the K20 shards. FA waits for replication and query gather
-// before reading the same window views through MLA's receiver permutation.
-inline Tasks replicate(const Groups &graph, const Fields &f, const Tasks &deps) {
-    return window_cache::replicate(graph, f, deps);
+    const auto shards = window_cache::compute(f, sums, rotations, gamma);
+    window_cache::replicate(graph, f, shards);
 }
 
 // ── Field Decoding ────────────────────
@@ -101,7 +96,6 @@ inline void decode_fields(Fields &f, const ChipTaskArgs &root, const Columns &co
             v = root.tensor(first++).ref();
             if (v.dtype != dtype || !v.is_contiguous || v.nbytes() != bytes)
                 throw std::invalid_argument("invalid Window field");
-            v.manual_dep = true;
         }
     };
     column(f.window, columns.window, DataType::UINT8, 139264);
@@ -117,8 +111,7 @@ inline void decode_fields(Fields &f, const ChipTaskArgs &root, const Columns &co
 // ── Leaf Tasks ────────────────────────
 
 // K137 consumes the delivered QR packets and publishes BF16 rows for query gather.
-inline Tasks
-project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &delivered, const Tasks &deps) {
+inline TaskId project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &delivered) {
     std::vector<CoreTaskArgs> blocks(64);
     std::vector<std::array<Tensor, 4>> views(64);
     WseLaunchSpec launch;
@@ -131,9 +124,7 @@ project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &del
             f.separate ? f.query_weight[rank] : f.models[o].slice(0, 256, 676096),
             f.rotation[f.deployment.rotation_index(rank)]
         };
-        for (auto &x : v)
-            x.manual_dep = true;
-        if (f.managed) v[1].manual_dep = false;
+
         blocks[rank].add_output(v[0]);
         blocks[rank].add_input(v[1], v[2], v[3]);
         launch.placement.emplace_back(f.deployment.cores[o]);
@@ -141,10 +132,9 @@ project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &del
     }
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
-    args.set_dependencies(deps.data(), deps.size());
-    auto task = rt_submit_wse_task(f.compensated ? 137 : 17, args, launch);
+    auto task = rt_submit_wse_task(kernel_id(f.compensated), args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 inline void prepare_kv_reduce(
@@ -153,8 +143,7 @@ inline void prepare_kv_reduce(
 
 // K18 consumes hidden delivery on 40 cores. PE 0 reduces 16 KiB per rank,
 // then all four PEs copy their quarters back before K20 can read the sums.
-inline Tasks
-project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &delivered, const Tasks &deps) {
+inline void project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &delivered) {
     const auto device = rt_wse_device_id();
     const auto group = f.kv_group;
     std::vector<CoreTaskArgs> blocks(40);
@@ -177,15 +166,13 @@ project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &d
             f.kv[f.deployment.kv_index(rank)], delivered[rank],
             f.separate ? f.kv_weight[rank] : f.models[f.deployment.kv[rank]].slice(0, 0, 67584)
         };
-        for (auto &x : v)
-            x.manual_dep = true;
+
         const auto &key = v[0];
         const auto win = rt_wse_local_sram(core);
         const auto addr = key.buffer.addr + key.start_offset;
         const auto offset = frame_offset(win.base, win.bytes, addr, key.nbytes(), kv_body + L::KV_REQUIRED, 64);
         placements[rank] = {device, core, static_cast<uint32_t>(offset + kv_body)};
         frames[rank] = reinterpret_cast<uint8_t *>(addr + kv_body);
-        if (f.managed || f.track_hidden) v[1].manual_dep = false;
         blocks[rank].add_inout(v[0]);
         blocks[rank].add_input(v[1], v[2]);
         blocks[rank].add_scalar(rank, device, group);
@@ -197,10 +184,8 @@ project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &d
     args.launch_spec.set_require_sync_start(true);
     prepare_kv_reduce(device, placements, frames);
     graph(group, members, true);
-    args.set_dependencies(deps.data(), deps.size());
-    auto task = rt_submit_wse_task(18, args, launch);
+    rt_submit_wse_task(18, args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
-    return {task.task_id()};
 }
 
 inline void prepare_kv_reduce(

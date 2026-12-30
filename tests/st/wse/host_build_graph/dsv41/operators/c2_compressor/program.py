@@ -95,7 +95,7 @@ class Program:
         return binding.worker.register(self.chip(args.scalar(2), cache=binding.cache is not None))
 
 
-def c2_children(*, build_dir, graph=False):
+def c2_children(*, build_dir, graph=False, compiled=None):
     """Bind flash normalization and fused K to the L2 entry owned by the layer."""
     root = Path(build_dir)
     (root / "compress").mkdir(parents=True, exist_ok=True)
@@ -109,7 +109,7 @@ def c2_children(*, build_dir, graph=False):
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
-    return [(61, core), (250 if graph else 132, k_children(build_dir=root / "key")[0][1])]
+    return [(61, core), (250 if graph else 132, k_children(build_dir=root / "key", compiled=compiled)[0][1])]
 
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=False):

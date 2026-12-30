@@ -17,8 +17,8 @@ static void project_qa_columns(uint8_t *local, uint8_t *model, unsigned pe) {
     static_assert(PanelK == 128);
     CubeTileM32<F8, 8, PanelK> input;
     CubeTileM32<E8, 8, PanelK / 32> input_scale;
-    global_tensor<F8, RowMajor<8, PanelK>> input_rows(at<F8>(local, layout::CUBE_A));
-    global_tensor<E8, RowMajor<8, PanelK / 32>> input_scales(at<E8>(local, layout::CUBE_AS));
+    global_tensor<F8, RowMajor<8, PanelK>> input_rows(at<F8>(local, layout::CUBE_A - layout::STATISTICS));
+    global_tensor<E8, RowMajor<8, PanelK / 32>> input_scales(at<E8>(local, layout::CUBE_AS - layout::STATISTICS));
     TLOAD(input, input_rows);
     TLOAD(input_scale, input_scales);
 
@@ -35,7 +35,7 @@ static void project_qa_columns(uint8_t *local, uint8_t *model, unsigned pe) {
         TLOAD(weight_scale, weight_scales);
         dsv41::Acc result;
         TMATMUL_MX(result, input, input_scale, weight, weight_scale);
-        global_tensor<float, RowMajor<8, 1280>> output(at<float>(local, layout::PACKED) + n);
+        global_tensor<float, RowMajor<8, 1280>> output(at<float>(local, layout::PACKED - layout::STATISTICS) + n);
         TSTORE(output, result);
     }
 }
@@ -43,18 +43,18 @@ static void project_qa_columns(uint8_t *local, uint8_t *model, unsigned pe) {
 static void write_coefficients(uint8_t *local, uint8_t *model, unsigned pe) {
     const unsigned first = 2 * pe;
     hc_qa_math::finish_coefficients(
-        at<float>(local, layout::STATISTICS) + 32 * first, at<float>(model, layout::SCALES),
-        at<float>(model, layout::BASE), at<float>(local, layout::COEFFICIENTS) + 24 * first
+        at<float>(local, 0) + 32 * first, at<float>(model, layout::SCALES), at<float>(model, layout::BASE),
+        at<float>(local, layout::COEFFICIENTS - layout::STATISTICS) + 24 * first
     );
 }
 
 static void finalize(uint8_t *local, uint8_t *model, unsigned pe) {
     const unsigned pitch = 1280;
     for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t) {
-        auto *q = at<float>(local, layout::PACKED) + t * pitch;
+        auto *q = at<float>(local, layout::PACKED - layout::STATISTICS) + t * pitch;
         for (unsigned n = 0; n < 1280; n += 32) {
             Memory<float, 32> ms(q + n);
-            Memory<BF, 32> md(at<BF>(local, layout::QA) + t * 1280 + n);
+            Memory<BF, 32> md(at<BF>(local, layout::QA - layout::STATISTICS) + t * 1280 + n);
             Vector<float, 32> src;
             Vector<BF, 32> dest;
             TLOAD(src, ms);
@@ -76,12 +76,16 @@ extern "C" void kernel_entry(int64_t *args) {
         project_qa_columns(local, address(args[1]), pe);
         pipe_sync();
         block.sync();
-        const auto &table = *reinterpret_cast<const layout::Table<FrontMembers> *>(local + layout::PACKED_TABLE_OFF);
+        const auto &table = *reinterpret_cast<const layout::Table<FrontMembers> *>(
+            local + (layout::PACKED_TABLE_OFF - layout::STATISTICS)
+        );
         if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::QA_PAYLOAD, wse::ReduceOp::SUM);
         pipe_sync();
         block.sync();
         constexpr uint32_t chunk = layout::QA_PAYLOAD / 4;
-        peer::copy_bytes(local + layout::PACKED + pe * chunk, temp + layout::COMM_DST + pe * chunk, chunk);
+        peer::copy_bytes(
+            local + (layout::PACKED - layout::STATISTICS) + pe * chunk, temp + layout::COMM_DST + pe * chunk, chunk
+        );
         pipe_sync();
         block.sync();
         finalize(local, address(args[1]), pe);

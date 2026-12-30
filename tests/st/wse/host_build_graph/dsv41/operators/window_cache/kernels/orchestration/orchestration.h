@@ -63,7 +63,6 @@ inline uint32_t frame_offset(
     return static_cast<uint32_t>(address - window);
 }
 
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 inline bool receiver(unsigned core) { return core % 3 != 2; }
@@ -113,9 +112,9 @@ struct Span {
 // ── Leaf Tasks ────────────────────────
 
 // K20 reads K18 sums and writes one 136-byte shard per writer for K221.
-inline Tasks compute(
+inline TaskId compute(
     const Fields &fields, const std::array<Tensor, 32> &sums, const std::array<Tensor, 32> &rotations,
-    const std::array<Tensor, 32> &gamma, const Tasks &deps
+    const std::array<Tensor, 32> &gamma
 ) {
     if (!fields.valid_rows || fields.valid_rows > 8) throw std::invalid_argument("invalid Window rows");
     std::vector<CoreTaskArgs> computation(32);
@@ -128,8 +127,7 @@ inline Tasks compute(
         const unsigned rank = 4 * (index % 8) + index / 8;
         auto &v = compute_views[rank];
         v = {sums[rank], rotations[rank], gamma[rank], fields.shard[fields.deployment.shard_index(rank)]};
-        for (auto &x : v)
-            x.manual_dep = true;
+
         auto &op = computation[rank];
         op.add_input(v[0], v[1], v[2]);
         op.add_output(v[3]);
@@ -143,17 +141,16 @@ inline Tasks compute(
     }
     CoreTaskArgs compute;
     compute.launch_spec.set_block_num(computation.size());
-    compute.set_dependencies(deps.data(), deps.size());
     auto task = rt_submit_wse_task(20, compute, prepare);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 inline void prepare_exchange(const Fields &args, std::array<Span, 120> &spans);
 
 // K221 synchronizes all 120 owners in group 4. The 80 receivers update the
 // eight requested slots in place. FA may read them only after K221 completes.
-inline Tasks replicate(const Groups &graph, const Fields &args, const Tasks &deps) {
+inline void replicate(const Groups &graph, const Fields &args, TaskId shards) {
     std::array<Span, 120> spans{};
     prepare_exchange(args, spans);
     const auto device = rt_wse_device_id();
@@ -184,8 +181,7 @@ inline Tasks replicate(const Groups &graph, const Fields &args, const Tasks &dep
                 ws.slice(0, spans[slot].begin, spans[slot].end)
             };
         }
-        for (auto &x : v)
-            x.manual_dep = true;
+
         if (receiver(local)) op.add_inout(v[0]);
         else op.add_input(v[0]);
         op.add_input(v[1]);
@@ -199,10 +195,10 @@ inline Tasks replicate(const Groups &graph, const Fields &args, const Tasks &dep
     replicate.launch_spec.set_block_num(replicas.size());
     replicate.launch_spec.set_require_sync_start(true);
     graph(group, members, true);
-    replicate.set_dependencies(deps.data(), deps.size());
-    auto task = rt_submit_wse_task(221, replicate, launch);
+    // The gather tables carry the 32 shard offsets outside the Block argument list.
+    replicate.set_dependencies(&shards, 1);
+    rt_submit_wse_task(221, replicate, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
-    return {task.task_id()};
 }
 
 template <size_t N>

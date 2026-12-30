@@ -68,12 +68,11 @@ inline void orchestrate(const mla_prolog::Groups &graph, Layer &layer) {
     auto &h = layer.history;
     mla_prolog::deliver_context(layer.c, layer.hist_dst, layer.history_workspace, layer.ranks);
 
-    const auto kv = window_qkv::project_kv(graph, h, layer.hist_dst, {});
-    const auto computed = window_qkv::compute(graph, h, kv);
-    const auto written = window_qkv::replicate(graph, h, computed);
-    const auto ready = mla_prolog::orchestrate(graph, layer.front, written);
-    const auto attended = sparse_attn::orchestrate(graph, layer.fa, ready);
-    hc_ffn::orchestrate_wo_hc(graph, layer.tail, attended);
+    window_qkv::project_kv(graph, h, layer.hist_dst);
+    window_qkv::compute(graph, h);
+    const auto visible = mla_prolog::orchestrate(graph, layer.front);
+    sparse_attn::orchestrate(graph, layer.fa, visible);
+    hc_ffn::orchestrate_wo_hc(graph, layer.tail);
 }
 
 // ── Field Decoding ────────────────────
@@ -136,12 +135,8 @@ inline void decode_fields(
     auto &fa = layer.fa;
     auto &[pack, wo, hc] = layer.tail;
     mla_prolog::configure(front, mla_prolog::Draft, cores);
-    front.root = &row.root;
-    front.hc.track_inputs = true;
-    hc.track_outputs = true;
     h.deployment = q.deployment;
     h.separate = true;
-    h.track_hidden = true;
     h.compensated = false;
     h.valid_rows = n;
     q.valid_rows = 7;

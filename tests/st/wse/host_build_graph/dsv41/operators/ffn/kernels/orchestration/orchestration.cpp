@@ -118,13 +118,12 @@ extern "C" void expert_fields_entry(const ChipTaskArgs &root) {
 
     // The shared flow checks model and workspace slices before submitting the gate.
     dsv41::ffn::Groups graph = entry_groups();
-    const auto experts = dsv41::ffn::orchestrate_experts(graph, f, {});
+    dsv41::ffn::orchestrate_experts(graph, f);
     if (keep) {
-        // K136 binds its suffix after expert graph construction and depends on the returned task IDs.
         Activation a{};
         a.group = 3;
         decode_combine(root, first_activation, a);
-        dsv41::ffn::orchestrate_combine(graph, f, a, experts);
+        dsv41::ffn::orchestrate_combine(graph, f, a);
     }
 }
 
@@ -152,7 +151,7 @@ extern "C" void resident_experts_entry(const ChipTaskArgs &root) {
         f.dispatch[r] = root.tensor(240 + r).ref();
     for (unsigned r = 0; r < 4; ++r)
         f.output[r] = root.tensor(348 + r).ref();
-    dsv41::ffn::stage::submit_experts(entry_groups(), f, {});
+    dsv41::ffn::stage::submit_experts(entry_groups(), f);
 }
 
 extern "C" OrchestrationConfig preset_experts_config(const ChipTaskArgs &) {
@@ -177,7 +176,7 @@ extern "C" void preset_experts_entry(const ChipTaskArgs &root) {
     decode_preset(root, f);
 
     dsv41::ffn::Groups graph = entry_groups();
-    dsv41::ffn::stage::submit_experts(graph, f, {});
+    dsv41::ffn::stage::submit_experts(graph, f);
 }
 
 // ── Argument Decoding ─────────────────

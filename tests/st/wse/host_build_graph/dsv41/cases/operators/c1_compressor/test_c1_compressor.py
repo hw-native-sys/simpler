@@ -69,6 +69,9 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     build_dir = tmp_path / "build"
     compiled = c1.build(build_dir=build_dir)
+    if case == "fixed_batch":
+        with pytest.raises(ValueError, match="K prefixes"):
+            compiled.chip(1, cache=True)
     observed = {}
     placement = list(range(30)) + list(range(36, 66)) + list(range(72, 102)) + list(range(108, 138))
     placement[0] = 143

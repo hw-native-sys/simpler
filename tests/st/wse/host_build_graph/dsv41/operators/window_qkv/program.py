@@ -65,7 +65,7 @@ __all__ = [
 # ── Program Build ─────────────────────
 
 
-def window_children(*, build_dir, flash_norm=True, qa_kernel=14, compensated=True, managed=False):
+def window_children(*, build_dir, flash_norm=True, qa_kernel=14, compensated=True, managed=False, compiled=None):
     """Build the five leaves used by the C2 front."""
 
     children = []
@@ -88,7 +88,10 @@ def window_children(*, build_dir, flash_norm=True, qa_kernel=14, compensated=Tru
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
             build_dir=str(target),
         )
-        children.append((qa_kernel if kernel == 14 else kernel, CoreCallable.build(signature=signature, binary=binary)))
+        core = CoreCallable.build(signature=signature, binary=binary)
+        if compiled is not None and kernel in (17, 137):
+            compiled[17, kernel == 137] = core
+        children.append((qa_kernel if kernel == 14 else kernel, core))
     return children
 
 

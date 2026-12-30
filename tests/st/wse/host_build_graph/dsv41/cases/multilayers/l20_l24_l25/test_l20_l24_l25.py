@@ -378,10 +378,12 @@ def _check_controls(chain, inputs, platform):
 
 
 def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work, st_platform):
+    built = program.build(build_dir=wse_chain_work / "l20_l24_l25/build")
     with run_with_worker(
         wse_chain_worker,
         "l20_l24_l25",
         wse_chain_work / "l20_l24_l25",
+        built=built,
         chip_level=requested_chip_level(request),
         device_ids=st_device_ids,
     ) as (chain, inputs, expected):
@@ -413,9 +415,7 @@ def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work, s
         patch.object(wse_chain_worker, "_submit_locked", side_effect=AssertionError("partial chain reached launch")),
         pytest.raises(ValueError, match="EP returns"),
     ):
-        program.deploy(
-            wse_chain_worker, {**inputs, 25: malformed}, built=chain.built[1], build_dir=wse_chain_work / "rejected"
-        )
+        program.deploy(wse_chain_worker, {**inputs, 25: malformed}, built=built, build_dir=wse_chain_work / "rejected")
     assert not wse_chain_worker._fixed_allocations
     with pytest.raises(ValueError, match="closed"):
         program.verify_history(chain)
@@ -455,13 +455,14 @@ def check_combine_row(ep, root, row, core, device, size):
     assert ep.address.base == root + row * size, "wrong shard or offset"
 
 
-def check_combine_reservation(core, layers, segments, extent):
+def check_combine_reservation(core, layers, budgets, extent):
     """K136 notification storage precedes every per-layer workspace on a receiver."""
-    cursor = 32768 * layers
-    for _, _, owner, weight, offset, size in segments:
-        if owner == core and not weight:
-            assert offset == (cursor + 127) // 128 * 128 and size > 0, "unexpected workspace gap"
-            cursor = offset + size
+    stages = [(stage, size) for _, stage, owner, weight, size in budgets if owner == core and not weight]
+    assert stages[:layers] == [("combine", 32768)] * layers
+    cursor = 0
+    for _, size in stages:
+        assert size > 0
+        cursor = (cursor + 127) // 128 * 128 + size
     assert cursor == extent, "workspace fields end at a different byte"
 
 
@@ -509,10 +510,11 @@ def check_combine_columns(binding):
         for name in sizes:
             expected.update((n, name, c) for c in roles.get(name, dense))
     reservations = set()
+    assert not any(col.name.startswith("WO.") for col in model.columns)
     for index, col in enumerate(model.columns, 1):
         if col.name == "layer_workspace" and col.core in dense:
             _, extent = native_span(model.args.tensor(index))
-            check_combine_reservation(col.core, len(layers), model.segments, extent)
+            check_combine_reservation(col.core, len(layers), model.budgets, extent)
             reservations.add(col.core)
         if col.name not in sizes:
             continue

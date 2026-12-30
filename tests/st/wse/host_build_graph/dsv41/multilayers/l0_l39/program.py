@@ -28,7 +28,6 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
 from ...layers.l0_swa import program as swa
-from ...layers.l0_swa.program import checked_children
 from ...layers.l2_c2_full import program as c2_full
 from ...layers.l3_c2_reuse import program as c2_reuse
 from ...layers.l20_c1_full import program as c1_full
@@ -39,10 +38,12 @@ from ...operators.c2_compressor import program as c2
 from ...operators.dspark_target_hidden import program as hidden
 from ...operators.engram import program as engram
 from ...operators.ffn import program as ffn
+from ...operators.hc_ffn import program as hc_ffn
 from ...operators.indexer_qw import program as index
 from ...operators.mla_prolog import program as mla
 from ...operators.retrieval import program as scan
 from ...operators.sparse_attn import program as fa
+from .. import VARIANTS, ProgramKernels, require_variants, stage_column, write_variants
 
 CORES = tuple(36 * q + i for q in range(4) for i in range(30))
 DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
@@ -56,18 +57,20 @@ def build(model):
     """Compile the layout for this placement. No parameter data or predecessor lists enter the binary."""
     root = model.root
     root.mkdir(parents=True, exist_ok=True)
-    _write_layout(root / "backbone_layout.h", model)
+    variants = {step.layer: VARIANTS[step.family] for step in model.steps}
+    _write_layout(root / "backbone_layout.h", model, variants)
     source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
     binary = KernelCompiler("wsesim").compile_orchestration(
         "host_build_graph", str(source), build_dir=str(root), extra_include_dirs=[str(root)]
     )
+    kernels = _children(root, tuple(variants.values()), model.capture, model.engram)
     return build_hbg_callable(
         pools=[(core, POOL_BYTES) for core in CORES],
         signature=model.signature,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
-        children=_children(root, model.steps, model.capture, model.engram),
+        children=require_variants(kernels, variants.values()),
     )
 
 
@@ -124,15 +127,10 @@ def _specs(long_history):
     yield "layer_workspace", m, u, ()
     yield "K221.gather_mask", m, w, ()
     yield "HCQA.work", m, u, (215040,)
-    yield "QANorm.packet", o, u, (132,), 256
     yield "QKV.query", o, b, (8, 512)
     yield "QKV.kv", m, u, (70720,), 70784
     yield "Window.shard", o, u, (136,), 256
-    yield "WO.pack", o, u, (41984,)
-    yield "WO.local", m, u, (313344,)
-    yield "WO.reduce", m, u, (149504,)
     for name, size in (
-        ("WO.attention", 1024),
         ("HCFFN.post_z", 4096),
         ("HCFFN.xffn", 1024),
         ("HCFFN.ffn_coeff", 768),
@@ -153,14 +151,7 @@ def _specs(long_history):
             yield f"Gate.external_q[{j}]", i, u, (j + 1, 5120)
             yield f"Gate.external_s[{j}]", i, u, (j + 1, 160)
     yield "Gate.selection", o, u, (48,)
-    yield "Gate.pair", o, u, (128,)
-    yield "Gate.selected", o, u, (384,)
-    yield "Gate.dispatch.routed", o, u, (84616,)
     yield "Gate.dispatch.shared", m, u, (84616,)
-    yield "FFN.output.routed", o, u, (163840,)
-    yield "FFN.output.shared", m, u, (163840,)
-    yield "FFN.local.routed", o, u, (3, 2048)
-    yield "FFN.local.shared", o, u, (4096,)
     yield "FFN.packed.routed", o, u, (3, 1024)
     yield "FFN.packed.shared", o, u, (2048,)
     yield "Engram.image_mask", i, u, (8,), 64
@@ -223,7 +214,6 @@ def _specs(long_history):
 def _order(name):
     if name in (
         "HCQA.work",
-        "QANorm.packet",
         "Gate.selection",
         "Engram.image_mask",
         "first.x",
@@ -322,34 +312,18 @@ def _layer(batch, step, sample, remote, table, capture):
     return fields, plans, (physical(query, 16), physical(kv, 10), inputs["pack_cores"])
 
 
-def _segments(model, plans, core, weights):
-    # Place all Combine notification targets before any other workspace on these cores.
-    data = bytearray()
-    if not weights and core in DENSE:
-        data.extend(bytes(32768 * len(plans)))
-    for n, stages in plans.items():
-        for stage, (images, sizes) in stages.items():
-            value = (images if weights else sizes).get(core)
-            if not value:
-                continue
-            if weights and not isinstance(value, bytes):
-                raise TypeError(f"{stage} requires a read-only weight image")
-            offset = (len(data) + 127) // 128 * 128
-            data.extend(bytes(offset - len(data)))
-            size = len(value) if weights else value
-            data.extend(value if weights else bytes(size))
-            model.segments.append((n, stage, core, weights, offset, size))
-    if not data:
-        raise ValueError(f"empty model or workspace on core {core}")
-    return bytes(data)
-
-
 def _columns(model, fields, plans):
     columns = []
     for name, tag, dtype, shape, *pitch in _specs(model.long_history):
         if name in ("ModelWeights", "layer_workspace"):
             for core in CORES:
-                data = _segments(model, plans, core, name == "ModelWeights")
+                data = stage_column(
+                    model.budgets,
+                    plans,
+                    core,
+                    name == "ModelWeights",
+                    ffn.COMBINE_WORKSPACE_BYTES if core in DENSE else 0,
+                )
                 columns.append(Column(name, core, tag, dtype, (len(data),), len(data), (-1,), data))
             continue
         by_core = fields.pop(name, {})
@@ -361,14 +335,22 @@ def _columns(model, fields, plans):
     if fields:
         raise ValueError(f"unbound graph fields {tuple(fields)}")
     count = len(model.caches) + len(columns)
-    expected = {40: 3193 + 80 * model.capture, 7: 3163, 6: 3658}[len(model.steps)]
+    expected = {40: 2631 + 80 * model.capture, 7: 2601, 6: 3096}[len(model.steps)]
     if len(model.steps) == 40 and not model.engram:
         expected -= 104
     if count != expected:
         raise ValueError(f"backbone expected {expected} fields, got {count}")
-    if columns[360 - len(model.caches)].name != "QANorm.packet":
-        raise ValueError("unexpected backbone QA Norm column")
+    if columns[360 - len(model.caches)].name != "QKV.query":
+        raise ValueError("unexpected backbone QKV column")
     return columns
+
+
+def _validate_index(step, sample, long_history):
+    if step.family in ("c1_full", "c1_reindex") and index.transform_mode(sample.options):
+        raise ValueError("Backbone requires direct C1 index quantization")
+    n = step.layer
+    if n >= 2 and sample.options["index_start"] != (1 if n < 20 else 640 if long_history else 8):
+        raise ValueError(f"invalid L{n} index start")
 
 
 def _prepare(batch, model, samples, boundary):
@@ -384,6 +366,7 @@ def _prepare(batch, model, samples, boundary):
                 raise ValueError("invalid embedded L0 input")
             operands, gamma = sample.front
             sample = replace(sample, front=((x, mix, *operands[2:]), gamma))
+        _validate_index(step, sample, model.long_history)
         # The physical history and its logical page map have one producer, even on a rescan.
         if step.cache == n:
             values = sample.attention
@@ -405,10 +388,12 @@ def _prepare(batch, model, samples, boundary):
             tables[n] = table
             if n == 20:
                 basis = index.index_cache_basis(sample.options)
+                split_pages = np.array(sample.index["history"][0], copy=True)
         if step.family == "c1_reindex":
             index.require_index_cache_basis(basis, sample.options)
-        if n >= 2 and sample.options["index_start"] != (1 if n < 20 else 640 if model.long_history else 8):
-            raise ValueError(f"invalid L{n} index start")
+            # Only the split page order travels with the borrowed K/S storage.
+            history = (split_pages, *sample.index["history"][1:])
+            sample = replace(sample, index=dict(sample.index, history=history))
         data, plans[n], model.projections[n] = _layer(
             batch, step, sample, remote, tables.get(step.cache), model.capture
         )
@@ -448,7 +433,11 @@ def _allocate(batch, model):
         offset = address.base - windows[core].base
         if offset < 0 or offset % 128 or address.nbytes != col.size:
             raise ValueError("invalid SRAM column allocation")
-        if col.name == "layer_workspace" and core in DENSE and offset + 32768 * len(model.steps) > 1 << 27:
+        if (
+            col.name == "layer_workspace"
+            and core in DENSE
+            and offset + ffn.COMBINE_WORKSPACE_BYTES * len(model.steps) > 1 << 27
+        ):
             raise MemoryError("Combine notification offsets exceed 27 bits")
         spans[core].append((offset, offset + (col.size + 127) // 128 * 128))
         register = {Tag.INPUT: batch.input, Tag.OUTPUT_EXISTING: batch.output, Tag.INOUT: batch.workspace}[col.tag]
@@ -545,7 +534,7 @@ class Backbone:
         self.pool_data = {}
         self.scans = set()
         self.rows = {}
-        self.segments = []
+        self.budgets = []
         self.projections = {}
         self.peak_bytes = {}
         self.signature = []
@@ -632,42 +621,48 @@ def _geometry(col):
     if (
         len(col.layers) > 1
         or not shape
-        or col.name in ("QKV.query", "Window.shard", "WO.pack", "WO.local", "WO.reduce", "rotation")
+        or col.name in ("QKV.query", "Window.shard", "rotation")
         or col.name.startswith("Indexer.")
     ):
         return (len(col.layers), *shape), (col.stride // get_element_size(col.dtype), *strides)
     return shape, strides
 
 
-def _children(root, steps, capture, lookup):
+def _children(root, variants, capture, lookup):
+    compiled = {}
     children = [
-        *mla.mla_children(build_dir=root / "mla", managed=True, flash_norm=True),
-        *c2.c2_children(build_dir=root / "c2", graph=True),
-        *c1.c1_children(build_dir=root / "c1"),
-        *index.index_children(build_dir=root / "index", mixed=True),
+        *mla.mla_children(build_dir=root / "mla", managed=True, flash_norm=True, compiled=compiled),
+        *c2.c2_children(build_dir=root / "c2", graph=True, compiled=compiled),
+        *c1.c1_children(build_dir=root / "c1", compiled=compiled),
+        *index.index_children(build_dir=root / "index", mixed=True, compiled=compiled),
         *scan.scan_children(build_dir=root / "scan"),
-        *fa.fa_children(build_dir=root / "fa"),
+        *fa.fa_children(build_dir=root / "fa", compiled=compiled),
     ]
-    if any(step.family == "c2_reuse" for step in steps):
-        children.extend(fa.fa_children(build_dir=root / "reuse", c2_reuse=True, kernel=251))
+    for v in set(variants):
+        if v.family == "c2_reuse":
+            children.extend(
+                fa.fa_children(build_dir=root / "reuse", c2_reuse=True, kernel=v.registrations[134], compiled=compiled)
+            )
     if lookup:
         children.extend(engram.engram_children(build_dir=root / "engram"))
-    # The two WO and expert variants share their other leaf implementations.
-    for compensated in (False, True):
-        mapping = {101: 247 if compensated else 101, 244: 245 if compensated else 248, 238: 252 if compensated else 238}
-        for kid, child in ffn.local_tail_children(
-            build_dir=root / ("compensated" if compensated else "plain"),
-            compensated_wo_a=compensated,
-            compensated_projection=compensated,
-            keep=True,
+    for compensated in sorted({v.compensated_wo for v in variants}):
+        ids = next(v.registrations for v in variants if v.compensated_wo == compensated)
+        for kid, child in hc_ffn.wo_hc_children(
+            build_dir=root / f"wo_{compensated}", compensated_wo_a=compensated, compiled=compiled
         ):
-            children.append((mapping.get(kid, kid), child))
+            children.append((ids.get(kid, kid), child))
+    for compensated in sorted({v.compensated_ffn for v in variants}):
+        group = [v for v in variants if v.compensated_ffn == compensated]
+        for kid, child in ffn.expert_children(
+            build_dir=root / f"experts_{compensated}", compensated_projection=compensated, keep=True, compiled=compiled
+        ):
+            children.extend((target, child) for target in sorted({v.registrations.get(kid, kid) for v in group}))
     if capture:
         children.append(hidden.child(root / "target_hidden"))
-    return checked_children(children)
+    return ProgramKernels.build(children, variants, compiled)
 
 
-def _write_layout(path, model):
+def _write_layout(path, model, variants):
     """Describe typed parent allocations, participating layers and per-stage byte extents."""
 
     def array(numbers):
@@ -677,10 +672,13 @@ def _write_layout(path, model):
         print("#pragma once\nnamespace dsv41::backbone {", file=out)
         print("constexpr bool Capture =", str(model.capture).lower(), ";", file=out)
         print("constexpr unsigned External =", len(model.signature), ";", file=out)
+        write_variants(out, variants.values())
         print("constexpr Deployment Layers[] = {", file=out)
         for n, (query, kv, pack) in model.projections.items():
             start = 8 if n < 2 else 1 if n < 20 else 640 if model.long_history else 8
-            print(array((n, start, array(query), array(kv), array(pack))) + ",", file=out)
+            print(
+                array((n, start, f"{variants[n].family}_variant", array(query), array(kv), array(pack))) + ",", file=out
+            )
         print("};\nconstexpr unsigned Pools[] =", array(model.caches), ";", file=out)
         print("constexpr Column Columns[] = {", file=out)
         for col in model.columns:
@@ -703,7 +701,7 @@ def _write_layout(path, model):
                 + ",",
                 file=out,
             )
-        print("};\nconstexpr Segment Segments[] = {", file=out)
-        for n, stage, core, weight, offset, size in model.segments:
-            print(array((n, f'"{stage}"', core, int(weight), offset, size)) + ",", file=out)
+        print("};\nconstexpr StageBudget Budgets[] = {", file=out)
+        for n, stage, core, weight, size in model.budgets:
+            print(array((n, f'"{stage}"', core, int(weight), size)) + ",", file=out)
         print("};\n}", file=out)

@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -23,22 +24,23 @@
 #include "../../../weights/kernels/orchestration/orchestration.h"
 #include "../../../indexer_qw/kernels/orchestration/layout.h"
 namespace dsv41::q {
+constexpr unsigned kernel_id(bool fused) { return fused ? 249 : 130; }
+
 using namespace dsv41_frontend;
 using namespace indexer_qw;
 
 // ── Business Types ────────────────────
-using Tasks = std::vector<TaskId>;
 struct Stage {
     std::vector<unsigned> cores;
     std::vector<std::array<Tensor, 5>> rows;
 };
-inline Tasks submit_stage(const Stage &stage, unsigned kernel, unsigned mode, const Tasks &ready);
+inline TaskId submit_stage(const Stage &stage, unsigned kernel, unsigned mode, const std::vector<TaskId> &ready);
 inline Stage decode_stage(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned n, const Stage *local);
 
 // ── Business Orchestration ────────────
-inline Tasks orchestrate(
-    const weights::Groups &, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, Tasks ready = {},
-    const std::vector<Tensor> &packets = {}
+inline void orchestrate(
+    const weights::Groups &, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar,
+    const std::vector<Tensor> &packets, std::optional<TaskId> packet_source
 ) {
     if (scalar + 5 > root.scalar_count()) throw std::invalid_argument("missing Q stages");
     const auto mask = root.scalar<unsigned>(scalar++);
@@ -71,14 +73,16 @@ inline Tasks orchestrate(
     }
     for (auto &row : post.rows)
         ropes.push_back(row[1]);
+    // The exchange tables encode the source and receiver addresses outside the task arguments.
+    std::vector<TaskId> ready;
+    if (packet_source) ready.push_back(*packet_source);
     if (mask & 1) ready = {indexer_exchange::submit(root, tensor, scalar, ready, {}, sources)};
     if (mask & 2) ready = {indexer_exchange::submit(root, tensor, scalar, ready, sources, replicas)};
-    if (nqb) ready = submit_stage(projection, kernel, 513, ready);
+    if (nqb) ready = {submit_stage(projection, kernel, 513, ready)};
     if (mask & 4) ready = {indexer_exchange::submit(root, tensor, scalar, ready, halves, ropes)};
-    if (npost) ready = submit_stage(post, kernel, 2, ready);
+    if (npost) ready = {submit_stage(post, kernel, 2, ready)};
     if (mask & 8) ready = {indexer_exchange::submit(root, tensor, scalar, ready)};
     if (mask & 16) ready = {indexer_exchange::submit(root, tensor, scalar, ready)};
-    return ready;
 }
 
 // ── Field Decoding ────────────────────
@@ -104,7 +108,6 @@ decode_stage(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsig
             }
             if (tensor >= root.tensor_count()) throw std::invalid_argument("short Q fields");
             v = root.tensor(tensor++).ref();
-            v.manual_dep = true;
             if (v.dtype != DataType::UINT8 || !v.is_contiguous) throw std::invalid_argument("invalid Q stage operand");
             weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset, v.nbytes(), 1, 1);
         }
@@ -114,7 +117,7 @@ decode_stage(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsig
 }
 
 // ── Leaf Tasks ────────────────────────
-inline Tasks submit_stage(const Stage &stage, unsigned kernel, unsigned mode, const Tasks &ready) {
+inline TaskId submit_stage(const Stage &stage, unsigned kernel, unsigned mode, const std::vector<TaskId> &ready) {
     const unsigned n = stage.rows.size();
     std::vector<CoreTaskArgs> blocks(n);
     WseLaunchSpec launch;
@@ -135,13 +138,13 @@ inline Tasks submit_stage(const Stage &stage, unsigned kernel, unsigned mode, co
     invocation.set_dependencies(ready.data(), ready.size());
     auto task = rt_submit_wse_task(kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("Q stage failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 inline constexpr unsigned MaxExtSendsPerBlock = 8;
 
 // QB writes one half-head per token on each QR rank. Post is the next reader.
-inline std::vector<TaskId> project(const IndexInputs &f, const std::vector<TaskId> &ready) {
+inline TaskId project(const IndexInputs &f) {
     std::vector<CoreTaskArgs> blocks(64);
     std::vector<std::array<Tensor, 5>> views(64);
     WseLaunchSpec launch;
@@ -175,13 +178,6 @@ inline std::vector<TaskId> project(const IndexInputs &f, const std::vector<TaskI
             v[4] = f.models[o].slice(0, panel + 81920, panel + 84480);
         }
         auto &block = blocks[r];
-        for (auto &view : v)
-            view.manual_dep = true;
-        // Managed K226 replicas remain logical until both Window Query and QB have read them.
-        if (f.managed) {
-            v[1].manual_dep = false;
-            if (!f.c1 || r % 2 == 0) v[2].manual_dep = false;
-        }
         block.add_inout(v[0]);
         for (unsigned j = 1; j < 5; ++j)
             block.add_input(v[j]);
@@ -193,10 +189,9 @@ inline std::vector<TaskId> project(const IndexInputs &f, const std::vector<TaskI
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(64);
-    invocation.set_dependencies(ready.data(), ready.size());
-    auto task = rt_submit_wse_task(f.kernel, invocation, launch);
+    auto task = rt_submit_wse_task(kernel_id(f.fused_index), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K130 submission failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 struct PostPlan {
@@ -251,7 +246,7 @@ struct PostPlan {
 
 // K130 waits for W, QB and K216. Receiver blocks
 // precede sender-only blocks. Scan may read the Q records and W rows after Post finishes.
-inline std::vector<TaskId> post(const IndexInputs &f, const std::vector<TaskId> &ready) {
+inline void post(const IndexInputs &f, std::optional<TaskId> query_publication = std::nullopt) {
     PostPlan plan(f);
     plan.bind_receivers();
     WseLaunchSpec launch;
@@ -263,10 +258,9 @@ inline std::vector<TaskId> post(const IndexInputs &f, const std::vector<TaskId> 
     plan.bind_senders(launch, ext_src_views);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
-    invocation.set_dependencies(ready.data(), ready.size());
-    auto task = rt_submit_wse_task(f.kernel, invocation, launch);
+    if (query_publication) invocation.set_dependencies(&*query_publication, 1);
+    rt_submit_wse_task(kernel_id(f.fused_index), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K130 submission failed");
-    return {task.task_id()};
 }
 
 // A receiver on the reduction core reads W locally. Every other receiver writes one 64-byte row.
@@ -295,8 +289,6 @@ inline void PostPlan::bind_receivers() {
             v[2] = f.angles[o].slice(0, 0, 256);
             v[4] = f.angles[o].slice(0, 256, 512);
         }
-        for (auto &view : v)
-            view.manual_dep = true;
     }
 }
 
@@ -601,10 +593,8 @@ inline void PostPlan::bind_senders(WseLaunchSpec &launch, std::vector<std::array
                 v[0] = f.result;
                 for (unsigned j = 1; j < 5; ++j)
                     v[j] = f.workspace[o].slice(0, begin + 512 * (j - 1), begin + 512 * j);
-                for (auto &view : v) {
-                    view.manual_dep = true;
+                for (const auto &view : v)
                     sender.add_input(view);
-                }
             } else {
                 if (chunk != 8 || f.rank[o] >= 64 || f.token[o] < 8)
                     throw std::invalid_argument("invalid external QB source");
@@ -612,7 +602,6 @@ inline void PostPlan::bind_senders(WseLaunchSpec &launch, std::vector<std::array
                     v[j] = f.workspace[o].slice(
                         0, begin + f.half() * j, begin + (j == 4 ? 8 * f.half() : f.half() * (j + 1))
                     );
-                    v[j].manual_dep = true;
                     sender.add_input(v[j]);
                 }
             }

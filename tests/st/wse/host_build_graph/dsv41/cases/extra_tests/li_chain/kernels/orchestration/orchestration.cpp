@@ -55,21 +55,21 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     };
 
     // Only Q consumes the optional K14 packets. Projection weights use the independent norm operands.
-    std::vector<TaskId> ready;
+    std::optional<TaskId> packet_source;
     std::vector<Tensor> packets;
     if (root.scalar<uint64_t>(0)) {
         qa_norm::Fields fields;
         qa_norm::Inputs qa, gamma;
         qa_norm::decode_fields(root, fields, qa, gamma, tensor, scalar);
         if (fields.count != 80 || fields.publish) throw std::invalid_argument("LI requires 80 QR packets");
-        ready = qa_norm::normalize(fields, qa, gamma, {});
+        packet_source = qa_norm::normalize(fields, qa, gamma);
         packets.assign(fields.packet.begin(), fields.packet.end());
     }
-    q::orchestrate(graph, root, tensor, scalar, ready, packets);
-    weights::orchestrate(graph, root, tensor, scalar, {});
+    q::orchestrate(graph, root, tensor, scalar, packets, packet_source);
+    weights::orchestrate(graph, root, tensor, scalar);
 
     // A local latent view needs no delivery task.
-    k::orchestrate(graph, root, tensor, scalar, {}, true, root.scalar<uint64_t>(1) != 0);
+    k::orchestrate(graph, root, tensor, scalar, true, root.scalar<uint64_t>(1) != 0);
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("unconsumed LI fields");
 }

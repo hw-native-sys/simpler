@@ -69,8 +69,8 @@ graph pool. It connects L0 to the first activation and L1 to the L0
 Combine output, including pre-mix. It calls `validate_private_windows`
 before submitting any task. The parent supplies the groups for nested
 execution and sets `row.engram` for active L1 requests. Fully masked
-requests skip the lookup. `orchestrate` returns expert predecessors
-to the parent, which submits K136 and owns the activation until its last
+requests skip the lookup. The parent submits K136 with the packed expert
+views and owns the resulting activation until its last
 reader. The three transfers from Core 128 to 127 each carry 1024 bytes.
 
 ## Observations

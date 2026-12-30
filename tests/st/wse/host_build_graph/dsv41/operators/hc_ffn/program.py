@@ -69,7 +69,7 @@ class Program:
 # ── Program Build ─────────────────────
 
 
-def wo_hc_children(*, build_dir, compensated_wo_a=True):
+def wo_hc_children(*, build_dir, compensated_wo_a=True, compiled=None):
     from ..wo_input import program as pack  # noqa: PLC0415
     from ..wo_projection import program as wo  # noqa: PLC0415
 
@@ -77,7 +77,10 @@ def wo_hc_children(*, build_dir, compensated_wo_a=True):
     root = Path(build_dir)
     return [
         (26, pack.build_field_core(build_dir=root / "pack")),
-        (101, wo.build_field_core(build_dir=root / "projection", compensated_wo_a=compensated_wo_a)),
+        (
+            101,
+            wo.build_field_core(build_dir=root / "projection", compensated_wo_a=compensated_wo_a, compiled=compiled),
+        ),
         (234, build_field_core(build_dir=root / "hc")),
     ]
 
@@ -141,7 +144,7 @@ def wo_hc_plan(inputs, pack_cores, *, placement=None):
     """Concatenate projection and HC weights, then size the K26 and HC scratch slices per Core."""
     from ..wo_projection import program as wo  # noqa: PLC0415
 
-    owners, _, ranks = _owners(inputs, pack_cores, placement)
+    owners, slots, ranks = _owners(inputs, pack_cores, placement)
     if "wo" in inputs:
         projection = wo.encode_weights(inputs["wo"])
         hc = _encode_weights(inputs["ffn"])
@@ -154,16 +157,19 @@ def wo_hc_plan(inputs, pack_cores, *, placement=None):
     for rank, core in enumerate(owners):
         weights[core] = weights.get(core, b"") + _weight_record(hc, rank)
         workspace[core] = workspace.get(core, 0) + 65536
+    if inputs.get("publish_layer_output"):
+        # Budget complete K26/WO handoffs on their actual owners, including any remote input staging.
+        for core in pack_cores:
+            workspace[core] += 41984
+        for core in slots:
+            budget = 150528 if core not in ranks else 314368 if core in pack_cores else 348160
+            workspace[core] = workspace.get(core, 0) + budget
     return weights, workspace
 
 
 def graph_fields(inputs, pack_cores):
-    owners, slots, ranks = _owners(inputs, pack_cores)
+    owners, _, _ = _owners(inputs, pack_cores)
     return {
-        "WO.pack": dict.fromkeys(sorted(pack_cores)),
-        "WO.local": {c: bytes(313344 if c in pack_cores else 347136) for c in sorted(ranks)},
-        "WO.reduce": dict.fromkeys(sorted(set(slots) - ranks.keys()), bytes(149504)),
-        "WO.attention": dict.fromkeys(slots),
         "HCFFN.post_z": dict.fromkeys(owners),
         "HCFFN.xffn": dict.fromkeys(owners),
         "HCFFN.ffn_coeff": dict.fromkeys(owners),

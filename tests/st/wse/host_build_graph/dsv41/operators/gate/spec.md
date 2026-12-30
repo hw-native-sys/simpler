@@ -60,8 +60,8 @@ workspace before the dispatch barrier. Only the 120 owners join that
 barrier. The eight selection rows follow the resulting score order.
 
 Standalone execution waits for K238 before reading any result. In
-`ffn::orchestrate_experts`, the explicit K238 → K244 edge covers all 108
-manual dispatch replicas. K244 exchanges missing counts in slot order
+`ffn::orchestrate_experts`, K244 reads the dispatch replicas written by
+K238 through tracked tensor views. K244 exchanges missing counts in slot order
 from roots 0, 30, 60 and 90 before the Up projection. The transfer starts
 at byte 84480 and covers eight count bytes plus 128 origin bytes when
 publishing. K136 then consumes the retained selections and packed rows.

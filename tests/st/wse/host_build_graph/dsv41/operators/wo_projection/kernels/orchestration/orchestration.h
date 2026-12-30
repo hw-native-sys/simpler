@@ -26,8 +26,9 @@
 // ── Business Types ────────────────────
 
 namespace dsv41::wo_projection {
+constexpr unsigned kernel_id(bool compensated) { return compensated ? 247 : 101; }
+
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
-using Tasks = std::vector<TaskId>;
 
 #include "layout.h"
 namespace stage {
@@ -42,7 +43,7 @@ struct OutputHeader {
 struct Inputs {
     std::array<Tensor, Slots> arenas, attention;
     std::array<unsigned, Slots> cores, projection;
-    unsigned kernel = 101;
+    bool compensated_wo = false;
     std::array<std::array<Tensor, 6>, Projections> fields;
     unsigned group, exchange;
 };
@@ -52,8 +53,8 @@ struct Inputs {
 // Both layer and resident producers store eight MX rows after the head prefix.
 inline void bind_pack(std::array<Tensor, 6> &fields, const Tensor &record) {
     constexpr uint32_t codes[] = {8, 4096}, scales[] = {8, 128};
-    fields[0] = record.slice(0, 8192, 40960).reshape(codes, 2, true);
-    fields[1] = record.slice(0, 40960, 41984).reshape(scales, 2, true);
+    fields[0] = record.slice(0, 8192, 40960).reshape(codes, 2);
+    fields[1] = record.slice(0, 40960, 41984).reshape(scales, 2);
 }
 
 inline void bind_weights(std::array<Tensor, 6> &fields, const Tensor &record) {
@@ -63,7 +64,7 @@ inline void bind_weights(std::array<Tensor, 6> &fields, const Tensor &record) {
     constexpr uint32_t starts[] = {0, 524288, 540672, 1196032, layout::WEIGHT_BYTES};
     constexpr uint32_t shapes[][2] = {{4096, 128}, {128, 128}, {128, 5120}, {5120, 4}};
     for (unsigned i = 0; i < 4; ++i)
-        fields[i + 2] = record.slice(0, starts[i], starts[i + 1]).reshape(shapes[i], 2, true);
+        fields[i + 2] = record.slice(0, starts[i], starts[i + 1]).reshape(shapes[i], 2);
 }
 
 // ── Leaf Tasks ────────────────────────
@@ -76,7 +77,7 @@ public:
         views(Slots),
         sender_views(144) {}
 
-    TaskId submit(const Groups &graph, const Tasks &ready) {
+    void submit(const Groups &graph) {
         launch.thread_num = 4;
         launch.group_ids = {group};
 
@@ -91,15 +92,13 @@ public:
         bind_blocks(out_group);
         bind_senders();
 
-        // Slot 101 runs the selected variant. HC waits on the complete reduction.
+        // HC waits on the complete reduction.
         graph(group, members, true);
         CoreTaskArgs invocation;
         invocation.launch_spec.set_block_num(launch.placement.size());
         invocation.launch_spec.set_require_sync_start(true);
-        invocation.set_dependencies(ready.data(), ready.size());
-        const auto result = rt_submit_wse_task(in.kernel, invocation, launch);
+        rt_submit_wse_task(kernel_id(in.compensated_wo), invocation, launch);
         if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
-        return result.task_id();
     }
 
 private:
@@ -155,7 +154,6 @@ private:
             dsv41::wo_input::frame_offset(win.base, win.bytes, out_addr, 1024, 1024, 64);
             if (out_addr < start + v.nbytes() && start < out_addr + 1024)
                 throw std::invalid_argument("WO attention overlaps arena");
-            out.manual_dep = true;
             ws_offs[i] =
                 dsv41::wo_input::frame_offset(win.base, win.bytes, ws[i], layout::Workspace, layout::Workspace, 64);
             std::memset(reinterpret_cast<void *>(ws[i] + layout::InputPlan), 0, 64);
@@ -172,7 +170,6 @@ private:
                 members.push_back({device, core, pe});
             arenas[slot] = in.arenas[slot];
 
-            arenas[slot].manual_dep = true;
             const auto base = arenas[slot].buffer.addr + arenas[slot].start_offset;
             const auto win = rt_wse_local_sram(core);
             auto &view = views[slot];
@@ -297,23 +294,21 @@ private:
             auto &block = blocks[slot];
             if (projection < Projections) {
                 block.add_inout(arenas[slot]);
-                for (auto &source : view) {
-                    source.manual_dep = true;
+                for (const auto &source : view)
                     block.add_input(source);
-                }
             } else {
                 if (hdr.send_count || out_expected[slot] != 64 * 8 * 256)
                     throw std::invalid_argument("incomplete WO reduction rows");
                 constexpr unsigned header = layout::OutputPlan + 64;
                 constexpr unsigned group_start = header + offsetof(OutputHeader, group);
                 const auto &comm = in.arenas[slot];
-                arenas[slot] = comm.slice(0, 0, header, 1, true);
-                view[0] = comm.slice(0, header, group_start, 1, true);
-                view[1] = comm.slice(0, group_start, header + sizeof(OutputHeader), 1, true);
+                arenas[slot] = comm.slice(0, 0, header);
+                view[0] = comm.slice(0, header, group_start);
+                view[1] = comm.slice(0, group_start, header + sizeof(OutputHeader));
                 block.add_inout(arenas[slot]);
                 block.add_input(view[0], view[1]);
                 for (unsigned k = 0; k < 4; ++k) {
-                    view[2 + k] = comm.slice(0, layout::Rows + 32768 * k, layout::Rows + 32768 * (k + 1), 1, true);
+                    view[2 + k] = comm.slice(0, layout::Rows + 32768 * k, layout::Rows + 32768 * (k + 1));
                     block.add_output(view[2 + k]);
                 }
             }

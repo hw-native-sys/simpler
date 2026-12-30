@@ -48,8 +48,7 @@ inline void preflight(const Shards &x, const Shards &features, const Cores &core
 
 // ── Leaf Tasks ────────────────────────
 
-inline void
-deploy(const Shards &x, const Shards &features, const Cores &cores, const std::vector<TaskId> &producers = {}) {
+inline void deploy(const Shards &x, const Shards &features, const Cores &cores) {
     std::vector<CoreTaskArgs> blocks(80);
     WseLaunchSpec spec;
     spec.thread_num = 4;
@@ -61,7 +60,6 @@ deploy(const Shards &x, const Shards &features, const Cores &cores, const std::v
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(80);
-    if (!producers.empty()) invocation.set_dependencies(producers.data(), producers.size());
     rt_submit_wse_task(230, invocation, spec);
     if (rt_is_fatal()) throw std::runtime_error("target_hidden submission failed");
 }

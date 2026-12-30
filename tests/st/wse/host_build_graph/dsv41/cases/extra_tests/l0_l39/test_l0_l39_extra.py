@@ -70,9 +70,16 @@ def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
     ):
         audit_sram(model, tmp_path / "dispatch")
         audit_receivers(tmp_path / "dispatch", model)
-        assert model.args.tensor_count() == 3658
+        assert model.args.tensor_count() == 3096
         values = read(worker, model.caches[20], "u1", (768, 320))
         table = np.array([4, 0, 3, 2, 5, 1], dtype="<u4")
+
+        split = read(worker, model.rows[20, "Cache.split_pages", 0], "<u4", (6,))
+        for layer in (24, 36):
+            pages = [ep for (n, name, _), ep in model.rows.items() if n == layer and name == "Scan.pages.C1"]
+            assert pages
+            for ep in pages:
+                np.testing.assert_array_equal(read(worker, ep, "<u4", (6,)), split)
 
         def records(layer, owner):
             # Lane one reads compressed pages. The token root holds the same published header.
@@ -119,7 +126,7 @@ def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
         audit_sram(model, tmp_path / "dispatch")
         audit_receivers(tmp_path / "dispatch", model)
         actual, pre, f = model.target_outputs()
-        assert model.args.tensor_count() == 3163
+        assert model.args.tensor_count() == 2601
         for step in steps[-4:]:
             current = np.concatenate(
                 [read(worker, e, "bf16", (8, 4, 64)) for e in model.endpoints(step.layer, "Combine.x")], axis=2
@@ -270,3 +277,13 @@ def test_graph_unconfirmed_wait_preserves_first_error(tmp_path):
         ):
             pytest.fail("reused an unresolved writer")
     worker.unregister.assert_not_called()
+
+
+@pytest.mark.parametrize("n", [20, 24])
+def test_backbone_rejects_unregistered_transform(n):
+    layer = schedule()[n]
+    model = SimpleNamespace(worker=Mock(), steps=(layer,), long_history=False)
+    sample = SimpleNamespace(options=dict(index_ratio=1, index_transform="hadamard"))
+    with pytest.raises(ValueError, match="requires direct C1"):
+        program._prepare(SimpleNamespace(worker=model.worker), model, [(sample, None)], None)
+    model.worker.copy_to.assert_not_called()

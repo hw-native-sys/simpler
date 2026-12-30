@@ -242,10 +242,14 @@ class Cache:
 def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
     key.require_available(worker)
     device_ids = (device_id(worker, device_ids),)
+    pool_offset = 0x100000 if rows == 8 else 0
+    home = worker.device_memory().get_base_addr(memory="global")
+    key.check_retained_write(worker, home.base + pool_offset, inputs["pool"].nbytes)
     with SramBinding(worker) as batch:
         plan = _prepare(
             batch,
             inputs,
+            pool_offset=pool_offset,
             device_ids=device_ids,
             rows=rows,
             scope=scope,
@@ -578,7 +582,7 @@ class Binding:
             stage.validate()
 
 
-def _prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
+def _prepare(batch, inputs, *, pool_offset, device_ids, rows, scope, replicas, probe, k_members, k_owner):
     devices = tuple(device_ids)
     memories = (batch.worker.device_memory(),)
     if (
@@ -611,7 +615,7 @@ def _prepare(batch, inputs, *, device_ids, rows, scope, replicas, probe, k_membe
         main_sites,
         sites,
         main_writer="latent" not in inputs,
-        pool_offset=0x100000 if rows == 8 else 0,
+        pool_offset=pool_offset,
     )
     keys = _keys(batch, inputs, cache, rows, k_members, k_owner, tuple(cores))
     compressor = _compress(batch, inputs, cache, rows, scope, keys)

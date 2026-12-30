@@ -29,15 +29,29 @@
 
 // ── Business Types ────────────────────
 
+namespace dsv41 {
+// Each Combine publishes both fields in the same rank order.
+struct Residual {
+    std::array<Tensor, 80> x, mix;
+};
+}  // namespace dsv41
+
 namespace dsv41::ffn {
+enum class Projection { Local, Plain, Compensated };
+constexpr Projection graph_projection(bool compensated) {
+    return compensated ? Projection::Compensated : Projection::Plain;
+}
+constexpr unsigned kernel_id(Projection mode) {
+    return mode == Projection::Local ? 244 : mode == Projection::Compensated ? 245 : 248;
+}
+
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
-using Tasks = std::vector<TaskId>;
 
 struct ExpertInputs : gate::stage::Fields {
     std::array<Tensor, 4> output;
     std::array<Tensor, 120> local, packed, preset_counts;
     unsigned capacity = 16;
-    unsigned projection_kernel = 244;
+    Projection projection = Projection::Local;
     Tensor extra_model, extra_workspace;
     std::map<unsigned, Tensor> model_extra, scratch_extra;
     const Tensor &model_at(unsigned c) const {
@@ -95,8 +109,8 @@ struct TailInputs {
     ExpertInputs experts;
 };
 
-struct Activation {
-    std::array<Tensor, 80> post, coeff, remote, x, mix, landing, ws;
+struct Activation : Residual {
+    std::array<Tensor, 80> post, coeff, remote, landing, ws;
     unsigned group;
 };
 
@@ -141,19 +155,14 @@ inline void remap_swa(TailInputs &tail) {
 }
 
 namespace stage {
-inline TaskId submit_experts(const Groups &graph, const ExpertInputs &f, const Tasks &ready);
-inline TaskId submit_combine(const Groups &graph, const ExpertInputs &f, const Activation &a, const Tasks &ready);
+inline void submit_experts(const Groups &graph, const ExpertInputs &f);
+inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Activation &a);
 }  // namespace stage
 
 // ── Business Orchestration ────────────
 
-// Gate consumes the caller's XFFN after mixed. The returned tasks produce four expert roots
-// and, when keep is set, the packed rows for Combine. The caller owns all storage.
-inline Tasks orchestrate_experts(const Groups &graph, const ExpertInputs &f, const Tasks &mixed) {
+inline void orchestrate_experts(const Groups &graph, const ExpertInputs &f) {
     gate::stage::Fields route = f;
-    for (auto &dispatch : route.dispatch)
-        dispatch.manual_dep = true;
-
     // Gate and expert owners can differ. The two stages occupy disjoint slices on each physical core.
     for (unsigned b = 0; b < 120; ++b) {
         const unsigned c = f.core(b);
@@ -162,45 +171,41 @@ inline Tasks orchestrate_experts(const Groups &graph, const ExpertInputs &f, con
         route.workspace[b] = f.workspace_at(c).slice(0, 0, f.workspace_size(b));
     }
 
-    // The explicit Gate predecessor covers every dispatch replica marked manual on both sides.
-    const auto routed = gate::stage::orchestrate(graph, route, mixed);
-    return {stage::submit_experts(graph, f, {routed})};
+    gate::stage::orchestrate(graph, route);
+    stage::submit_experts(graph, f);
 }
 
-// Each layer supplies attention views and their producers. The caller retains tail buffers through the last reader.
-// This path ends at the experts. Its task IDs describe graph dependencies, not device completion.
-inline Tasks orchestrate_tail(
+inline void orchestrate_tail(
     const Groups &graph, TailInputs &tail, const std::array<Tensor, 64> &rotation,
-    const hc_ffn::stage::Shards &residual, const hc_ffn::stage::Shards &coeff, const std::array<Tensor, 16> &attention,
-    const Tasks &attended
+    const hc_ffn::stage::Shards &residual, const hc_ffn::stage::Shards &coeff, const std::array<Tensor, 16> &attention
 ) {
     auto &[wo, experts] = tail;
     wo.rotation = rotation;
     wo.residual = residual;
     wo.coeff = coeff;
     wo.fa = attention;
-    const auto mixed = hc_ffn::orchestrate_wo_hc(graph, wo, attended);
-
-    // Gate reads HC's XFFN views directly once the mixing tasks finish.
+    hc_ffn::orchestrate_wo_hc(graph, wo);
     experts.xffn = wo.xffn;
-    return orchestrate_experts(graph, experts, mixed);
+    orchestrate_experts(graph, experts);
 }
 
-// With keep enabled, K136 is the final reader of Gate selection and K244 packed rows.
-// The experts edge covers both producers. The caller provides X and mix for downstream readers.
-inline Tasks
-orchestrate_combine(const Groups &graph, const ExpertInputs &f, const Activation &a, const Tasks &experts) {
-    return {stage::submit_combine(graph, f, a, experts)};
+// With keep enabled, K136 is the final reader of Gate selection and packed expert rows.
+inline void orchestrate_combine(const Groups &graph, const ExpertInputs &f, const Activation &a) {
+    stage::submit_combine(graph, f, a);
 }
 
 // ── Field Decoding ────────────────────
 
 template <class Row>
-inline void bind_graph(TailInputs &tail, const Row &row) {
+inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
     hc_ffn::bind_graph(tail.wo, row);
     auto &f = tail.experts;
+    f.c2_gate = row.variant.c2_gate;
+    f.projection = graph_projection(row.variant.compensated_ffn);
     f.keep = true;
     if constexpr (!Row::rotated_wo) {
+        tail.wo.projection_group = row.projection_group;
+        tail.wo.hc_group = row.hc_group;
         if (row.remapped) {
             f.remapped = true;
             for (unsigned b = 0; b < 120; ++b) {
@@ -215,6 +220,19 @@ inline void bind_graph(TailInputs &tail, const Row &row) {
             f.place_scores(hc);
         }
     }
+    f.score_group = tail.wo.hc_group;
+    f.dispatch_group = 4;
+    output.group = 3;
+    output.post = tail.wo.post_z;
+    output.coeff = tail.wo.ffn_coeff;
+    for (unsigned r = 0; r < output.x.size(); ++r) {
+        const unsigned core = 36 * (r % 4) + r / 4;
+        output.remote[r] = row("Combine.remote", core);
+        output.x[r] = row("Combine.x", core);
+        output.mix[r] = row("Combine.pre_mix", core);
+        output.landing[r] = row("Combine.landing", core);
+        output.ws[r] = row.workspace("combine", core);
+    }
     for (unsigned c = 0; c < 144; ++c) {
         const unsigned b = f.column(c), g = f.gate_rank(c), e = f.expert_rank(c);
         if (g == 120 && e == 120) continue;
@@ -224,19 +242,42 @@ inline void bind_graph(TailInputs &tail, const Row &row) {
     }
     for (unsigned b = 0; b < 120; ++b) {
         const auto g = f.core(b), e = f.expert_sites[b];
-        if (gate::up_slot(b)) {
-            const bool shared = gate::up_slot(b) == 4;
-            f.dispatch[gate::dispatch_index(b)] = row(shared ? "Gate.dispatch.shared" : "Gate.dispatch.routed", g);
-        }
-        if (b % 30 == 0) {
-            const auto slot = b / 30;
-            f.output[slot] = row(slot == 3 ? "FFN.output.shared" : "FFN.output.routed", e);
-            if (slot < 3) {
-                f.pair[slot] = row("Gate.pair", g);
-                f.selected[slot] = row("Gate.selected", g);
+        if constexpr (Row::managed) {
+            auto &ws = f.workspace[b];
+            unsigned cursor = 0;
+            auto reserve = [&](unsigned bytes) {
+                const auto start = cursor;
+                cursor += (bytes + 127) & ~127u;
+                if (cursor > ws.nbytes()) throw std::invalid_argument("short expert arena");
+                return ws.slice(0, start, start + bytes);
+            };
+            f.local[b] = reserve(b < 80 ? 6144 : 4096);
+            if (b % 30 == 0) {
+                f.output[b / 30] = reserve(163840);
+                if (b < 90) {
+                    f.pair[b / 30] = reserve(128);
+                    f.selected[b / 30] = reserve(384);
+                }
             }
+            if (gate::up_slot(b))
+                f.dispatch[gate::dispatch_index(b)] =
+                    gate::up_slot(b) == 4 ? row("Gate.dispatch.shared", g) : reserve(84616);
+            ws = ws.slice(0, cursor, ws.nbytes());
+        } else {
+            if (gate::up_slot(b)) {
+                const bool shared = gate::up_slot(b) == 4;
+                f.dispatch[gate::dispatch_index(b)] = row(shared ? "Gate.dispatch.shared" : "Gate.dispatch.routed", g);
+            }
+            if (b % 30 == 0) {
+                const auto slot = b / 30;
+                f.output[slot] = row(slot == 3 ? "FFN.output.shared" : "FFN.output.routed", e);
+                if (slot < 3) {
+                    f.pair[slot] = row("Gate.pair", g);
+                    f.selected[slot] = row("Gate.selected", g);
+                }
+            }
+            f.local[b] = row(b < 80 ? "FFN.local.routed" : "FFN.local.shared", e);
         }
-        f.local[b] = row(b < 80 ? "FFN.local.routed" : "FFN.local.shared", e);
         if (b < 80) {
             const uint32_t shape[] = {3072};
             f.packed[b] = row("FFN.packed.routed", e).reshape(shape, 1);
@@ -359,7 +400,7 @@ inline void write_group_alltoallv(
     const std::array<uint32_t, N> &notifies, const std::vector<TransferEdge> &edges, const std::array<uint32_t, N> &caps
 );
 
-inline TaskId submit_experts(const Groups &graph, const ExpertInputs &f, const Tasks &ready) {
+inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     using gate::stage::check;
 
     // Each owner runs one four-PE block. Preset entries supply placement and counts instead of Gate.
@@ -419,7 +460,6 @@ inline TaskId submit_experts(const Groups &graph, const ExpertInputs &f, const T
         task.add_input(v[1]);
         if (local_slot) {
             v[5] = f.dispatch[gate::dispatch_index(local_rank)];
-            v[5].manual_dep = !f.standalone && !f.resident;
             task.add_input(v[5]);
         }
         if (extra) task.add_input(f.preset_counts[r]);
@@ -470,10 +510,8 @@ inline TaskId submit_experts(const Groups &graph, const ExpertInputs &f, const T
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
-    const auto result = rt_submit_wse_task(f.projection_kernel, invocation, launch);
+    rt_submit_wse_task(kernel_id(f.projection), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
-    return result.task_id();
 }
 
 // Shared Up spans ranks 90..119 plus lanes 24 and 25 from each routed group.
@@ -604,7 +642,6 @@ inline void ExpertTables::connect_external(
             throw std::invalid_argument("unexpected external dispatch extent");
         for (unsigned j = 0; j < 6; ++j) {
             fields[j] = source.slice(0, start + first.bytes * j / 6, start + first.bytes * (j + 1) / 6);
-            fields[j].manual_dep = !f.resident;
             task.add_input(fields[j]);
         }
         task.add_scalar(0u, uint64_t(device) | (uint64_t(core) << 8) | (uint64_t(sends.size()) << 16));
@@ -863,7 +900,7 @@ struct CombinePlan {
     }
 };
 
-inline TaskId submit_combine(const Groups &graph, const ExpertInputs &f, const Activation &a, const Tasks &ready) {
+inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Activation &a) {
     using gate::stage::address;
 
     // Only the 80 receiver cores participate in the four-PE group. External senders signal by byte count.
@@ -900,15 +937,12 @@ inline TaskId submit_combine(const Groups &graph, const ExpertInputs &f, const A
     plan.write_exchange_tables();
     plan.write_selection_broadcast(root, selection);
 
-    // K136 reads packed rows and selection through the explicit expert edge. Its outputs belong to the caller.
     graph(a.group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
-    const auto result = rt_submit_wse_task(136, invocation, launch);
+    rt_submit_wse_task(136, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
-    return result.task_id();
 }
 
 inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse::GroupEndpoint> &members) {
@@ -1024,11 +1058,8 @@ inline void CombinePlan::bind_receiver(unsigned r, const Activation &a, CoreTask
         v[n] = a.remote[r].slice(0, t * 384, n == 7 ? 3072 : (t + 1) * 384);
     block.add_inout(a.ws[r]);
     block.add_output(a.landing[r], a.x[r], a.mix[r]);
-    for (unsigned i = 0; i < 8; ++i) {
-        // The expert Task depends on Gate and publishes all packed rows before Combine.
-        if (i + 4 < post) v[i].manual_dep = true;
+    for (unsigned i = 0; i < 8; ++i)
         block.add_input(v[i]);
-    }
     block.add_scalar(r, uint64_t(device) | (uint64_t(receivers[r].core) << 32), group);
     block.add_scalar(routed[r][0], routed[r][1], routed[r][2], post, post + 1, first_ep);
     for (unsigned pad = 0; pad < 7; ++pad)
@@ -1064,7 +1095,6 @@ CombinePlan::encode_sender(unsigned index, unsigned core, const std::vector<Send
             piece = send.source.slice(0, cursor, cursor + width);
             if (off(core, piece) != src + cursor || piece.nbytes() != width)
                 throw std::invalid_argument("Combine sender piece");
-            piece.manual_dep = true;
             block.add_input(piece);
             cursor += width;
         }

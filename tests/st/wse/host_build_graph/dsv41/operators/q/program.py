@@ -28,7 +28,7 @@ from ..qa_norm import program as qa_norm
 # ── Program Build ─────────────────────
 
 
-def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False):
+def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False, compiled=None):
     class Compiler(KernelCompiler):
         def _sim_incore_compile_flags(self, core_type):
             return [
@@ -40,7 +40,7 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False
     compiler = Compiler(platform)
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    return CoreCallable.build(
+    core = CoreCallable.build(
         signature=[D.INOUT, D.IN, D.IN, D.IN, D.IN] + [D.SCALAR] * 13,
         binary=compiler.compile_incore(
             str(root / "incore/t130_indexer_q.cpp"),
@@ -50,6 +50,9 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         ),
     )
+    if compiled is not None:
+        compiled[130, fused_q] = core
+    return core
 
 
 def build(binding, platform="wsesim", *, build_dir, pto_isa_root=None):

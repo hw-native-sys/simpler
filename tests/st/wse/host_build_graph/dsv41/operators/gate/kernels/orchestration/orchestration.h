@@ -23,6 +23,7 @@
 #include "layout.h"
 
 namespace dsv41::gate::stage {
+constexpr unsigned kernel_id(bool c2) { return c2 ? 238 : 252; }
 
 // ── Business Types ────────────────────
 
@@ -37,7 +38,7 @@ struct Fields {
     std::array<Tensor, 108> dispatch;
     std::array<Tensor, 7> requests;
     unsigned score_group, dispatch_group;
-    unsigned gate_kernel = 238;
+    bool c2_gate = true;
     bool keep = false, standalone = false, remapped = false, borrowed = false;
     std::array<unsigned, 120> placement{};
     std::array<unsigned, 80> sources{};
@@ -130,9 +131,7 @@ struct GateTables {
 
 // ── Business Orchestration ────────────
 
-// Standalone ends at K238. In FFN the caller marks all 108 dispatch replicas manual and passes
-// the returned graph dependency to K244 before its count exchange. Storage remains live through execution.
-inline TaskId orchestrate(const Groups &graph, const Fields &f, const std::vector<TaskId> &ready = {}) {
+inline void orchestrate(const Groups &graph, const Fields &f) {
     static_assert(GateTables::capacity && GateTables::capacity % 8 == 0);
     const auto score_group = f.score_group, dispatch_group = f.dispatch_group;
     if (score_group >= WSE_GROUP_COUNT || dispatch_group >= WSE_GROUP_COUNT || score_group == dispatch_group)
@@ -160,10 +159,8 @@ inline TaskId orchestrate(const Groups &graph, const Fields &f, const std::vecto
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
-    auto task = rt_submit_wse_task(f.gate_kernel, invocation, launch);
+    rt_submit_wse_task(kernel_id(f.c2_gate), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("Gate submission failed");
-    return task.task_id();
 }
 
 // ── Leaf Tasks ────────────────────────
