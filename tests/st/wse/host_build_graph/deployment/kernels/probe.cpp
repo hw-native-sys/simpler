@@ -15,7 +15,8 @@
 
 extern "C" void kernel_entry(int64_t *args) {
     wse::SramView input, output, records;
-    if (!wse::make_sram_view(args, *reinterpret_cast<Tensor *>(args[0]), input) ||
+    input.owner = UINT32_MAX;
+    if (!wse::tensor_span(*reinterpret_cast<Tensor *>(args[0]), input.address, input.bytes) ||
         !wse::make_sram_view(args, *reinterpret_cast<Tensor *>(args[1]), output) ||
         !wse::make_sram_view(args, *reinterpret_cast<Tensor *>(args[2]), records))
         throw std::invalid_argument("deployment probe requires live SRAM views");

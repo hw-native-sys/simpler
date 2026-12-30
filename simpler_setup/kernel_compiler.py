@@ -234,12 +234,41 @@ class KernelCompiler:
     def _tile_probe_include(self) -> Path:
         return self.platform_dir / "sim" / "memory_trace" / "include"
 
+    def _wse_read_checks(self) -> list[str]:
+        """Outline loads and check bulk copies in the simulated kernel image."""
+        selected = self._sanitizers.split(",")
+        outline = "--param=asan-instrumentation-with-call-threshold=0"
+        if "thread" not in selected and "address" not in selected:
+            # GCC can emit all three bulk-memory callbacks without a sanitizer
+            # runtime or a platform-specific linker (including on macOS).
+            return [
+                outline,
+                "-DWSE_OUTLINE_LOADS",
+                "-fsanitize=kernel-address",
+                "--param=asan-instrument-writes=0",
+                "--param=asan-kernel-mem-intrinsic-prefix=1",
+            ]
+
+        # Explicit sanitizer builds forward the checks to the real runtime.
+        if sys.platform == "darwin":
+            raise ValueError("WSEsim ASan and TSan require a Linux sanitizer runtime and linker")
+        wrap = ["memcpy", "memmove"]
+        sizes = (1, 2, 4, 8, 16)
+        if "thread" in selected:
+            wrap.extend(f"__tsan_read{size}" for size in sizes)
+            wrap.append("__tsan_read_range")
+            wrap.extend(f"__tsan_atomic{size * 8}_load" for size in sizes)
+            return [f"-Wl,--wrap={name}" for name in wrap]
+        wrap.extend(f"__asan_load{size}" for size in (*sizes, "N"))
+        return [outline, *(f"-Wl,--wrap={name}" for name in wrap)]
+
     def _sim_incore_compile_flags(self, core_type: str) -> list[str]:
         """Return the complete compiler flags for one CPU-sim kernel."""
         try:
             target_flags = _CPU_SIM_TARGET_FLAGS[self.platform]
         except KeyError as error:
             raise ValueError(f"Unsupported CPU simulator platform: {self.platform}") from error
+        read_checks = self._wse_read_checks() if self.platform == "wsesim" else []
         # ChipWorker loads the cancellation hook from the process-wide sim context.
         link_flags = (
             ["-Wl,-U,_pto_cpu_sim_cancel_requested"] if self.platform == "a2a3sim" and sys.platform == "darwin" else []
@@ -248,6 +277,7 @@ class KernelCompiler:
             *self.gxx15.get_compile_flags(core_type=core_type),
             *link_flags,
             *target_flags,
+            *read_checks,
             *(["-include", "wse_tile_probe.h"] if self._capture_wse_tiles() else []),
             "-include",
             "pto/cpu/target_config.hpp",
@@ -521,7 +551,12 @@ class KernelCompiler:
             include = self.platform_dir / "include"
             wse_headers["wse_entry"] = [
                 hashlib.sha256((include / name).read_bytes()).hexdigest()
-                for name in ("wse/linx_kernel_entry.h", "wse/pe_identity.h", "common/hardware_spec.h")
+                for name in (
+                    "wse/linx_kernel_entry.h",
+                    "wse/pe_identity.h",
+                    "wse/sram_read_check.h",
+                    "common/hardware_spec.h",
+                )
             ]
         if self._capture_wse_tiles():
             include = self._tile_probe_include()

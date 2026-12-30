@@ -32,26 +32,19 @@ void consume(float *src, float *out) {
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    auto *src = data(args[0]);
-    auto *local = data(args[1]);
+    auto *local = data(args[0]);
     const auto group = wse::init_group(args, 0);
     const auto readers = wse::init_block_group(args);
-    const bool pull = get_pe_id() == 3;
+    const bool second = get_pe_id() == 3;
     for (unsigned round = 0; round < 3; ++round) {
         group.sync();
-        // Alternate which reader gets the last access before the producer can overwrite the source.
-        const bool last = pull == (round % 2 == 0);
+        // Alternate which reader gets the last access before the producer can overwrite the landing slot.
+        const bool last = second == (round % 2 == 0);
         if (last) readers.sync();
-        auto *out = data(args[2]) + 32 * (2 * round + pull);
-        if (pull) {
-            auto event = wse::dma_submit(
-                args, {reinterpret_cast<uint64_t>(local), reinterpret_cast<uint64_t>(src), 2, 64, 128, 96}
-            );
-            wse::dma_wait_source(args, event);
-            consume<24>(local, out);
-        } else {
-            consume<32>(src, out);
-        }
+        auto *out = data(args[1]) + 32 * (2 * round + second);
+        const auto counter = reinterpret_cast<uint64_t>(local + 48);
+        wse::dma_wait_notify(args, wse::dma_subscribe(args, counter, (round + 1) * 128));
+        consume<24>(local, out);
         if (!last) readers.sync();
         group.sync();
     }

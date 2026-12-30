@@ -97,7 +97,8 @@ bool write_calendar(
             const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
             bool first_sync = true;
             for (uint32_t j = 0; j < node.wait_count; ++j) {
-                if (descriptor.communication(nodes[waits[j]]).kind == WseCommKind::WRITE_WITH_NOTIFY ||
+                const auto &send = descriptor.communication(nodes[waits[j]]);
+                if ((send.kind == WseCommKind::WRITE_WITH_NOTIFY && send.dst_core == core) ||
                     local_source[waits[j]] == core)
                     continue;
                 if (!completions[waits[j]]) return false;
@@ -108,7 +109,7 @@ bool write_calendar(
             bool first_arrival = true;
             for (uint32_t j = 0; j < node.wait_count; ++j) {
                 const auto &producer = descriptor.communication(nodes[waits[j]]);
-                if (producer.kind != WseCommKind::WRITE_WITH_NOTIFY) continue;
+                if (producer.kind != WseCommKind::WRITE_WITH_NOTIFY || producer.dst_core != core) continue;
                 if (first_arrival) out << "],\"arrival_waits\":[";
                 else out << ',';
                 first_arrival = false;
@@ -148,22 +149,16 @@ bool write_calendar(
             if (task >= descriptor.graph.task_count || end == i) return false;
             const auto &transfer = descriptor.communication(nodes[task]);
             out << (i ? "," : "") << "{\"storage_id\":" << storage << ",\"word\":";
-            if (end - i == 1 && transfer.kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                out << "{\"role\":\"arrival\",\"task\":" << task << ",\"core\":" << transfer.dst_core
-                    << ",\"counter_id\":" << transfer.counter_id
-                    << ",\"counter\":" << counters.address(transfer.counter()) << ",\"target\":" << transfer.target
-                    << "}";
-            } else {
-                const auto *word =
-                    wse_release_covers_task(uses + i, end - i, nodes[task]) ? completions[task] : nullptr;
-                if (!word) {
-                    while (next_word < word_count && words[next_word].role != WseSyncRole::RELEASE)
-                        ++next_word;
-                    if (next_word == word_count) return false;
-                    word = &words[next_word++];
-                }
-                wse::write_sync_word(out, *word);
+            const bool send = end - i == 1 && transfer.kind == WseCommKind::WRITE_WITH_NOTIFY;
+            const auto *word =
+                send || wse_release_covers_task(uses + i, end - i, nodes[task]) ? completions[task] : nullptr;
+            if (!word) {
+                while (next_word < word_count && words[next_word].role != WseSyncRole::RELEASE)
+                    ++next_word;
+                if (next_word == word_count) return false;
+                word = &words[next_word++];
             }
+            wse::write_sync_word(out, *word);
             for (const auto wait : {false, true}) {
                 out << (wait ? ",\"waiters\":[" : ",\"contributors\":[");
                 const auto first = i;

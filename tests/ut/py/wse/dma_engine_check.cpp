@@ -208,13 +208,13 @@ int main() {
             a_gate.wait();
         }
         if (e.pe == 3 && e.phase == DmaPhase::Complete) {
-            assert(e.src_core == 0 && e.core == 1 && e.dst_offset == 24);
+            assert(e.src_core == GLOBAL_MEMORY && e.core == 1 && e.dst_offset == 24);
             b_finished.set_value();
             b_gate.wait();
         }
     });
 
-    const DmaTransfer a{to, from, 3, 4, 8, 6, notify};
+    const DmaTransfer a{to, home_gm.base, 3, 4, 8, 6, notify};
     DmaTransfer invalid = a;
     invalid.rows = UINT64_MAX;
     invalid.dst_stride_bytes = 0;
@@ -244,7 +244,7 @@ int main() {
 
     const auto first = port.submit(port.engine, 2, a);
     a_begun.get_future().wait();
-    const auto second = port.submit(port.engine, 3, {to + 24, from + 20, 1, 4, 0, 0, notify + 4});
+    const auto second = port.submit(port.engine, 3, {to + 24, home_gm.base + 20, 1, 4, 0, 0, notify + 4});
     assert(!port.test(port.engine, first));
     admit_b.set_value();
     b_finished.get_future().wait();
@@ -252,7 +252,7 @@ int main() {
     assert(__atomic_load_n(notices + 1, __ATOMIC_ACQUIRE) == 4);
     assert(__atomic_load_n(notices, __ATOMIC_ACQUIRE) == 4);
     for (size_t i = 0; i < 4; ++i)
-        assert(dst[24 + i] == src[20 + i]);
+        assert(dst[24 + i] == gm[20 + i]);
 
     port.wait_source(port.engine, second);
     must_reject([&] {
@@ -263,7 +263,7 @@ int main() {
     assert(__atomic_load_n(notices, __ATOMIC_ACQUIRE) == 12);
     for (size_t row = 0; row < 3; ++row) {
         for (size_t i = 0; i < 4; ++i)
-            assert(dst[6 * row + i] == src[8 * row + i]);
+            assert(dst[6 * row + i] == gm[8 * row + i]);
         assert(dst[6 * row + 4] == 0xff && dst[6 * row + 5] == 0xff);
     }
     must_reject([&] {
@@ -304,38 +304,39 @@ int main() {
         assert(dst[row * prefetch.dst_stride_bytes + 4] == 0xff && dst[row * prefetch.dst_stride_bytes + 5] == 0xff);
     }
     engine.bind(slots, done, {});
-    peer[0] = 91;
-    auto pull = port.submit(port.engine, 0, {to, windows[2].base, 1, 4, 0, 0, notify});
-    port.wait_source(port.engine, pull);
-    assert(dst[0] == 91 && notices[0] == 28);
+    // A peer cannot pull from another Core, including the same Core ID on a different Device.
+    const auto previous = dst;
+    for (auto source : {from, windows[2].base, windows[3].base}) {
+        for (auto counter : {uint64_t{0}, notify}) {
+            must_reject([&] {
+                port.submit(port.engine, 0, {to, source, 1, 4, 0, 0, counter});
+            });
+        }
+    }
+    assert(!port.has_tickets(port.engine, 0) && dst == previous && notices[0] == 24);
+    engine.unbind();
 
-    must_reject([&] {
-        port.submit(port.engine, 0, {to, windows[3].base, 1, 4, 0, 0});
-    });
-    must_reject([&] {
-        port.submit(port.engine, 0, {to, windows[3].base, 1, 4, 0, 0, notify});
-    });
-    assert(notices[0] == 28);
+    DmaEngine producer(0, windows, home_gm, 4);
+    auto sender = producer.port();
+    producer.bind(slots, done, {});
     DmaTransfer edge{to + 28, from + src.size() - 4, 1, 4, 4, 4};
     auto beyond = edge;
     ++beyond.src;
     must_reject([&] {
-        port.submit(port.engine, 3, beyond);
+        sender.submit(sender.engine, 3, beyond);
     });
     beyond = edge;
     beyond.dst = to + sizeof(receiver) - 3;
     must_reject([&] {
-        port.submit(port.engine, 3, beyond);
+        sender.submit(sender.engine, 3, beyond);
     });
-    const auto edge_event = port.submit(port.engine, 3, edge);
-    port.wait_source(port.engine, edge_event);
-    engine.unbind();
+    const auto edge_event = sender.submit(sender.engine, 3, edge);
+    sender.wait_source(sender.engine, edge_event);
+    producer.unbind();
     for (size_t i = 28; i < 32; ++i)
         assert(dst[i] == src[src.size() - 32 + i]);
 
-    // The same descriptor used for the pull above now runs on its producer.
-    DmaEngine producer(0, windows, home_gm, 4);
-    auto sender = producer.port();
+    const DmaTransfer push{to, from, 3, 4, 8, 6, notify};
     dst.fill(0xff);
     notices[0] = 0;
     producer.bind(slots, done, {}, [&](const DmaTraceEntry &e) {
@@ -360,12 +361,12 @@ int main() {
     reject({to, from, 2, 3, 4, 7, to + 4});  // Last counter byte overlaps row two.
     reject({to, from, 1, 4, 0, 0, from});
     reject({to, from, 1, 4, 0, 0, to + sizeof(receiver)});
-    const auto pushed = sender.submit(sender.engine, 0, a);
+    const auto pushed = sender.submit(sender.engine, 0, push);
     sender.wait_source(sender.engine, pushed);
     assert(__atomic_load_n(notices, __ATOMIC_ACQUIRE) == 12);
     for (size_t i = 0; i < dst.size(); ++i)
         assert(dst[i] == (i < 18 && i % 6 < 4 ? src[i / 6 * 8 + i % 6] : 0xff));
-    const auto reused_push = sender.submit(sender.engine, 0, a);
+    const auto reused_push = sender.submit(sender.engine, 0, push);
     assert(reused_push.slot == pushed.slot && reused_push.id != pushed.id);
     must_reject([&] {
         sender.test(sender.engine, pushed);
@@ -397,7 +398,7 @@ int main() {
     reject({to, from, 1, 4, 0, 0, key + 16});
     reject({windows[2].base, from, 1, 4, 0, 0, key});
     assert(!sender.has_tickets(sender.engine, 0));
-    auto keyed = a;
+    auto keyed = push;
     keyed.notify_address = key;
     const auto ticket = sender.submit(sender.engine, 0, keyed);
     started.get_future().wait();

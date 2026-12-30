@@ -1,8 +1,8 @@
 # Group implementation and peer DMA
 
 The implemented contract is [in-kernel groups](groups-and-peer-dma.md).
-The consumer can pull directly from same-domain peer SRAM. Existing applications
-can still publish to home GM and pull from that GM into Local SRAM.
+A producer can push its local SRAM to a peer in the same GM domain.
+A consumer can prefetch from home GM into local SRAM.
 
 ## Feature summary
 
@@ -159,12 +159,13 @@ regression coverage. The output bundle records the exact executed checks.
 ## Direct peer DMA checks
 
 The [DMA engine tests](../../../tests/ut/py/wse/dma_engine_check.cpp) cover
-cross-Device pushes and pulls in one GM domain and reject transfers outside it.
+cross-Device pushes within a GM domain, reject peer SRAM as a DMA source
+and check that home-GM prefetch stays local.
 The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
 holds the producer through a delayed copy and a timed-out wait.
 
 In the [single-Device push test](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py),
 Core 0 pushes four rows to Core 29. The receiving PE acquires the notification,
 checks every row and padding element, then acknowledges consumption before
-the sender releases its slots. Imported GM and SRAM outside the issuing Device's GM domain
-are invalid DMA sources. Same-domain peer SRAM is a valid source. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).
+the sender releases its slots. The issuer can read only its own SRAM or
+home GM through DMA. See [the SRAM contract](sram.md#asynchronous-dma-pushes-and-gm-prefetches).

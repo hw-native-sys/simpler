@@ -20,7 +20,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "unsupported predicate case");
         return;
     }
-    // Each writer runs on the Core that owns its output SRAM.
+    // The gate lands on the predicate Core. The last task pushes x to y.
     CoreTaskArgs write_gate;
     write_gate.add_inout(gate);
     write_gate.add_scalar(case_id - 1);
@@ -51,5 +51,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     copy.add_inout(y);
     copy.add_input(x);
     copy.add_scalar(true);
-    rt_submit_wse_task(0, copy, {.placement = {{1}}});
+    rt_submit_wse_task(0, copy, {.placement = {{0}}});
 }

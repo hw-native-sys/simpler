@@ -28,7 +28,7 @@ def build(platform):
         Path(__file__).parent / "kernels",
         "orchestration/paired_read.cpp",
         [D.INOUT, D.INOUT, D.OUT, D.SCALAR, D.SCALAR],
-        [("incore/publish.cpp", [D.INOUT, D.SCALAR]), ("incore/paired_read.cpp", [D.INOUT, D.INOUT, D.OUT])],
+        [("incore/publish.cpp", [D.INOUT, D.INOUT, D.SCALAR]), ("incore/paired_read.cpp", [D.INOUT, D.OUT])],
     )
 
 
@@ -40,11 +40,12 @@ def execute(worker, handle, output, level, fault=None):
     args = TaskArgs()
     for address, size, role in (
         (source, 64, TensorArgType.INOUT),
-        (scratch, 48, TensorArgType.INOUT),
+        (scratch, 49, TensorArgType.INOUT),
         (result, 192, TensorArgType.OUTPUT_EXISTING),
     ):
         worker.copy_to(address, array("f", [-1]) * size)
         args.add_tensor(address.tensor(shapes=(size,), dtype=DataType.FLOAT32), role)
+    worker.copy_to(scratch + 192, array("I", [0]))
     args.add_scalar(int(fault == "exit"))
     args.add_scalar(int(fault == "dependency"))
     config = CallConfig()
@@ -78,7 +79,7 @@ def execute(worker, handle, output, level, fault=None):
     submits = [r for r in dma if r["phase"] == "submit"]
     assert len(submits) == 3
     for r in submits:
-        assert (r["core_id"], r["pe_id"], r["src_core"], r["dst_core"]) == (114, 3, 2, 114)
+        assert (r["core_id"], r["pe_id"], r["src_core"], r["dst_core"]) == (2, 3, 2, 114)
         assert (r["src_offset"], r["dst_offset"], r["src_stride_bytes"], r["dst_stride_bytes"]) == (128, 256, 128, 96)
         assert (r["rows"], r["row_bytes"]) == (2, 64)
 

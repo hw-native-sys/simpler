@@ -9,10 +9,11 @@
 
 """Bounded native Tensor edges between resident producers and consumers.
 
-The binding carries metadata.
-PTO movement remains in tensor_transfer.cpp and peer.copy_bytes. Consumers
-read visible SRAM directly. Only remote domains need an explicit read grant
-on a source-owned GM page. Reuse waits for every consumer completion.
+The binding carries metadata. tensor_transfer.cpp and peer.copy_bytes move
+the data. Within a domain the source Core reads its own SRAM and writes the
+target's landing buffer. Across domains the source publishes to a GM page
+and the target imports it with an explicit read grant. Reuse waits for all
+transfers to complete.
 """
 
 import os
@@ -207,7 +208,8 @@ def prepare(
     for edge in edges:
         source, target = edge.source, edge.target
         if sram_visible(memories[target.child], source):
-            consumptions.setdefault(target.child, []).append((source.tensor(), target.tensor(), target.core))
+            # Only the source Core can read its SRAM. The target exposes a write window.
+            consumptions.setdefault(source.child, []).append((source.tensor(), target.tensor(), source.core))
             continue
         if publication is None:
             raise ValueError("unreachable source SRAM requires an explicit source-GM grant")

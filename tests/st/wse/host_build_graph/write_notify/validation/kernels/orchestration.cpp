@@ -169,7 +169,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         second_block.add_input(input);
         second_block.add_output(overwrite);
         invocation.launch_spec.set_block_num(2);
-        rt_submit_wse_task(0, invocation, {.placement = {{36}, {0}}, .block_args = {&first_block, &second_block}});
+        rt_submit_wse_task(0, invocation, {.placement = {{0}, {0}}, .block_args = {&first_block, &second_block}});
         return;
     }
     if (mode == Case::Gap || mode == Case::Overlap) {

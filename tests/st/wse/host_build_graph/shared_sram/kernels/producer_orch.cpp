@@ -13,7 +13,12 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
-    task.add_output(args.tensor(1).ref());
+    Tensor outputs[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t shape[] = {1, 4, 128}, offset[] = {i, 0, 0};
+        outputs[i] = args.tensor(1).ref().view(shape, offset, true);
+        task.add_output(outputs[i]);
+    }
     task.add_output(args.tensor(2).ref());
     task.add_scalar(args.scalar(0));
     rt_submit_wse_task(0, task, {.placement = {{static_cast<uint32_t>(args.scalar(1)), {0, 1, 2, 3}}}});

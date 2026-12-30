@@ -65,7 +65,7 @@ def test_single_thread_affine(tmp_path, st_platform, st_device_ids):
         worker.init()
         values = array("I", range(257))
         bias = 7
-        view = layout_view(worker, len(values) * values.itemsize, core=2)
+        view = layout_view(worker, len(values) * values.itemsize, memory="global")
         try:
             copy_to(worker, view, values)
             args = TaskArgs()

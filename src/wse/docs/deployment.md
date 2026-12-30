@@ -104,8 +104,10 @@ In `calendar.json`, `waits` preserves all logical Task dependencies.
 Each row's `sync_waits` lists the completion words it actually checks.
 A later row on the same Core observes a local producer's retirement
 through row order. Remote consumers and rowless controls retain their
-waits. A managed push can outlive its issuing row, so its successors
-still check the destination arrival.
+waits. A managed push can outlive its issuing row. A successor on the
+destination Core waits on its local threshold in `arrival_waits`.
+An off-Core successor waits on the completion word published by
+that destination once both submission and arrival have finished.
 
 A local Task reports completion on its last calendar row, even when
 Block IDs run out of order. If a completion word is needed, that row
@@ -128,7 +130,7 @@ Cancellation wakes both dependency and end-of-run waiters.
 
 DMA has separate completion points:
 
-- Kernel return does not drain [kernel-issued DMA](sram.md#asynchronous-dma-pulls-and-pushes).
+- Kernel return does not drain [kernel-issued DMA](sram.md#asynchronous-dma-pushes-and-gm-prefetches).
   Keep the source stable and consume each ticket once with `dma_wait_source`
   before returning. WSEsim waits for the copy, but source release is not
   the receiver's notification. A receiver using `dma_wait_notify` can
@@ -155,9 +157,10 @@ DMA has separate completion points:
 
 ## Fixed data ownership
 
-SRAM placement is part of the fixed data layout, independent of execution
-placement. A kernel running on Core 0 may read a Tensor in Core 3's application
-window. Remapping a Block never moves or reallocates the Tensor.
+Remapping a Block never moves or reallocates its Tensors. A kernel can read
+only its own Core's application SRAM. If a Block on Core 0 needs a Tensor
+stored on Core 3, Core 3 must push it to a landing buffer on Core 0 before
+the Block reads it.
 
 Workloads use explicit views for inputs, outputs and intermediates. Different
 Blocks may have different Tensor views and scalars, provided their signatures

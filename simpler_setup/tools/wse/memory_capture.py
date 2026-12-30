@@ -253,8 +253,8 @@ class _Windows:
                     raise ValueError("invalid local copy window or pitch")
             elif op == "read":
                 home_gm = home_domain is not None and _window_id(location) == ("global", home_domain)
-                if not (local_core or remote_core or home_gm):
-                    raise ValueError("DMA source must be application SRAM or home GM")
+                if not (local_core or home_gm):
+                    raise ValueError("DMA source must be local application SRAM or home GM")
                 push = local_core
             elif not (remote_core if push else local_core) or (rows > 1 and stride < width):
                 raise ValueError("DMA destination has invalid locality or overlapping rows")

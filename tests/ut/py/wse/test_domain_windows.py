@@ -38,7 +38,7 @@ def test_domain_windows_keep_device_core_and_sync_word_identity():
         windows.add(dict(owner=7, base=6000, bytes=128, core_id=2, source_device_id=3))
 
 
-def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers(tmp_path):
+def test_dma_requires_the_issuer_to_own_the_sram_source(tmp_path):
     windows = _Windows()
     windows.add(dict(owner=7, base=1000, bytes=128, core_id=2))
     windows.add(dict(owner=7, base=2000, bytes=128, core_id=6, source_device_id=3))
@@ -55,16 +55,18 @@ def test_dma_decodes_pull_and_push_but_rejects_third_party_transfers(tmp_path):
         request_id=2,
         monotonic_ns=5,
     )
-    source, destination = list(windows.dma(row, "all", 0))
-    assert source["source_device_id"] == 3 and source["core_id"] == 6 and source["op"] == "read"
-    assert destination["core_id"] == 2 and destination["op"] == "write"
+    with pytest.raises(ValueError, match="DMA source"):
+        list(windows.dma(row, "all", 0))
+    windows.add(dict(owner=7, base=3000, bytes=128, core_id=6))
+    with pytest.raises(ValueError, match="DMA source"):
+        list(windows.dma({**row, "src": 3000}, "remote", 0))
     push = {**row, "src": 1000, "dst": 2000}
     local, remote = list(windows.dma(push, "all", 0))
     assert local["op"] == "read" and local["core_id"] == 2
     assert remote["op"] == "write" and remote["source_device_id"] == 3
     assert list(windows.dma(push, "remote", 0)) == [remote]
-    with pytest.raises(ValueError, match="DMA destination"):
-        list(windows.dma({**row, "src": 1000, "dst": 2000, "issuer_core_id": 0}, "all", 0))
+    with pytest.raises(ValueError, match="DMA source"):
+        list(windows.dma({**push, "issuer_core_id": 0}, "all", 0))
 
     # A copy has a task ID but no kernel interval. Its drain count is independent of the footer.
     header = dict(kind="capture", version=2, capture_id="a" * 32, mode="all", tile_detail="semantic")
@@ -120,7 +122,7 @@ def test_dma_report_requires_the_measured_remote_device_and_core():
     row = dict(issuer_core_id=2, pe_id=1, source_device_id=3)
     access = dict(
         request_id=9,
-        op="read",
+        op="write",
         stamp=1000,
         window="Device 3 / core-6",
         start=8,
@@ -131,10 +133,11 @@ def test_dma_report_requires_the_measured_remote_device_and_core():
     )
     args = dict(
         pe_id=1,
-        src_core=6,
-        src_device_id=3,
-        src_offset=8,
-        dst_offset=0,
+        src_core=2,
+        dst_core=6,
+        dst_device_id=3,
+        src_offset=0,
+        dst_offset=8,
         rows=1,
         row_bytes=4,
         src_stride_bytes=4,
@@ -143,8 +146,8 @@ def test_dma_report_requires_the_measured_remote_device_and_core():
     )
     ends = {(2, 9): (900, 0)}
     _join_dma_completion(row, access, ends, {"traceEvents": [{"ts": 1, "args": args}]})
-    assert (access["src_device_id"], access["src_core"], access["dma_event_index"]) == (3, 6, 0)
-    for field, value in (("src_device_id", 4), ("src_device_id", None), ("src_core", 7)):
+    assert (access["dst_device_id"], access["src_core"], access["dma_event_index"]) == (3, 2, 0)
+    for field, value in (("dst_device_id", 4), ("dst_device_id", None), ("dst_core", 7)):
         with pytest.raises(ValueError, match="DMA"):
             _join_dma_completion(row, dict(access), ends, {"traceEvents": [{"ts": 1, "args": {**args, field: value}}]})
 

@@ -53,23 +53,22 @@ def run(output, platform, device_ids):
         platform,
         Path(__file__).parent / "kernels",
         "reuse_orchestration.cpp",
-        [D.IN, D.INOUT] + [D.SCALAR] * 3,
-        [("reuse_copy.cpp", [D.IN, D.INOUT] + [D.SCALAR] * 3)],
+        [D.IN, D.INOUT] + [D.SCALAR] * 4,
+        [("reuse_copy.cpp", [D.IN, D.INOUT] + [D.SCALAR] * 4)],
     )
     entry = worker.register(native)
     saved, all_records = [], []
     try:
         worker.init()
         memories = [worker.device_memory(worker_id=i) for i in range(3)]
-        x = memories[1].alloc_local((2,), shape=(128,), dtype=DataType.FLOAT32)[0]
-        direct = memories[0].alloc_local((6,), shape=(128,), dtype=DataType.FLOAT32)[0]
-        imported = memories[2].alloc_local((6,), shape=(128,), dtype=DataType.FLOAT32)[0]
-        a = memories[1].alloc_local((1,), shape=(128,), dtype=DataType.FLOAT32)[0]
-        b = memories[1].alloc_local((1,), shape=(128,), dtype=DataType.FLOAT32)[0]
+
+        def allocate(child, core):
+            return memories[child].alloc_local((core,), shape=(128,), dtype=DataType.FLOAT32)[0]
+
+        x, a, b = (allocate(1, 2) for _ in range(3))
+        direct, inbox = allocate(0, 6), allocate(0, 6)
+        imported = allocate(2, 6)
         gm = memories[1].get_base_addr(memory="global") + 8192
-        remote_x = memories[0].get_base_addr(deviceid=device_ids[1], coreid=2) + (
-            x.base - memories[1].get_base_addr(coreid=2).base
-        )
 
         def tensor(address, count=128):
             return address.tensor(shapes=(count,), dtype=DataType.FLOAT32)
@@ -86,7 +85,7 @@ def run(output, platform, device_ids):
             stages = [
                 (1, tensor(a), tensor(x), "produce"),
                 (1, tensor(x), tensor(gm), "publish"),
-                (0, tensor(remote_x), tensor(direct), "direct-sram"),
+                (0, tensor(inbox), tensor(direct), "direct-sram"),
                 (2, alias, tensor(imported), "granted-gm"),
                 (1, tensor(b), tensor(x), "reuse-sram"),
                 (1, tensor(b), tensor(gm), "reuse-gm"),
@@ -96,9 +95,11 @@ def run(output, platform, device_ids):
                 args = TaskArgs()
                 args.add_tensor(source, TensorArgType.INPUT)
                 args.add_tensor(target, TensorArgType.INOUT)
-                for scalar in (report_write, gates[index][0], index):
+                for scalar in (report_write, gates[index][0], index, inbox.base if index == 0 else 0):
                     args.add_scalar(scalar)
-                if index == 4:
+                if index == 2:
+                    args.add_dep(handles[0])
+                elif index == 4:
                     args.add_dep(handles[1], handles[2])
                 elif index == 5:
                     args.add_dep(handles[3])

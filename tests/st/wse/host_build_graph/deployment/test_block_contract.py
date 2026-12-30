@@ -52,7 +52,8 @@ def test_one_to_four_pes_and_block_binding(tmp_path, st_platform, native):
         for width in range(1, 5):
             for token in (19, 37):
                 data = torch.full((160,), 999, dtype=torch.uint64)
-                buffer = layout_view(worker, data.nbytes, core=1)
+                # Both Cores update their own rows in the same record array.
+                buffer = layout_view(worker, data.nbytes, memory="global")
                 copy_to(worker, buffer, data)
                 args = TaskArgs()
                 args.add_tensor(buffer.tensor(shapes=(160,), dtype=DataType.UINT64), TensorArgType.INOUT)

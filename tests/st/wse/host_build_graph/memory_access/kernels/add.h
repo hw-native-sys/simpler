@@ -20,7 +20,7 @@ inline float *data(int64_t descriptor) {
 
 // Move two rows of four FP32 values through PTO, then transfer one scalar tail.
 template <int OutputStride = 4>
-inline void add(int64_t source, int64_t destination, float increment) {
+inline void add(int64_t source, int64_t destination, float increment, int64_t replica = 0) {
     using Input = pto::global_tensor<const float, pto::RowMajor<2, 4>>;
     using Output = pto::global_tensor<float, pto::RowMajor<2, 4, OutputStride>>;
     using Tile = pto::VecTileM16<float, 2, 4>;
@@ -32,6 +32,13 @@ inline void add(int64_t source, int64_t destination, float increment) {
     pto::TLOAD(values, input);
     pto::TADDS(result, values, increment);
     pto::TSTORE(output, result);
-    dst[OutputStride + 4] = src[8] + increment;
+    const auto tail = src[8] + increment;
+    dst[OutputStride + 4] = tail;
+    if (replica) {
+        auto *other = data(replica);
+        Output remote(other);
+        pto::TSTORE(remote, result);
+        other[OutputStride + 4] = tail;
+    }
 }
 }  // namespace memory_access

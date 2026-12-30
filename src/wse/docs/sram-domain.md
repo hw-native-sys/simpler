@@ -55,11 +55,11 @@ input_tensor = source.tensor(shapes=(128,), dtype=DataType.FLOAT32)
 ```
 
 Omitting `deviceid` selects that L2's own Device. Same-domain SRAM views retain
-one source identity within their owning Worker. A consumer can receive the original
-Tensor and issue PTO `TLOAD` directly from that SRAM address. No payload is copied
-to GM or a local input mirror. Cross-domain SRAM queries and dispatches are refused.
-For explicit local staging, [DMA](sram.md#asynchronous-dma-pulls-and-pushes)
-can pull SRAM only from another Core on the executing Device. Mapped foreign GM supports direct reads only.
+one source identity within their owning Worker. A producer can address a peer
+landing slot with PTO `TSTORE`. The consumer uses `TLOAD` on its local copy.
+Cross-domain SRAM queries and dispatches are refused.
+For DMA, the source Core [pushes the payload](sram.md#asynchronous-dma-pushes-and-gm-prefetches)
+to the destination Core. Mapped foreign GM supports direct reads only.
 The session reserves distinct domain ranges. Source identity and allocation
 records are keyed by session and physical Device/Core, never address equality alone.
 Task dependencies must still order production, all consumers and buffer reuse.
@@ -94,12 +94,12 @@ The program performs any Host encoding and upload explicitly.
 
 Peer addressing needs a stable allocation identity across views. The fixed
 allocator supplies that identity and the byte extent so both direct L2 and
-hierarchical submissions detect aliases with raw windows. DMA additionally restricts SRAM endpoints to the executing Device. Pull and home-GM
-prefetch target the issuing Core's application SRAM. Push targets another Core's application
-SRAM on the same Device. The event stays with
+hierarchical submissions detect aliases with raw windows. Only the source Core can issue an SRAM
+DMA. A push targets a peer Core in the same GM domain. Home-GM prefetch
+targets the issuing Core's application SRAM. The event stays with
 the issuer. The optional counter belongs to the destination Core.
 The shared visibility rules prevent DMA from accessing stale or absent sources.
-Kernels using direct PTO reads need no DMA staging.
+A producer can also use TSTORE to write the receiving SRAM directly.
 
 The ordinary `wse_sram.json` diagnostic lists execution Cores separately from
 `sram_domain_windows`, including each source Device/Core and application extent.
@@ -110,18 +110,17 @@ Device. `register(worker, platform)` returns the native entry handle;
 `submit(worker, entry, binding, run_id=..., config=...)` returns a root run handle
 without waiting. The caller owns the Worker and waits before reusing a binding
 with the next consecutive run ID. The test supplies inputs and checks results.
-The C++ orchestration takes views of rows 0–3 and 4–7,
-places producers on Core0/Core29 and consumers on Core29, and constructs both
-exchange rounds. Python prepares storage and submits the four Device graphs once;
-it does not slice computation inputs or submit individual Core tasks.
+Python uploads rows 0–3 to Core 0 and rows 4–7 to Core 29 and submits the
+four Device graphs once. The C++ orchestration constructs both rounds.
+Both producers store into disjoint slots in each Device's Core 29 inbox.
 Explicit local task dependencies and two test-private shared-GM counters order
 production, all four consumers and source-buffer reuse. These counters occupy
 16 bytes, use release/acquire atomics, and consume no Group IDs. Exchange payload
-stays in producer SRAM; the independent GM payload checks are separate.
+stays in SRAM; the independent GM payload checks are separate.
 `test_shared_sram.py` checks all four PEs, repeated runs and native calendar dependencies.
 `test_domain_attachment.py` covers sparse slots, native attachment,
 address/model conflicts, session isolation and refusal before kernel launch.
-The gated dependency case submits one producer, two peer readers and a final
+The gated dependency case submits one producer, two pushes, two local readers and a final
 overwrite in one root. Different SRAM handles are used for production and reading;
 the producer edge is inferred, and both reader handles explicitly protect reuse.
 Pipe gates establish actual arrival/completion states without timing assumptions.
@@ -135,7 +134,7 @@ acknowledgement and generation rules; this API allocates no counters or Group ID
 
 `shared_sync/program.py` uploads complete inputs and submits one joint root.
 Its C++ orchestration deploys the producer on D0.C2.PE2 and consumer on D3.C6.PE3.
-Two ready/ack rounds protect direct SRAM consumption and payload overwrite; a
+Two ready/ack rounds protect local SRAM consumption and payload overwrite; a
 second run reuses the same binding with consecutive epochs. The test rejects
 foreign-domain addresses, invalid widths and misalignment. Sync-only DFX retains
 the target Device of remote words separately from the executing PE.
@@ -145,9 +144,10 @@ the target Device of remote words separately from the executing PE.
 The [DSv4.1 transfer program](../../../tests/st/wse/host_build_graph/dsv41/common/communication/tensor_transfer.py)
 checks each source against the selected Device's native mappings. Each
 `Endpoint` names an allocation, byte extent, child, physical Core and Device.
-A direct reader uses the source Tensor and reserves no GM payload. Specify
-separate contiguous spans for a discontiguous record. Keep the ordered
-Tensors for every candidate when the Kernel selects a source at run time.
+Within a domain, the source Core pushes each span into the receiver's
+local SRAM without reserving a GM payload. The receiver reads its local
+Tensor. Specify separate contiguous spans for a discontiguous record.
+Keep the Tensors in candidate order when the Kernel selects a source at run time.
 
 The following example prepares an existing standalone transfer on one Device.
 Both addresses belong to live local allocations. The owner registers the

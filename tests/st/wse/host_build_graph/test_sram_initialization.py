@@ -36,7 +36,7 @@ pytestmark = [
 
 def prepare_copy(binding, frame, child, device, core, offset, report_fd, gate_fd):
     source, zero, target = frame + offset, frame + offset + 512, frame + 1280
-    data = (np.arange(128, dtype=np.float32) + 1000 * device + core).tobytes()
+    data = (np.arange(128, dtype=np.float32) + np.float32(1000 * device + core)).tobytes()
     view = binding.view(source.tensor((128,), DataType.FLOAT32), child=child, core=core, address=source)
     assert (view.device, view.core, view.base) == (device, core, source.base)
     binding.input(view, data=data)
@@ -48,7 +48,7 @@ def prepare_copy(binding, frame, child, device, core, offset, report_fd, gate_fd
     args.add_tensor(out.tensor, TensorArgType.INOUT)
     # The native copy uses Core 6 for stages 2/3 and Core 2 otherwise.
     stage = 3 if view.core == 6 else 0
-    for scalar in (report_fd, gate_fd, stage):
+    for scalar in (report_fd, gate_fd, stage, 0):
         args.add_scalar(scalar)
     expected = bytearray([0xA5] * 2048)
     expected[offset : offset + 519] = data + bytes(7)
@@ -69,7 +69,7 @@ def native_reader(st_device_ids, st_platform):
             runtime="host_build_graph",
         )
         stack.callback(worker.close)
-        signature = [D.IN, D.INOUT] + [D.SCALAR] * 3
+        signature = [D.IN, D.INOUT] + [D.SCALAR] * 4
         entry = worker.register(
             build_callable(
                 st_platform,
@@ -316,7 +316,7 @@ def test_direct_sram_wait_and_replay(st_device_ids, st_platform):
         device = st_device_ids[0]
         worker = Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph")
         stack.callback(worker.close)
-        signature = [D.IN, D.INOUT] + [D.SCALAR] * 3
+        signature = [D.IN, D.INOUT] + [D.SCALAR] * 4
         entry = worker.register(
             build_callable(
                 st_platform,

@@ -16,6 +16,7 @@
 #include <pto/cpu/linx/runtime.hpp>
 
 #include "wse/pe_identity.h"
+#include "wse/sram_read_check.h"
 
 namespace {
 using LinxKernel = void (*)(int64_t *);
@@ -27,19 +28,21 @@ LinxKernel bound_linx_kernel(LinxKernel initial = nullptr) {
 }
 
 void invoke_linx_kernel(int64_t *args) {
-    const auto pe = get_pe_id();
-    if (pe < 0) throw std::logic_error("LINX kernel requires a bound WSE PE");
+    auto *ctx = wse::invocation();
+    if (!ctx) throw std::logic_error("WSE kernel requires a bound executor");
+    ctx->remote_read = -1;
 
     // LINX reads this thread-local field inside the kernel image. The WSE calendar owns the calling thread.
     struct RestorePe {
         unsigned previous;
         ~RestorePe() { pto::linx_cpu::peIndex = previous; }
     } restore{pto::linx_cpu::peIndex};
-    pto::linx_cpu::peIndex = static_cast<unsigned>(pe);
+    if (ctx->pe >= 0) pto::linx_cpu::peIndex = static_cast<unsigned>(ctx->pe);
     bound_linx_kernel()(args);
+    wse::check_sram_reads();
 }
 }  // namespace
 
-extern "C" __attribute__((used, visibility("default"))) inline LinxKernel wse_linx_bind_kernel(LinxKernel body) {
+extern "C" __attribute__((used, visibility("default"))) inline LinxKernel wse_bind_checked_kernel(LinxKernel body) {
     return body && bound_linx_kernel(body) == body ? invoke_linx_kernel : nullptr;
 }

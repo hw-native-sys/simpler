@@ -19,12 +19,14 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<float *>(t.buffer.addr) + t.start_offset;
     };
     pto::global_tensor<float, pto::RowMajor<1, 128>> input(pointer(0) + pe * 128);
-    pto::global_tensor<float, pto::RowMajor<1, 128>> output(pointer(1) + pe * 128);
     pto::Tile<pto::Location::Vec, float, 1, 128> values, shifted;
     pto::TLOAD(values, input);
-    pto::TADDS(shifted, values, static_cast<float>(args[3]));
-    pto::TSTORE(output, shifted);
-    pto::global_tensor<float, pto::RowMajor<1, 128>> gm(pointer(2) + pe * 128);
-    pto::TADDS(shifted, values, static_cast<float>(args[3] + 700000));
+    pto::TADDS(shifted, values, static_cast<float>(args[6]));
+    for (int dest = 0; dest < 4; ++dest) {
+        pto::global_tensor<float, pto::RowMajor<1, 128>> output(pointer(1 + dest) + pe * 128);
+        pto::TSTORE(output, shifted);
+    }
+    pto::global_tensor<float, pto::RowMajor<1, 128>> gm(pointer(5) + pe * 128);
+    pto::TADDS(shifted, values, static_cast<float>(args[6] + 700000));
     pto::TSTORE(gm, shifted);
 }

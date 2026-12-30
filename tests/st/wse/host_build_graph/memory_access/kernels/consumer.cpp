@@ -14,5 +14,5 @@
 extern "C" void kernel_entry(int64_t *args) {
     const auto increment = static_cast<float>(get_core_id());
     if (get_block_idx(args) == 0) memory_access::add<6>(args[0], args[1], increment);
-    else memory_access::add(args[0], args[2], increment);
+    else memory_access::add(args[0], args[1], increment);
 }

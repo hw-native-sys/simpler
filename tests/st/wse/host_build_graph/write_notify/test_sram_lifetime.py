@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 
 def test_notify_lifetime(tmp_path, st_platform, st_device_ids, capfd):
-    """Only the replacement waits for release. Overlapping roots cannot share a slot."""
+    """A shared Push source can be overwritten only after both sends are ordered."""
     program = build_callable(
         st_platform,
         Path(__file__).parent / "kernels",
@@ -33,72 +33,63 @@ def test_notify_lifetime(tmp_path, st_platform, st_device_ids, capfd):
         [D.IN, D.OUT, D.OUT, D.OUT, D.SCALAR],
         [
             ("copy.cpp", [D.IN, D.OUT]),
+            ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
             ("release_writer.cpp", [D.IN, D.IN, D.OUT, D.SCALAR, D.SCALAR]),
         ],
-        pools=((0, 1540),),
+        pools=((0, 1540), (1, 4), (3, 4)),
     )
     with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
         handle = worker.register(program)
         memory = worker.device_memory()
-        bufs = [memory.alloc_local([core], shape=(512,), dtype=DataType.UINT8)[0] for core in (0, 1, 3, 0)]
-        for mode in (4, 0, 1, 2, 3, 5):
-            args = byte_args(bufs, mode)
-            data = bytearray((i * 7 + mode) % 251 for i in range(512))
+        bufs = [memory.alloc_local([core], shape=(512,), dtype=DataType.UINT8)[0] for core in (2, 1, 3, 0)]
+        # A replacement that also reads the old slot needs a second working slot.
+        with pytest.raises(RunPreparationRefused):
+            worker.submit(handle, byte_args(bufs, 4)).wait(timeout=60)
+        assert "WSE SRAM exhausted Core 0" in capfd.readouterr().err
+
+        # Each bit orders one send explicitly. Release must cover every remaining reader.
+        for mask, missing in enumerate(({2, 3}, {3}, {2}, set())):
+            path = tmp_path / str(mask)
+            data = bytearray((i + mask) % 251 for i in range(512))
             worker.copy_to(bufs[0], data)
-            if mode == 4:
-                with pytest.raises(RunPreparationRefused):
-                    worker.submit(handle, args).wait(timeout=60)
-                assert "WSE SRAM exhausted Core 0" in capfd.readouterr().err
-                assert not worker._run_local_allocations
-                continue
-            worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=60)
-            actual = bytearray(512)
-            worker.copy_from(actual, bufs[3])
-            sibling = mode in (1, 3)
-            assert actual == bytearray(value ^ (3 if sibling else 2) for value in data)
-            mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
-            old, new = sorted((r for r in mem["intermediates"] if not r["landing"]), key=lambda r: r["first_task"])
-            assert old["address"] == new["address"] and new["peak"] == 1536
-            assert (old["first_task"], old["last_task"], new["first_task"], new["last_task"]) == (
-                0,
-                {2: 2, 5: 3}.get(mode, 1),
-                4 if mode == 5 else 3,
-                5 if mode == 5 else 4,
-            )
-            assert new["reused_from"] == [old["storage_id"]]
-            cal = json.loads((tmp_path / "calendar.json").read_bytes())
-            assert not cal["waits"][new["first_task"]]
-            words = [w for w in cal["sync_words"] if w["role"] == "release"]
-            sync = json.loads((tmp_path / "chip_swimlane_records.json").read_bytes())["calendar_sync"]
-            signals = [r for r in sync if r["role"] == "release"]
-            if mode == 5:
-                (release,) = cal["releases"]
-                assert release["contributors"] == [{"task": 2, "block": 0}, {"task": 3, "block": 0}]
-                assert release["waiters"] == [{"task": 4, "block": 0}]
-                assert release["word"] == words[0]
-                assert sorted(r["task_id"] for r in signals) == [2, 3]
-                continue
-            if mode in (0, 3):
-                # Ready(packet) proves drain finished, including for a synchronized sibling.
-                assert "releases" not in cal
-            else:
+            worker.submit(handle, byte_args(bufs, mask), capture_config(path)).wait(timeout=60)
+            for addr, expected in zip(bufs[1:], (data, data, bytearray(v ^ 2 for v in data))):
+                actual = bytearray(512)
+                worker.copy_from(actual, addr)
+                assert actual == expected
+            mem = json.loads((path / "wse_sram.json").read_bytes())
+            old, new = [r for r in mem["intermediates"] if not r["landing"]]
+            assert old["address"] == new["address"] and new["reused_from"] == [old["storage_id"]]
+            assert old["last_task"] == 3 and new["first_task"] == 4 and new["peak"] == 1536
+
+            _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
+            (started,) = [e["seq"] for e in events if e["task"] == 4 and e["kind"] == 4]
+            for task in (2, 3):
+                (arrived,) = [e["seq"] for e in events if e["task"] == task and e["kind"] == 30]
+                assert arrived < started
+
+            cal = json.loads((path / "calendar.json").read_bytes())
+            assert set(cal["waits"][4]) == {2, 3} - missing
+            if missing:
                 (release,) = cal["releases"]
                 assert release["storage_id"] == old["storage_id"]
-                assert release["waiters"] == [{"task": 3, "block": int(sibling)}]
-                assert release["contributors"] == [{"task": mode, "block": 0}]
-                if mode == 1:
-                    # The local packet writer inherits the order. Its remote
-                    # sibling still needs the release contributor's completion.
-                    assert not cal["cores"][1][1]["sync_waits"]
-                    assert release["word"]["role"] == "completion"
-                    assert release["word"]["task_id"] == 1
+                assert release["contributors"] == [{"task": task, "block": 0} for task in sorted(missing)]
+                assert release["waiters"] == [{"task": 4, "block": 0}]
+                if len(missing) == 1:
+                    assert release["word"]["role"] == "completion" and release["word"]["task_id"] in missing
                 else:
-                    # Ready(packet) cannot retire its own writer.
-                    assert release["word"] == words[0]
-            assert len(words) == len(signals) == int(mode == 2)
-            for core in (0, 3):
-                row = next(r for r in cal["cores"][core] if r["task"] == 3)
-                assert bool(row.get("tensor_waits")) == (row["block"] == 0 or mode == 3)
+                    assert release["word"]["role"] == "release"
+                continue
+
+            # With both waits explicit, only the two receiver completion words remain.
+            writer = next(row for row in cal["cores"][0] if row["task"] == 4)
+            assert not writer.get("arrival_waits")
+            assert {wait["task_id"] for wait in writer["sync_waits"]} == {2, 3}
+            assert "releases" not in cal and writer["sync_waits"] == cal["sync_words"]
+            sync = json.loads((path / "chip_swimlane_records.json").read_bytes())["calendar_sync"]
+            stores = [event for event in sync if event["operation"] == "store"]
+            assert sorted((event["task_id"], event["core_id"]) for event in stores) == [(2, 1), (3, 3)]
+            assert {event["core_id"] for event in sync if event["operation"] == "load"} == {0}
         memory.free_local(bufs)
 
 
@@ -142,21 +133,23 @@ def test_preserve_task_layout(tmp_path, st_platform, st_device_ids):
         st_platform,
         Path(__file__).parent / "kernels",
         "release_layout.cpp",
-        [D.IN],
+        [D.IN, D.IN],
         [("copy.cpp", [D.IN, D.OUT]), ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR])],
-        pools=((0, 2048), (2, 640)),
+        pools=((0, 2564),),
     )
     with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
         handle = worker.register(program)
         memory = worker.device_memory()
-        source = memory.alloc_local([0], shape=(512,), dtype=DataType.UINT8)
-        args = byte_args(source)
+        source = memory.alloc_local([0, 2], shape=(512,), dtype=DataType.UINT8)
+        args = byte_args(source, inputs=2)
+        worker.copy_to(source[1], bytearray([42] * 512))
         worker.copy_to(source[0], bytearray(512))
         worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=60)
         mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
-        roots = [r for r in mem["intermediates"] if r["core"] == 0]
-        assert [r["offset"] for r in roots] == [0, 1024, 0, 1024]
-        assert all(r["peak"] == 1536 for r in roots)
+        roots = [r for r in mem["intermediates"] if not r["landing"]]
+        a, b, c, d = [r["offset"] for r in roots]
+        assert a == c and d == b and a != b
+        assert all(r["peak"] == 2560 for r in roots)
         assert "releases" not in json.loads((tmp_path / "calendar.json").read_bytes())
         memory.free_local(source)
 
@@ -330,10 +323,8 @@ def test_release_after_managed_dma(tmp_path, st_platform, st_device_ids, capfd, 
     for i, entry in enumerate((first, second)):
         assert entry["waiters"] == [{"task": 2 * i + 3, "block": 0}]
         transfer = cal["transfers"][i]
-        assert entry["word"]["role"] == "arrival"
-        assert entry["word"]["task"] == transfer["task"] == 2 * i + 2
-        assert entry["word"]["counter"] == transfer["counter"]
-        assert entry["word"]["target"] == transfer["target"] == 512
+        assert entry["word"]["role"] == "completion"
+        assert entry["word"]["task_id"] == transfer["task"] == 2 * i + 2
     _, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
     for task in (2, 4):
         arrived = next(r for r in events if r["kind"] == 30 and r["task"] == task)
@@ -368,12 +359,13 @@ def test_output_ring_overlap(tmp_path, st_platform, st_device_ids, pytestconfig)
     assert [v["offset"] for v in work] == [1024, 2048, 1024]
     cal = json.loads((tmp_path / "calendar.json").read_bytes())
     assert cal["waits"] == [[], [], [1], [], [2, 3], [], [5]]
-    assert not cal["sync_words"]
     sends = {r["task"]: r for r in cal["cores"][6] if r["task"] in (2, 4, 6)}
-    assert len(sends) == 3 and all(not r["sync_waits"] for r in sends.values())
-    assert [w["task"] for w in sends[4]["arrival_waits"]] == [2]
+    assert len(sends) == 3 and all(not r.get("arrival_waits") for r in sends.values())
+    assert not sends[2]["sync_waits"] and not sends[6]["sync_waits"]
+    assert [w["task_id"] for w in sends[4]["sync_waits"]] == [2]
+    assert cal["sync_words"] == sends[4]["sync_waits"]
     (wrap,) = cal["releases"]
-    assert wrap["word"]["role"] == "arrival" and wrap["word"]["task"] == 2
+    assert wrap["word"] == cal["sync_words"][0]
     _, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
 
     def seq(task, kind):

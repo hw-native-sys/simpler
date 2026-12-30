@@ -61,13 +61,32 @@ def register(worker, platform, regions=False):
     return publish, consume
 
 
-def candidates(entries, binding, memories, child):
+def landing_slots(entries, memory):
+    return [
+        memory.alloc_local([6], shape=(source.nbytes,), dtype=DataType.UINT8)[0]
+        if tensor_transfer.sram_visible(memory, source)
+        else None
+        for source in entries
+    ]
+
+
+def push(orch, publish, source, target, owner):
+    args = TaskArgs()
+    args.add_tensor(source, TensorArgType.INPUT)
+    args.add_tensor(target, TensorArgType.INOUT)
+    return orch.submit_next_level(publish, args, worker=owner)
+
+
+def push_candidates(orch, publish, entries, binding, slots, child):
     tensors = []
     for index, source in enumerate(entries):
-        if tensor_transfer.sram_visible(memories[child], source):
-            tensors.append(source.tensor())
-        else:
-            tensors.append(binding.addresses[index][child].tensor(shapes=(source.nbytes,), dtype=DataType.UINT8))
+        slot = slots[index]
+        if slot is None:
+            slot = binding.addresses[index][child]
+        tensor = slot.tensor(shapes=(source.nbytes,), dtype=DataType.UINT8)
+        if slots[index] is not None:
+            push(orch, publish, source.tensor(), tensor, source.child)
+        tensors.append(tensor)
     return tensors
 
 
@@ -87,25 +106,25 @@ def read_args(inputs, selector, output, regions, *, gated=False):
     return args
 
 
-def opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, gates, output, inputs):
+def opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, gates, output, stage):
     arrival_read, arrival_write, gate_read, gate_write = gates
     memory = worker.device_memory(worker_id=0)
     selector = memory.alloc_local([6], shape=(3,), dtype=DataType.UINT32)[0]
     target = memory.alloc_local([6], shape=(result_bytes,), dtype=DataType.UINT8)[0]
     upload(worker, selector, np.array([2, arrival_write, gate_read], dtype=np.uint32))
-    args = read_args(
-        inputs,
-        selector.tensor((3,), DataType.UINT32),
-        target.tensor((result_bytes,), DataType.UINT8),
-        regions,
-        gated=True,
-    )
     config = CallConfig()
     config.enable_chip_swimlane = 2
     config.output_prefix = str(output)
 
     def root(orch, _args, _config):
         orch.get_domain(binding.domain.ref)
+        args = read_args(
+            stage(orch),
+            selector.tensor((3,), DataType.UINT32),
+            target.tensor((result_bytes,), DataType.UINT8),
+            regions,
+            gated=True,
+        )
         orch.submit_next_level(consume, args, config, worker=0)
 
     handle = worker.submit(worker.register(root, kind="orch"))
@@ -113,7 +132,7 @@ def opaque_lifetime(worker, binding, consume, sources, regions, result_bytes, ga
         poller.register(arrival_read, selectors.EVENT_READ)
         assert poller.select(30), "opaque consumer never arrived at the gate"
     assert os.read(arrival_read, 1) == b"\x01"
-    # All possible direct sources stay live until the gated reader completes.
+    # Keep staged sources live for the run, including unselected candidates.
     with pytest.raises(RuntimeError, match="in-flight"):
         worker.device_memory(worker_id=1).free_local([sources[1].address])
     binding.domain.release()
@@ -146,6 +165,7 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
             for child, memory in enumerate(memories)
         ]
         entries = source_views(sources, regions)
+        slots = {child: landing_slots(entries, memories[child]) for child in (0, 2)}
         selectors = {
             child: [memories[child].alloc_local([6], shape=(1,), dtype=DataType.UINT32)[0] for _ in range(4)]
             for child in (0, 2)
@@ -173,7 +193,9 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
                 )
             binding = saved[0]
             orch.get_domain(binding.domain.ref)
-            operands = {child: candidates(entries, binding, memories, child) for child in (0, 2)}
+            operands = {
+                child: push_candidates(orch, publish, entries, binding, slots[child], child) for child in (0, 2)
+            }
             for index, source in enumerate(entries):
                 args = TaskArgs()
                 args.add_tensor(source.tensor(), TensorArgType.INPUT)
@@ -223,7 +245,7 @@ def test_dynamic_mixed_sources_cached_tables_and_revocation(tmp_path, st_platfor
                 result_bytes,
                 gates,
                 tmp_path / "opaque",
-                candidates(entries, binding, memories, 0),
+                lambda orch: push_candidates(orch, publish, entries, binding, slots[0], 0),
             )
             == expected
         )
@@ -315,24 +337,25 @@ def test_full_record_transfer_fanout_routes_pages_and_cached_release(tmp_path, s
             assert plan.next_global_offset == 8192 + 4 * os.sysconf("SC_PAGE_SIZE")
             publications = [entry for group in plan.publications for batch in group.values() for entry in batch]
             assert len(publications) == 4
-            consumers = [
-                (child, tensor)
+            routes = {
+                target.buffer.identity: (child, operand, core)
                 for group in plan.consumptions
                 for child, batch in group.items()
-                for tensor, _, _ in batch
-            ]
-            assert len(consumers) == 16
-            for child in range(4):
-                operands = [t for rank, t in consumers if rank == child]
-                assert len(operands) == 4
-                for source, operand in zip(sources, operands, strict=True):
-                    if tensor_transfer.sram_visible(memories[child], source):
-                        assert operand.buffer.identity == source.address.identity
-                        assert operand.byte_offset == source.tensor().byte_offset
-                    else:
-                        alias = plan.domain.member(child).buffers[f"source{source.child}"]
-                        assert operand.buffer.identity == alias.identity
-                        assert operand.byte_offset == 4
+                for operand, target, core in batch
+            }
+            assert len(routes) == len(edges) == 16
+            for edge in edges:
+                source, target = edge.source, edge.target
+                child, operand, core = routes[target.address.identity]
+                if tensor_transfer.sram_visible(memories[target.child], source):
+                    assert (child, core) == (source.child, source.core)
+                    assert operand.buffer.identity == source.address.identity
+                    assert operand.byte_offset == source.tensor().byte_offset
+                else:
+                    assert (child, core) == (target.child, target.core)
+                    alias = plan.domain.member(child).buffers[f"source{source.child}"]
+                    assert operand.buffer.identity == alias.identity
+                    assert operand.byte_offset == 4
             assert sum(
                 buffer.nbytes for member in plan.domain.members for buffer in member.buffers.values()
             ) == 8 * os.sysconf("SC_PAGE_SIZE")
@@ -413,7 +436,7 @@ def test_cached_direct_tables_reject_reallocated_source_identity(tmp_path, st_pl
         platform=st_platform,
         runtime="host_build_graph",
     )
-    _publish, consume = register(worker, st_platform, regions)
+    publish, consume = register(worker, st_platform, regions)
     try:
         worker.init()
         memories = [worker.device_memory(worker_id=i) for i in range(4)]
@@ -423,16 +446,17 @@ def test_cached_direct_tables_reject_reallocated_source_identity(tmp_path, st_pl
             upload(worker, source.address, np.full(512, 37, dtype=np.uint8))
         entries = source_views(sources, regions)
         assert all(tensor_transfer.sram_visible(memories[0], e) for e in entries)
-        operands = [entry.tensor() for entry in entries]
+        slots = landing_slots(entries, memories[0])
         size = 68 if regions else 512
         selector = memories[0].alloc_local([6], shape=(1,), dtype=DataType.UINT32)[0]
         target = memories[0].alloc_local([6], shape=(size,), dtype=DataType.UINT8)[0]
         upload(worker, selector, np.array([1], dtype=np.uint32))
-        arguments = read_args(
-            operands, selector.tensor((1,), DataType.UINT32), target.tensor((size,), DataType.UINT8), regions
-        )
 
         def root(orch, _args, _config):
+            operands = push_candidates(orch, publish, entries, None, slots, 0)
+            arguments = read_args(
+                operands, selector.tensor((1,), DataType.UINT32), target.tensor((size,), DataType.UINT8), regions
+            )
             orch.submit_next_level(consume, arguments, worker=0)
 
         root_entry = worker.register(root, kind="orch")

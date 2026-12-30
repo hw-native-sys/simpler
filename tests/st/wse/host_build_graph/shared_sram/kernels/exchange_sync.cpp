@@ -16,7 +16,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(args[0]);
     auto *word = reinterpret_cast<uint64_t *>(tensor.buffer.addr) + tensor.start_offset + args[1];
     const auto target = static_cast<uint64_t>(args[2]);
-    // Test-only shared-GM control: payload stays in its original producer SRAM.
+    // Shared GM counters fence writes to each Device's inbox and its reuse after consumption.
     __atomic_add_fetch(word, uint64_t{1}, __ATOMIC_ACQ_REL);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (__atomic_load_n(word, __ATOMIC_ACQUIRE) < target) {

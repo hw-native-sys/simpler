@@ -39,7 +39,7 @@ def prepare(worker, inputs, devices):
     producer = worker.device_memory(worker_id=0)
     consumer = worker.device_memory(worker_id=1)
     source = producer.alloc_local((2,), shape=(2, 128), dtype=DataType.FLOAT32)[0]
-    payload = producer.alloc_local((2,), shape=(128,), dtype=DataType.FLOAT32)[0]
+    payload = consumer.alloc_local((6,), shape=(128,), dtype=DataType.FLOAT32)[0]
     output = consumer.alloc_local((6,), shape=(2, 128), dtype=DataType.FLOAT32)[0]
     observations = (
         producer.alloc_local((2,), shape=(7,), dtype=DataType.UINT64)[0],

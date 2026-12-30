@@ -30,7 +30,10 @@ inline uint32_t tstore_bytes(uint64_t rows, uint64_t cols) {
 // LINX completes the store synchronously. A failed store must not credit the receiver.
 template <pto::GlobalMemoryView G, class S, class Publish>
 inline void tstore_and_publish(G &dst, S &&src, uint32_t bytes, Publish publish) {
+    // An earlier read fault must leave the destination intact. A fault during the store must not publish.
+    check_sram_reads();
     pto::TSTORE(dst, std::forward<S>(src));
+    check_sram_reads();
     publish(bytes);
 }
 }  // namespace wse::detail

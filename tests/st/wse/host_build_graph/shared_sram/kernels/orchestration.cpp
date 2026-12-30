@@ -21,12 +21,12 @@ TaskId fence(const Tensor &counters, uint64_t word, uint64_t target, const TaskI
 }
 }  // namespace
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 15}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 12}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto run = args.scalar(0);
     const auto rank = args.scalar(1);
-    auto counters = args.tensor(12).ref();
+    auto counters = args.tensor(9).ref();
     // The two explicit fences, not overlap inference, own cross-Device ordering.
     counters.manual_dep = true;
     TaskId consumed;
@@ -34,16 +34,17 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         TaskId produced[2];
         for (uint32_t half = 0; half < 2; ++half) {
             const uint32_t core = half == 0 ? 0 : 29;
-            const uint32_t input_shape[] = {4, 128}, input_offset[] = {half * 4, 0};
             const uint32_t gm_shape[] = {1, 1, 4, 128};
             const uint32_t gm_offset[] = {half, static_cast<uint32_t>(rank), 0, 0};
-            auto output = args.tensor(1 + half * 4 + rank).ref();
-            output.manual_dep = true;
-            auto input = args.tensor(0).ref().view(input_shape, input_offset, true);
-            auto gm = args.tensor(9).ref().view(gm_shape, gm_offset, true);
+            Tensor outputs[4];
+            auto gm = args.tensor(6).ref().view(gm_shape, gm_offset, true);
             CoreTaskArgs task;
-            task.add_input(input);
-            task.add_output(output);
+            task.add_input(args.tensor(half).ref());
+            for (uint32_t dest = 0; dest < 4; ++dest) {
+                outputs[dest] = args.tensor(2 + dest).ref().view(gm_shape, gm_offset, true);
+                outputs[dest].manual_dep = true;
+                task.add_output(outputs[dest]);
+            }
             task.add_output(gm);
             task.add_scalar(run * 2000000 + round * 1000000 + rt_wse_device_id() * 10000 + core * 1000);
             task.set_dependencies(&consumed, round == 0 ? 0 : 1);
@@ -54,16 +55,17 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         CoreTaskArgs exchange;
         Tensor inputs[8];
         for (uint32_t source = 0; source < 8; ++source) {
-            inputs[source] = args.tensor(1 + source).ref();
+            const uint32_t shape[] = {1, 1, 4, 128}, offset[] = {source / 4, source % 4, 0, 0};
+            inputs[source] = args.tensor(2 + rank).ref().view(shape, offset, true);
             inputs[source].manual_dep = true;
             exchange.add_input(inputs[source]);
         }
         const uint32_t gm_shape[] = {1, 4, 4, 128}, gm_offset[] = {1, 0, 0, 0};
         const uint32_t result_shape[] = {1, 12, 4, 128}, result_offset[] = {round, 0, 0, 0};
         const uint32_t record_shape[] = {1, 4, 10}, record_offset[] = {round, 0, 0};
-        auto gm = args.tensor(9).ref().view(gm_shape, gm_offset, true);
-        auto result = args.tensor(10).ref().view(result_shape, result_offset, true);
-        auto record = args.tensor(11).ref().view(record_shape, record_offset, true);
+        auto gm = args.tensor(6).ref().view(gm_shape, gm_offset, true);
+        auto result = args.tensor(7).ref().view(result_shape, result_offset, true);
+        auto record = args.tensor(8).ref().view(record_shape, record_offset, true);
         exchange.add_input(gm);
         exchange.add_output(result);
         exchange.add_output(record);

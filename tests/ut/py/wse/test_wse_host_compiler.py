@@ -71,3 +71,22 @@ def test_host_cpp17_and_kernel_cpp23_share_counter_words(tmp_path):
     binary = tmp_path / "main"
     subprocess.run([*host, "-std=c++17", *common, str(source), "-ldl", "-o", str(binary)], check=True, timeout=90)
     subprocess.run([str(binary), *libraries], check=True, timeout=30)
+
+
+def test_wse_default_load_checks_support_apple_linker(monkeypatch):
+    compiler = KernelCompiler("wsesim")
+    monkeypatch.setattr(compiler, "_sanitizers", "")
+    monkeypatch.setattr("sys.platform", "darwin")
+    flags = compiler._sim_incore_compile_flags("")
+    assert not any("--wrap=" in flag for flag in flags)
+    assert "--param=asan-kernel-mem-intrinsic-prefix=1" in flags
+
+
+def test_wse_tsan_checks_cover_ranges_and_atomic_loads(monkeypatch):
+    compiler = KernelCompiler("wsesim")
+    monkeypatch.setattr(compiler, "_sanitizers", "thread")
+    monkeypatch.setattr("sys.platform", "linux")
+    flags = compiler._sim_incore_compile_flags("")
+    assert "-Wl,--wrap=__tsan_read_range" in flags
+    for bits in (8, 16, 32, 64, 128):
+        assert f"-Wl,--wrap=__tsan_atomic{bits}_load" in flags

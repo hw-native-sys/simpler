@@ -47,6 +47,10 @@ extern "C" void kernel_entry(int64_t *args) {
     pto::Tile<pto::Location::Vec, float, 1, 128> value;
     pto::TLOAD(value, from);
     pto::TSTORE(to, value);
+    if (args[5]) {
+        pto::global_tensor<float, pto::RowMajor<1, 128>> inbox(reinterpret_cast<float *>(args[5]));
+        pto::TSTORE(inbox, value);
+    }
     pipe_sync();
     report(int(args[2]), 2, uint32_t(args[4]));
 }

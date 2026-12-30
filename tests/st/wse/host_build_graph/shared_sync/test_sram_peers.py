@@ -27,7 +27,7 @@ from tests.st.wse.host_build_graph.dsv41.common.communication import tensor_tran
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
 from tests.st.wse.host_build_graph.shared_sram.program import upload
-from tests.st.wse.host_build_graph.shared_sync.test_dynamic_sources import read_args, register
+from tests.st.wse.host_build_graph.shared_sync.test_dynamic_sources import push, read_args, register
 
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
@@ -79,9 +79,9 @@ def test_all_64_sources_on_80_cores(st_device_ids, st_platform, arena):
         assert not plan.publications and plan.domain is None
         for child in range(4):
             actual = (row for group in plan.consumptions for row in group[child])
-            expected = (edge for edge in edges if edge.target.child == child)
+            expected = (edge for edge in edges if edge.source.child == child)
             for (src, dst, core), edge in zip(actual, expected, strict=True):
-                assert core == edge.target.core
+                assert core == edge.source.core
                 for tensor, endpoint in ((src, edge.source), (dst, edge.target)):
                     assert tensor.buffer.identity == endpoint.address.identity
                     assert tensor.byte_offset == endpoint.tensor().byte_offset
@@ -123,10 +123,10 @@ def test_rank_lists_use_only_the_valid_prefix_of_each_slot(worker, st_device_ids
     plan = tensor_transfer.prepare(worker, edges, memories, global_offset=0, device_ids=st_device_ids)
     assert not plan.publications and plan.domain is None
     # Each prefix has exactly the requested number of writes. Duplicate sources keep both positions.
-    actual = (row for group in plan.consumptions for row in group[1])
+    actual = (row for group in plan.consumptions for row in group[0])
     for (source, target, core), edge in zip(actual, edges, strict=True):
         assert source.buffer.identity == edge.source.address.identity
-        assert target.buffer.identity == arena.identity and core == 6
+        assert target.buffer.identity == arena.identity and core == 3
         assert target.byte_offset == edge.target.tensor().byte_offset and tuple(target.shapes) == (64,)
     binding.launch(lambda *_: None).wait(timeout=30)
     assert read(worker, addresses[7], 64) == bytes([118]) * 64
@@ -232,11 +232,19 @@ def test_source_from_another_worker(st_device_ids, st_platform):
         foreign.close()
 
 
+def stage_choice(orch, publish, members, choice, inbox):
+    operands = [member.tensor for member in members]
+    local = inbox.tensor((512,), DataType.UINT8)
+    delivered = push(orch, publish, operands[choice], local, members[choice].child)
+    operands[choice] = local
+    return operands, delivered
+
+
 def copy_args(source, target, report, gate):
     args = TaskArgs()
     args.add_tensor(source.tensor((128,), DataType.FLOAT32), TensorArgType.INPUT)
     args.add_tensor(target.tensor((128,), DataType.FLOAT32), TensorArgType.INOUT)
-    for scalar in (report, gate, 0):
+    for scalar in (report, gate, 0, 0):
         args.add_scalar(scalar)
     return args
 
@@ -271,8 +279,8 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
             runtime="host_build_graph",
         )
         stack.callback(worker.close)
-        _, consume = register(worker, st_platform)
-        signature = [D.IN, D.INOUT] + [D.SCALAR] * 3
+        publish, consume = register(worker, st_platform)
+        signature = [D.IN, D.INOUT] + [D.SCALAR] * 4
         copy = worker.register(
             build_callable(
                 st_platform,
@@ -285,6 +293,7 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
         worker.init()
         sources = [allocate(worker, child, 2, 512) for child in range(4)]
         selectors_by_child, outputs = {}, {}
+        inboxes = {child: allocate(worker, child, 6, 512) for child in (1, 2)}
         values = [np.arange(128, dtype=np.float32) + i * 500 for i in (1, 2, 3)]
         inputs = [allocate(worker, 0, 2, 512) for _ in values]
         branch = [allocate(worker, 3, 2, 512) for _ in range(2)]
@@ -320,10 +329,9 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
                 produced = submit(0, copy, copy_args(inputs[batch], sources[0], report[1], gates[0][0]), 0)
                 readers = []
                 for child in (1, 2):
-                    args = read_args(
-                        [m.tensor for m in members], selectors_by_child[child], outputs[child].tensor, False, gated=True
-                    )
-                    args.add_dep(produced)
+                    operands, delivered = stage_choice(orch, publish, members, 0, inboxes[child])
+                    args = read_args(operands, selectors_by_child[child], outputs[child].tensor, False, gated=True)
+                    args.add_dep(produced, delivered)
                     readers.append(submit(child, consume, args, child))
                 reuse = copy_args(inputs[2], sources[0], report[1], gates[3][0])
                 reuse.add_dep(*readers)
@@ -370,9 +378,10 @@ def test_binding_invalidated_on_source_or_target_reallocation(st_device_ids, st_
         platform=st_platform,
         runtime="host_build_graph",
     ) as worker:
-        _, consume = register(worker, st_platform)
+        publish, consume = register(worker, st_platform)
         worker.init()
         sources = [allocate(worker, child, 2, 512) for child in range(4)]
+        inbox = allocate(worker, 0, 6, 512)
         selector = allocate(worker, 0, 6, 4)
         output = allocate(worker, 0, 6, 512)
 
@@ -394,9 +403,8 @@ def test_binding_invalidated_on_source_or_target_reallocation(st_device_ids, st_
                     binding.indirect_input(member)
 
             def root(orch, _args, _config):
-                args = read_args(
-                    [m.tensor for m in members], selector.tensor((1,), DataType.UINT32), result.tensor, False
-                )
+                operands, _ = stage_choice(orch, publish, members, choice, inbox)
+                args = read_args(operands, selector.tensor((1,), DataType.UINT32), result.tensor, False)
                 orch.submit_next_level(consume, args, worker=0)
 
             binding.launch(root).wait(timeout=90)

@@ -10,4 +10,4 @@
  */
 #include "add.h"
 
-extern "C" void kernel_entry(int64_t *args) { memory_access::add(args[0], args[1], 1.0f); }
+extern "C" void kernel_entry(int64_t *args) { memory_access::add(args[0], args[1], 1.0f, args[2]); }

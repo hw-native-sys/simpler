@@ -13,14 +13,14 @@
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 3}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    rt_wse_bind_sram(1);
+    rt_wse_bind_sram(2);
     const uint32_t shape[]{512};
     const TensorCreateInfo info(shape, 1, DataType::UINT8);
     const auto a = rt_wse_tensor(0, info);
     const auto b = rt_wse_tensor(0, info);
     const auto c = rt_wse_tensor(0, info);
     const auto d = rt_wse_tensor(0, info);
-    const auto packet = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
+    const auto packet = rt_wse_tensor(0, info, DepMode::DATA_DRIVEN);
     const auto &source = args.tensor(0).ref();
     CoreTaskArgs ta, td, tc, writer, tb;
     ta.add_input(source);
@@ -33,14 +33,13 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     tc.add_output(c);
     tc.set_dependencies(&first, 1);
     rt_submit_wse_task(0, tc, {.placement = {{0}}});
-    writer.add_input(source);
+    writer.add_input(args.tensor(1).ref());
     writer.add_output(packet);
     writer.add_scalar(0, 0);
     writer.set_dependencies(&first, 1);
-    rt_submit_wse_task(1, writer, {.placement = {{0}}});
+    rt_submit_wse_task(1, writer, {.placement = {{2}}});
     tb.add_input(packet);
     tb.add_output(b);
-    tb.add_scalar(0, 0);
     tb.set_dependencies(&second, 1);
-    rt_submit_wse_task(1, tb, {.placement = {{0}}});
+    rt_submit_wse_task(0, tb, {.placement = {{0}}});
 }

@@ -14,38 +14,52 @@
 #include <cstdint>
 #include <dlfcn.h>
 #include <stdexcept>
+#include <string>
 
 namespace wse {
-// Disjoint non-pointer ranges identify physical workers and Core executors.
-inline constexpr uintptr_t CORE_CONTEXT_BASE = MAX_CORE_COUNT * PE_PER_CORE + 1;
-static inline void *core_invocation_context(uint32_t core) noexcept {
-    return reinterpret_cast<void *>(CORE_CONTEXT_BASE + core);
-}
-static inline uintptr_t invocation_id() noexcept {
+// The executor lends its Core's immutable region map to this worker.
+struct Invocation {
+    int32_t core, pe;
+    const SramRegion *regions;
+    uint32_t count;
+    int32_t remote_read = -1;
+    uint64_t first = UINT64_MAX, end = 0;
+};
+
+// Also called by the compiler's load callbacks. Looking up the current
+// invocation must not trigger another callback.
+__attribute__((no_sanitize("address", "thread", "undefined"))) static inline Invocation *invocation() noexcept {
     using ReadContext = void *(*)();
     static const auto get = reinterpret_cast<ReadContext>(dlsym(RTLD_DEFAULT, "sim_context_get_invocation_context"));
-    return get ? reinterpret_cast<uintptr_t>(get()) : 0;
+    return get ? static_cast<Invocation *>(get()) : nullptr;
 }
+// The compiler callbacks cannot throw through noexcept code. Refuse
+// publication from this invocation even if the kernel has not returned.
+static inline void check_sram_reads() {
+    if (const auto *ctx = invocation(); ctx && ctx->remote_read >= 0)
+        throw std::runtime_error(
+            "WSE remote SRAM read from window " + std::to_string(ctx->remote_read) + " on Core " +
+            std::to_string(ctx->core) + " requires a producer push"
+        );
+}
+
 static inline int32_t current_worker_id() noexcept {
-    const auto encoded = invocation_id();
-    return encoded > 0 && encoded < CORE_CONTEXT_BASE ? static_cast<int32_t>(encoded - 1) : -1;
+    const auto *ctx = invocation();
+    return ctx && ctx->pe >= 0 ? ctx->core * static_cast<int32_t>(PE_PER_CORE) + ctx->pe : -1;
 }
 // Standalone host engines have no invocation. A bound caller owns only its physical PE's slots.
 static inline void check_dma_pe(uint32_t core, uint32_t pe) {
-    const auto bound = invocation_id();
-    if (pe >= PE_PER_CORE || (bound && bound != core * PE_PER_CORE + pe + 1))
+    const auto *ctx = invocation();
+    if (pe >= PE_PER_CORE || (ctx && (ctx->core != static_cast<int32_t>(core) || ctx->pe != static_cast<int32_t>(pe))))
         throw std::invalid_argument("WSE DMA port requires the executing PE");
 }
 }  // namespace wse
 
 static inline int32_t get_core_id() noexcept {
-    const auto encoded = wse::invocation_id();
-    if (encoded >= wse::CORE_CONTEXT_BASE && encoded < wse::CORE_CONTEXT_BASE + wse::MAX_CORE_COUNT)
-        return static_cast<int32_t>(encoded - wse::CORE_CONTEXT_BASE);
-    return encoded > 0 && encoded < wse::CORE_CONTEXT_BASE ? static_cast<int32_t>((encoded - 1) / wse::PE_PER_CORE) :
-                                                             -1;
+    const auto *ctx = wse::invocation();
+    return ctx ? ctx->core : -1;
 }
 static inline int32_t get_pe_id() noexcept {
-    const auto worker = wse::current_worker_id();
-    return worker < 0 ? -1 : worker % static_cast<int32_t>(wse::PE_PER_CORE);
+    const auto *ctx = wse::invocation();
+    return ctx ? ctx->pe : -1;
 }

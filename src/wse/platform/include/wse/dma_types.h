@@ -35,7 +35,7 @@ struct DmaEvent {
 struct DmaDescriptor {
     DmaTransfer transfer;
     uint64_t id, row, byte_in_row;
-    int32_t src_window;  // GLOBAL_MEMORY or an index in the admitted application SRAM table.
+    bool prefetch;       // Home GM to local SRAM. All other requests push from local SRAM.
     int32_t dst_window;  // Always an application SRAM window.
 };
 using DmaCompletionWord = uint64_t;
@@ -47,5 +47,6 @@ struct DmaPort {
     void (*wait_source)(void *, DmaEvent);
     bool (*has_tickets)(void *, uint32_t);
 };
-static_assert(std::is_trivially_copyable_v<DmaDescriptor> && std::is_trivially_copyable_v<DmaPort>);
+static_assert(std::is_trivially_copyable_v<DmaDescriptor> && std::is_standard_layout_v<DmaDescriptor>);
+static_assert(std::is_trivially_copyable_v<DmaPort>);
 }  // namespace wse

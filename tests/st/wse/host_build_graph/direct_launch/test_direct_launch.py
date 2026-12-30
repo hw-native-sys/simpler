@@ -99,7 +99,12 @@ def test_ss_kernel_and_independent_blocks(tmp_path, blocks, st_platform):
         tensors = [a, b, torch.full((blocks, 32, 32), -1.0), torch.full((blocks, 2), -1.0)]
         args = TaskArgs()
         for index, tensor in enumerate(tensors):
-            buffer = layout_view(worker, tensor.nbytes, core=len(buffers) % DEFAULT_CORES)
+            # Blocks on different Cores read both matrices and reload the intermediate product.
+            buffer = (
+                layout_view(worker, tensor.nbytes, memory="global")
+                if index < 3
+                else layout_view(worker, tensor.nbytes, core=3)
+            )
             buffers.append(buffer)
             copy_to(worker, buffer, tensor)
             args.add_tensor(
