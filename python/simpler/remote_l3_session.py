@@ -2098,6 +2098,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         ControlName.DELEGATED_REGION,
                         ControlName.LEASE_L2_DEVICE_BUFFER,
                         ControlName.RETIRE_L3_DEVICE_EXPORT,
+                        ControlName.BORROW_L3_DEVICE_EXPORT,
                     ):
                         raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
                     if control.control_name in _STAGE_COMMANDS:
@@ -2237,6 +2238,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         entry.change_export_lease(token, retain=bool(retain))
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name == ControlName.BORROW_L3_DEVICE_EXPORT:
+                        from .subworker_domain import owner_control  # noqa: PLC0415
+
+                        result = owner_control(inner_worker, control.command_bytes, retiring_only=task_admission_closed)
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
                         if inner_worker.level != 3:

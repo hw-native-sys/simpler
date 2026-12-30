@@ -194,12 +194,19 @@ registration and commit requests. In-flight synchronous requests can finish
 later, but the root cannot enter READY after the deadline. Rollback remains
 available and uses its own timeout, as do dynamic registrations after `init()`.
 
-`py_control_timeout_s` limits the wait for a Mailbox or MPI SubWorker control
+`py_control_timeout_s` limits the wait for a Mailbox or MPI SubWorker callable control
 reply to a positive, finite number of seconds (default 30). During startup,
 Mailbox registrations use the shorter of this limit and the remaining startup
 time. Once a scheduler sends a registration to an MPI SubWorker, it waits up
 to `py_control_timeout_s` for the reply. A reply timeout would close the shared
 MPI channel needed for rollback.
+
+[SubWorker Fabric windows](comm-domain.md#subworker-fabric-windows-on-a5)
+use Direct MPI lease controls. Waiting for the command lane uses
+`session_timeout_s`. Each attempt to observe a lease reply waits up to
+one sixth of that interval (5 seconds by default). An overdue reply during
+creation causes rollback. Cleanup waits for the original reply before
+sending another command on the same route.
 
 For Direct MPI, `startup_artifacts` takes a sequence of `StartupArtifactSpec` objects from `simpler.startup_artifacts`. Only non-root schedulers install these [source archives](direct-mpi.md). The tree must contain at least one such scheduler.
 

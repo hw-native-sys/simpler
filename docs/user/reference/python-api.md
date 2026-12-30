@@ -54,7 +54,7 @@ inherit the same settings.
 | `transport` | L3–L6 | `"auto"`, `"mailbox"` or `"mpi"`. Cross-host placement requires Direct MPI. |
 | `startup_timeout_s` | all | Time for initialization and pre-registered programs, in seconds. Defaults to 120. |
 | `health_timeout_s`, `heartbeat_interval_s` | Direct MPI | Peer health deadline and heartbeat interval. The interval must be shorter than the deadline. |
-| `py_control_timeout_s` | schedulers | Maximum wait for a SubWorker control reply, in seconds. Defaults to 30. |
+| `py_control_timeout_s` | schedulers | Maximum wait for a SubWorker callable control reply, in seconds. Defaults to 30. |
 | `comm_profile` | A5 Direct MPI, standalone L3 and L4 | Omit for automatic selection. An explicit value must match the platform, `"a5-fabric-v1"` on A5 hardware or `"sim"` on A5Sim. |
 | `disable_pgo` | A5 HBG L2/L3 (including simulation) and A6 HBG L2 | uses static calendars for temporary diagnostics and defaults to `False` |
 | `bind_numa_memory` | Linux, forked local A5 HBG chip workers | Defaults to `False`. Request [host memory binding to the assigned CPU node](../../worker-topology.md#host-cpus-for-local-a5-chip-processes), including on a single chip. |
@@ -569,6 +569,16 @@ that host/device's ACL context; `address(offset, nbytes)` enforces window bounds
 Retain allocation/domain and context until transfers complete, registrations
 are removed and mappings close. Release with `release_child_export` for child
 allocations or `worker.release_comm_domain_window` for domain windows.
+
+An A5 L4 using Direct MPI can use [SubWorker Fabric windows](../../comm-domain.md#subworker-fabric-windows-on-a5).
+Use direct SubWorker topology nodes for `members` and provide one live L3
+`BufferExport` per node in `window_buffers`. In a directed `submit_sub` task,
+`args.domain_context(scalar_index).batch_put(dst_rank=..., segments=...)`
+writes byte ranges synchronously. The index identifies the slot reserved by
+`TaskArgs.add_domain_context(domain, rank)`. Keep the original export and
+allocation alive until every mapping has retired. After L3 releases the
+export, complete the handshake on L4 with
+`worker.retire_remote_device_export(owner_l3, exported)` outside a Run.
 
 Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
 Both methods can [borrow Host Buffers](../../comm-domain.md#borrow-existing-host-buffers)

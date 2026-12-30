@@ -3172,7 +3172,8 @@ void WorkerManager::control_remote_release_import(const RemoteBufferHandle &hand
 std::vector<uint8_t> WorkerManager::control_remote_domain(
     int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
 ) {
-    WorkerThread *wt = get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+    const auto type = control_name == remote_l3::ControlName::SUB_DOMAIN ? WorkerType::SUB : WorkerType::NEXT_LEVEL;
+    WorkerThread *wt = get_worker_by_id(type, worker_id);
     if (wt == nullptr) {
         throw std::runtime_error("control_remote_domain: invalid worker_id " + std::to_string(worker_id));
     }
@@ -3189,9 +3190,14 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
     case remote_l3::ControlName::DELEGATED_REGION:
         return wt->control_remote_domain(control_name, command_bytes);
+    case remote_l3::ControlName::SUB_DOMAIN:
+        if (wt->caps().kind != WorkerEndpointKind::MPI_SUB)
+            throw std::invalid_argument("SubWorker domain requires an MPI SubWorker endpoint");
+        return wt->control_remote_domain(control_name, command_bytes);
+    case remote_l3::ControlName::BORROW_L3_DEVICE_EXPORT:
     case remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT:
         if (wt->caps().kind != WorkerEndpointKind::REMOTE_L3) {
-            throw std::runtime_error("device export retirement requires a single L3 endpoint");
+            throw std::runtime_error("device export control requires a single L3 endpoint");
         }
         return wt->control_remote_domain(control_name, command_bytes);
     default:

@@ -307,7 +307,8 @@ A cleanup report does not confirm task completion or authorize writeback.
 
 The ordered `MPI_SUB_CONTROL` command carries the Python callable registration or
 unregistration before dispatch. CPU ranks may run on a different host from
-their direct parent. They own no devices and do not participate in Fabric domains.
+their direct parent. They own no devices. A direct SubWorker of an A5 L4
+can map existing L3 Device exports in a [SubWorker domain](../comm-domain.md#subworker-fabric-windows-on-a5).
 
 For a nested L3, `RemoteL3Endpoint` builds the payload from `TaskSlotState`
 and sends it through `MpiDirectTransport`. The receiving dispatcher resolves
@@ -346,6 +347,9 @@ scalar_index: uint32
 generation. `domain_rank` is in `[0, 64)`. Every `scalar_index` must fall within
 the scalar array, must occur once at most, and must reference a zero scalar. The
 target L2 resolves that placeholder to its device-local communication context.
+A directed MPI SubWorker instead checks the reference and rank against its
+process-local table. It exposes that scalar slot through `args.domain_context`
+only during the callback. Device tensors remain invalid on this path.
 
 The low 31 bits of `reference_count` give the entry count. With bit 31 clear,
 each entry is a `CallableRefWire` (32 bytes). With bit 31 set, the list holds
@@ -1107,6 +1111,30 @@ must complete this handshake too. ACK discards only matching history with no act
 lease. Lost ACK replies retry ACK alone. Repeated ACK can confirm history is absent,
 not that a stranger token was retired. API return ends replay eligibility and keeps
 acknowledged history bounded; unknown results retain their records.
+
+### SubWorker window controls
+
+A5 L4 uses two ordered version 1 controls. Both start with the domain owner
+(8 bytes), domain ID and generation (uint64 each), then member count and
+rank (uint32 each). All integers are little-endian. A zero count releases
+the reference. An export record contains the token (uint64), device (uint32),
+SuperPoD ID (int64), mapped bytes (uint64), 128-byte Fabric handle and
+the buffer descriptor.
+
+- `BORROW_L3_DEVICE_EXPORT` (57) carries the original export to its L3 with
+  rank zero. L3 checks the live lease and reserves one token per consumer.
+  The result is the first uint64 token. Returning the loan carries the same
+  export with zero count and returns an empty result.
+- `SUB_DOMAIN` (58) carries the receiver rank and one export per member in
+  rank order. Each token is the corresponding first token plus receiver
+  rank. Unmap carries only the header. Both return an empty result.
+
+A task can queue while a control awaits its reply. Publication waits for
+that reply. If the reply is overdue, unpublished tasks fail locally so
+the Run can drain. Cleanup resumes the exact outstanding request before
+issuing another command on that route. L4 returns the loans only after
+every SubWorker confirms unmap. The original L3 exports still require
+the retirement handshake above.
 
 ## CONTROL_REPLY Payload
 

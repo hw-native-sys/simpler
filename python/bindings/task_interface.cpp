@@ -292,6 +292,11 @@ public:
         acl_check(aclrtMemcpy(dst, dst_size, src, count, kAclMemcpyDeviceToHost), "aclrtMemcpy D2H");
     }
 
+    void fabric_copy(void *dst, const void *src, size_t bytes) const {
+        constexpr int kAclMemcpyDefault = 4;
+        acl_check(aclrtMemcpy(dst, bytes, src, bytes, kAclMemcpyDefault), "aclrtMemcpy Fabric");
+    }
+
     int64_t shareable_superpod(int device_id) const {
         if (!aclrtGetDeviceInfo || !find_symbol("aclrtMemExportToShareableHandleV2") ||
             !find_symbol("aclrtMemImportFromShareableHandleV2")) {
@@ -5980,6 +5985,40 @@ NB_MODULE(_task_interface, m) {
             "missing buffer export identity", context
         );
     });
+    m.def("_bind_fabric_device", [](int device) {
+        auto &api = acl_api();
+        api.bind_device_with_check(device);
+        // Callbacks may change the current context, even on the same device.
+        return nb::cpp_function([context = api.current_context_with_check(device)]() {
+            acl_api().set_context_with_check(context);
+        });
+    });
+    m.def(
+        "_buffer_fabric_put",
+        [](uint64_t source, uint64_t target, uint64_t src, uint64_t dst, uint64_t size) {
+            auto from = region_registry().lease(source);
+            auto to = region_registry().lease(target);
+            if (!from->vmm_mapped || !to->vmm_mapped || !from->borrowed_context ||
+                from->borrowed_context != to->borrowed_context) {
+                throw std::invalid_argument("Fabric copy requires two live mappings in one context");
+            }
+            from->validate_mapping_range_or_throw(src, size);
+            to->validate_mapping_range_or_throw(dst, size);
+            from->bind_acl_device();
+            constexpr uint64_t kChunk = 512 * 1024;
+            while (size) {
+                const auto bytes = std::min(size, kChunk);
+                acl_api().fabric_copy(
+                    reinterpret_cast<void *>(to->device_addr + dst),
+                    reinterpret_cast<const void *>(from->device_addr + src), bytes
+                );
+                src += bytes;
+                dst += bytes;
+                size -= bytes;
+            }
+        },
+        nb::call_guard<nb::gil_scoped_release>()
+    );
     m.def("_fabric_import_device", [](int64_t superpod_id) {
         auto &api = acl_api();
         const int device = api.current_device_with_check();

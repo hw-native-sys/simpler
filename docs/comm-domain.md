@@ -90,7 +90,8 @@ concurrent signal slots inside one buffer still require a kernel-defined safe la
 L3 and L4 use `allocate_domain(members=...)`, `get_or_allocate_domain(...)`,
 `get_domain(name)` and `release_domain(handle)`, returning the same
 `CommDomainHandle`. L3 members are logical chip worker ids, such as `[1, 0]`;
-L4 members are `(node_worker_id, chip_worker_id)` pairs. Order defines domain
+L4 chip members are `(node_worker_id, chip_worker_id)` pairs. L4 can also use
+[direct SubWorker members](#subworker-fabric-windows-on-a5). Order defines domain
 rank. `member(rank).buffers[name]` provides the same logical Buffer and `.tensor(...)`
 interface at both levels. `local_context(rank)` requires a mapping on the current node.
 Legacy `handle[chip_id]` keeps chip-id semantics.
@@ -307,12 +308,12 @@ but not freed; its cleanup obligation stays tracked and is reported, while
 independent worker-tree cleanup continues.
 `Worker.live_domains` includes both backends.
 
-`copy_to_domain` and `copy_from_domain` on Device-source domains use domain rank and the same named-buffer
+`copy_to_domain` and `copy_from_domain` on Device-source chip domains use domain rank and the same named-buffer
 bounds checks. They synchronously stage data without issuing an implicit run/DAG
 fence. L3 staging precedes task submission and must stay inside the
 declared slices, including when `buffer=None`. Native domains stage through
 ordinary Buffer copies. Fabric domains use the global copy path.
-L4 permits bounded whole-window copies. `buffer_range(name)`
+L4 chip domains permit bounded whole-window copies. `buffer_range(name)`
 returns the slice's window offset and byte size. `requested_window_size` preserves the request;
 `mapping_size` reports the backend's actual mapping extent. Complete buffer definitions remain available.
 
@@ -357,6 +358,88 @@ For Device-source domains, `device_ctx` exposes the local window base. The
 default domain also exposes imported peer windows. On A5, URMA and RDMA domains
 leave peer window slots zero and provide peer MRs in their respective workspaces.
 For Host-source domains, peer access follows the platform rules below. Use `buffers[name].tensor(shapes, dtype)` to pass a local slice to a task.
+
+### SubWorker Fabric windows on A5
+
+With Direct MPI on one A5 SuperPoD, an L4 can borrow existing Device allocations for
+synchronous writes between direct SubWorkers. In each L3 callback, allocate
+with `orch.alloc_child_tensor(..., exportable=True)` and call
+`orch.export_child_buffer(buffer)`. Keep both objects on the L3. Return the
+`BufferExport` metadata through a trusted application channel such as the
+initialization task's Host output. The Fabric handle grants access to the
+allocation. Keep it private.
+
+Declare one `WorkerSpec(kind="sub")` on the host of each participating NPU.
+For example, given two L3 children and two SubWorkers, register
+`transfer` for the SubWorkers. Run the following orchestration after the
+initialization Run returns. The first allocation can follow task submissions
+in the same L4 Run, including a completed `TaskCompletion.wait()`. Creation
+does not fence earlier accesses. Wait for any conflicting work first.
+
+```python
+def transfer(args):
+    ctx = args.domain_context(0)
+    ctx.batch_put(dst_rank=1, segments=[(32, 64, 4096), (8192, 16384, 4096)])
+
+
+def exchange(orch, args, config):
+    p_sub, d_sub = orch.topology.subworkers
+    domain = orch.get_or_allocate_domain(
+        name="kv",
+        members=[p_sub, d_sub],
+        window_buffers={p_sub: p_export, d_sub: d_export},
+        retain_after_run=True,
+    )
+    task = TaskArgs()
+    task.add_domain_context(domain, 0)
+    done = TaskCompletion()
+    orch.submit_sub(transfer_handle, task, worker=p_sub, completion=done)
+    if not done.wait(60.0):
+        raise TimeoutError("KV transfer is still pending")
+```
+
+Use 2–64 distinct SubWorker topology nodes. Their order defines rank,
+independent of compute Worker IDs. For each member, `local_worker_id` is
+the SubWorker ID and `node_worker_id` identifies the owning L3.
+Each export must match a confirmed live
+lease on the L3 owning that NPU in the same tree. Omit `window_size`,
+`buffers`, `initializer`, `bindings` and `workspace_engines`. Every SubWorker
+maps all windows through Fabric V2 in its own device context. For N ranks
+this requires N mappings per process and no additional KV allocation.
+The handle reports the minimum logical size as `requested_window_size` and
+the minimum mapped extent as `mapping_size`. Writes use the actual logical
+sizes of the source and destination. For example, a 32 KiB pool can send
+2 KiB to offset 36 KiB in a 40 KiB pool. Only the larger pool can use
+offset 36 KiB as a source or destination. Use `batch_put` for transfers.
+These domains provide no named slices, chip context or domain copy helpers.
+
+Add Host tensors before scalars. `add_domain_context` reserves a scalar slot.
+Pass its index to `args.domain_context(index)` on the selected SubWorker during
+the callback. Device tensor arguments remain invalid. Each nonempty batch
+names a different rank and contains integer tuples of source offset,
+destination offset and length in bytes. Offsets must be nonnegative, lengths
+positive and destination ranges disjoint. The entire batch is checked before
+the first write. Successful return makes the data readable at the destination.
+A copy failure can leave completed writes visible. Use task completions to
+order conflicting accesses, including computation on the original buffers.
+
+Each process receives a distinct consumer token under the original export.
+Reusing a live domain with identical members, order, exports, generations and
+retention reuses those mappings. A second live domain cannot borrow the same
+allocation, even through another export. Release with
+`orch.release_domain(domain)`. New submissions stop immediately. Wait for
+the Run to drain and `domain.freed` before asking each L3 to call
+`orch.release_child_export(exported)`. After that Run, call
+`worker.retire_remote_device_export(owner_l3, exported)` on L4 outside a Run
+to acknowledge retirement. Each L3 can then free its original buffer in a
+later Run.
+The runtime waits for every unmap acknowledgement before returning any
+loan. An overdue control reply keeps the original export protected.
+Retry deferred cleanup
+with `domain.release()` or `worker.close()` and keep the owner alive.
+
+See the [two-device Direct MPI example and test](../tests/st/worker/test_subworker_domain.py)
+for Host metadata output, bidirectional copies, guard checks and release.
 
 ### Borrow existing Host Buffers
 

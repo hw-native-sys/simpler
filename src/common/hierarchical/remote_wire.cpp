@@ -182,6 +182,8 @@ bool valid_control_name(uint32_t v) {
     case ControlName::CLOSE_HOST_INOUT:
     case ControlName::TAKE_HOST_CHUNK:
     case ControlName::ZERO_HOST_RANGE:
+    case ControlName::BORROW_L3_DEVICE_EXPORT:
+    case ControlName::SUB_DOMAIN:
     case ControlName::RETIRE_L3_DEVICE_EXPORT:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
@@ -477,7 +479,7 @@ HostCopyLayout plan_host_staging(
             throw std::invalid_argument("SubWorker arguments cannot carry callable references");
         if (!args.ccu_bindings().empty()) throw std::invalid_argument("MPI SubWorker requires Host arguments");
         if (static_cast<uint32_t>(args.tensor_count()) > MAX_TENSORS || !sidecar.tensors.empty() ||
-            !sidecar.inline_payload.empty() || !sidecar.domain_contexts.empty())
+            !sidecar.inline_payload.empty())
             throw std::invalid_argument("invalid MPI SubWorker task metadata");
         if (static_cast<uint32_t>(args.scalar_count()) > MAX_SCALARS)
             throw std::invalid_argument("MPI SubWorker scalar count exceeds maximum");
