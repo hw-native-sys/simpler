@@ -125,7 +125,7 @@ bool FaninPool::ensure_space(SharedMemoryRingHeader &ring, int32_t needed) {
 // Dependency List Pool Implementation
 // =============================================================================
 void DepListPool::reclaim(SharedMemoryRingHeader &ring, int32_t sm_last_task_alive) {
-    if (sm_last_task_alive >= last_reclaimed + CHIP_DEP_POOL_CLEANUP_INTERVAL && sm_last_task_alive > 0) {
+    if (sm_last_task_alive > last_reclaimed && sm_last_task_alive > 0) {
         int32_t mark = ring.get_slot_state_by_task_id(sm_last_task_alive - 1).dep_pool_mark;
         if (mark > 0) {
             advance_tail(mark);

@@ -114,7 +114,6 @@ inline constexpr int WAIT_REACH_WINDOW = 64;
 
 // TensorMap cleanup interval
 #define CHIP_TENSORMAP_CLEANUP_INTERVAL 64  // Cleanup every N retired tasks
-#define CHIP_DEP_POOL_CLEANUP_INTERVAL 64   // Cleanup every N retired tasks
 
 // =============================================================================
 // Task States
