@@ -11,7 +11,6 @@
 
 import json
 import os
-from collections import defaultdict
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,6 +20,7 @@ from simpler import Worker, WorkerSpec
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L0_L39_CONFIG
+from tests.st.wse.host_build_graph.dsv41.cases.common.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39 import test_l0_l39 as backbone
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.sram import audit_sram
@@ -43,7 +43,7 @@ def ep2_worker(st_platform, st_device_ids, wse_backbone_profile, tmp_path, monke
     devices = (min(st_device_ids), max(st_device_ids))
     assert devices[0] != devices[1]
     trace = tmp_path / "urma.jsonl"
-    monkeypatch.setenv("SIMPLER_WSE_URMA_TRACE", str(trace))
+    monkeypatch.setenv("DSV41_EP2_TRACE", str(trace))
     previous = RuntimeBuilder._LIB_DIR
     try:
         RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
@@ -58,72 +58,69 @@ def ep2_worker(st_platform, st_device_ids, wse_backbone_profile, tmp_path, monke
         RuntimeBuilder._LIB_DIR = previous
 
 
+def _events(trace, start):
+    events = {}
+    tickets = set()
+    with trace.open() as stream:
+        stream.seek(start)
+        for line in stream:
+            peer, core, tx, dst, notify, size, threshold, event, slot, begin, released, acquired = json.loads(line)
+            key = (peer, core, tx, dst, notify, size, threshold)
+            assert key not in events and begin <= released <= acquired, line
+            assert event and (peer, slot, event) not in tickets, line
+            tickets.add((peer, slot, event))
+            events[key] = (begin, acquired)
+    return events
+
+
+def _check_buffers(pair, configs, stage, depth):
+    """Read the final SRAM state before teardown; no host copies during execution."""
+    size = 42304 if stage == "gate" else 3072
+    for rank, layer in enumerate(pair):
+        for src, dst in zip(configs[rank].endpoints(stage), configs[1 - rank].endpoints(stage), strict=True):
+            tx = read(layer.worker, src.slice(0, size), "u1", (size,))
+            received = read(pair[1 - rank].worker, dst.slice(size, dst.nbytes - size), "u1", (-1,))
+            np.testing.assert_array_equal(received[:size], tx)
+            counters = received[size:].view("<u4")
+            if stage == "gate":
+                assert counters.tolist() == [size]
+            else:
+                assert counters[:2].tolist() == [depth * size, depth * 4]
+                np.testing.assert_array_equal(received[-4:], tx[:4])
+
+
 def _traffic(trace, devices, layers, *, start=0):
-    """Join wire events by global endpoints, not native pointers or matching offsets."""
-    expected = set()
-    consumes = {}
+    """Match actual PE writes and completed waits against both ranks' signed L2 endpoints."""
+    events = _events(trace, start)
+    previous = {}
     totals = []
     assert len(layers[0]) == len(layers[1])
     for index, pair in enumerate(zip(*layers)):
         configs = [layer.stages["gate"]["ep2_config"] for layer in pair]
+        _check_buffers(pair, configs, "gate", 1)
+        if index + 1 == len(layers[0]):
+            _check_buffers(pair, configs, "combine", index + 1)
         for rank, local in enumerate(configs):
             src, dst = devices[rank], devices[1 - rank]
             assert (local.rank, local.peer, local.layer) == (rank, dst, index)
             for stage, count, size in (("gate", 3, 42304), ("combine", 80, 3072)):
                 tx, rx = local.endpoints(stage), configs[1 - rank].endpoints(stage)
                 assert len(tx) == len(rx) == count
-                for sender, receiver in zip(tx, rx):
-                    source = sender.address.global_addr
-                    target = receiver.address.global_addr + size
+                for sender, receiver in zip(tx, rx, strict=True):
+                    source = sender.address.l2_addr
+                    target = receiver.address.l2_addr + size
                     epoch = 1 if stage == "gate" else index + 1
-                    for offset in (0,) if stage == "gate" else (0, 4):
-                        notice = target + size + offset
-                        payload = 0 if offset else size
-                        key = (src, sender.core, source, dst, receiver.core, target, notice, epoch, payload)
-                        expected.add(key)
-                        consumes[dst, receiver.core, notice, epoch] = key
-            totals.append(dict(layer=index, src=src, dst=dst, dispatch=3 * 42304, combine=80 * 3072))
-    assert len(expected) == len(consumes) == len(totals) * 163
-    events = defaultdict(dict)
-    runs = set()
-    fields = ("src", "src_core", "src_addr", "dst", "dst_core", "dst_addr", "notify", "epoch", "bytes")
-    with trace.open() as stream:
-        stream.seek(start)
-        for line in stream:
-            item = json.loads(line)
-            runs.add(item["run"])
-            name = item["event"]
-            assert name not in ("cancel", "timeout"), item
-            if name == "consume":
-                key = consumes[item["dst"], item["dst_core"], item["notify"], item["epoch"]]
-            else:
-                assert item["op"] == "write"
-                key = tuple(item[k] for k in fields)
-                assert key in expected, item
-            assert name not in events[key], item
-            events[key][name] = item
-    assert len(runs) == 1
-    assert events.keys() == expected
-    for key, record in events.items():
-        stages = ["submit", "ipc_ready"]
-        if key[-1]:
-            stages.extend(("grant", "stage_ready", "dma_submit", "dma_complete"))
-        stages.extend(("rx_write", "notify", "commit", "wait_done", "release"))
-        assert set(record) == {*stages, "consume"}, (key, record.keys())
-        assert len({record[name]["seq"] for name in stages}) == 1
-        assert len({record[name]["ticket"] for name in ("submit", "wait_done", "release")}) == 1
-        times = [record[name]["monotonic_ns"] for name in stages]
-        assert times == sorted(times), (key, times)
-        assert record["consume"]["monotonic_ns"] >= record["notify"]["monotonic_ns"]
-        if key[-1] == 3072:
-            # A receiver cannot ACK until it observed this epoch. Both peers
-            # must drain the exchange before that owner reuses its TX buffer.
-            src, sc, tx, dst, dc, rx, ready, epoch, _ = key
-            ack = events[dst, dc, rx - 3072, src, sc, tx + 3072, tx + 6148, epoch, 0]
-            assert ack["submit"]["monotonic_ns"] >= record["consume"]["monotonic_ns"]
-            if epoch < len(layers[0]):
-                following = events[src, sc, tx, dst, dc, rx, ready, epoch + 1, 3072]
-                assert following["submit"]["monotonic_ns"] >= ack["consume"]["monotonic_ns"]
+                    owner = (local.peer_rank, sender.core, source)
+                    ready = target + size
+                    begin, acquired = events.pop((*owner, target, ready, size, size * epoch))
+                    if stage == "combine":
+                        ack, done = events.pop((*owner, ready + 8, ready + 4, 4, 4 * epoch))
+                        assert acquired <= ack
+                        if index:
+                            assert previous[owner] <= begin
+                        previous[owner] = done
+            totals.append(dict(layer=index, src=src, dst=dst, dispatch=3 * 42304, combine=80 * 3072, ack=80 * 4))
+    assert not events, events
     return totals
 
 

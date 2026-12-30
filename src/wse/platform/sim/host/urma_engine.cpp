@@ -10,21 +10,22 @@
  */
 
 #include "urma_engine.h"
-#include "batcher_pool.h"
+#include "scheduler/scheduler_graph.h"
+#include "sram_access.h"
+#include "sram_storage.h"
 #include "urma_transport.h"
-#include "urma_trace.h"
+#include "wse/dma_counter.h"
+#include "wse/global_address.h"
+#include "wse/group_types.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstring>
-#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
-#include <set>
+#include <optional>
 #include <stdexcept>
-#include <thread>
-#include <tuple>
+#include <string>
 #include <utility>
 #include <unistd.h>
 
@@ -34,499 +35,425 @@ using Clock = UrmaTransport::Clock;
 using Kind = UrmaTransport::Kind;
 using Packet = UrmaTransport::Packet;
 using Grant = UrmaTransport::Grant;
-enum class TicketAction { Test, Wait, Release };
+// Batcher allocation and DMA work are bounded independently of the public request.
+constexpr uint64_t MaxStageBytes = 256 * 1024;
+
+constexpr uint64_t BatcherAlignment = 128;
+
+constexpr uint64_t batcher_rounded_bytes(uint64_t bytes) {
+    return (bytes + BatcherAlignment - 1) / BatcherAlignment * BatcherAlignment;
+}
+
+bool same_batcher_grant(Grant a, Grant b) {
+    return a.offset == b.offset && a.bytes == b.bytes && a.generation == b.generation;
+}
+
+// The run's communication service owns this variable-length interval pool.
+// Peer admission and ordering remain with the request state machine.
+class BatcherPool {
+    uint64_t serial_ = 0;
+    std::map<uint64_t, uint64_t> free_;
+    size_t allocated_ = 0;
+
+public:
+    explicit BatcherPool(uint64_t capacity) { free_[0] = capacity; }
+    std::optional<Grant> allocate(uint64_t bytes) {
+        const auto size = batcher_rounded_bytes(bytes);
+        for (auto it = free_.begin(); it != free_.end(); ++it) {
+            if (it->second < size) continue;
+            const Grant grant{it->first, bytes, ++serial_};
+            const auto rest = it->second - size;
+            free_.erase(it);
+            if (rest) free_[grant.offset + size] = rest;
+            ++allocated_;
+            return grant;
+        }
+        return {};
+    }
+    void release(Grant grant) {
+        --allocated_;
+        auto offset = grant.offset;
+        auto size = batcher_rounded_bytes(grant.bytes);
+        auto next = free_.lower_bound(offset);
+        if (next != free_.begin()) {
+            auto prev = std::prev(next);
+            if (prev->first + prev->second == offset) {
+                offset = prev->first;
+                size += prev->second;
+                free_.erase(prev);
+            }
+        }
+        if (next != free_.end() && offset + size == next->first) {
+            size += next->second;
+            free_.erase(next);
+        }
+        free_.emplace(offset, size);
+    }
+    bool empty() const { return !allocated_; }
+};
 
 uint64_t engine_id() {
     static std::atomic<uint32_t> serial{0};
     return (uint64_t(getpid()) << 32) | ++serial;
 }
 
-uint64_t payload(const UrmaWireTransfer &t) { return t.rows * t.row_bytes; }
-uint32_t src(const UrmaWireTransfer &t) { return global_device(t.src_addr); }
-uint32_t dst(const UrmaWireTransfer &t) { return global_device(t.dst_addr); }
-bool is_read(const UrmaWireTransfer &t) { return t.operation == UrmaOperation::Read; }
+uint64_t payload(const UrmaTransfer &t) { return t.rows * t.row_bytes; }
+bool is_read(const UrmaTransfer &t) { return t.operation == UrmaOperation::Read; }
 
-bool equal(const UrmaWireTransfer &a, const UrmaWireTransfer &b) {
-    auto fields = [](const UrmaWireTransfer &t) {
-        return std::tie(
-            t.src_addr, t.dst_addr, t.src_core, t.dst_core, t.rows, t.row_bytes, t.src_stride_bytes, t.dst_stride_bytes,
-            t.notify_addr, t.notify_value, t.operation
-        );
-    };
-    return fields(a) == fields(b);
+UrmaTransfer stage_transfer(const UrmaTransfer &full, uint64_t cursor, uint64_t limit) {
+    const auto row = cursor / full.row_bytes;
+    const auto offset = cursor % full.row_bytes;
+    auto part = full;
+    // The complete geometry has already been validated in check_transfer.
+    part.src += row * full.src_stride_bytes + offset;
+    part.dst += row * full.dst_stride_bytes + offset;
+    if (!offset && full.row_bytes <= limit) {
+        part.rows = std::min(full.rows - row, limit / full.row_bytes);
+    } else {
+        part.rows = 1;
+        part.row_bytes = std::min(full.row_bytes - offset, limit);
+    }
+    return part;
 }
-bool no_grant(Grant g) { return same_batcher_grant(g, {}); }
+
+void check_grant_extent(const UrmaTransfer &full, uint64_t cursor, Grant grant) {
+    if (!grant.generation || !grant.bytes || grant.bytes > MaxStageBytes || cursor >= payload(full) ||
+        payload(stage_transfer(full, cursor, grant.bytes)) != grant.bytes)
+        throw std::invalid_argument("invalid WSE URMA stage grant");
+}
 
 void check_rows(uint64_t size, uint64_t offset, uint64_t rows, uint64_t width, uint64_t stride) {
     if (offset >= size || width > size - offset || (rows > 1 && stride > (size - offset - width) / (rows - 1)))
         throw std::out_of_range("WSE URMA transfer exceeds application region");
 }
 
-void check_address(uint64_t address, uint64_t rows, uint64_t width, uint64_t stride) {
-    const auto low = global_l2_address(address);
-    if (!low) throw std::invalid_argument("invalid WSE URMA global address");
-    check_rows(L2AddressMask + 1, low, rows, width, stride);
-}
-
-std::vector<UrmaRegion> validate(uint32_t cores, const std::vector<UrmaRegion> &regions, MemoryWindow batcher) {
-    if (!cores || cores > MAX_CORE_COUNT || !batcher.base || !batcher.bytes || batcher.base % BatcherAlignment ||
-        batcher.bytes > UINT64_MAX - batcher.base || regions.empty())
-        throw std::invalid_argument("invalid WSE URMA local memory");
-    for (size_t i = 0; i < regions.size(); ++i) {
-        const auto &r = regions[i];
-        if ((r.core != GLOBAL_MEMORY && (r.core < 0 || static_cast<uint32_t>(r.core) >= cores)) || !r.logical_base ||
-            r.logical_base > L2AddressMask || !r.native_base || !r.bytes ||
-            r.bytes > L2AddressMask + 1 - r.logical_base || r.bytes > UINT64_MAX - r.native_base ||
-            (r.native_base < batcher.base + batcher.bytes && batcher.base < r.native_base + r.bytes))
-            throw std::invalid_argument("invalid WSE URMA application region");
-        for (size_t j = 0; j < i; ++j) {
-            const auto &other = regions[j];
-            if (r.core == other.core ||
-                (r.logical_base < other.logical_base + other.bytes && other.logical_base < r.logical_base + r.bytes) ||
-                (r.native_base < other.native_base + other.bytes && other.native_base < r.native_base + r.bytes))
-                throw std::invalid_argument("overlapping WSE URMA regions");
-        }
-    }
-    return regions;
-}
-
 }  // namespace
 
-struct UrmaService::State {
-    std::mutex mutex;
-    std::condition_variable changed;
-    void *context = nullptr;
-    void (*progress)(void *) noexcept = nullptr;
-    bool stopping = false;
-    std::thread thread;
-
-    State() :
-        thread([this] {
-            std::unique_lock lock(mutex);
-            for (;;) {
-                changed.wait(lock, [&] {
-                    return stopping || context;
-                });
-                if (stopping) return;
-                auto *job = context;
-                const auto execute = progress;
-                lock.unlock();
-                execute(job);
-                lock.lock();
-                context = nullptr;
-                progress = nullptr;
-                changed.notify_all();
-            }
-        }) {}
-
-    ~State() {
-        {
-            std::lock_guard lock(mutex);
-            if (context) std::terminate();
-            stopping = true;
-        }
-        changed.notify_all();
-        thread.join();
-    }
-};
-
-UrmaService::UrmaService() :
-    state_(std::make_unique<State>()) {}
-UrmaService::~UrmaService() = default;
-
-void UrmaService::start(void *context, void (*progress)(void *) noexcept) {
-    auto &s = *state_;
-    {
-        std::lock_guard lock(s.mutex);
-        if (!context || !progress || s.context || s.stopping)
-            throw std::logic_error("invalid WSE URMA service dispatch");
-        s.context = context;
-        s.progress = progress;
-    }
-    s.changed.notify_all();
-}
-
-void UrmaService::wait(void *context) noexcept {
-    auto &s = *state_;
-    std::unique_lock lock(s.mutex);
-    s.changed.wait(lock, [&] {
-        return s.context != context;
-    });
-}
-
 struct UrmaEngine::State {
-    struct Access {
-        uint64_t base = 0, rows = 0, width = 0, stride = 0, notify = 0;
-    };
-
     struct Ticket {
         uint64_t id{};
-        UrmaWireTransfer transfer{};
-        bool complete{};
+        UrmaTransfer transfer{};
+        bool complete{}, from_graph{};
         uint64_t sequence{};
-        uint32_t peer{};
-        uint64_t access{};
+        uint32_t core{};
     };
-    enum class Phase { Pending, AllocQueued, AwaitGrant, AwaitAck, AwaitReady, Ready, Dma, AwaitDone, Complete };
+    enum class Phase { Pending, AwaitGrant, AwaitReady, Ready, Dma, AwaitFinal, Complete };
     struct Request {
         Packet packet;
+        uint32_t core;
         Phase phase = Phase::Pending;
         uint32_t slot{};
-        uint64_t access{};
-        std::optional<DmaEvent> dma{};
-        uint32_t *notify_word = nullptr;
+        DmaEvent dma{};  // Valid only in Phase::Dma.
+        uint64_t cursor = 0;
+        uint64_t alloc_order = 0;  // Nonzero only while this stage waits for local Batcher space.
     };
-    struct AllocJob {
-        uint64_t id, order;
-        bool local;
-        uint32_t bypasses = 0;
+    struct PeerState {
+        uint64_t submitted = 0, received = 0;
+        std::deque<Request> outgoing, incoming;
+        std::deque<Packet> requests, progress;
+        size_t next_write = 0;
+
+        // Local Reads and incoming Writes share this Device's Batcher. Only the
+        // head Read is eligible. Walk waiting Writes once per allocation pass.
+        Request *next_allocation() {
+            while (next_write < incoming.size() && !incoming[next_write].alloc_order)
+                ++next_write;
+            auto *write = next_write < incoming.size() ? &incoming[next_write] : nullptr;
+            if (outgoing.empty() || !outgoing.front().alloc_order) return write;
+            auto &read = outgoing.front();
+            return !write || read.alloc_order < write->alloc_order ? &read : write;
+        }
     };
 
-    const uint32_t device, cores;
+    const uint32_t device;
     const uint64_t identity = engine_id();
     const std::vector<UrmaRegion> regions;
+    // Use the immutable scheduler image directly. Peer Devices need not record
+    // the same Graphs or submit them in the same order.
+    struct Boundaries {
+        const SchedulerGraphInstance *instances{};
+        uint64_t count{};
+    };
+    Boundaries graphs;
+    const SchedulerNativeGraphHeader *header{};
+    uint64_t graph_base{};
+    bool mixed{};
     const MemoryWindow batcher;
     UrmaTransport transport;
-    UrmaTrace trace;
-    UrmaBatcherMapper map_batcher;
-    UrmaDmaPort dma;
-    UrmaAccessCheck check_access;
+    const SramStorage &storage;
+    const DmaEngines &dma;
+    uint32_t in_flight = 0;
     BatcherPool pool;
-    std::vector<bool> participants;
-    std::vector<int32_t> ranks;
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::vector<Ticket> tickets;
-    std::vector<std::atomic<uint32_t>> pe_tickets;
     std::deque<uint32_t> pending;
-    std::vector<uint64_t> sequences;
-    uint64_t next_id = 0, next_access = 0;
-    // The mutex protects local PE and peer admissions from overlapping
-    // notification words and in-flight application payload (including holes).
-    std::map<uint64_t, Access> active_access;
-    size_t active_notifies = 0;
+    uint64_t next_id = 0;
 
-    // The service exclusively owns all logical request and control-message state.
-    std::vector<std::deque<Request>> outgoing, incoming;
-    std::vector<uint64_t> received, completed_local, completed_remote;
-    std::vector<std::deque<Packet>> request_messages, progress_messages;
-    uint32_t flush_cursor = 0, alloc_cursor = 0;
+    // Only the submit sequence needs the PE mutex. The service owns all peer queues.
+    std::vector<PeerState> peers;
+    uint32_t flush_cursor = 0, alloc_cursor = 0, bypasses = 0;
     uint64_t alloc_order = 0;
-    std::vector<std::deque<AllocJob>> allocations;
-    std::set<uint64_t> publishing;
     std::atomic<bool> stopping{false};
+    std::function<void()> cancel_run;
     bool started = false;
 
     State(
-        const std::string &path, const std::vector<int32_t> &devices, uint32_t device, uint32_t cores,
-        const std::vector<UrmaRegion> &regions, MemoryWindow batcher, UrmaBatcherMapper mapper, UrmaDmaPort dma,
-        UrmaAccessCheck access
+        GroupRun &group, uint32_t device, std::vector<UrmaRegion> regions, const SramStorage &storage,
+        const DmaEngines &dma, const SchedulerGraphView *graph
     ) :
         device(device),
-        cores(cores),
-        regions(validate(cores, regions, batcher)),
-        batcher(batcher),
-        transport(path, devices, device, cores * PE_PER_CORE * UrmaSlotsPerPe),
-        trace(path, identity),
-        map_batcher(std::move(mapper)),
-        dma(std::move(dma)),
-        check_access(std::move(access)),
+        regions(std::move(regions)),
+        batcher(storage.batcher_window()),
+        transport(group),
+        storage(storage),
+        dma(dma),
         pool(batcher.bytes),
-        participants(devices.size(), true),
-        ranks(devices),
-        tickets(cores * PE_PER_CORE * UrmaSlotsPerPe),
-        pe_tickets(cores * PE_PER_CORE),
-        sequences(devices.size()),
-        outgoing(devices.size()),
-        incoming(devices.size()),
-        received(devices.size()),
-        completed_local(devices.size()),
-        completed_remote(devices.size()),
-        request_messages(devices.size()),
-        progress_messages(devices.size()),
-        allocations(devices.size()) {
-        for (auto &count : pe_tickets)
-            count.store(0, std::memory_order_relaxed);
-        if (!map_batcher || !this->dma.submit || !this->dma.test || !this->dma.release || !check_access)
-            throw std::invalid_argument("incomplete WSE URMA Engine binding");
-    }
-
-    uint32_t peer_index(uint32_t id) const {
-        const auto peer = transport.index(id);
-        if (!participants[peer]) throw std::invalid_argument("WSE URMA Device is outside the group run");
-        return peer;
-    }
-
-    void set_participants(const std::vector<int32_t> &ids) {
-        std::vector<bool> selected(transport.size(), false);
-        for (auto id : ids) {
-            const auto peer = transport.index(id);
-            if (selected[peer] || !transport.ticket_capacity(peer))
-                throw std::invalid_argument("missing or duplicate WSE URMA group endpoint");
-            selected[peer] = true;
+        tickets(dma.size() * PE_PER_CORE * UrmaSlotsPerPe),
+        peers(transport.size()) {
+        if (!graph || !graph->native_header_offset) return;
+        header = SchedulerGraphAccess(*graph).native_header();
+        if (!header) throw std::invalid_argument("invalid WSE URMA Graph");
+        graph_base = graph->scheduler_state_address;
+        graphs = {
+            reinterpret_cast<const SchedulerGraphInstance *>(graph_base + header->instances_offset),
+            header->instance_count
+        };
+        if (header->original_task_count > graphs.count) {
+            const auto *nodes = reinterpret_cast<const SchedulerNodeBinding *>(graph_base + header->bindings_offset);
+            mixed = std::any_of(nodes, nodes + header->node_count, [](const auto &node) {
+                return node.kind == SchedulerNodeKind::TOP_KERNEL;
+            });
         }
-        if (ids.size() < 2 || !selected[transport.index(device)])
-            throw std::invalid_argument("invalid WSE URMA group participation");
-        for (size_t i = 0; i < selected.size(); ++i)
-            if (!selected[i] && transport.ticket_capacity(i))
-                throw std::invalid_argument("unexpected WSE URMA endpoint");
-        participants = std::move(selected);
-        ranks = ids;
+        for (uint32_t i = 0; i < graphs.count; ++i) {
+            const auto *instance = scheduler_native_instance_checked(graph_base, *header, i);
+            if (!instance ||
+                (instance->boundary_tensor_count && !scheduler_native_region_valid(
+                                                        UINT64_MAX, instance->boundary_tensors_address,
+                                                        instance->boundary_tensor_count, sizeof(Tensor), alignof(Tensor)
+                                                    )))
+                throw std::invalid_argument("invalid WSE URMA Graph boundary");
+        }
     }
 
-    uint64_t local(
-        uint64_t address, int32_t core, uint64_t rows, uint64_t width, uint64_t stride, bool write, bool notify = false,
-        bool local_source = false
+    Boundaries local_boundary(uint64_t task) const {
+        if (!header) return {};
+        const auto *binding = scheduler_native_binding_checked(graph_base, *header, task);
+        if (!binding) throw std::invalid_argument("invalid WSE URMA task");
+        if (binding->instance_index == SCHEDULER_NATIVE_NO_INSTANCE) return {};
+        return {graphs.instances + binding->instance_index, 1};
+    }
+
+    const UrmaRegion *find_region(uint64_t low) const {
+        for (const auto &r : regions)
+            if (low >= r.logical_base && low - r.logical_base < r.bytes) return &r;
+        return nullptr;
+    }
+
+    // The owner checks the published arguments of this run, including replayed
+    // views. A peer may address a subrange, but not holes or adjacent Tensors.
+    static bool
+    in_graph_boundary(Boundaries boundary, uint64_t address, uint64_t rows, uint64_t width, uint64_t stride) {
+        for (uint64_t i = 0; i < boundary.count; ++i) {
+            const auto &instance = boundary.instances[i];
+            const auto *views = reinterpret_cast<const Tensor *>(instance.boundary_tensors_address);
+            for (uint32_t j = 0; j < instance.boundary_tensor_count; ++j) {
+                const auto &view = views[j];
+                uint64_t base, bytes;
+                if (!view.is_device_memory() || !tensor_span(view, base, bytes) || address < base ||
+                    address - base >= bytes)
+                    continue;
+                TensorByteLayout layout{};
+                tensor_byte_layout(view, layout);
+                if (occupied_rows(layout, address - base, rows, width, stride)) return true;
+            }
+        }
+        return false;
+    }
+
+    uint64_t resolve_local(
+        Boundaries boundary, uint64_t low, int32_t &core, uint64_t rows, uint64_t width, uint64_t stride,
+        bool notify = false
     ) const {
-        if (global_device(address) != device || core < -1 || core >= static_cast<int32_t>(cores))
-            throw std::invalid_argument("invalid WSE URMA local endpoint");
-        const auto low = global_l2_address(address);
-        for (const auto &r : regions) {
-            if (low < r.logical_base || low - r.logical_base >= r.bytes) continue;
-            if ((r.core == GLOBAL_MEMORY && notify) || (r.core != GLOBAL_MEMORY && r.core != core))
-                throw std::invalid_argument("WSE URMA endpoint Core mismatch");
-            // A zero-byte request still must refer to a valid bound endpoint.
-            const auto actual_width = rows ? width : 1;
-            const auto actual_rows = rows ? rows : 1;
-            const auto offset = low - r.logical_base;
-            check_rows(r.bytes, offset, actual_rows, actual_width, stride);
-            const auto result = r.native_base + offset;
-            if (notify && result % alignof(uint32_t)) throw std::invalid_argument("unaligned WSE URMA notification");
-            check_access(result, actual_rows, actual_width, stride, write, notify, local_source);
-            return result;
-        }
-        throw std::out_of_range("WSE URMA address outside local application region");
+        const auto *r = find_region(low);
+        if (!r) throw std::out_of_range("WSE URMA address outside local application region");
+        // A passive endpoint takes its Core from the payload SRAM or the GM destination's Notify word.
+        if (core == GLOBAL_MEMORY) core = r->core;
+        if ((r->core == GLOBAL_MEMORY && notify) || (r->core != GLOBAL_MEMORY && r->core != core))
+            throw std::invalid_argument("WSE URMA endpoint Core mismatch");
+        const auto offset = low - r->logical_base;
+        check_rows(r->bytes, offset, rows, width, stride);
+        const auto result = r->native_base + offset;
+        if (notify && result % alignof(uint32_t)) throw std::invalid_argument("unaligned WSE URMA notification");
+        // Only boundary storage can communicate. A stride hole may cross a private pool.
+        const auto &pool = r->graph_pool;
+        if (pool.bytes && overlaps_dma_rows(result, rows, width, stride, pool))
+            throw std::invalid_argument("WSE URMA accesses graph-private SRAM");
+        if (boundary.count && !in_graph_boundary(boundary, result, rows, width, stride))
+            throw std::invalid_argument("WSE URMA access outside Graph boundary Tensors");
+        return result;
     }
 
-    void check_transfer(const UrmaWireTransfer &t) const {
-        if ((t.operation != UrmaOperation::Write && t.operation != UrmaOperation::Read) || src(t) == dst(t) ||
-            t.src_core < -1 || t.dst_core < -1 || t.src_core >= static_cast<int32_t>(cores) ||
-            t.dst_core >= static_cast<int32_t>(cores) || (!t.rows != !t.row_bytes) || (!t.rows && !t.notify_addr) ||
-            (t.rows && t.row_bytes > UrmaMaxPayloadBytes / t.rows))
-            throw std::invalid_argument("invalid WSE URMA transfer");
-        peer_index(src(t));
-        peer_index(dst(t));
+    // Only used for stages derived from an already authorized local request.
+    uint64_t translate_local(uint64_t low) const {
+        const auto &r = *find_region(low);
+        return r.native_base + (low - r.logical_base);
+    }
+
+    // Both submission and receipt validate the geometry. Each owner resolves
+    // only its own endpoint and checks the remote rows against the L2 address width.
+    uint32_t
+    check_transfer(const UrmaTransfer &t, bool sending, Boundaries boundary, int32_t core = GLOBAL_MEMORY) const {
+        if (t.operation != UrmaOperation::Write && t.operation != UrmaOperation::Read)
+            throw std::invalid_argument("invalid WSE URMA operation");
+        if (!t.src || !t.dst || t.notify_address > L2AddressMask) throw std::out_of_range("invalid WSE global address");
+        if (!t.rows || !t.row_bytes || t.row_bytes > UINT64_MAX / t.rows)
+            throw std::invalid_argument("invalid WSE URMA transfer shape");
         if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes)
             throw std::invalid_argument("WSE URMA destination rows overlap");
-        check_address(t.src_addr, t.rows, t.row_bytes, t.src_stride_bytes);
-        check_address(t.dst_addr, t.rows, t.row_bytes, t.dst_stride_bytes);
-        if (t.notify_addr) {
-            if (global_device(t.notify_addr) != dst(t) || t.notify_addr % alignof(uint32_t) || !t.notify_value)
-                throw std::invalid_argument("invalid WSE URMA notification");
-            check_address(t.notify_addr, 1, sizeof(uint32_t), 0);
-            // The word cannot intersect any nonempty destination row.
-            if (t.rows) {
-                const auto target = global_l2_address(t.dst_addr);
-                const auto notify = global_l2_address(t.notify_addr);
-                const auto last = notify + sizeof(uint32_t) - 1;
-                if (last >= target) {
-                    const auto row = t.rows == 1 ? 0 : std::min(t.rows - 1, (last - target) / t.dst_stride_bytes);
-                    const auto start = target + row * t.dst_stride_bytes;
-                    if (notify < start + t.row_bytes) throw std::invalid_argument("notification overlaps URMA payload");
-                }
-            }
-        } else if (t.notify_value) throw std::invalid_argument("invalid disabled WSE URMA notification");
-
-        if (src(t) == device)
-            (void)local(t.src_addr, t.src_core, t.rows, t.row_bytes, t.src_stride_bytes, false, false, !is_read(t));
-        if (dst(t) == device) {
-            (void)local(t.dst_addr, t.dst_core, t.rows, t.row_bytes, t.dst_stride_bytes, true);
-            if (t.notify_addr) (void)local(t.notify_addr, t.dst_core, 1, sizeof(uint32_t), 0, true, true);
+        if (sending) {
+            resolve_local(boundary, t.src, core, t.rows, t.row_bytes, t.src_stride_bytes);
+            check_rows(L2AddressMask + 1, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes);
+        } else {
+            check_rows(L2AddressMask + 1, t.src, t.rows, t.row_bytes, t.src_stride_bytes);
+            resolve_local(boundary, t.dst, core, t.rows, t.row_bytes, t.dst_stride_bytes);
         }
+        if (t.notify_address) {
+            if (payload(t) > UINT32_MAX) throw std::overflow_error("WSE URMA notification byte count overflow");
+            if (t.notify_address % alignof(uint32_t)) throw std::invalid_argument("invalid WSE URMA notification");
+            if (!sending) resolve_local(boundary, t.notify_address, core, 1, sizeof(uint32_t), 0, true);
+            if (overlaps_dma_notify(t)) throw std::invalid_argument("notification overlaps URMA payload");
+        }
+        return core == GLOBAL_MEMORY ? 0 : core;
+    }
+
+    void check_running() const {
+        if (transport.failed() || stopping.load()) throw std::runtime_error("WSE URMA run cancelled");
     }
 
     void check_worker(uint32_t worker) const {
         if (worker >= tickets.size() / UrmaSlotsPerPe) throw std::invalid_argument("invalid WSE URMA PE");
-        if (transport.failed() || stopping.load()) throw std::runtime_error("WSE URMA run cancelled");
+        check_running();
     }
 
-    static bool overlaps_notify(const Access &payload_access, uint64_t notify) {
-        if (!notify || !payload_access.rows || notify + sizeof(uint32_t) - 1 < payload_access.base) return false;
-        const auto row = payload_access.stride ?
-                             std::min(
-                                 payload_access.rows - 1,
-                                 (notify + sizeof(uint32_t) - 1 - payload_access.base) / payload_access.stride
-                             ) :
-                             0;
-        return notify < payload_access.base + row * payload_access.stride + payload_access.width;
-    }
-
-    Access access_for(const UrmaWireTransfer &t) const {
-        const bool local_dst = dst(t) == device;
-        return {
-            global_l2_address(local_dst ? t.dst_addr : t.src_addr), t.rows, t.row_bytes,
-            local_dst ? t.dst_stride_bytes : t.src_stride_bytes, local_dst ? global_l2_address(t.notify_addr) : 0
-        };
-    }
-
-    uint64_t reserve_access(const Access &access) {
-        if (!access.rows && !access.notify) return 0;
-        if (access.notify || active_notifies)
-            for (const auto &[id, other] : active_access) {
-                if (overlaps_notify(access, other.notify) || overlaps_notify(other, access.notify))
-                    throw std::invalid_argument("WSE URMA notification conflicts with in-flight payload");
-            }
-        if (next_access == UINT64_MAX) throw std::overflow_error("WSE URMA access identity exhausted");
-        const auto id = ++next_access;
-        active_access.emplace(id, access);
-        if (access.notify) ++active_notifies;
-        return id;
-    }
-
-    void release_access(uint64_t id) {
-        if (!id) return;
-        const auto it = active_access.find(id);
-        if (it == active_access.end()) throw std::logic_error("invalid WSE URMA access identity");
-        if (it->second.notify) --active_notifies;
-        active_access.erase(it);
-    }
-
-    int32_t logical_core(uint64_t low) const {
-        for (const auto &r : regions)
-            if (low >= r.logical_base && low - r.logical_base < r.bytes) return r.core;
-        return -1;
-    }
-
-    UrmaWireTransfer wire_transfer(uint32_t worker, const UrmaTransfer &request) const {
-        if (request.peer_rank >= ranks.size() || ranks[request.peer_rank] == static_cast<int32_t>(device))
-            throw std::invalid_argument("invalid WSE URMA peer rank");
-        if (request.operation != UrmaOperation::Write && request.operation != UrmaOperation::Read)
-            throw std::invalid_argument("invalid WSE URMA operation");
-        const auto remote = static_cast<uint32_t>(ranks[request.peer_rank]);
+    UrmaTensor local_tensor(
+        uint32_t worker, uint64_t native, uint64_t bytes, bool contiguous, const TensorByteLayout &layout
+    ) const {
+        check_worker(worker);
+        if (!valid_tensor_byte_layout(layout, bytes) || (contiguous && layout.dims))
+            throw std::invalid_argument("invalid WSE URMA Tensor layout");
         const auto core = static_cast<int32_t>(worker / PE_PER_CORE);
-        const bool read = request.operation == UrmaOperation::Read;
-        // The Device group's logical memory geometry is common. The owner
-        // validates its actual memory region and access role at admission.
-        // Public operands have one address space on both endpoints. The
-        // owner translates its L2 address to a native pointer only in local().
-        const auto src_addr = global_address(read ? remote : device, request.src_addr);
-        const auto dst_addr = global_address(read ? device : remote, request.dst_addr);
-        const auto notify_addr =
-            request.notify_addr ? global_address(read ? device : remote, request.notify_addr) : uint64_t{0};
-        const auto src_core = read ? logical_core(request.src_addr) : core;
-        auto dst_core = read ? core : logical_core(request.dst_addr);
-        if (!read && dst_core == GLOBAL_MEMORY && notify_addr) dst_core = logical_core(request.notify_addr);
-        return {
-            src_addr,
-            dst_addr,
-            src_core,
-            dst_core,
-            request.rows,
-            request.row_bytes,
-            request.src_stride_bytes,
-            request.dst_stride_bytes,
-            notify_addr,
-            request.notify_value,
-            request.operation
-        };
+        for (const auto &r : regions) {
+            if (native < r.native_base || native - r.native_base >= r.bytes) continue;
+            const auto offset = native - r.native_base;
+            if (bytes > r.bytes - offset || (r.core != GLOBAL_MEMORY && r.core != core))
+                throw std::invalid_argument("invalid WSE URMA Tensor extent or Core");
+            const auto flags = UrmaTensorLocal | (contiguous ? UrmaTensorContiguous : 0u);
+            return {r.logical_base + offset,          bytes, identity, transport.rank(), flags, 0,
+                    UrmaAccessRead | UrmaAccessWrite, layout};
+        }
+        throw std::invalid_argument("WSE URMA Tensor outside application memory");
     }
 
-    UrmaEvent submit(uint32_t worker, const UrmaTransfer &request) {
+    uint32_t peer_rank(uint32_t target) const {
+        for (uint32_t r = 0; r < transport.size(); ++r)
+            if (r != transport.rank() && transport.device(r) == target) return r;
+        throw std::invalid_argument("WSE URMA Tensor target is not a peer in this group");
+    }
+
+    uint64_t chunk_limit() const {
+        const auto limit = std::min(MaxStageBytes, batcher.bytes / BatcherAlignment * BatcherAlignment);
+        if (!limit) throw std::invalid_argument("WSE URMA Batcher smaller than one aligned stage");
+        return limit;
+    }
+
+    UrmaEvent submit(uint32_t worker, uint64_t task, const UrmaTransfer &t) {
         check_worker(worker);
-        const auto t = wire_transfer(worker, request);
-        check_transfer(t);
-        const auto peer = peer_index(is_read(t) ? src(t) : dst(t));
-        if (is_read(t) && payload(t)) pool.check_size(payload(t));
+        const auto peer = t.peer_rank;
+        if (peer >= transport.size() || peer == transport.rank())
+            throw std::invalid_argument("invalid WSE URMA peer rank");
+        const auto boundary = local_boundary(task);
+        const auto core = check_transfer(t, !is_read(t), boundary, worker / PE_PER_CORE);
+        if (is_read(t)) (void)chunk_limit();
         std::lock_guard lock(mutex);
-        check_worker(worker);
+        check_running();
         for (uint32_t i = 0; i < UrmaSlotsPerPe; ++i) {
             const auto slot = worker * UrmaSlotsPerPe + i;
             if (tickets[slot].id) continue;
-            if (next_id == UINT64_MAX || sequences[peer] == UINT64_MAX)
-                throw std::overflow_error("WSE URMA request identity exhausted");
-            const auto access = reserve_access(access_for(t));
-            try {
-                pending.push_back(slot);
-            } catch (...) {
-                release_access(access);
-                throw;
-            }
-            tickets[slot] = {++next_id, t, false, ++sequences[peer], peer, access};
-            pe_tickets[worker].fetch_add(1, std::memory_order_release);
-            trace.transfer("submit", t, next_id, tickets[slot].sequence);
+            pending.push_back(slot);
+            tickets[slot] = {++next_id, t, false, boundary.count != 0, ++peers[peer].submitted, core};
             transport.wake();
             return {slot, next_id, identity};
         }
         throw std::runtime_error("WSE URMA PE submission slots full");
     }
 
-    bool test(uint32_t worker, UrmaEvent event, TicketAction action = TicketAction::Test) {
+    bool test(uint32_t worker, UrmaEvent event, bool consume = false) {
         check_worker(worker);
         std::lock_guard lock(mutex);
         if (event.engine != identity || !event.id || event.slot >= tickets.size() ||
             event.slot / UrmaSlotsPerPe != worker || tickets[event.slot].id != event.id)
             throw std::logic_error("stale or foreign WSE URMA ticket");
         auto &ticket = tickets[event.slot];
-        if (action == TicketAction::Release) {
-            if (!ticket.complete) throw std::logic_error("WSE URMA transfer still in flight");
-            trace.transfer("release", ticket.transfer, event.id, ticket.sequence);
-            ticket.id = 0;
-            pe_tickets[worker].fetch_sub(1, std::memory_order_release);
-        } else if (action == TicketAction::Wait && ticket.complete) {
-            trace.transfer("wait_done", ticket.transfer, event.id, ticket.sequence);
-        }
-        return ticket.complete;
+        if (!ticket.complete) return false;
+        if (consume) ticket.id = 0;
+        return true;
     }
 
-    template <class Predicate, class OnTimeout>
-    void until(Predicate ready, uint32_t timeout_ms, OnTimeout on_timeout) {
-        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    void check_wait(Clock::time_point deadline, uint64_t counter = 0) {
+        if (transport.failed()) throw std::runtime_error("WSE URMA run cancelled");
+        if (Clock::now() < deadline) return;
+        transport.cancel();
+        if (counter) throw std::runtime_error("WSE URMA wait timed out at L2 counter " + std::to_string(counter));
+        throw std::runtime_error("WSE URMA wait timed out");
+    }
+
+    void wait_source(uint32_t worker, UrmaEvent event) {
+        // URMA runs always belong to a Group. A missing peer message must
+        // fail the run rather than leave the submitting PE blocked forever.
+        const auto deadline = Clock::now() + std::chrono::seconds(GROUP_WAIT_SECONDS);
         for (;;) {
             const auto stamp = transport.snapshot();
-            if (ready()) return;
-            if (transport.failed()) throw std::runtime_error("WSE URMA run cancelled");
-            if (Clock::now() >= deadline) {
-                on_timeout();
-                cancel();
-                throw std::runtime_error("WSE URMA wait timed out");
-            }
+            if (test(worker, event, true)) return;
+            check_wait(deadline);
             transport.wait(stamp, deadline);
         }
     }
 
-    void wait_notify(uint32_t worker, uint64_t address, uint32_t expected, uint32_t timeout_ms) {
+    const uint32_t *subscription_counter(uint32_t worker, UrmaSubscription sub) const {
         check_worker(worker);
-        if (!address || !expected || address % alignof(uint32_t))
-            throw std::invalid_argument("invalid WSE URMA notification wait");
-        const auto core = worker / PE_PER_CORE;
-        const auto global = global_address(device, address);
-        const auto *word = reinterpret_cast<const uint32_t *>(local(global, core, 1, sizeof(uint32_t), 0, true, true));
-        uint64_t access;
-        {
-            std::lock_guard lock(mutex);
-            check_worker(worker);
-            access = reserve_access({0, 0, 0, 0, global_l2_address(global)});
+        if (sub.engine_ != identity || sub.core_ != worker / PE_PER_CORE)
+            throw std::logic_error("WSE URMA subscription belongs to another run or Core");
+        return sub.counter_;
+    }
+
+    UrmaSubscription subscribe(uint32_t worker, uint64_t task, uint64_t address, uint32_t threshold) {
+        check_worker(worker);
+        if (!address || address % alignof(uint32_t))
+            throw std::invalid_argument("invalid WSE URMA notification address");
+        int32_t core = worker / PE_PER_CORE;
+        const auto native = resolve_local(local_boundary(task), address, core, 1, sizeof(uint32_t), 0, true);
+        return {address, reinterpret_cast<const uint32_t *>(native), identity, threshold, static_cast<uint32_t>(core)};
+    }
+
+    bool test_notify(uint32_t worker, UrmaSubscription sub) {
+        return __atomic_load_n(subscription_counter(worker, sub), __ATOMIC_ACQUIRE) >= sub.threshold_;
+    }
+
+    void wait_notify(uint32_t worker, UrmaSubscription sub) {
+        const auto *word = subscription_counter(worker, sub);
+        const auto deadline = Clock::now() + std::chrono::seconds(GROUP_WAIT_SECONDS);
+        for (;;) {
+            const auto observed = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+            if (observed >= sub.threshold_) return;
+            check_wait(deadline, sub.address_);
+            if (!detail::wait_counter_change(word, observed)) throw std::runtime_error("WSE URMA counter wait failed");
         }
-        try {
-            uint32_t observed = 0;
-            until(
-                [&] {
-                    observed = __atomic_load_n(word, __ATOMIC_ACQUIRE);
-                    if (observed > expected) throw std::runtime_error("missed WSE URMA notification epoch");
-                    return observed == expected;
-                },
-                timeout_ms,
-                [&] {
-                    trace.timeout(worker, global, core, expected, observed);
-                }
-            );
-            trace.consume(global, core, expected, worker);
-        } catch (...) {
-            std::lock_guard lock(mutex);
-            release_access(access);
-            throw;
-        }
-        std::lock_guard lock(mutex);
-        release_access(access);
     }
 
     void queue(uint32_t peer, const Packet &packet, Kind kind) {
         auto message = packet;
         message.kind = kind;
-        auto &list = UrmaTransport::initial(kind) ? request_messages[peer] : progress_messages[peer];
-        // Each logical request produces at most one pending message per queue;
-        // the bounds are proportional to declared PE tickets, not pool size.
-        if (list.size() > tickets.size() + transport.ticket_capacity(peer))
-            throw std::runtime_error("WSE URMA control capacity exhausted");
+        auto &list = UrmaTransport::initial(kind) ? peers[peer].requests : peers[peer].progress;
         list.push_back(message);
     }
 
@@ -536,36 +463,19 @@ struct UrmaEngine::State {
         // all eight slots on the lowest-numbered lane.
         const auto start = flush_cursor;
         flush_cursor = (flush_cursor + 1) % transport.size();
-        for (auto *queues : {&progress_messages, &request_messages}) {
-            bool sent;
-            do {
-                sent = false;
-                for (uint32_t i = 0; i < transport.size(); ++i) {
-                    const auto peer = (start + i) % transport.size();
-                    // In particular, publish Read's Done before dispatching
-                    // a newer initial request on that same issuer/peer lane.
-                    if (queues == &request_messages && !progress_messages[peer].empty()) continue;
-                    auto &q = (*queues)[peer];
-                    if (!q.empty() && transport.send(peer, q.front())) {
-                        q.pop_front();
-                        changed = sent = true;
-                    }
+        for (bool initial : {false, true})
+            for (uint32_t i = 0; i < transport.size(); ++i) {
+                const auto peer = (start + i) % transport.size();
+                // Publish Read's Done before a newer request on the same lane.
+                auto &lane = peers[peer];
+                if (initial && !lane.progress.empty()) continue;
+                auto &q = initial ? lane.requests : lane.progress;
+                if (!q.empty() && transport.send(peer, q.front())) {
+                    q.pop_front();
+                    changed = true;
                 }
-            } while (sent);
-        }
+            }
         return changed;
-    }
-
-    static Request *find(std::deque<Request> &list, uint64_t id) {
-        auto it = std::find_if(list.begin(), list.end(), [&](const Request &r) {
-            return r.packet.id == id;
-        });
-        return it == list.end() ? nullptr : &*it;
-    }
-    static void match(const Request &r, const Packet &p, bool grant = true) {
-        if (r.packet.sequence != p.sequence || !equal(r.packet.transfer, p.transfer) ||
-            (grant && !same_batcher_grant(r.packet.grant, p.grant)))
-            throw std::invalid_argument("WSE URMA request/grant mismatch");
     }
 
     bool admit() {
@@ -575,8 +485,8 @@ struct UrmaEngine::State {
             const auto slot = pending.front();
             pending.pop_front();
             const auto &t = tickets[slot];
-            outgoing[t.peer].push_back(
-                {{Kind::Reserve, t.id, t.sequence, t.transfer, {}}, Phase::Pending, slot, t.access}
+            peers[t.transfer.peer_rank].outgoing.push_back(
+                {{Kind::Reserve, t.id, t.sequence, t.transfer, {}, t.from_graph}, t.core, Phase::Pending, slot}
             );
         }
         return changed;
@@ -585,118 +495,74 @@ struct UrmaEngine::State {
     void finish_ticket(Request &r, uint32_t peer) {
         std::lock_guard lock(mutex);
         auto &ticket = tickets[r.slot];
-        if (ticket.id != r.packet.id || ticket.complete || r.packet.sequence != completed_local[peer] + 1)
-            throw std::logic_error("invalid WSE URMA ticket completion order");
-        release_access(r.access);
-        r.access = 0;
+        if (&r != &peers[peer].outgoing.front()) throw std::logic_error("invalid WSE URMA ticket completion order");
         ticket.complete = true;
         r.phase = Phase::Complete;
-        ++completed_local[peer];
         transport.wake();
     }
 
-    void check_grant(Grant g, const UrmaWireTransfer &t, MemoryWindow region) const {
-        if (!payload(t)) {
-            if (!no_grant(g)) throw std::invalid_argument("unexpected zero-payload URMA grant");
-            return;
-        }
-        if (!g.generation || g.bytes != payload(t) || !region.base || g.offset % BatcherAlignment ||
-            g.offset >= region.bytes || batcher_rounded_bytes(g.bytes) > region.bytes - g.offset ||
-            g.offset > UINT64_MAX - region.base || g.bytes > UINT64_MAX - region.base - g.offset)
+    void check_grant(Grant g, MemoryWindow region) const {
+        if (!region.base || g.offset % BatcherAlignment || g.offset >= region.bytes ||
+            batcher_rounded_bytes(g.bytes) > region.bytes - g.offset || g.offset > UINT64_MAX - region.base ||
+            g.bytes > UINT64_MAX - region.base - g.offset)
             throw std::invalid_argument("invalid WSE URMA Batcher grant");
     }
 
-    void write_stage(Request &r, uint32_t peer) {
-        const auto &t = r.packet.transfer;
-        if (payload(t)) {
-            const auto area = map_batcher(dst(t));
-            check_grant(r.packet.grant, t, area);
-            const auto *source = reinterpret_cast<const std::byte *>(
-                local(t.src_addr, t.src_core, t.rows, t.row_bytes, t.src_stride_bytes, false, false, !is_read(t))
-            );
-            auto *target = reinterpret_cast<std::byte *>(area.base + r.packet.grant.offset);
-            if (transport.failed()) throw std::runtime_error("WSE URMA stage cancelled");
-            for (uint64_t row = 0; row < t.rows; ++row)
-                std::memcpy(target + row * t.row_bytes, source + row * t.src_stride_bytes, t.row_bytes);
-        } else if (!no_grant(r.packet.grant)) throw std::invalid_argument("invalid empty URMA stage");
-        // Queue publication is release ordered after every native Batcher write.
-        trace.transfer("stage_ready", t, 0, r.packet.sequence);
-        queue(peer, r.packet, Kind::StageReady);
-    }
-
     void begin_request(uint32_t peer, const Packet &p) {
-        if (p.sequence <= received[peer]) return;
         // A locally completed Read may have returned its ticket before the
-        // peer observes Done; at most one such Read precedes the live tickets.
-        if (!p.id || p.sequence != received[peer] + 1 ||
-            incoming[peer].size() >= uint64_t(transport.ticket_capacity(peer)) + 1)
+        // peer observes Done. Group admission guarantees the same Core and ticket count at every rank.
+        auto &lane = peers[peer];
+        if (!p.id || !p.sequence || p.sequence != lane.received + 1 || lane.incoming.size() >= tickets.size() + 1)
             throw std::runtime_error("invalid WSE URMA request sequence");
         const auto &t = p.transfer;
-        check_transfer(t);
-        if (is_read(t)) {
-            if (p.kind != Kind::ReadRequest || src(t) != device || dst(t) != transport.device(peer) ||
-                (payload(t) ? (!p.grant.generation || p.grant.bytes != payload(t)) : !no_grant(p.grant)))
-                throw std::invalid_argument("invalid WSE URMA Read request");
-        } else {
-            if (dst(t) != device || src(t) != transport.device(peer) || !no_grant(p.grant) ||
-                p.kind != (payload(t) ? Kind::Reserve : Kind::Notify))
-                throw std::invalid_argument("invalid WSE URMA Write request");
-            if (payload(t)) pool.check_size(payload(t));
-        }
-        {
-            std::lock_guard lock(mutex);
-            const auto access = reserve_access(access_for(t));
-            incoming[peer].push_back({p, Phase::Pending, 0, access});
-        }
-        ++received[peer];
+        const bool read = is_read(t);
+        if (t.peer_rank != transport.rank() || p.kind != (read ? Kind::ReadRequest : Kind::Reserve) ||
+            (!read && !same_batcher_grant(p.grant, {})))
+            throw std::invalid_argument("invalid WSE URMA request");
+        // A mixed run can also receive ordinary transfers. A Graph-only owner
+        // always enforces its boundary, even when the issuer is an ordinary task.
+        if (p.from_graph && !graphs.count)
+            throw std::invalid_argument("WSE URMA Graph request requires peer Graph boundary Tensors");
+        const auto core = check_transfer(t, read, mixed && !p.from_graph ? Boundaries{} : graphs);
+        if (read) check_grant_extent(t, 0, p.grant);
+        else (void)chunk_limit();
+        lane.incoming.push_back({p, core});
+        ++lane.received;
     }
 
     void receive_progress(uint32_t peer, const Packet &p) {
-        if (p.kind == Kind::Grant || p.kind == Kind::Ack || (p.kind == Kind::StageReady && is_read(p.transfer))) {
-            if (p.sequence <= completed_local[peer]) return;
-            auto *r = find(outgoing[peer], p.id);
-            if (!r) throw std::invalid_argument("unknown WSE URMA outgoing request");
-            match(*r, p, p.kind != Kind::Grant);
-            if (p.kind == Kind::Grant) {
-                if (r->phase == Phase::AwaitAck && same_batcher_grant(r->packet.grant, p.grant)) return;
-                if (r->phase != Phase::AwaitGrant || is_read(r->packet.transfer))
-                    throw std::invalid_argument("unexpected URMA Grant");
-                r->packet.grant = p.grant;
-                write_stage(*r, peer);
-                r->phase = Phase::AwaitAck;
-            } else if (p.kind == Kind::Ack) {
-                if (r->phase != Phase::AwaitAck || is_read(r->packet.transfer))
-                    throw std::invalid_argument("unexpected URMA ACK");
-                finish_ticket(*r, peer);
-            } else {
-                if (r->phase == Phase::Ready || r->phase == Phase::Dma) return;
-                if (r->phase != Phase::AwaitReady || !is_read(r->packet.transfer))
-                    throw std::invalid_argument("unexpected URMA Read StageReady");
-                r->phase = Phase::Ready;
-            }
-        } else if (p.kind == Kind::Done || p.kind == Kind::StageReady) {
-            if (p.sequence <= completed_remote[peer]) return;
-            auto *r = find(incoming[peer], p.id);
-            if (!r) throw std::invalid_argument("unknown WSE URMA incoming request");
-            match(*r, p);
-            if (p.kind == Kind::Done) {
-                if (r->phase != Phase::AwaitDone || !is_read(r->packet.transfer))
-                    throw std::invalid_argument("unexpected URMA Done");
-                r->phase = Phase::Complete;
-            } else {
-                if (r->phase == Phase::Ready || r->phase == Phase::Dma) return;
-                if (r->phase != Phase::AwaitReady || is_read(r->packet.transfer))
-                    throw std::invalid_argument("unexpected URMA Write StageReady");
-                r->phase = Phase::Ready;
-            }
-        } else throw std::invalid_argument("unknown URMA progress message");
+        auto &lane = peers[peer];
+        const bool read = is_read(p.transfer);
+        // StageReady travels to the destination. Grants and final confirmations go to the source.
+        const bool local_request = read == (p.kind == Kind::StageReady);
+        auto &q = local_request ? lane.outgoing : lane.incoming;
+        const auto r = std::find_if(q.begin(), q.end(), [&](const Request &request) {
+            return request.packet.id == p.id;
+        });
+        if (r == q.end() || r->packet.sequence != p.sequence || r->packet.transfer.operation != p.transfer.operation ||
+            r->packet.transfer.peer_rank != p.transfer.peer_rank ||
+            (p.kind != Kind::Grant && !same_batcher_grant(r->packet.grant, p.grant)))
+            throw std::invalid_argument("WSE URMA request/grant mismatch");
+        if (p.kind == Kind::Grant && r->phase == Phase::AwaitGrant) {
+            if (p.grant.generation <= r->packet.grant.generation)
+                throw std::invalid_argument("stale WSE URMA stage grant");
+            check_grant_extent(r->packet.transfer, r->cursor, p.grant);
+            r->packet.grant = p.grant;
+            r->phase = read ? Phase::Pending : Phase::Ready;
+        } else if (p.kind == Kind::StageReady && r->phase == Phase::AwaitReady) {
+            r->phase = Phase::Ready;
+        } else if (r->phase == Phase::AwaitFinal && p.kind == (read ? Kind::Done : Kind::Ack)) {
+            if (read) r->phase = Phase::Complete;
+            else finish_ticket(*r, peer);
+        } else {
+            throw std::invalid_argument("unexpected WSE URMA progress message");
+        }
     }
 
     bool receive() {
         bool changed = false;
         for (bool request : {false, true})
             for (uint32_t peer = 0; peer < transport.size(); ++peer) {
-                if (!participants[peer]) continue;
                 if (auto packet = transport.receive(peer, request)) {
                     if (request) begin_request(peer, *packet);
                     else receive_progress(peer, *packet);
@@ -706,221 +572,139 @@ struct UrmaEngine::State {
         return changed;
     }
 
-    void enqueue_allocation(uint32_t peer, Request &r, bool local_request) {
-        if (alloc_order == UINT64_MAX) throw std::overflow_error("WSE URMA allocation order exhausted");
-        allocations[peer].push_back({r.packet.id, ++alloc_order, local_request});
-        r.phase = Phase::AllocQueued;
-    }
-
-    bool allocate() {
-        bool changed = false;
-        for (;;) {
-            auto oldest = static_cast<uint32_t>(transport.size());
-            for (uint32_t peer = 0; peer < transport.size(); ++peer) {
-                if (!allocations[peer].empty() &&
-                    (oldest == transport.size() || allocations[peer].front().order < allocations[oldest].front().order))
-                    oldest = peer;
+    bool allocate_one() {
+        // Round-robin until the oldest waiting stage has been bypassed by one
+        // transport depth. Then let active grants drain until that stage fits.
+        Request *oldest = nullptr;
+        const bool reserved = bypasses >= UrmaTransport::Depth;
+        uint32_t first = alloc_cursor;
+        for (uint32_t i = 0; i < transport.size(); ++i) {
+            auto *r = peers[i].next_allocation();
+            if (r && (!oldest || r->alloc_order < oldest->alloc_order)) {
+                oldest = r;
+                if (reserved) first = i;
             }
-            if (oldest == transport.size()) return changed;
-            auto &head = allocations[oldest].front();
-            // A blocked head may be bypassed by other lanes for one transport
-            // depth of grants. Thereafter no younger grant consumes capacity
-            // until the oldest head fits, allowing outstanding grants to drain.
-            const bool reserved = head.bypasses >= UrmaTransport::Depth;
-            const auto start = reserved ? oldest : alloc_cursor;
-            const auto count = reserved ? 1u : static_cast<uint32_t>(transport.size());
-            bool granted = false;
-            for (uint32_t i = 0; i < count; ++i) {
-                const auto peer = (start + i) % transport.size();
-                auto &lane = allocations[peer];
-                if (lane.empty()) continue;
-                const auto job = lane.front();
-                auto *r = find(job.local ? outgoing[peer] : incoming[peer], job.id);
-                if (!r || r->phase != Phase::AllocQueued) throw std::logic_error("invalid WSE URMA allocation job");
-                const auto grant = pool.allocate(payload(r->packet.transfer));
-                if (!grant) continue;
-                if (peer != oldest) ++head.bypasses;
-                r->packet.grant = *grant;
-                trace.transfer("grant", r->packet.transfer, 0, r->packet.sequence);
-                if (job.local) {
-                    trace.transfer("ipc_ready", r->packet.transfer, r->packet.id, r->packet.sequence);
-                    queue(peer, r->packet, Kind::ReadRequest);
-                } else {
-                    queue(peer, r->packet, Kind::Grant);
-                }
-                r->phase = Phase::AwaitReady;
-                lane.pop_front();
-                alloc_cursor = (peer + 1) % transport.size();
-                granted = changed = true;
-                break;
-            }
-            if (!granted) return changed;
         }
+        if (!oldest) return false;
+        const auto count = reserved ? 1u : transport.size();
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto peer = (first + i) % transport.size();
+            auto *r = peers[peer].next_allocation();
+            if (!r) continue;
+            auto &packet = r->packet;
+            const auto part = stage_transfer(packet.transfer, r->cursor, chunk_limit());
+            const auto grant = pool.allocate(payload(part));
+            if (!grant) continue;
+            bypasses = r == oldest ? 0 : bypasses + 1;
+            alloc_cursor = (peer + 1) % transport.size();
+            r->alloc_order = 0;
+            r->phase = Phase::AwaitReady;
+            packet.grant = *grant;
+            const bool initial_read = is_read(packet.transfer) && !r->cursor;
+            queue(peer, packet, initial_read ? Kind::ReadRequest : Kind::Grant);
+            return true;
+        }
+        return false;
     }
 
     bool schedule_requests() {
         bool changed = false;
         for (uint32_t peer = 0; peer < transport.size(); ++peer) {
-            auto &local = outgoing[peer];
-            for (auto &r : local) {
-                const auto &t = r.packet.transfer;
-                if (is_read(t)) {
-                    if (r.phase == Phase::Pending && &r == &local.front()) {
-                        if (payload(t)) {
-                            enqueue_allocation(peer, r, true);
+            auto &lane = peers[peer];
+            lane.next_write = 0;
+            for (bool outgoing : {true, false}) {
+                auto &q = outgoing ? lane.outgoing : lane.incoming;
+                for (auto &r : q) {
+                    const auto &t = r.packet.transfer;
+                    const bool read = is_read(t);
+                    const bool sending = outgoing ? !read : read;
+                    if (read && &r != &q.front()) break;
+                    if (r.phase == Phase::Pending) {
+                        if (!sending) {
+                            if (!r.alloc_order) r.alloc_order = ++alloc_order;
+                        } else if (read) {
+                            r.phase = Phase::Ready;
                         } else {
-                            trace.transfer("ipc_ready", t, r.packet.id, r.packet.sequence);
-                            queue(peer, r.packet, Kind::ReadRequest);
-                            r.phase = Phase::AwaitReady;
+                            queue(peer, r.packet, Kind::Reserve);
+                            r.phase = Phase::AwaitGrant;
+                            changed = true;
                         }
-                        changed = true;
                     }
-                    // A Read is a barrier for later requests to this peer.
-                    break;
+                    // Sources may stage several Writes. Only the head may write the final destination.
+                    if (sending || &r == &q.front()) {
+                        if (r.phase == Phase::Ready) changed |= begin_dma(r, peer, sending);
+                        if (r.phase == Phase::Dma && dma[r.core]->try_reap(r.dma)) {
+                            --in_flight;
+                            finish_dma(r, peer, sending);
+                            changed = true;
+                        }
+                    }
+                    // Read is a barrier. A segmented incoming Write has priority
+                    // for its next grant over younger Writes on the same lane.
+                    if (read || (!sending && payload(t) > chunk_limit())) break;
                 }
-                if (r.phase != Phase::Pending) continue;
-                trace.transfer("ipc_ready", t, r.packet.id, r.packet.sequence);
-                queue(peer, r.packet, payload(t) ? Kind::Reserve : Kind::Notify);
-                r.phase = payload(t) ? Phase::AwaitGrant : Phase::AwaitAck;
-                changed = true;
-            }
-            auto &remote = incoming[peer];
-            for (auto &r : remote) {
-                const auto &t = r.packet.transfer;
-                if (is_read(t)) {
-                    if (r.phase == Phase::Pending && &r == &remote.front()) {
-                        trace.transfer("read_response", t, 0, r.packet.sequence);
-                        write_stage(r, peer);
-                        r.phase = Phase::AwaitDone;
-                        changed = true;
-                    }
-                    break;
-                }
-                if (r.phase != Phase::Pending) continue;
-                if (payload(t)) {
-                    enqueue_allocation(peer, r, false);
-                } else r.phase = Phase::Ready;
-                changed = true;
-            }
-        }
-        return changed;
-    }
-
-    bool begin_dma(Request &r) {
-        const auto &t = r.packet.transfer;
-        if (t.notify_addr) {
-            // Separate lanes cannot publish the same word concurrently.
-            if (publishing.count(t.notify_addr)) return false;
-            r.notify_word =
-                reinterpret_cast<uint32_t *>(local(t.notify_addr, t.dst_core, 1, sizeof(uint32_t), 0, true, true));
-            if (__atomic_load_n(r.notify_word, __ATOMIC_ACQUIRE) >= t.notify_value)
-                throw std::runtime_error("duplicate or stale WSE URMA notification epoch");
-        }
-        if (payload(t)) {
-            check_grant(r.packet.grant, t, batcher);
-            const auto destination = local(t.dst_addr, t.dst_core, t.rows, t.row_bytes, t.dst_stride_bytes, true);
-            const DmaTransfer transfer{destination,
-                                       batcher.base + r.packet.grant.offset,
-                                       t.rows,
-                                       t.row_bytes,
-                                       t.row_bytes,
-                                       t.dst_stride_bytes,
-                                       0};
-            auto event = dma.submit(transfer);
-            if (!event) return false;
-            r.dma = *event;
-            trace.transfer("dma_submit", t, 0, r.packet.sequence);
-        }
-        if (t.notify_addr) publishing.insert(t.notify_addr);
-        r.phase = Phase::Dma;
-        return true;
-    }
-
-    bool commit(Request &r, uint32_t peer, bool local_request) {
-        if (r.phase != Phase::Dma || (r.dma && !dma.test(*r.dma))) return false;
-        const auto &t = r.packet.transfer;
-        if (r.dma) {
-            dma.release(*r.dma);
-            r.dma.reset();
-            pool.release(r.packet.grant);
-            trace.transfer("dma_complete", t, 0, r.packet.sequence);
-        }
-        trace.transfer("rx_write", t, 0, r.packet.sequence);
-        if (!transport.try_commit()) throw std::runtime_error("WSE URMA commit cancelled");
-        if (r.notify_word) {
-            const auto ready = trace.now();
-            __atomic_store_n(r.notify_word, t.notify_value, __ATOMIC_RELEASE);
-            trace.transfer("notify", t, 0, r.packet.sequence, ready);
-            publishing.erase(t.notify_addr);
-        }
-        trace.transfer("commit", t, 0, r.packet.sequence);
-        queue(peer, r.packet, local_request ? Kind::Done : Kind::Ack);
-        if (local_request) finish_ticket(r, peer);
-        else r.phase = Phase::Complete;
-        transport.wake();
-        return true;
-    }
-
-    bool commit_ordered() {
-        bool changed = false;
-        for (uint32_t peer = 0; peer < transport.size(); ++peer) {
-            for (bool local_request : {true, false}) {
-                auto &q = local_request ? outgoing[peer] : incoming[peer];
-                if (q.empty()) continue;
-                auto &r = q.front();
-                if (r.phase == Phase::Ready) changed |= begin_dma(r);
-                if (r.phase == Phase::Dma) changed |= commit(r, peer, local_request);
-                if (r.phase == Phase::Complete) {
-                    if (!local_request) {
-                        if (r.packet.sequence != completed_remote[peer] + 1)
-                            throw std::logic_error("invalid URMA remote completion order");
-                        ++completed_remote[peer];
-                        std::lock_guard lock(mutex);
-                        release_access(r.access);
-                    }
+                if (!q.empty() && q.front().phase == Phase::Complete) {
                     q.pop_front();
                     changed = true;
                 }
             }
         }
+        while (allocate_one())
+            changed = true;
         return changed;
     }
 
-    bool idle() const {
-        if (!pool.empty() || !publishing.empty() || !transport.traffic_empty()) return false;
-        for (const auto &lane : allocations)
-            if (!lane.empty()) return false;
-        for (const auto *q : {&outgoing, &incoming})
-            for (const auto &lane : *q)
-                if (!lane.empty()) return false;
-        for (const auto *q : {&request_messages, &progress_messages})
-            for (const auto &lane : *q)
-                if (!lane.empty()) return false;
+    bool begin_dma(Request &r, uint32_t peer, bool sending) {
+        if (in_flight == DmaEngine::RuntimeSlots) return false;
+        const auto &grant = r.packet.grant;
+        const auto data = stage_transfer(r.packet.transfer, r.cursor, grant.bytes);
+        const auto area = sending ? storage.peer_batcher_window(transport.device(peer)) : batcher;
+        if (sending) check_grant(grant, area);
+        const MemoryWindow stage{area.base + grant.offset, grant.bytes};
+        const auto notify = !sending && data.notify_address ? translate_local(data.notify_address) : 0;
+        const DmaTransfer transfer =
+            sending ? DmaTransfer{stage.base,     translate_local(data.src), data.rows,
+                                  data.row_bytes, data.src_stride_bytes,     data.row_bytes} :
+                      DmaTransfer{translate_local(data.dst), stage.base, data.rows, data.row_bytes, data.row_bytes,
+                                  data.dst_stride_bytes,     notify};
+        if (transport.failed()) throw std::runtime_error("WSE URMA stage cancelled");
+        auto event = dma[r.core]->submit(std::nullopt, transfer, stage, [this] {
+            transport.wake();
+        });
+        if (!event) return false;
+        ++in_flight;
+        r.dma = *event;
+        r.phase = Phase::Dma;
         return true;
     }
 
-    void cancel() noexcept {
-        if (transport.cancel()) trace.cancel(device);
-    }
-
-    void drain_failed_dma() {
-        if (dma.drain) {
-            dma.drain();
+    void finish_dma(Request &r, uint32_t peer, bool sending) {
+        const auto &t = r.packet.transfer;
+        if (sending) queue(peer, r.packet, Kind::StageReady);
+        else pool.release(r.packet.grant);
+        r.cursor += r.packet.grant.bytes;
+        if (r.cursor < payload(t)) {
+            if (transport.failed()) throw std::runtime_error("WSE URMA stage cancelled");
+            // The next Grant confirms this stage. Keep its generation to reject stale grants.
+            r.phase = sending ? Phase::AwaitGrant : Phase::Pending;
             return;
         }
-        for (auto *requests : {&incoming, &outgoing})
-            for (auto &lane : *requests)
-                for (auto &r : lane)
-                    if (r.dma) {
-                        const auto ticket = *r.dma;
-                        while (true) {
-                            const auto stamp = transport.snapshot();
-                            if (dma.test(ticket)) break;
-                            transport.wait(stamp, Clock::now() + std::chrono::milliseconds(100), true);
-                        }
-                        dma.release(ticket);
-                        r.dma.reset();
-                    }
+        if (sending) {
+            r.phase = Phase::AwaitFinal;
+            return;
+        }
+        if (!transport.try_commit()) throw std::runtime_error("WSE URMA commit cancelled");
+        queue(peer, r.packet, is_read(t) ? Kind::Done : Kind::Ack);
+        if (is_read(t)) finish_ticket(r, peer);
+        else r.phase = Phase::Complete;
+    }
+
+    bool idle() const {
+        if (!pool.empty() || !transport.traffic_empty()) return false;
+        for (const auto &lane : peers)
+            if (!lane.outgoing.empty() || !lane.incoming.empty() || !lane.requests.empty() || !lane.progress.empty())
+                return false;
+        return true;
     }
 
     void progress() noexcept {
@@ -928,7 +712,7 @@ struct UrmaEngine::State {
         constexpr auto drain_timeout = std::chrono::seconds(30);
         auto quiesced_at = Clock::time_point::max();
         auto probe = Clock::now() + interval;
-        transport.activate();
+        transport.advance(UrmaTransport::Phase::Active);
         try {
             for (;;) {
                 const auto stamp = transport.snapshot();
@@ -938,7 +722,7 @@ struct UrmaEngine::State {
                     probe = Clock::now() + interval;
                 }
                 if (quiesced_at != Clock::time_point::max()) {
-                    if (transport.all_participants_quiesced()) return;
+                    if (transport.all_quiesced()) return;
                     if (Clock::now() >= quiesced_at + drain_timeout)
                         throw std::runtime_error("WSE URMA peer did not confirm quiescence");
                     transport.wait(stamp, probe);
@@ -947,13 +731,11 @@ struct UrmaEngine::State {
                 bool changed = flush();
                 changed |= receive();
                 changed |= admit();
-                changed |= commit_ordered();
                 changed |= schedule_requests();
-                changed |= allocate();
                 changed |= flush();
-                if (stopping.load() && transport.drained() && idle()) {
+                if (stopping.load() && transport.all_retired() && idle()) {
                     transport.check_peers();
-                    transport.quiesce();
+                    transport.advance(UrmaTransport::Phase::Quiesced);
                     quiesced_at = Clock::now();
                     continue;
                 }
@@ -961,13 +743,16 @@ struct UrmaEngine::State {
             }
         } catch (const std::exception &error) {
             if (!transport.failed()) std::fprintf(stderr, "WSE URMA Device %u: %s\n", device, error.what());
-            cancel();
+            transport.cancel();
         }
         try {
+            // PEs waiting on ordinary DMA or a barrier cannot observe transport cancellation.
+            if (!stopping.load()) cancel_run();
             // No new stage writes can occur after cancellation. All accepted DMA
             // work and remote writers must finish before the backing can be reused.
-            drain_failed_dma();
-            transport.quiesce();
+            for (auto &engine : dma)
+                engine->drain_runtime();
+            transport.advance(UrmaTransport::Phase::Quiesced);
             const auto deadline = Clock::now() + drain_timeout;
             while (!transport.all_quiesced()) {
                 const auto stamp = transport.snapshot();
@@ -983,44 +768,74 @@ struct UrmaEngine::State {
     }
 };
 
+UrmaService::UrmaService() :
+    thread_([this] {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            changed_.wait(lock, [&] {
+                return stopping_ || active_;
+            });
+            if (stopping_) return;
+            auto *run = active_;
+            lock.unlock();
+            run->progress();
+            lock.lock();
+            active_ = nullptr;
+            changed_.notify_all();
+        }
+    }) {}
+
+UrmaService::~UrmaService() {
+    {
+        std::lock_guard lock(mutex_);
+        if (active_) std::terminate();
+        stopping_ = true;
+    }
+    changed_.notify_all();
+    thread_.join();
+}
+
+void UrmaService::start(UrmaEngine::State &run) {
+    std::lock_guard lock(mutex_);
+    if (active_ || stopping_) throw std::logic_error("invalid WSE URMA service dispatch");
+    active_ = &run;
+    changed_.notify_all();
+}
+
+void UrmaService::wait(UrmaEngine::State &run) noexcept {
+    std::unique_lock lock(mutex_);
+    changed_.wait(lock, [&] {
+        return active_ != &run;
+    });
+}
+
 UrmaEngine::UrmaEngine(
-    UrmaService &service, const std::string &path, const std::vector<int32_t> &devices, uint32_t device, uint32_t cores,
-    const std::vector<UrmaRegion> &regions, MemoryWindow batcher, UrmaBatcherMapper mapper, UrmaDmaPort dma,
-    UrmaAccessCheck access
+    UrmaService &service, GroupRun &group, uint32_t device, std::vector<UrmaRegion> regions, const SramStorage &storage,
+    const DmaEngines &dma, const SchedulerGraphView *graph
 ) :
     service_(service),
-    state_(
-        std::make_unique<State>(
-            path, devices, device, cores, regions, batcher, std::move(mapper), std::move(dma), std::move(access)
-        )
-    ) {}
+    state_(std::make_unique<State>(group, device, std::move(regions), storage, dma, graph)) {}
 
 UrmaEngine::~UrmaEngine() {
     if (!state_->stopping.load()) cancel();
-    if (state_->started) service_.wait(state_.get());
+    if (state_->started) service_.wait(*state_);
 }
 
-void UrmaEngine::set_participants(const std::vector<int32_t> &ids) { state_->set_participants(ids); }
-
-void UrmaEngine::start(const std::function<void()> &await_group) {
+void UrmaEngine::start(std::function<void()> cancel_run) {
     auto &s = *state_;
     if (s.started || s.stopping.load()) throw std::logic_error("invalid WSE URMA start");
     if (s.transport.failed()) throw std::runtime_error("WSE URMA run cancelled");
     try {
-        if (await_group) await_group();
-        s.transport.detach();
-        service_.start(&s, [](void *context) noexcept {
-            static_cast<State *>(context)->progress();
-        });
+        s.cancel_run = std::move(cancel_run);
+        service_.start(s);
         s.started = true;
     } catch (...) {
-        s.cancel();
+        cancel();
         throw;
     }
 }
 
-void UrmaEngine::wake() noexcept { state_->transport.wake(); }
-void UrmaEngine::cancel() noexcept { state_->cancel(); }
+void UrmaEngine::cancel() noexcept { state_->transport.cancel(); }
 
 bool UrmaEngine::finish() noexcept {
     auto &s = *state_;
@@ -1030,52 +845,56 @@ bool UrmaEngine::finish() noexcept {
             {
                 std::lock_guard lock(s.mutex);
                 for (const auto &ticket : s.tickets)
-                    if (ticket.id) throw std::logic_error("unreleased WSE URMA ticket at retirement");
+                    if (ticket.id) throw std::logic_error("unconsumed WSE URMA ticket at retirement");
             }
-            s.transport.retire();
+            s.transport.advance(UrmaTransport::Phase::Retired);
         }
     } catch (const std::exception &e) {
         std::fprintf(stderr, "WSE URMA Device %u drain: %s\n", s.device, e.what());
         cancel();
     }
-    if (s.started) service_.wait(&s);
+    if (s.started) service_.wait(s);
     return !s.transport.failed();
 }
 
 UrmaPort UrmaEngine::port() {
     return {
         state_.get(),
-        [](void *p, uint32_t worker, const UrmaTransfer &t) {
-            return static_cast<State *>(p)->submit(worker, t);
+        [](void *p, uint32_t worker, uint64_t task, const UrmaTransfer &t) {
+            return static_cast<State *>(p)->submit(worker, task, t);
         },
         [](void *p, uint32_t worker, UrmaEvent e) {
             return static_cast<State *>(p)->test(worker, e);
         },
-        [](void *p, uint32_t worker, UrmaEvent e, uint32_t ms) {
-            auto &s = *static_cast<State *>(p);
-            s.until(
-                [&] {
-                    return s.test(worker, e, TicketAction::Wait);
-                },
-                ms,
-                [&] {
-                    s.trace.timeout(worker, e);
-                }
-            );
-        },
         [](void *p, uint32_t worker, UrmaEvent e) {
-            static_cast<State *>(p)->test(worker, e, TicketAction::Release);
+            static_cast<State *>(p)->wait_source(worker, e);
         },
-        [](void *p, uint32_t worker, uint64_t address, uint32_t value, uint32_t ms) {
-            static_cast<State *>(p)->wait_notify(worker, address, value, ms);
+        [](void *p, uint32_t worker, uint64_t task, uint64_t address, uint32_t threshold) {
+            return static_cast<State *>(p)->subscribe(worker, task, address, threshold);
+        },
+        [](void *p, uint32_t worker, UrmaSubscription sub) {
+            return static_cast<State *>(p)->test_notify(worker, sub);
+        },
+        [](void *p, uint32_t worker, UrmaSubscription sub) {
+            static_cast<State *>(p)->wait_notify(worker, sub);
         },
         [](void *p, uint32_t worker) {
             auto &s = *static_cast<State *>(p);
             s.check_worker(worker);
-            return s.pe_tickets[worker].load(std::memory_order_acquire) != 0;
+            std::lock_guard lock(s.mutex);
+            for (uint32_t i = 0; i < UrmaSlotsPerPe; ++i)
+                if (s.tickets[worker * UrmaSlotsPerPe + i].id) return true;
+            return false;
         },
         [](void *p) {
-            static_cast<State *>(p)->cancel();
+            static_cast<State *>(p)->transport.cancel();
+        },
+        state_->identity,
+        [](void *p, uint32_t worker, uint64_t native, uint64_t bytes, bool contiguous, const TensorByteLayout &layout) {
+            return static_cast<State *>(p)->local_tensor(worker, native, bytes, contiguous, layout);
+        },
+        [](void *p, uint32_t target) {
+            return static_cast<State *>(p)->peer_rank(target);
         }
     };
 }

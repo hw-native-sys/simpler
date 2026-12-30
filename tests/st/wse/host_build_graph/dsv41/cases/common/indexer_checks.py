@@ -54,11 +54,15 @@ def decode(record, role, child, devices):
     if role in ("idx_qb", "idx_post", "qb", "post"):
         count, phase, kernel = scalars[:3]
         assert phase == (2 if role.endswith("post") else 1)
-        stage = Stage(role, kernel, row(count, 3))
-        expected = [(core, tag) for core in stage.sites for tag in (2, 0, 0)]
+        frames = len(tensors) - 3 * count
+        assert frames == 0 or (phase == 2 and frames >= count)
+        stage = Stage(role, kernel, row(frames or count, 3))
+        expected = [(core, tag) for core in stage.sites[:count] for tag in (2, 0, 0)]
+        expected.extend((core, 2) for core in stage.sites[:frames])
     elif role in ("idx_weights", "weights"):
-        count, kernel, group = scalars[0], scalars[2], scalars[3]
-        stage = Stage(role, kernel, row(count, 4), group, 3)
+        count, kernel, group = len(tensors) // 2, scalars[0], scalars[1]
+        sites = row(count, 2) if len(scalars) > 2 else tuple((i % 4) * 36 + i // 4 for i in range(count))
+        stage = Stage(role, kernel, sites, group, 1)
         expected = [(core, tag) for core in stage.sites for tag in (2, 0)]
     elif role == "key":
         if len(scalars) in (1, 2):
@@ -82,8 +86,10 @@ def decode(record, role, child, devices):
         stage = Stage(role, scalars[0], row(count, header_words), scalars[1], 2)
         mask = sum(scalars[4 + word] << (64 * word) for word in range(mask_words))
         assert mask >> count == 0
-        expected = [(core, 0) for i, core in enumerate(stage.sites) if mask & (1 << i)]
-        assert all(t["shapes"][0] % (ENDPOINT.size * scalars[2]) == 0 for t in tensors)
+        expected = [(core, 2) for core in stage.sites] + [
+            (core, 0) for i, core in enumerate(stage.sites) if mask & (1 << i)
+        ]
+        assert all(t["shapes"][0] % (ENDPOINT.size * scalars[2]) == 0 for t in tensors[count:])
     assert len(tensors) == len(expected), f"{role} wrong argument count"
     for i, (view, (core, tag)) in enumerate(zip(tensors, expected, strict=True)):
         assert view["window"] == core, f"{role}[{i}] nonlocal operand or wrong execution Core"

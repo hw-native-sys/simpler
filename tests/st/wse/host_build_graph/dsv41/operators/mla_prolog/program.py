@@ -120,33 +120,27 @@ def binding_header(binding, build_dir):
 
 
 def children(platform="wsesim", *, build_dir=None, pto_isa_root=None, flash_norm=False):
-    root = Path(__file__).parent / "kernels"
-    compiler = KernelCompiler(platform)
     children = []
     for name, program in (("hc", hc_qa), ("qa", qa_norm), ("qkv", window_qkv), ("cache", window_cache)):
         directory = None if build_dir is None else str(Path(build_dir) / name)
         flags = {"flash_norm": flash_norm} if program is qa_norm else {}
         children += program.children(platform, build_dir=directory, pto_isa_root=pto_isa_root, **flags)
-    for kernel_id, source, signature in (
-        (229, "hidden.cpp", [D.INOUT, D.IN, D.SCALAR]),
-        (226, "qr.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
-        (216, "query.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 2),
-    ):
-        children.append(
-            (
-                kernel_id,
-                CoreCallable.build(
-                    signature=signature,
-                    binary=compiler.compile_incore(
-                        str(root / "incore" / source),
-                        core_type="",
-                        extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-                        build_dir=build_dir,
-                        pto_isa_root=pto_isa_root,
-                    ),
-                ),
-            )
+    compiler = KernelCompiler(platform)
+    incore_dir = Path(__file__).parent / "kernels/incore"
+    for kernel_id, source in ((229, "hidden.cpp"), (226, "qr.cpp"), (216, "query.cpp")):
+        kernel_build = Path(build_dir or ".") / f"mla_{kernel_id}"
+        kernel_build.mkdir(parents=True, exist_ok=True)
+        callable_obj = CoreCallable.build(
+            signature=[D.INOUT, D.INOUT, D.SCALAR],
+            binary=compiler.compile_incore(
+                str(incore_dir / source),
+                core_type="",
+                build_dir=str(kernel_build),
+                pto_isa_root=pto_isa_root,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
         )
+        children.append((kernel_id, callable_obj))
     return children
 
 

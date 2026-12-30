@@ -287,10 +287,7 @@ public:
     // host_orch_func_ptr. `api` is bound to this run; `orch_args` is a
     // const PlatformChipArgs* (void* keeps task_interface headers out of this
     // header). Returns 0 on success, non-zero on failure.
-    virtual bool supports_group_urma() const { return false; }
-    int bind_callable_to_runtime(
-        Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args, bool communication_enabled
-    );
+    int bind_callable_to_runtime(Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args);
 
     // Publish PE geometry from the fixed SRAM Core count and PEs per Core before
     // bind_callable_to_runtime builds the graph. WSE rejects unsupported diagnostics.

@@ -13,6 +13,12 @@
 #include <cstdint>
 #include <type_traits>
 
+// IDs are local to one Core and one submission. ID zero is valid.
+struct WseCounterRef {
+    uint32_t core;
+    uint32_t id{UINT32_MAX};
+};
+
 namespace wse {
 // Supported implementation limits, independent of the selected device's defaults.
 inline constexpr uint32_t MAX_CORE_COUNT = 144;

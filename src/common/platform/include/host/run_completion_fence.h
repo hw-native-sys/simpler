@@ -112,6 +112,9 @@ public:
     static constexpr size_t kRoleCount = 2;
     static constexpr size_t kWaiterCount = 3;
 
+    // A failed destroy leaves a handle for cleanup only. It cannot serve another run.
+    enum class EventCacheState : uint8_t { Unbound, Recorded, ReleasePending };
+
     enum class Completion {
         Pending,
         Complete,
@@ -270,6 +273,7 @@ public:
             return rc;
         }
         target.recorded = true;
+        event_cache_ = EventCacheState::Recorded;
         target.whole_operator = whole_operator;
         target.complete = false;
         target.observation_budget.reset();
@@ -416,6 +420,17 @@ public:
         return 0;
     }
 
+    // A preallocated fence has no stream binding. A retired one can still
+    // retain a counter, even across a later arming that submitted nothing.
+    int release_idle_events(bool &released) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return 0;
+        if (armed_ || references_outstanding() || event_cache_ == EventCacheState::Unbound) return 0;
+        const int rc = release_locked();
+        if (rc == 0) released = true;
+        return rc;
+    }
+
     /**
      * Destroy both events, keeping a handle whose destroy failed.
      *
@@ -430,19 +445,7 @@ public:
     int release() {
         std::lock_guard<std::mutex> lock(mutex_);
         if (references_outstanding()) return PTO_RUNTIME_ERR_INTERNAL;
-        int first_rc = 0;
-        for (Boundary &target : boundaries_) {
-            if (target.event == nullptr) continue;
-            int rc = ops_.destroy(target.event);
-            if (rc != 0) {
-                if (first_rc == 0) first_rc = rc;
-                continue;
-            }
-            target = Boundary{};
-        }
-        armed_ = false;
-        identity_ = NativeRunIdentity{};
-        return first_rc;
+        return release_locked();
     }
 
     /**
@@ -461,6 +464,7 @@ public:
             target = Boundary{};
         }
         armed_ = false;
+        event_cache_ = EventCacheState::Unbound;
         identity_ = NativeRunIdentity{};
     }
 
@@ -623,6 +627,23 @@ public:
     }
 
 private:
+    int release_locked() {
+        int first_rc = 0;
+        for (Boundary &target : boundaries_) {
+            if (target.event == nullptr) continue;
+            int rc = ops_.destroy(target.event);
+            if (rc != 0) {
+                if (first_rc == 0) first_rc = rc;
+                continue;
+            }
+            target = Boundary{};
+        }
+        armed_ = false;
+        identity_ = NativeRunIdentity{};
+        event_cache_ = first_rc == 0 ? EventCacheState::Unbound : EventCacheState::ReleasePending;
+        return first_rc;
+    }
+
     unsigned cached_completion_mask() const {
         unsigned mask = 0;
         for (size_t index = 0; index != boundaries_.size(); ++index)
@@ -667,6 +688,10 @@ private:
     }
 
     int prepare_resources_locked() {
+        if (event_cache_ == EventCacheState::ReleasePending) {
+            const int rc = release_locked();
+            if (rc != 0) return rc;
+        }
         for (Boundary &boundary : boundaries_) {
             if (boundary.event != nullptr) continue;
             // Allocate only when creating the event, never while submitting a wait.
@@ -808,5 +833,6 @@ private:
     std::array<Boundary, kRoleCount> boundaries_{};
     NativeRunIdentity identity_{};
     bool armed_{false};
+    EventCacheState event_cache_{EventCacheState::Unbound};
     DeviceEventOps ops_;
 };

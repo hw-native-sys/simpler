@@ -9,9 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "device_runner.h"
+#include "wse/host/sync_agent.h"
 #include "dma_trace.h"
 #include "urma_engine.h"
-#include "ordinary_boundary_access.h"
+#include "urma_transport.h"
 #include "hardware_defaults.h"
 #include "sim_counter_bindings.h"
 #include "barrier_trace.h"
@@ -46,6 +47,7 @@ wse::SramRegion calendar_region(wse::SramRegion sync, uint32_t cores) {
     sync.reserve -= bytes;
     return sync;
 }
+
 // Admission has validated these immutable tables. The pipeline slot retains
 // its descriptor until drain finishes, including when another slot is bound.
 bool write_calendar(
@@ -330,6 +332,7 @@ struct DeviceRunner::ActiveRun {
     std::vector<WseSyncWord> words;
     std::vector<uint32_t> ready_checks;
     wse::DmaTrace dma_trace;
+    wse::SyncAgent sa;
     SimThreadStartGate startup;
     WseRun *state{nullptr};
     const PreparedExecution *owner{nullptr};
@@ -338,20 +341,8 @@ struct DeviceRunner::ActiveRun {
     std::vector<std::thread> pe_threads, core_threads;
     std::unique_ptr<wse::BarrierTrace> trace;
     std::unique_ptr<wse::GroupRun> groups;
-    wse::BatcherDmaEngine *batcher_dma{};
     std::unique_ptr<wse::UrmaEngine> urma;
     std::atomic<uint32_t> workers_left{0};
-    ~ActiveRun() { shutdown_urma(); }
-    void shutdown_urma() noexcept {
-        // Detach the wake observer before destroying its engine. Engine
-        // destruction drains accepted DMA and peer accesses before unbinding.
-        if (batcher_dma) batcher_dma->clear_observer();
-        urma.reset();
-        if (batcher_dma) {
-            batcher_dma->unbind();
-            batcher_dma = nullptr;
-        }
-    }
     int finish_worker(int rc) noexcept {
         if (urma) {
             if (rc) urma->cancel();
@@ -363,8 +354,21 @@ struct DeviceRunner::ActiveRun {
         for (auto *threads : {&pe_threads, &core_threads})
             for (auto &thread : *threads)
                 if (thread.joinable()) thread.join();
+        // An aborted launch can skip finish_worker(). Stop URMA before DMA unbind,
+        // but keep its port alive for late DMA visibility callbacks on the graph.
+        if (urma && workers_left.exchange(0)) {
+            urma->cancel();
+            urma->finish();
+        }
     }
 };
+
+std::unique_ptr<wse::GroupRun> DeviceRunner::begin_submission(const NativeRunDescriptor &native) {
+    if (!group_service_) throw std::logic_error("WSE Device has no initialized group service");
+    const auto count = native.provenance.group_size;
+    const size_t bytes = urma_service_ && count > 1 ? wse::UrmaTransport::storage_bytes(count) : 0;
+    return group_service_->begin_submission(native, false, bytes);
+}
 
 void DeviceRunner::bind_group_memory(int32_t id) {
     if (active_run_) throw std::logic_error("cannot rebind WSE group memory during a live run");
@@ -399,15 +403,7 @@ void DeviceRunner::initialize_fixed_memory() {
             );
         const auto batcher = sram_.batcher_window();
         const auto group = sram_.device_group();
-        if (batcher.bytes && group && group->devices.size() > 1) {
-            std::vector<wse::MemoryWindow> destinations;
-            for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(cores); ++core) {
-                const auto window = sram_.window(core);
-                if (window.bytes) destinations.push_back(window);
-            }
-            batcher_dma_ = std::make_unique<wse::BatcherDmaEngine>(batcher, std::move(destinations));
-            urma_service_ = std::make_unique<wse::UrmaService>();
-        }
+        if (batcher.bytes && group && group->devices.size() > 1) urma_service_ = std::make_unique<wse::UrmaService>();
         const auto backing = sram_.global_memory_backing();
         wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
@@ -439,7 +435,6 @@ void DeviceRunner::initialize_fixed_memory() {
 }
 void DeviceRunner::clear_fixed_memory() {
     urma_service_.reset();
-    batcher_dma_.reset();
     dma_engines_.clear();
     if (!sram_.committed_bytes()) return;
     for (const auto &window : sram_.global_memory_windows())
@@ -608,49 +603,25 @@ int DeviceRunner::prepare_execution(
         // Backing and logical mappings are initialized once with the Worker.
         // A grouped run owns only its command namespace and ordinary bindings.
         if (native.provenance.group_size > 1 && urma_service_) {
-            const auto group = sram_.device_group();
-            uint64_t owner = 0;
-            static_assert(sizeof(owner) == sizeof(native.provenance.owner_instance_id));
-            std::memcpy(&owner, native.provenance.owner_instance_id, sizeof(owner));
-            if (!group || !run->groups || !owner)
-                throw std::invalid_argument("WSE URMA requires a grouped Worker submission");
-            std::vector<wse::UrmaRegion> local_regions;
+            if (!run->groups) throw std::invalid_argument("WSE URMA requires a grouped Worker submission");
+            // Slot zero is GM. Each SRAM Core has at most one private Graph pool.
+            std::vector<wse::UrmaRegion> local_regions(sram_.core_count() + 1);
             for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
                 const auto native_window = sram_.window(core);
                 const auto logical = sram_.logical_window(core);
-                if (native_window.bytes != logical.bytes)
-                    throw std::logic_error("WSE URMA native and logical memory extents differ");
-                if (logical.bytes) local_regions.push_back({core, logical.base, native_window.base, logical.bytes});
+                local_regions[core + 1] = {core, logical.base, native_window.base, logical.bytes};
             }
-            const auto path = group->directory + "/urma-" + std::to_string(owner) + "-" +
-                              std::to_string(native.run_id) + "-" + std::to_string(native.provenance.task_slot);
-            auto *dma = batcher_dma_.get();
+            const auto *pools =
+                wse::descriptor_table<WsePoolPlan>(*descriptor, descriptor->pool_offset, descriptor->pool_count);
+            for (uint64_t i = 0; i < descriptor->pool_count; ++i) {
+                const auto &pool = pools[i];
+                // PE admission validates each pool against its Core before the service starts.
+                local_regions.at(size_t(pool.core) + 1).graph_pool = {pool.base, pool.bytes};
+            }
             run->urma = std::make_unique<wse::UrmaEngine>(
-                *urma_service_, path, group->devices, device_id_, sram_.core_count(), local_regions,
-                sram_.batcher_window(),
-                [this](uint32_t device) {
-                    return sram_.peer_batcher_window(device);
-                },
-                wse::UrmaDmaPort{
-                    [dma](const wse::DmaTransfer &transfer) {
-                        return dma->submit(transfer);
-                    },
-                    [dma](wse::DmaEvent event) {
-                        return dma->test(event);
-                    },
-                    [dma](wse::DmaEvent event) {
-                        dma->release(event);
-                    },
-                    [dma] {
-                        dma->drain();
-                    }
-                },
-                wse::ordinary_access(*descriptor)
+                *urma_service_, *run->groups, device_id_, std::move(local_regions), sram_, dma_engines_,
+                &descriptor->graph
             );
-            dma->bind([engine = run->urma.get()] {
-                engine->wake();
-            });
-            run->batcher_dma = dma;
             urma_port = run->urma->port();
             run->workers_left = prepared->num_aicore + sram_.core_count();
         }
@@ -663,12 +634,13 @@ int DeviceRunner::prepare_execution(
         }
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    const auto sa_port = run->sa.port();
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), wse::DEVICES_PER_GM_DOMAIN,
         allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port,
+        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port, &sa_port,
         run->urma ? &urma_port : nullptr
     );
     if (!run->state) {
@@ -682,7 +654,6 @@ int DeviceRunner::prepare_execution(
     }
     auto rollback = RAIIScopeGuard([&] {
         if (run->groups) run->groups->abort("WSE local preparation rolled back");
-        run->shutdown_urma();
         for (auto &engine : dma_engines_)
             engine->unbind();
         destroy_run_(run->state);
@@ -781,10 +752,10 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
             }
             // URMA participants publish readiness only after creating their last thread.
             if (run->urma) {
-                run->urma->start([&] {
-                    run->groups->prepared();
-                    run->groups->await_ready(prepared.peer_cancel_request);
-                    run->urma->set_participants(run->groups->participants());
+                run->groups->prepared();
+                run->groups->await_ready(prepared.peer_cancel_request);
+                run->urma->start([cancel = cancel_run_, state = run->state] {
+                    cancel(state);
                 });
             }
         } catch (const std::exception &error) {
@@ -1021,9 +992,6 @@ void DeviceRunner::cleanup_run() noexcept {
     active_run_->join();
     for (auto &engine : dma_engines_)
         engine->unbind();
-    // An aborted prelaunch can leave the service attached without any PE
-    // completing it. Cancel/join before releasing the graph or its buffers.
-    active_run_->shutdown_urma();
     destroy_run_(active_run_->state);
     active_run_.reset();
     sram_.reset_runtime_used();

@@ -78,14 +78,14 @@ def test_prefix_slots(tmp_path, st_platform, st_device_ids):
                 assert (args.tensor_count(), args.scalar_count(), args.scalar(21)) == (408, 22, n)
                 expected = golden.window_cache(kv, gamma, *rotation.transpose(2, 0, 1), initial, slots[:n])
                 endpoints = binding.output_endpoints
-                senders = {endpoints["shard"][i].core for i in range(4 * n)}
                 for run in (1, 2):
                     binding["batch"].wait(program.launch(worker, handle, binding, CallConfig()), timeout=180)
                     for endpoint in endpoints["window"].values():
                         np.testing.assert_array_equal(read(worker, endpoint, "u1", (256, 544)), expected)
-                        # Framework counters track remote bytes only, accumulating on replay.
-                        counter = binding["workspace"][endpoint.core]
-                        incoming = (4 * n - int(endpoint.core in senders)) * 136 * run
-                        np.testing.assert_array_equal(read(worker, counter, "<u4", (-1,))[:2], (incoming, incoming))
+                        # Framework broadcast counters track remote bytes only, accumulating on replay.
+                        words = read(worker, binding["workspace"][endpoint.core], "<u4", (-1,))
+                        is_root = bool(words[18048 // 4 + 5])
+                        incoming = 0 if is_root else 4352 * run
+                        np.testing.assert_array_equal(words[17920 // 4 : 17920 // 4 + 2], (incoming, incoming))
             finally:
                 binding["batch"].close()

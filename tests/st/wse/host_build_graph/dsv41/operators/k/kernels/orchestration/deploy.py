@@ -22,7 +22,6 @@ from .....common.deployment import allocate_frames
 from .....common.host_binding import encode_bf16, physical_core_words
 from .....common.index_cache_binding import index_target_spans
 from .....common.index_traffic import track_transfers
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import DEVICE_CORES, LOGICAL_OWNERS_PER_REGION, physical_core_id, placement_override
 from .latent_binding import validate_latent_k64, validate_latent_source
@@ -44,8 +43,8 @@ POST_NAMES = (
 FRAME_FIELDS = (
     "wk",
     "partial",
-    "sum_table",
-    "record_peer",
+    "lanes",
+    "comm",
     "gamma",
     "sine",
     "cosine",
@@ -232,13 +231,17 @@ def placement_rows(inputs, *, placement=None):
 
 def pipeline_field_sizes(inputs, *, member, owner, rows):
     """A packed X tile followed by a bounded workspace for this particular projection role."""
-    members = tuple(inputs.get("k_members", range(8)))
-    rank = members.index(member)
-    sizes = [("x", X_BYTES), ("header", 64), ("wk", 16384), ("partial", 65536)]
-    if (rank - members.index(owner)) % 8 < rows:
-        sizes.append(("sum_table", 8 * 40))
-    if (inputs.get("index_cache") or {}).get("split_k", {}).get("pending") and member != owner:
-        sizes.append(("record_peer", 40))
+    payload = rows * 512
+    # Opaque communication workspace; C++ Orchestration lays out gather/broadcast buffers and tables.
+    comm_data = 8 * payload if member == owner else 4 * payload
+    sizes = [
+        ("x", X_BYTES),
+        ("header", 64),
+        ("wk", 16384),
+        ("partial", 65536),
+        ("lanes", 832),
+        ("comm", comm_data),
+    ]
     if member == owner:
         sizes.extend((("gamma", 256), ("sine", rows * 256), ("cosine", rows * 256)))
         if inputs.get("quant_mode") != 2:
@@ -246,6 +249,8 @@ def pipeline_field_sizes(inputs, *, member, owner, rows):
         sizes.append(("rope", rows * 256))
         if inputs.get("quant_mode") != 2:
             sizes.append(("output", rows * 256))
+        sizes.append(("records", rows * 68))
+    elif (inputs.get("index_cache") or {}).get("split_k", {}).get("pending"):
         sizes.append(("records", rows * 68))
     return tuple(sizes)
 
@@ -439,7 +444,7 @@ def _storage(inputs, memories, devices, members, owner, cores, rows, protected, 
     return fields, tuple(frames), direct, borrowed
 
 
-def _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct):
+def _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct):  # noqa: PLR0912
     writes, prefix, immutable = [], [], []
     pending = "prefix_rows" in inputs
     supplied = any(inputs.get(key) is not None for key in ("input_bindings", "latent_source", "latent_k64"))
@@ -483,26 +488,12 @@ def _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direc
             static(e, np.ascontiguousarray(inputs["wk"][:, 64 * rank : 64 * (rank + 1)]).tobytes())
         elif name in POST_NAMES[:5]:
             static(e, np.ascontiguousarray(inputs[name]).tobytes())
-        elif name in ("sum_table", "record_peer"):
-            stable(e)
+        elif name == "lanes":
+            immutable.append(storage.region("K collective state", e.address, e.nbytes))
+            batch.workspace(view(e), data=0)
         else:
             writes.append(storage.region(name, e.address, e.nbytes))
             batch.output(view(e))
-    if "wk" in inputs:
-        partials = [fields[i, "partial"].slice(0, rows * 512) for i in range(8)]
-        prepare_sram_peers(
-            batch,
-            name="K partial",
-            sources=[view(e) for e in partials],
-            targets=[view(e) for (_, name), e in fields.items() if name == "sum_table"],
-        )
-        if pages is not None:
-            prepare_sram_peers(
-                batch,
-                name="K records",
-                sources=[view(fields[members.index(owner), "records"])],
-                targets=[view(e) for (_, name), e in fields.items() if name == "record_peer"],
-            )
     return tuple(writes), tuple(prefix), tuple(immutable)
 
 

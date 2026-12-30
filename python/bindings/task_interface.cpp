@@ -2432,6 +2432,42 @@ CtypesFormat classify_ctypes_format(const char *format) {
     }
 }
 
+// These are fields of the live ImportedBuffer. There is no second copy to invalidate
+// when Python remaps a buffer, changes a grant or removes a registration.
+struct ImportBinding {
+    uint64_t base = 0;
+    AddressSpace address_space = AddressSpace::HOST;
+    nb::object descriptor = nb::none();
+};
+
+using RegisteredImports = std::unordered_map<CanonicalIdentity, nb::object, CanonicalIdentityHash>;
+
+const ImportBinding *
+lookup_chip_binding(const RegisteredImports &live, RegisteredImports *fork_loans, const BufferDescriptor &buffer) {
+    auto found = live.find(buffer.identity);
+    const ImportBinding *entry;
+    if (found != live.end()) {
+        entry = &nb::cast<const ImportBinding &>(found->second);
+    } else if (fork_loans && static_cast<BackendKind>(buffer.backend_kind) == BackendKind::FORK_SHM) {
+        // A loan exists only for this argument batch. Share the descriptor with the
+        // resolver so a later import of a different backing cannot reuse this identity.
+        auto loan = fork_loans->find(buffer.identity);
+        if (loan == fork_loans->end()) {
+            ImportBinding inherited;
+            std::memcpy(&inherited.base, buffer.body, sizeof(inherited.base));
+            if constexpr (NATIVE_BYTE_ORDER == '>') inherited.base = __builtin_bswap64(inherited.base);
+            inherited.descriptor = nb::cast(buffer, nb::rv_policy::copy);
+            loan = fork_loans->emplace(buffer.identity, nb::cast(std::move(inherited))).first;
+        }
+        entry = &nb::cast<const ImportBinding &>(loan->second);
+    } else {
+        return nullptr;
+    }
+    if (entry->descriptor.is_none() || !(nb::cast<const BufferDescriptor &>(entry->descriptor) == buffer))
+        return nullptr;
+    return entry;
+}
+
 void validate_chip_bindings(const TaskArgs &args, size_t binding_count) {
     if (!args.callable_refs().empty()) throw std::invalid_argument("chip arguments cannot carry callable references");
     if (binding_count != static_cast<size_t>(args.tensor_count()))
@@ -5590,7 +5626,7 @@ NB_MODULE(_task_interface, m) {
                uint32_t domain_rank, size_t window_size, uint64_t commit_flag_address, uint32_t workspace_mask,
                const std::string &host_shm_name, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
                uint32_t ccu_mode, uint32_t rdma_qp_num, uint32_t rdma_base_port, const std::string &rdma_local_ip,
-               bool retain_after_run) {
+               bool retain_after_run, const std::vector<uint64_t> &host_window_bases) {
                 if (commit_flag_address == 0 || commit_flag_address % alignof(uint64_t) != 0) {
                     throw std::invalid_argument("comm_alloc_domain_windows: commit flag address is invalid");
                 }
@@ -5603,7 +5639,7 @@ NB_MODULE(_task_interface, m) {
                 auto [device_ctx, local_window_base, actual_window_size] = self.comm_alloc_domain_windows(
                     comm_handle, allocation_id, rank_ids, domain_rank, window_size, workspace_mask,
                     reinterpret_cast<uint64_t *>(static_cast<uintptr_t>(commit_flag_address)), host_shm_name, &config,
-                    retain_after_run
+                    retain_after_run, host_window_bases
                 );
                 return nb::make_tuple(device_ctx, local_window_base, actual_window_size);
             },
@@ -5612,6 +5648,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("host_shm_name") = "", nb::arg("urma_jetties_per_aiv") = 1, nb::arg("urma_sq_depth") = 0,
             nb::arg("ccu_mode") = uint32_t{COMM_CCU_MODE_SCHED}, nb::arg("rdma_qp_num") = 1,
             nb::arg("rdma_base_port") = 0, nb::arg("rdma_local_ip") = "", nb::arg("retain_after_run") = false,
+            nb::arg("host_window_bases") = std::vector<uint64_t>{},
             "Collectively allocate a fresh per-rank pool for a subset; returns "
             "(device_ctx, local_window_base, actual_window_size) for this rank. The ownership reply is 1 for retained "
             "resources or 2 for a confirmed rejection without resources; zero means no reply. Ownership does not "
@@ -5740,7 +5777,14 @@ NB_MODULE(_task_interface, m) {
 
     // ImportRegistry owns this table under its lock. Its values are the live Python
     // ImportedBuffer objects, so changing or removing a mapping takes effect immediately.
-    using RegisteredImports = std::unordered_map<CanonicalIdentity, nb::object, CanonicalIdentityHash>;
+    nb::class_<ImportBinding>(m, "_ImportBinding")
+        .def(
+            nb::init<uint64_t, AddressSpace, nb::object>(), nb::arg("base"), nb::arg("address_space"),
+            nb::arg("descriptor").none()
+        )
+        .def_rw("base", &ImportBinding::base)
+        .def_rw("address_space", &ImportBinding::address_space)
+        .def_rw("descriptor", &ImportBinding::descriptor, nb::for_setter(nb::arg().none()));
     nb::bind_map<RegisteredImports, nb::rv_policy::copy>(m, "_RegisteredImports")
         .def(
             "get",
@@ -5752,9 +5796,8 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "materialize",
-            [](const RegisteredImports &live, const TaskArgs &args, bool host_mappings, nb::callable resolve,
-               bool wse) -> nb::object {
-                const nb::str descriptor_key("descriptor"), base_key("base"), space_key("address_space");
+            [](const RegisteredImports &live, const TaskArgs &args, bool host_mappings, nb::callable resolve, bool wse,
+               RegisteredImports *fork_loans) -> nb::object {
                 auto fill = [&](auto &out) {
                     std::exception_ptr conversion_error;
                     const int32_t count = args.tensor_count();
@@ -5762,31 +5805,25 @@ NB_MODULE(_task_interface, m) {
                         // Resolver callbacks can resize the argument vector and invalidate its references.
                         const auto tensor = args.tensor(i);
                         const auto request = args.transfer(i);
-                        nb::object imported;
+                        const ImportBinding *imported = nullptr;
                         const bool host_fd =
                             static_cast<BackendKind>(tensor.buffer.backend_kind) == BackendKind::SHARED_FD_SLICE;
-                        if (request != TensorTransfer::MAP && !(host_mappings && host_fd)) {
-                            auto found = live.find(tensor.buffer.identity);
-                            if (found != live.end()) {
-                                auto desc = nb::getattr(found->second, descriptor_key);
-                                if (!desc.is_none() && nb::cast<const BufferDescriptor &>(desc) == tensor.buffer)
-                                    imported = found->second;
-                            }
-                        }
+                        if (request != TensorTransfer::MAP && !(host_mappings && host_fd))
+                            imported = lookup_chip_binding(live, fork_loans, tensor.buffer);
 
                         // A miss can insert a new entry. No iterator survives a call to the resolver.
                         nb::object binding;
-                        if (!imported.is_valid()) {
+                        if (!imported) {
                             binding = resolve(nb::cast(tensor, nb::rv_policy::copy), request);
                             validate_chip_bindings(args, static_cast<size_t>(count));
                         }
                         // Import errors take precedence over conversion errors, including for later arguments.
                         if (conversion_error) continue;
                         try {
-                            if (imported.is_valid()) {
+                            if (imported) {
                                 out.add_tensor(materialize_one(
-                                    tensor, args.tag(i), request, nb::cast<uint64_t>(nb::getattr(imported, base_key)),
-                                    nb::cast<int>(nb::getattr(imported, space_key)), static_cast<int>(request)
+                                    tensor, args.tag(i), request, imported->base,
+                                    static_cast<int>(imported->address_space), static_cast<int>(request)
                                 ));
                             } else {
                                 out.add_tensor(
@@ -5811,7 +5848,8 @@ NB_MODULE(_task_interface, m) {
                 fill(*nb::inst_ptr<ChipStorageTaskArgs>(result));
                 return result;
             },
-            nb::arg("args"), nb::arg("host_mappings"), nb::arg("resolve"), nb::arg("wse") = false
+            nb::arg("args"), nb::arg("host_mappings"), nb::arg("resolve"), nb::arg("wse") = false,
+            nb::arg("fork_loans") = nb::none()
         );
 
     m.def(

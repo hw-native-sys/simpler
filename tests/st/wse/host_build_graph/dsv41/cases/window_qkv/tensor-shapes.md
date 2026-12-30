@@ -19,12 +19,12 @@ shared by both calls. Distinct RoPE tables select history and query positions.
 
 | Stage | Logical inputs and types | Effective shards and compute members | Output, layout and delivery |
 | ----- | ------------------------ | ------------------------------------ | --------------------------- |
-| Q projection and rotation | QR MX-FP8 [8,1280], E8M0 [8,40]; Wq MX-FP8 [32768,1280], with 40 K32 scales per row; cos/sin FP32 | Cores 0–63 each compute one head [8,512], with 128 columns per PE. Rotate the last 64 dimensions in pairs | query BF16 [8,64,512]; head h is written to logical block h for Q AllGatherV collection |
+| Q projection and rotation | QR MX-FP8 [8,1280], E8M0 [8,40]; Wq MX-FP8 [32768,1280], with 40 K32 scales per row; cos/sin FP32 | Cores 0–63 each compute one head [8,512], with 128 columns per PE. Rotate the last 64 dimensions in pairs | query BF16 [8,64,512]; head h is written to logical block h for MLA Prolog K216 (`16×wse::gather(4) → 2×wse::alltoall(8) → 16×wse::broadcast(5/6)`) collection |
 | KV shard gathering | RMSNorm output BF16 [8,5120], with [8,64] on each of the first 80 Cores | The MLA hidden delivery gathers 1,024 B each from HC Cores 2r and 2r+1 for KV owner r. Standalone cases initialize the two shards in the same order | Each Core's replica is arranged as [2,8,64], occupying 2 KiB per KV Core |
 | KV quantization | Core r in the KV group reads its two adjacent local shards | Each PE uses one local MGATHER to assemble the 8 K32 groups of two tokens into one M32 Tile, finds the peak per row, encodes scales in the Tile, generates reciprocals and quantizes | Each Core produces E4M3 [8,128] and E8M0 [8,4] for KV projection |
 | KV projection and SUM | Normalized input MX-FP8 [8,5120], E8M0 [8,160]; Wkv MX-FP8 [512,5120] | Ranks 0–39 in the KV group each take K128, with 128 output channels per PE across four PEs | Per-Core FP32[8,512] partial sum; 40-Core SUM, with each consumer Core reading the same rows and columns by position |
 
-The complete layer executes AllGatherV separately after `rope_q`. Each FA Core gathers 1,024 B from each of 32 projection source Cores according to token and half-head group, assembling contiguous BF16 [32,512]. Each PE reads 8 heads. The indexing frontend reads QR codes and scale shards produced by normalization according to token, column and physical owner.
+The complete layer executes MLA Prolog K216 (`16×wse::gather(4) → 2×wse::alltoall(8) → 16×wse::broadcast(5/6)`) separately after `rope_q`. Each FA Core receives 1,024 B from each of 32 projection source Cores according to token and half-head group, assembling contiguous BF16 [32,512]. Each PE reads 8 heads. The indexing frontend reads QR codes and scale shards produced by normalization according to token, column and physical owner.
 
 In complete-layer deployment, Core `80+r` consumes the two BF16 shards published by hc_qa, reads them in place, quantizes and projects them, then reduces across the last 40 Cores. KV results and rotation parameters on Cores 80–111 are delivered to window normalization.
 
@@ -32,7 +32,7 @@ In complete-layer deployment, Core `80+r` consumes the two BF16 shards published
 
 Each PE reuses the FP8 activations and E8M0 scales of each K128 panel for four N32 output tiles. Q processes 10 panels in order, retaining four FP32 accumulators in tile registers; the last 64 columns undergo RoPE before writeback. Each KV PE loads only one set of activations and scales.
 
-KV quantization uses a Block barrier before projection. Each PE drains its projected columns before entering the common AllReduce. The Reduce barrier admits all 40 KV Cores before peer reads. Gather completes before any cache consumer reads the result.
+KV quantization uses a Block barrier before projection. Each PE drains its projected columns before entering the 40-rank `wse::allreduce<float>(..., SUM)`. The collective completes before any cache consumer reads the result.
 
 The following device final-state views are for the standalone case. Shapes include the capacity and padding actually observed by this case.
 

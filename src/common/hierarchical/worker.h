@@ -96,11 +96,11 @@ public:
     // caller owns no waitable child.
     void add_worker(
         WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false, MailboxLayout layout = {}
+        bool local_chip = false, MailboxLayout layout = {}
     );
     void add_next_level_worker(
         int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1,
-        bool supports_cohort_prepare = false
+        bool local_chip = false
     );
 
     void add_remote_l3_mpi(
@@ -217,7 +217,8 @@ public:
     void local_host_control(int worker_id, remote_l3::ControlName name, const std::vector<uint8_t> &data) {
         auto *target = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (!target || !target->caps().local_host || !target->caps().supports_host_stage_barrier ||
-            (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::RELEASE_HOST_FD))
+            (name != remote_l3::ControlName::CONNECT_HOST_FD && name != remote_l3::ControlName::IMPORT_HOST_FD &&
+             name != remote_l3::ControlName::RELEASE_HOST_FD))
             throw std::invalid_argument("local Host control requires a same-host Direct MPI endpoint");
         target->control_remote_domain(name, data);
     }

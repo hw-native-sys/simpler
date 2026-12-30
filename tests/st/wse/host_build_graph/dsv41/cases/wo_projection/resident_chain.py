@@ -133,7 +133,7 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             (101, wo_program.build_core(platform, build_dir=work / "wo")),
             *hc_program.build(platform, build_dir=work / "hc").children,
         ]
-        assert {i: core.sig_count for i, core in children} == {26: 13, 101: 12, 234: 8}
+        assert {i: core.sig_count for i, core in children} == {26: 25, 101: 15, 234: 14}
         worker.init()
         weights = wo_golden.make_inputs("native_grouped_projection")
         hc_fixture = hc_golden.make_inputs("fixed_batch")
@@ -238,8 +238,11 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
             if arena_history is not None:
                 assert actual_arenas == arena_history
             arena_history = actual_arenas
+            assert len(third["placement"]) == 80 and len(set(third["placement"])) == 80
+            assert set(third["workspace"]) == set(third["placement"])
             statistics = []
-            for (child, core), view in third["workspace"].items():
+            for child, core in third["placement"]:
+                view = third["workspace"][child, core]
                 frame = tensor_endpoint(
                     view.tensor,
                     worker.device_memory(worker_id=child),

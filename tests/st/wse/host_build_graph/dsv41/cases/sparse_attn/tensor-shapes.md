@@ -72,10 +72,10 @@ four 128-byte batches per head, or 32 stores per PE and 8,192 per layer
 at Top-512. The last batch stores only its live rows. Batching reduces
 the store count while the score payload remains 4 KiB per PE.
 
-The common arithmetic workspace occupies 197312 bytes through the end
+The common arithmetic workspace occupies 209024 bytes through the end
 of the partial output. The output owner needs another 32768 bytes for gathered
-numerators and 32768 bytes for BF16 output at byte 230080. Its workspace
-therefore ends at byte 262848. Each role appends a 128-byte sink and,
+numerators and 32768 bytes for BF16 output at byte 249984. Its workspace
+therefore ends at byte 282752. Each role appends a 128-byte sink and,
 where the valid positions are static, a 512-byte FP32 mask. Window lanes
 also retain visibility and any remote row list. Active primaries have
 two 40-byte Endpoints. Reuse inputs append the actual record capacity

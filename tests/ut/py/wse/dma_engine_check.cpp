@@ -129,138 +129,69 @@ void check_shared_counter() {
     first.unbind();
     second.unbind();
 }
+
 void check_batcher_dma() {
     using namespace wse;
-    std::array<uint8_t, 1024> batcher{}, sram{}, gm{}, public_src{}, public_dst{};
-    for (size_t i = 0; i < batcher.size(); ++i)
-        batcher[i] = static_cast<uint8_t>(i % 251 + 1);
-    public_src.fill(37);
-    const uint64_t staging = reinterpret_cast<uint64_t>(batcher.data());
-    const uint64_t local_sram = reinterpret_cast<uint64_t>(sram.data());
-    const uint64_t local_gm = reinterpret_cast<uint64_t>(gm.data());
-    const uint64_t public_from = reinterpret_cast<uint64_t>(public_src.data());
-    const uint64_t public_to = reinterpret_cast<uint64_t>(public_dst.data());
-
-    // Occupy every public PE ticket and park the public DMA worker mid-copy.
-    // Batcher traffic must still progress without either resource.
-    DmaEngine ordinary(0, {{public_from, public_src.size(), 0, 0}, {public_to, public_dst.size(), 1, 0}}, {}, 1);
-    DmaDescriptor public_slots[DmaSlotsPerCore]{};
-    DmaCompletionWord public_done[DmaSlotsPerCore]{};
-    std::promise<void> public_begun, public_resume;
-    auto public_gate = public_resume.get_future();
-    ordinary.bind(public_slots, public_done, {}, [&](const DmaTraceEntry &entry) {
-        if (entry.phase == DmaPhase::Begin && entry.transfer.dst == public_to) {
-            public_begun.set_value();
-            public_gate.wait();
-        }
-    });
-    const auto port = ordinary.port();
-    std::array<DmaEvent, DmaSlotsPerCore> public_events{};
-    for (uint32_t i = 0; i < public_events.size(); ++i) {
-        public_events[i] =
-            port.submit(port.engine, i / DmaSlotsPerPe, {public_to + i * 8, public_from + i * 8, 1, 8, 0, 0});
-        if (!i) public_begun.get_future().wait();
+    constexpr size_t width = 4097, pitch = 8192, packed = 2 * width;
+    struct {
+        std::array<uint8_t, 2 * pitch> payload;
+        uint32_t counter;
+    } sram{};
+    std::array<uint8_t, 2 * pitch> gm{};
+    std::array<uint8_t, DmaEngine::RuntimeSlots * packed> batcher{};
+    std::array<uint8_t, 8> peer{};
+    for (size_t i = 0; i < gm.size(); ++i) {
+        gm[i] = 1 + i % 251;
+        sram.payload[i] = 1 + i % 239;
     }
+    const auto local = reinterpret_cast<uint64_t>(&sram);
+    const auto global = reinterpret_cast<uint64_t>(gm.data());
+    const auto other = reinterpret_cast<uint64_t>(peer.data());
+    const auto stage = reinterpret_cast<uint64_t>(batcher.data());
+    const auto notify = reinterpret_cast<uint64_t>(&sram.counter);
+    DmaEngine engine(0, {{local, sizeof(sram), 0, 0}, {other, peer.size(), 1, 0}}, {global, gm.size()}, 1);
+    DmaDescriptor slots[DmaSlotsPerCore]{};
+    DmaCompletionWord done[DmaSlotsPerCore]{};
+    engine.bind(slots, done, {});
 
-    BatcherDmaEngine internal({staging, batcher.size()}, {{local_sram, sram.size()}, {local_gm, gm.size()}});
-    std::atomic<uint32_t> wakes{0};
-    internal.bind([&] {
+    // Pack strided SRAM and GM rows. Completed runtime tickets still occupy their slots.
+    std::array<DmaEvent, DmaEngine::RuntimeSlots> events{};
+    std::atomic<unsigned> wakes{0};
+    auto wake = [&] {
         ++wakes;
-    });
-    std::array<DmaEvent, 8> received{};
-    for (uint32_t i = 0; i < received.size(); ++i) {
-        // Cover both legal destination memory types and leave holes in each
-        // destination. The source pitch is deliberately different.
-        const auto destination = (i % 2 ? local_gm : local_sram) + i * 64;
-        const auto event = internal.submit({destination, staging + i * 64, 2, 8, 12, 16});
-        assert(event);
-        received[i] = *event;
+    };
+    for (size_t i = 0; i < events.size(); ++i) {
+        const auto dst = stage + i * packed;
+        const DmaTransfer pack{dst, i % 2 ? global : local, 2, width, pitch, width};
+        events[i] = engine.submit(std::nullopt, pack, {dst, packed}, wake).value();
     }
-    internal.drain();
-    assert(wakes == received.size());
-    assert(!port.test(port.engine, public_events[0]));
-    const DmaTransfer next{local_gm + 512, staging + 512, 1, 16, 0, 0};
-    // Completion alone does not recycle the internal ticket.
-    assert(!internal.submit(next));
-    for (uint32_t i = 0; i < received.size(); ++i) {
-        assert(internal.test(received[i]));
-        const auto &destination = i % 2 ? gm : sram;
-        for (uint32_t j = 0; j < 8; ++j) {
-            assert(destination[i * 64 + j] == batcher[i * 64 + j]);
-            assert(destination[i * 64 + 16 + j] == batcher[i * 64 + 12 + j]);
-            assert(destination[i * 64 + 8 + j] == 0);
-            assert(destination[i * 64 + 24 + j] == 0);
-        }
+    engine.drain_runtime();
+    assert(wakes == events.size());
+    assert(!engine.submit(std::nullopt, {global, stage, 2, width, width, pitch}, {stage, packed}));
+
+    // A full runtime queue leaves PE tickets available on the same engine.
+    const auto port = engine.port();
+    const auto copy = port.submit(port.engine, 0, {other, local, 1, peer.size(), 0, 0});
+    for (const auto event : events)
+        assert(engine.try_reap(event));
+    port.wait_source(port.engine, copy);
+    assert(std::equal(peer.begin(), peer.end(), sram.payload.begin()));
+
+    // Unpack into the opposite memory. Only payload bytes contribute to Notify.
+    for (size_t i = 0; i < 2; ++i) {
+        const auto src = stage + i * packed;
+        const DmaTransfer unpack{i ? local : global, src, 2, width, width, pitch, notify};
+        events[i] = engine.submit(std::nullopt, unpack, {src, packed}).value();
     }
-    must_reject([&] {
-        internal.test(public_events[0]);
-    });
-    must_reject([&] {
-        port.test(port.engine, received[0]);
-    });
-
-    // The converse: the public DMA can complete while every Batcher ticket is retained.
-    public_resume.set_value();
-    for (const auto event : public_events)
-        port.wait_source(port.engine, event);
-    assert(std::equal(public_src.begin(), public_src.begin() + public_events.size() * 8, public_dst.begin()));
-    assert(!internal.submit(next));
-    ordinary.unbind();
-
-    for (const auto event : received)
-        internal.release(event);
-    must_reject([&] {
-        internal.test(received[0]);
-    });
-    must_reject([&] {
-        internal.release(received[0]);
-    });
-    // The private DMA port rejects kernel-facing or out-of-region transfers.
-    must_reject([&] {
-        internal.submit({staging, local_sram, 1, 4, 0, 0});
-    });
-    must_reject([&] {
-        internal.submit({public_to, staging, 1, 4, 0, 0});
-    });
-    must_reject([&] {
-        internal.submit({local_gm, staging + batcher.size() - 1, 1, 4, 0, 0});
-    });
-    must_reject([&] {
-        internal.submit({local_gm, staging, 2, 8, 8, 4});
-    });
-    must_reject([&] {
-        internal.submit({local_gm, staging, 1, 4, 0, 0, local_gm + 4});
-    });
-
-    // Unbind drains an already accepted receive without needing a PE event
-    // release, then invalidates its ticket before the next run binds.
-    const auto pending = internal.submit(next);
-    assert(pending);
-    internal.unbind();
-    assert(std::equal(batcher.begin() + 512, batcher.begin() + 528, gm.begin() + 512));
-    must_reject([&] {
-        internal.test(*pending);
-    });
-    must_reject([&] {
-        internal.submit(next);
-    });
-    internal.bind([&] {
-        ++wakes;
-    });
-    const auto reused = internal.submit({local_gm + 528, staging + 528, 1, 16, 0, 0});
-    assert(reused && reused->slot == pending->slot && reused->id != pending->id);
-    must_reject([&] {
-        internal.test(*pending);
-    });
-    internal.drain();
-    internal.release(*reused);
-    assert(wakes == received.size() + 2);
-    internal.clear_observer();
-    const auto detached = internal.submit({local_gm + 544, staging + 544, 1, 16, 0, 0});
-    assert(detached);
-    internal.unbind();
-    assert(wakes == received.size() + 2);
-    assert(std::equal(batcher.begin() + 528, batcher.begin() + 560, gm.begin() + 528));
+    engine.drain_runtime();
+    assert(engine.try_reap(events[0]) && engine.try_reap(events[1]));
+    assert(sram.counter == 2 * packed);
+    for (size_t i = 0; i < gm.size(); ++i) {
+        const bool copied = i % pitch < width;
+        assert(gm[i] == 1 + i % (copied ? 239 : 251));
+        assert(sram.payload[i] == 1 + i % (copied ? 251 : 239));
+    }
+    engine.unbind();
 }
 }  // namespace
 

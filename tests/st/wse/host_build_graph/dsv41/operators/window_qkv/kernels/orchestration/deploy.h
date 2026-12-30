@@ -11,6 +11,7 @@
 #pragma once
 #include "../../../../common/core_map.h"
 #include "../../../../common/orchestration/composition.h"
+#include "../../../../common/orchestration/collective_plan.h"
 #include "layout.h"
 #include <array>
 #include <vector>
@@ -19,7 +20,7 @@ namespace dsv41::window_qkv {
 inline constexpr unsigned QueryKernel = 17, CompensatedKernel = 137, KvKernel = 18;
 
 inline void validate(const ChipTaskArgs &root) {
-    if (root.tensor_count() != 144 || root.scalar_count() != 15 || root.scalar<unsigned>(0) >= WSE_GROUP_COUNT ||
+    if (root.tensor_count() != 104 || root.scalar_count() != 15 || root.scalar<unsigned>(0) >= WSE_GROUP_COUNT ||
         root.scalar<unsigned>(1) > 1)
         throw std::invalid_argument("invalid QKV root arguments");
 }
@@ -54,7 +55,9 @@ inline void submit_kv(const ChipTaskArgs &root, const std::vector<Tensor> &deliv
     const auto device = rt_wse_device_id();
     const auto group = root.scalar<unsigned>(0);
     std::vector<CoreTaskArgs> blocks(40);
-    std::vector<Tensor> keys(40), tables(40), packed(delivered.empty() ? 40 : 0);
+    std::vector<Tensor> keys(40), packed(delivered.empty() ? 40 : 0);
+    std::array<orchestration::Placement, 40> placements{};
+    std::array<uint8_t *, 40> frames{};
     std::vector<wse::GroupEndpoint> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -70,13 +73,18 @@ inline void submit_kv(const ChipTaskArgs &root, const std::vector<Tensor> &deliv
         if (delivered.empty()) packed[rank] = frame.slice(0, 0, layout::KV_CODES, 1, !history);
         const auto &input = delivered.empty() ? packed[rank] : delivered.at(rank);
         keys[rank] = !delivered.empty() ? frame : frame.slice(0, layout::KV_CODES, frame.nbytes());
-        if (input.nbytes() != layout::KV_CODES ||
-            keys[rank].nbytes() != (rank < 32 ? layout::KV_BYTES : layout::KV_ROTATION) - layout::KV_CODES)
+        const uint32_t kv_body = (rank < 32 ? layout::KV_BYTES : layout::KV_ROTATION) - layout::KV_CODES;
+        if (input.nbytes() != layout::KV_CODES || keys[rank].nbytes() != kv_body + layout::KV_WORKSPACE_BYTES)
             throw std::invalid_argument("invalid KV frame split");
-        tables[rank] = root.tensor(first + 40 + rank).ref();
-        keys[rank].manual_dep = tables[rank].manual_dep = true;
+        const auto &key = keys[rank];
+        const auto win = rt_wse_local_sram(core);
+        const auto addr = key.buffer.addr + key.start_offset;
+        const auto offset =
+            orchestration::frame_offset(win.base, win.bytes, addr, key.nbytes(), kv_body + layout::KV_REQUIRED, 64);
+        placements[rank] = {device, core, static_cast<uint32_t>(offset + kv_body)};
+        frames[rank] = reinterpret_cast<uint8_t *>(addr + kv_body);
+        keys[rank].manual_dep = true;
         blocks[rank].add_inout(keys[rank]);
-        blocks[rank].add_input(tables[rank]);
         blocks[rank].add_input(input);
         blocks[rank].add_scalar(rank, device, group);
         launch.placement.emplace_back(core);
@@ -85,6 +93,44 @@ inline void submit_kv(const ChipTaskArgs &root, const std::vector<Tensor> &deliv
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
     args.launch_spec.set_require_sync_start(true);
+    {
+        wse::CollectiveGroup<40> grp{};
+        std::array<wse::CollectiveBuffer, 40> bufs{};
+        bool need_init = false;
+        for (unsigned rank = 0; rank < 40; ++rank) {
+            const uint32_t kv_body = (rank < 32 ? layout::KV_BYTES : layout::KV_ROTATION) - layout::KV_CODES;
+            const auto comm_off = placements[rank].offset;
+            const auto base_off = comm_off - kv_body;
+            const auto win = rt_wse_local_sram(placements[rank].core);
+            grp.members[rank] = {device, placements[rank].core};
+            bufs[rank] = {
+                base_off + static_cast<uint32_t>(layout::KV_SUM - layout::KV_CODES),
+                layout::KV_PAYLOAD,
+                comm_off + layout::KV_DST,
+                layout::KV_PAYLOAD,
+                comm_off + layout::KV_SCRATCH,
+                layout::KV_REDUCE_REQ.scratch_bytes,
+                comm_off + layout::KV_NOTIFY,
+                layout::KV_REDUCE_REQ.counter_count
+            };
+            if (!wse::detail::valid_buffers(bufs[rank], win.bytes, false))
+                throw std::invalid_argument("invalid KV AllReduce buffer");
+            if (!frames[rank][layout::KV_READY]) {
+                need_init = true;
+                std::memset(frames[rank] + layout::KV_NOTIFY, 0, layout::KV_NOTIFY_BYTES);
+            }
+        }
+        if (need_init) {
+            for (unsigned rank = 0; rank < 40; ++rank) {
+                if (frames[rank][layout::KV_READY]) continue;
+                grp.local_rank = rank;
+                auto &tbl = *reinterpret_cast<layout::Table<40> *>(frames[rank] + layout::KV_TABLE);
+                tbl.group = grp;
+                tbl.buffers = bufs;
+                frames[rank][layout::KV_READY] = 1;
+            }
+        }
+    }
     orchestration::define_group(group, members, true);
     orchestration::submit(KvKernel, args, launch);
 }
@@ -97,7 +143,7 @@ inline void project_kv(const ChipTaskArgs &root, const std::vector<Tensor> &deli
 inline void deploy_kv(const ChipTaskArgs &root) { project_kv(root, {}); }
 
 inline void deploy_context_kv(const ChipTaskArgs &root) {
-    if (root.tensor_count() != 80 || root.scalar_count() != 6 || root.scalar<unsigned>(0) >= WSE_GROUP_COUNT)
+    if (root.tensor_count() != 40 || root.scalar_count() != 6 || root.scalar<unsigned>(0) >= WSE_GROUP_COUNT)
         throw std::invalid_argument("invalid history KV arguments");
     submit_kv(root, {}, true);
 }

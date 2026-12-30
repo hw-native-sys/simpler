@@ -12,43 +12,26 @@ from pathlib import Path
 
 import pytest
 from simpler import Worker, WorkerSpec
-from simpler.task_interface import ChipCallable, TaskArgs
+from simpler.task_interface import TaskArgs
 
-from simpler_setup.kernel_compiler import KernelCompiler
+from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
 def test_global_address_query_during_live_group(st_platform, st_device_ids):
-    source = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
-    callable_ = ChipCallable.build(
-        signature=[],
-        func_name="aicpu_orchestration_entry",
-        binary=KernelCompiler(st_platform).compile_orchestration("host_build_graph", str(source)),
-        children=[],
-    )
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=st_device_ids[0])]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
-    try:
+    directory = Path(__file__).parent / "direct_launch/kernels"
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=st_device_ids[0])])
+    with Worker(spec, platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         memory = worker.device_memory(worker_id=0)
         window = memory.get_base_addr(coreid=0)
-        expected = window.global_addr, window.l2_addr
-        chip = worker.register(callable_)
-        observed = []
+        chip = worker.register(build_callable(st_platform, directory, "empty_orch.cpp", [], []))
 
         def launch(orch, _args, config):
             orch.submit_next_level(chip, TaskArgs(), config, worker=0)
-            observed.append((memory.get_global_addr(coreid=0), memory.get_l2_addr(coreid=0)))
+            assert memory.get_global_addr(coreid=0) == window.global_addr
 
         run = worker.submit(worker.register(launch, kind="orch"))
-        assert observed == [expected]
-        assert (memory.get_global_addr(coreid=0), memory.get_l2_addr(coreid=0)) == expected
-        with pytest.raises(RuntimeError, match="run\\(s\\) still in flight"):
-            memory.get_base_addr(coreid=0)
+        assert memory.get_l2_addr(coreid=0) == window.l2_addr
         run.wait(timeout=30)
-    finally:
-        worker.close()

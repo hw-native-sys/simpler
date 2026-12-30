@@ -32,6 +32,8 @@ OBSERVE = 512
 CANDIDATES = 1024
 FA_REPLICA = 2048
 POOL_REPLICA = 4096
+SERVER_ARENA_BYTES = 24576
+COMM_LEAF_BYTES = 16384
 SCRATCH_BYTES = {128: 31232, 1024: 40448, 8192: 112128, 16384: 194048}
 
 
@@ -232,6 +234,7 @@ class Frame:
     length: int = 0
     capacity: int = 0
     tail: int = 0
+    scratch_end: int = 0
 
     @property
     def site(self):
@@ -254,12 +257,14 @@ class Frame:
         if bound:
             self.capacity = next(size for size in SCRATCH_BYTES if size >= bound)
             self.length = align(self.length, 128) + SCRATCH_BYTES[self.capacity] + 384
+        self.scratch_end = self.length
+        self.reserve("comm", COMM_LEAF_BYTES, 64)
 
     def locate_scratch(self, base):
         if self.capacity:
             size = SCRATCH_BYTES[self.capacity]
-            pos = align(base + self.length - size - 384) - base
-            if pos < 0 or pos + size > self.length:
+            pos = align(base + self.scratch_end - size - 384) - base
+            if pos < 0 or pos + size > self.scratch_end:
                 raise ValueError("aligned Scan scratch exceeds its actual allocation")
             self.slots["scratch"] = pos, size
 
@@ -288,8 +293,8 @@ class Frame:
             off("values"),
             off("codes"),
             off("scales"),
-            off("summaries"),
-            self.slots.get("summaries", (0, 0))[1] // 40,
+            0,
+            0,
             off("return"),
             off("compact_ids"),
             off("compact_scores"),

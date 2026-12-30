@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <pto/pto-inst.hpp>
+#include <wse/pipe_sync.h>
 #include "tensor.h"
-#include "../../../../common/exchange/rows.h"
 #include "intrinsic.h"
 #include <wse/collective.h>
 #include "../orchestration/layout.h"
@@ -411,19 +411,55 @@ extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
     auto *io = operand_pointer(args[0]);
     auto *arena = operand_pointer(args[1]);
-    const unsigned rank = args[8], id = args[9], mask = args[10], pe = get_pe_id();
+    const unsigned rank = args[8], id = args[9], pe = get_pe_id();
+    const uint64_t word = static_cast<uint64_t>(args[10]);
+    const unsigned mask = static_cast<unsigned>(word & 15u);
+    const unsigned send_count = static_cast<unsigned>((word >> 8) & 0xffu);
+    const uint32_t local_core = static_cast<uint32_t>((word >> 16) & 0xffu);
+    const uint32_t device = static_cast<uint32_t>(word >> 32);
+    auto push_sends = [&]() {
+        for (unsigned i = 0; i < send_count; ++i) {
+            const uint64_t w0 = static_cast<uint64_t>(args[11 + 2 * i]);
+            const uint64_t w1 = static_cast<uint64_t>(args[12 + 2 * i]);
+            const uint32_t src_off = static_cast<uint32_t>(w0);
+            const uint32_t dst_off = static_cast<uint32_t>(w0 >> 32);
+            const uint32_t notify_off = static_cast<uint32_t>(w1);
+            const uint32_t dst_core = static_cast<uint32_t>((w1 >> 32) & 0xffu);
+            const uint32_t bytes = static_cast<uint32_t>(w1 >> 40);
+            wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+            const wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
+            wse::alltoallv(args, pair, &send, 1u, {});
+        }
+    };
+    if (rank == mhc_ref::kOwnerCount) {
+        if (!pe && send_count) push_sends();
+        pipe_sync();
+        return;
+    }
     operator_linx::invoke(args, [&] {
         auto group = wse::init_group(args, id);
+        auto block = wse::init_block_group(args);
         pipe_sync();
         // Every producer Device reaches this Group after its incoming tasks.
         group.sync();
+        if (mask & 8u) {
+            if (!pe) {
+                push_sends();
+                const auto *src_cores = reinterpret_cast<const uint32_t *>(arena + layout::EXCHANGE + 32);
+                const uint32_t meta_core = *reinterpret_cast<const uint32_t *>(arena + layout::EXCHANGE + 44);
+                const auto *notify_offs = reinterpret_cast<const uint32_t *>(arena + layout::EXCHANGE + 48);
+                for (unsigned field = 0; field < 3; ++field) {
+                    if (!(mask & (1u << field))) continue;
+                    wse::CollectiveGroup<2> pair{1u, {{{device, src_cores[field]}, {device, meta_core}}}};
+                    wse::alltoallv(args, pair, nullptr, 0u, {notify_offs[field], layout::ACTIVATION_BYTES[field]});
+                }
+            }
+            pipe_sync();
+            block.sync();
+        }
         auto activation = [&](unsigned field) {
             if (!(mask & (1u << field))) return operand_pointer(args[2 + field]);
-            auto *local = arena + layout::ACTIVATION_OFFSETS[field];
-            exchange::gather_input(
-                pe, *reinterpret_cast<const Tensor *>(args[2 + field]), local, layout::ACTIVATION_BYTES[field]
-            );
-            return local;
+            return arena + layout::ACTIVATION_OFFSETS[field];
         };
         auto *residual = reinterpret_cast<BF *>(activation(0));
         auto *attention = reinterpret_cast<BF *>(activation(1));
@@ -453,7 +489,6 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         // One Core submits all eight rows together after every local producer finishes.
         pipe_sync();
-        auto block = wse::init_block_group(args);
         block.sync();
         if (pe == 0) {
             const auto *collective =

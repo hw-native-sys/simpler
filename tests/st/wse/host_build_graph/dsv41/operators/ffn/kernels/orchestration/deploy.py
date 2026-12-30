@@ -32,10 +32,10 @@ DOWN_WIDTHS = (64, 64, 64, 128)
 LOCAL_TOKENS = 8
 
 
-FIELDS = ("gate_w", "gate_s", "up_w", "up_s", "hidden") + tuple(
+FIELDS = ("gate_w", "gate_s", "up_w", "up_s", "hidden", "workspace") + tuple(
     f"{slot}_{key}"
     for slot in range(4)
-    for key in ("input", "source", "q", "s", "w", "ws", "local", "hidden_peers", "output", "published", "packed")
+    for key in ("input", "source", "q", "s", "w", "ws", "local", "output", "packed")
 )
 
 
@@ -58,7 +58,8 @@ def weight_matrices(payload, *, slots=range(4)):
     return matrices
 
 
-def _activation(plan, slot, inputs, cap, up, packed, owner, sources, pending, batch):
+def _activation(plan, slot, inputs, cap, role, owner, owner_set, sources, pending, batch):
+    up, packed = role
     name = f"{slot}_input"
     size = (cap * 5280 if up else 0) + 8 + (cap * 8 if packed else 0)
     gate = inputs.get("gate")
@@ -79,7 +80,9 @@ def _activation(plan, slot, inputs, cap, up, packed, owner, sources, pending, ba
         plan.put(name, payload)
         return
     members = EXPERT_UP[slot]
-    rank = next((r for r in members if gate["owners"][r] == owner), members[0])
+    rank = next((r for r in members if gate["owners"][r] == owner), None)
+    if rank is None:
+        rank = next((r for r in members if gate["owners"][r] in owner_set), members[0])
     ep = gate["plans"][rank].endpoint("dispatch").slice(0 if up else cap * 5280, size)
     sources[slot] = (batch.view if pending else batch.input)(
         ep.tensor(), child=ep.child, core=ep.core, address=ep.address if pending else None
@@ -97,7 +100,6 @@ def _reserve_down(plan, slot, capacity, keep, ep2):
         plan.output(f"{slot}_local", capacity * width * 2)
     else:
         plan.sizes[f"{slot}_local"] = capacity * width * 2
-    plan.table(f"{slot}_hidden_peers", len(EXPERT_UP[slot]))
     if keep and not (ep2 and slot < 3):
         plan.output(f"{slot}_packed", LOCAL_TOKENS * width * 2)
 
@@ -109,6 +111,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
     if inputs.get("gate") is not None and devices != inputs["gate"]["device_ids"]:
         raise ValueError("Gate belongs to another Device mapping")
     owners = expert_owners(placement=placement, remapped=inputs.get("options", {}).get("remapped", False))
+    owner_set = set(owners)
     keep = bool(inputs.get("keep_down_shards", False))
     gate = inputs.get("gate")
     ep2 = keep and gate is not None and gate.get("ep2_config") is not None
@@ -129,9 +132,9 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
                 slot,
                 inputs,
                 capacity,
-                rank in up,
-                keep and rank in down,
+                (rank in up, keep and rank in down),
                 owners[rank],
+                owner_set,
                 sources[rank],
                 pending,
                 batch,
@@ -151,7 +154,6 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
                 plan.put(f"{slot}_ws", ds[first : first + width].tobytes())
                 _reserve_down(plan, slot, capacity, keep, ep2)
         plans[group[0]].output(f"{slot}_output", capacity * 10240)
-        plans[group[0]].table(f"{slot}_published", len(group))
         # Only routed slots supplied by Gate can change valid length during execution.
         if inputs.get("gate") is None or slot == 3:
             rows = 8 if inputs.get("gate") is not None else len(inputs["shards"][slot][0])
@@ -159,17 +161,13 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
                 for key, width in (("q", 2304), ("s", 72)):
                     plans[rank].initialize_range(f"{slot}_{key}", rows * width, bytes((capacity - rows) * width))
             plans[group[0]].initialize_range(f"{slot}_output", rows * 10240, bytes((capacity - rows) * 10240))
+    for rank, plan in enumerate(plans):
+        is_root = rank in (0, 30, 60, 90)
+        plan.output("workspace", 21504 + (10240 if is_root else 5120) * capacity)
     result, static = reserve(batch, devices, owners, plans)
     for plan, views in zip(plans, sources, strict=True):
         for slot, view in views.items():
             plan.peers(f"{slot}_source", [view])
-    for slot, group in enumerate(DOWN_GROUPS):
-        hidden = [plans[r].view("hidden") for r in EXPERT_UP[slot]]
-        for r in group:
-            plans[r].peers(f"{slot}_hidden_peers", hidden)
-        plans[group[0]].peers(
-            f"{slot}_published", [plans[r].view(f"{slot}_local") for r in (sorted(group) if keep else group)]
-        )
     static.retain(result["cleanup"])
     result.update(capacity=capacity, keep_down_shards=keep, ep2=ep2, words=words, sources=sources)
     return result
@@ -180,7 +178,7 @@ WIDTH = 64
 X_BYTES = LOCAL_TOKENS * 4 * WIDTH * 2
 MIX_BYTES = LOCAL_TOKENS * 4 * 4
 REMOTE_BYTES = LOCAL_TOKENS * 3 * WIDTH * 2
-EP2_BYTES = 2 * REMOTE_BYTES + 8  # send, receive, ready and consumed epochs
+EP2_BYTES = 2 * REMOTE_BYTES + 12  # TX, RX, ready and ACK byte counters, ACK sink
 COEFFICIENT_SCRATCH = 4 * 24 * 4
 SHARED_SCRATCH = LOCAL_TOKENS * WIDTH * 2
 COMBINE_FRAME_BYTES = X_BYTES + MIX_BYTES + SHARED_SCRATCH
@@ -195,6 +193,7 @@ class CombineBinding:
     cleanup: ExitStack
     image: storage.Image
     writes: tuple
+    participants: tuple
     graph_workspace_ids: frozenset = frozenset()
     original: tuple = field(init=False, repr=False)
 
@@ -205,6 +204,7 @@ class CombineBinding:
             tuple(self.outputs.items()),
             self.image,
             self.writes,
+            self.participants,
             self.graph_workspace_ids,
         )
 
@@ -370,10 +370,25 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
             workspace = buffers[rank]
             writes.append(storage.region("Combine workspace", workspace.address, workspace.nbytes))
             stage.add_tensor(workspace.tensor(), TensorArgType.INOUT)
+    # Keep output views stable; only the 80 hidden owners hold Combine arenas.
+    participants = tuple(core for _, core in sites)
+    arenas, release = allocate_frames(batch, participants, (32768,) * len(participants))
+    cleanup.callback(release.close)
+    for core, base in zip(participants, arenas, strict=True):
+        view = _view(batch, Endpoint(base, 32768, 0, core, devices[0]))
+        batch.workspace(view)
+        stage.add_tensor(view.tensor, TensorArgType.INOUT)
     stage.add_scalar(control)
     image = storage.Image(batch.worker, stable, batch=batch)
     storage.activate_batch(batch, (image,))
     workspace_ids = frozenset(ep.address.identity for ep in buffers) if ep2 else frozenset()
     return CombineBinding(
-        batch, stage, {k: tuple(v) for k, v in outputs.items()}, cleanup, image, tuple(writes), workspace_ids
+        batch,
+        stage,
+        {k: tuple(v) for k, v in outputs.items()},
+        cleanup,
+        image,
+        tuple(writes),
+        participants,
+        workspace_ids,
     )

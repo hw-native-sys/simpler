@@ -10,70 +10,69 @@
  */
 #pragma once
 
-#include "wse/dma_types.h"
+#include "dma_engine.h"
 #include "wse/urma_types.h"
+#include <condition_variable>
 #include <functional>
 #include <memory>
-#include <optional>
-#include <string>
+#include <mutex>
+#include <thread>
 #include <vector>
 
+struct SchedulerGraphView;
+
 namespace wse {
+class GroupRun;
+class SramStorage;
 // Only ordinary local application SRAM and home GM are addressable here.
 struct UrmaRegion {
     int32_t core;
     uint64_t logical_base, native_base, bytes;
-};
-using UrmaBatcherMapper = std::function<MemoryWindow(uint32_t peer_device)>;
-using UrmaAccessCheck = std::function<void(
-    uint64_t native_addr, uint64_t rows, uint64_t row_bytes, uint64_t stride, bool write, bool notify, bool local_source
-)>;
-struct UrmaDmaPort {
-    std::function<std::optional<DmaEvent>(const DmaTransfer &)> submit;
-    std::function<bool(DmaEvent)> test;
-    std::function<void(DmaEvent)> release;
-    std::function<void()> drain{};
+    MemoryWindow graph_pool{};  // Native range excluded from URMA.
 };
 
-// One Device service thread, blocked when no run owns its progress loop.
-class UrmaService {
-public:
-    UrmaService();
-    ~UrmaService();
-    UrmaService(const UrmaService &) = delete;
-    UrmaService &operator=(const UrmaService &) = delete;
-
-private:
-    friend class UrmaEngine;
-    void start(void *context, void (*progress)(void *) noexcept);
-    void wait(void *context) noexcept;
-    struct State;
-    std::unique_ptr<State> state_;
-};
+class UrmaService;
 
 // One communication context per participating Device and grouped run.
 // The Device owns the backing, mappings and service thread; the run owns
 // all transport, allocation and request state until communication drains.
 class UrmaEngine {
 public:
+    using DmaEngines = std::vector<std::unique_ptr<DmaEngine>>;
     UrmaEngine(
-        UrmaService &service, const std::string &path, const std::vector<int32_t> &devices, uint32_t device,
-        uint32_t cores, const std::vector<UrmaRegion> &local_regions, MemoryWindow local_batcher,
-        UrmaBatcherMapper map_batcher, UrmaDmaPort dma, UrmaAccessCheck check_access
+        UrmaService &service, GroupRun &group, uint32_t device, std::vector<UrmaRegion> local_regions,
+        const SramStorage &storage, const DmaEngines &dma, const SchedulerGraphView *graph = nullptr
     );
     ~UrmaEngine();
     UrmaEngine(const UrmaEngine &) = delete;
     UrmaEngine &operator=(const UrmaEngine &) = delete;
     UrmaPort port();
-    void set_participants(const std::vector<int32_t> &ids);
-    void start(const std::function<void()> &await_group = {});
+    // Called once the Group has admitted all ranks.
+    void start(std::function<void()> cancel_run);
     void cancel() noexcept;
     bool finish() noexcept;
-    void wake() noexcept;
 
 private:
+    friend class UrmaService;
     struct State;
     UrmaService &service_;
     std::unique_ptr<State> state_;
+};
+
+// One persistent progress thread per Device. The engine owns its state until wait returns.
+class UrmaService {
+public:
+    UrmaService();
+    ~UrmaService();
+
+private:
+    friend class UrmaEngine;
+    void start(UrmaEngine::State &run);
+    void wait(UrmaEngine::State &run) noexcept;
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    UrmaEngine::State *active_ = nullptr;
+    bool stopping_ = false;
+    std::thread thread_;
 };
 }  // namespace wse

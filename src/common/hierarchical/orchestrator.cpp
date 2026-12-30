@@ -54,6 +54,17 @@ bool Orchestrator::off_scheduler() const {
 namespace {
 constexpr size_t kReclaimBatch = 16;
 
+std::string failure_message(const std::exception_ptr &error, const char *fallback) {
+    if (error) {
+        try {
+            std::rethrow_exception(error);
+        } catch (const std::exception &e) {
+            return e.what();
+        } catch (...) {}
+    }
+    return fallback;
+}
+
 // Keep a synchronous publication failure even if the user callback catches it.
 void record_build_error(RunState &run, std::exception_ptr error) {
     std::lock_guard<std::mutex> lk(run.completion_mu);
@@ -365,7 +376,7 @@ struct Orchestrator::HostSnapshot {
 
     void bind(
         const Inputs &inputs, Ring &ring, const AllocResult &allocation, std::vector<TaskArgs> &args,
-        GroupTaskArgs *plan = nullptr
+        GroupWireBindings *group = nullptr
     ) const {
         auto store = [&](const Copy &copy, uint8_t *dst) {
             if (is_host_va_buffer(copy.source.buffer)) {
@@ -388,40 +399,34 @@ struct Orchestrator::HostSnapshot {
                 if (copy.heap_offset != SIZE_MAX) store(copy, destination + copy.heap_offset);
         }
 
+        if (group) group->columns.resize(inputs.group_template->plan->tensors.size());
         for (const auto &[rank, index, source, pool, offset] : bindings) {
             const auto &copy = copies[source];
-            Tensor scratch;
-            auto target = inputs.tensor(rank, index, scratch);
             if (pool) {
                 auto *dst = pool->base + offset;
                 store(copy, dst);
                 std::memset(dst + copy.bytes, 0, RetainedTempBump::align_up(copy.bytes) - copy.bytes);
-                target.buffer = pool->descriptor;
-                target.byte_offset = offset;
-            } else {
-                target.buffer = heap;
-                target.byte_offset = start + copy.heap_offset;
             }
-            if (!plan) {
+            const auto &buffer = pool ? pool->descriptor : heap;
+            const auto byte_offset = pool ? offset : start + copy.heap_offset;
+            if (!group) {
                 // Discard any original MPI storage reference after dependency inference.
+                auto target = inputs.args[rank].tensor(index);
+                target.buffer = buffer;
+                target.byte_offset = byte_offset;
                 args[rank].set_tensor(index, target);
                 continue;
             }
-            auto &column = plan->tensors[index];
-            // A broadcast still shares readiness, but each chip's DMA reads
-            // its own pack. Expand only columns with different rank offsets.
-            if (column.offset_bytes || column.rank_stride_bytes) {
-                const auto &original = inputs.group_template->plan->tensors[index];
-                column.sources.resize(inputs.size());
-                for (size_t r = 0; r < inputs.size(); ++r)
-                    column.sources[r] = original.view(r, inputs.size());
-                column.per_rank = true;
-                column.offset_bytes = column.rank_stride_bytes = 0;
-            } else if (pool && !column.per_rank) {
-                column.sources.resize(inputs.size(), column.sources.front());
-                column.per_rank = true;
+            const auto &column = inputs.group_template->plan->tensors[index];
+            auto &addresses = group->columns[index];
+            // Heap broadcasts share one address until a rank uses its own DMA pack.
+            if (addresses.empty()) {
+                const bool expand = pool || column.per_rank || column.offset_bytes || column.rank_stride_bytes;
+                addresses.resize(expand ? inputs.size() : 1);
+            } else if (pool && addresses.size() == 1 && inputs.size() > 1) {
+                addresses.resize(inputs.size(), addresses.front());
             }
-            column.sources[column.per_rank ? rank : 0] = target;
+            addresses[addresses.size() == 1 ? 0 : rank] = GroupWireBindings::Address{buffer, byte_offset};
         }
     }
 };
@@ -715,6 +720,7 @@ void Orchestrator::note_endpoint_capacity(int32_t worker_id, uint32_t sets) {
     if (sets == 0) return;
     std::lock_guard<std::mutex> lk(runs_mu_);
     endpoint_capacity_[worker_id] = sets;
+    endpoint_capacity_pending_ = true;
 }
 
 uint32_t Orchestrator::folded_endpoint_capacity_locked() const {
@@ -833,44 +839,38 @@ void Orchestrator::clear_run_ready_queues(RunId run_id) {
 }
 
 void Orchestrator::retire_terminal_run(const std::shared_ptr<RunState> &run, std::unique_lock<std::mutex> registry) {
-    bool leased_a_successor = false;
-    bool authorized_early_launch = false;
-    bool fifo_advanced = false;
     if (cancel_cleanup_failed_) return;
-    if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
-    auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
-    if (pos != run_fifo_.end()) {
-        fifo_advanced = pos == run_fifo_.begin();
-        run_fifo_.erase(pos);
-    }
-    // The lease goes back under runs_mu_, not after it. The FIFO entry this
-    // erase frees is what begin_run's wait predicate tests, so a release or
-    // an erase that lands outside this mutex can fall between that
-    // evaluation and the waiter registering on the condition variable — the
-    // notify finds nobody and the capacity is stranded for good. The pool
-    // takes its own mutex under this one, the order acquisition uses too.
-    //
-    // Only a lease this run holds is returned; a run that never reached an
-    // active or preparable role has the invalid encoding.
-    if (!run->lease_released) {
-        run->lease_released = true;
+    const bool retiring = !run->execution_retired;
+    bool fifo_advanced = false;
+    if (retiring) {
+        // FIFO space and its leases become available together under runs_mu_.
+        run->execution_retired = true;
+        if (active_run_id_ == run->id) active_run_id_ = INVALID_RUN_ID;
+        auto pos = std::find(run_fifo_.begin(), run_fifo_.end(), run->id);
+        if (pos != run_fifo_.end()) {
+            fifo_advanced = pos == run_fifo_.begin();
+            run_fifo_.erase(pos);
+        }
         if (run->lease.generation != 0) run_resources_.release(run->lease);
         if (run->group_lease.generation != 0) run_resources_.release(run->group_lease);
     }
-    // Every endpoint task has reported before terminal retirement. Apply
-    // the fold under the same lock as FIFO removal, before leasing or
-    // waking a submitter; a smaller capacity must not admit on old proof.
-    const uint32_t folded_capacity = folded_endpoint_capacity_locked();
-    if (folded_capacity != 0) apply_admissible_depth_locked(folded_capacity);
-    leased_a_successor = refresh_leases_locked();
-    authorized_early_launch = refresh_early_launch_locked();
+    // A final result can carry a different capacity from the physical END.
+    bool widened = false;
+    if (endpoint_capacity_pending_) {
+        widened = apply_admissible_depth_locked(folded_endpoint_capacity_locked());
+        endpoint_capacity_pending_ = false;
+    }
+    const bool refresh = retiring || widened;
+    const bool leased_a_successor = refresh && refresh_leases_locked();
+    const bool authorized_early_launch = refresh && refresh_early_launch_locked();
     registry.unlock();
-    clear_run_ready_queues(run->id);
+    if (retiring) clear_run_ready_queues(run->id);
+    // wait_any observes the result even when execution already retired.
     runs_cv_.notify_all();
     // A new head gains preparation-order proof even if it already had a lease
     // and remains activation-held. Physical END need not enqueue completion.
     if ((fifo_advanced || leased_a_successor || authorized_early_launch) && ready_notify_cb_) ready_notify_cb_();
-    activate_fifo_head();
+    if (refresh) activate_fifo_head();
 }
 
 void Orchestrator::activate_fifo_head() {
@@ -1019,7 +1019,7 @@ void Orchestrator::finish_submission(const std::shared_ptr<RunState> &run) {
             run->phase.compare_exchange_strong(expected, RunPhase::PREPARED, std::memory_order_acq_rel);
         }
     }
-    if (cancel_pending) cancel_unstarted_run(run, "parent dispatch failed (peer error 108)");
+    if (cancel_pending) cancel_unstarted_run(run, failure_message(run->first_error, "run cancelled"));
     run->completion_cv.notify_all();
     {
         // Before the wake, not after: the scheduler's wake is a generation
@@ -1044,14 +1044,7 @@ void Orchestrator::fail_run_submission(RunId run_id, std::exception_ptr error) {
             fail_run_submission(run_id, error);
         });
     auto run = get_run(run_id);
-    std::string message = "graph construction failed";
-    if (error) {
-        try {
-            std::rethrow_exception(error);
-        } catch (const std::exception &e) {
-            message = e.what();
-        } catch (...) {}
-    }
+    const auto message = failure_message(error, "graph construction failed");
     if (error) record_run_error(run_id, std::move(error));
     Scope abandoned_scopes;
     {
@@ -1089,9 +1082,12 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
         return scheduler_->invoke([&] {
             request_parent_cancel(run_id);
         });
+    cancel_run(run_id, "parent dispatch failed (peer error 108)");
+}
+
+void Orchestrator::cancel_run(RunId run_id, const std::string &message) {
     auto run = find_run(run_id);
     if (!run) return;
-    const std::string message = "parent dispatch failed (peer error 108)";
     bool cancel_pending = false;
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
@@ -1567,6 +1563,18 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
         if (index == 1 && first != runs_.end() && !successor.ordered_chips.empty() && manager_ &&
             first->second->ordered_chips == successor.ordered_chips &&
             first->second->ordered_mpi_domain == successor.ordered_mpi_domain) {
+            // Each local chip queues behind its accepted predecessor regardless
+            // of how the caller partitioned the targets into submissions.
+            if (!successor.ordered_mpi_domain) {
+                const auto can_queue_locally = [&](int32_t id) {
+                    const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+                    if (!worker) return false;
+                    const auto &caps = worker->caps();
+                    return caps.is_local_chip() && caps.supports_frame_staging && caps.max_inflight_tasks >= 2;
+                };
+                if (std::all_of(successor.ordered_chips.begin(), successor.ordered_chips.end(), can_queue_locally))
+                    return true;
+            }
             const auto native_staged = [&](int32_t id) {
                 auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
                 return worker && worker->native_staged(successor.id);
@@ -1892,6 +1900,25 @@ size_t Orchestrator::begin_run_waiter_count_for_test() const {
 
 void Orchestrator::report_task_error(TaskSlot slot, const std::string &message) {
     TaskSlotState &task = slot_state(slot);
+    // A local chip can already be communicating when a peer fails to prepare.
+    // Stop the callback and queued work before another dispatch can join it.
+    if (manager_ && task.worker_type == WorkerType::NEXT_LEVEL && !task.target_worker_ids.empty() &&
+        std::all_of(task.target_worker_ids.begin(), task.target_worker_ids.end(), [this](int32_t id) {
+            const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+            return worker && worker->caps().is_local_chip();
+        })) {
+        auto run = find_run(task.run_id);
+        if (!run || run->parent_cancel_requested.load(std::memory_order_acquire)) return;
+        try {
+            cancel_run(task.run_id, message);
+        } catch (...) {
+            // Never unwind through a member completion. An interrupted sweep
+            // cannot prove which references are safe to retire.
+            if (scheduler_) scheduler_->stop_dispatch_from_progress();
+            abandon_from_progress(task.run_id, std::current_exception());
+        }
+        return;
+    }
     record_run_error(task.run_id, std::make_exception_ptr(std::runtime_error(message)));
 }
 
@@ -1902,7 +1929,8 @@ void Orchestrator::retire_execution_if_ready(const std::shared_ptr<RunState> &ru
         const auto phase = run->phase.load(std::memory_order_acquire);
         if (phase != RunPhase::EXECUTING && !run->submission_failed) return;
     }
-    retire_terminal_run(run, std::unique_lock<std::mutex>(runs_mu_));
+    std::unique_lock<std::mutex> registry(runs_mu_);
+    if (!run->execution_retired) retire_terminal_run(run, std::move(registry));
 }
 
 void Orchestrator::mark_task_ended(TaskSlot slot, int32_t group_index) {
@@ -2344,18 +2372,20 @@ SubmitResult Orchestrator::build_task_slot(
     int64_t stage_start = 0;
     int64_t stage_ns = 0;
 #endif
-    auto stage = [&](const GroupTaskArgs &plan) {
+    auto stage = [&](const GroupWireBindings *bindings) {
 #if SIMPLER_HOST_STRACE
         if (simpler::host_trace::enabled()) stage_start = simpler::host_trace::now_ns();
 #endif
-        auto staged = group_pool_.stage(plan, count, group_template->contexts, group_template->shm_token, stage_bytes);
+        auto staged = group_pool_.stage(
+            *group_template->plan, count, group_template->contexts, group_template->shm_token, stage_bytes, bindings
+        );
 #if SIMPLER_HOST_STRACE
         if (stage_start) stage_ns = simpler::host_trace::now_ns() - stage_start;
 #endif
         return staged;
     };
     // Bind snapshots to their final offsets before publishing the template.
-    auto payload = group_template && snapshot.bindings.empty() ? stage(*group_template->plan) : nullptr;
+    auto payload = group_template && snapshot.bindings.empty() ? stage(nullptr) : nullptr;
     AllocResult ar = allocator_->alloc(snapshot.bytes, scope_->current_depth());
     if (ar.slot == INVALID_SLOT) {
         throw std::runtime_error("Orchestrator: allocator shutdown");
@@ -2377,10 +2407,10 @@ SubmitResult Orchestrator::build_task_slot(
     s.state.store(TaskState::BUILDING, std::memory_order_release);
     try {
         if (group_template && !snapshot.bindings.empty()) {
-            auto dispatch_plan = *group_template->plan;
-            snapshot.bind(inputs, *allocator_, ar, args_list, &dispatch_plan);
-            stage_bytes = group_wire_size(dispatch_plan, count);
-            payload = stage(dispatch_plan);
+            GroupWireBindings bindings;
+            snapshot.bind(inputs, *allocator_, ar, args_list, &bindings);
+            stage_bytes = group_wire_size(*group_template->plan, count, nullptr, &bindings);
+            payload = stage(&bindings);
         }
 #if SIMPLER_HOST_STRACE
         if (worker_type == WorkerType::NEXT_LEVEL && simpler::host_trace::enabled()) {
@@ -2665,15 +2695,11 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
     if (s.worker_type == WorkerType::NEXT_LEVEL && ready_next_level_queues_ == nullptr) {
         throw std::runtime_error("Orchestrator::enqueue_ready: NEXT_LEVEL queues are not initialized");
     }
-    // retire_terminal_run erases this run's partitions. A push that lands
-    // after the erase builds a partition nothing will drain. Holding
-    // runs_mu_ across both the test and the push is what makes them one
-    // decision: releasing it in between lets retire erase the partition we
-    // just decided was live. Every requeue route comes through here for the
-    // same reason.
+    // Physical END can close the partition before the result is terminal.
+    // Hold runs_mu_ across the check and push so a late requeue cannot reopen it.
     std::lock_guard<std::mutex> lk(runs_mu_);
     auto it = runs_.find(s.run_id);
-    if (it == runs_.end() || is_terminal(it->second->phase.load(std::memory_order_acquire))) return;
+    if (it == runs_.end() || it->second->execution_retired) return;
     if (s.worker_type == WorkerType::NEXT_LEVEL) {
         if (s.is_group()) {
             ready_next_level_queues_->push_group(s.run_id, slot);
@@ -3183,22 +3209,31 @@ RunId Orchestrator::wait_any_run(const std::vector<RunId> &run_ids, double timeo
         if (!is_terminal(run->phase.load(std::memory_order_acquire))) request_run_observation(*run);
     }
     lk.lock();
+    RunId ready_id = INVALID_RUN_ID;
     auto ready = [&] {
         if (completion_wait_cancelled_ || completion_wait_wake_) return true;
-        return std::any_of(selected.begin(), selected.end(), [](const auto &run) {
-            return is_terminal(run->phase.load(std::memory_order_acquire));
-        });
+        // Under runs_mu_, abandonment records a failure on every nonterminal
+        // run without certifying that execution has stopped.
+        for (const auto &run : selected) {
+            if (cancel_cleanup_failed_ || is_terminal(run->phase.load(std::memory_order_acquire))) {
+                ready_id = run->id;
+                return true;
+            }
+        }
+        return false;
     };
-    if (timeout_seconds < 0) runs_cv_.wait(lk, ready);
-    else if (!runs_cv_.wait_for(lk, std::chrono::duration<double>(timeout_seconds), ready)) return INVALID_RUN_ID;
+    if (timeout_seconds < 0) {
+        if (test_hook_) test_hook_(OrchestratorTestPoint::RUN_WAIT_BLOCK);
+        runs_cv_.wait(lk, ready);
+    } else if (!runs_cv_.wait_for(lk, std::chrono::duration<double>(timeout_seconds), ready)) {
+        return INVALID_RUN_ID;
+    }
     if (completion_wait_cancelled_) return INVALID_RUN_ID;
     if (completion_wait_wake_) {
         completion_wait_wake_ = false;
         return INVALID_RUN_ID;
     }
-    for (const auto &run : selected)
-        if (is_terminal(run->phase.load(std::memory_order_acquire))) return run->id;
-    return INVALID_RUN_ID;
+    return ready_id;
 }
 
 void Orchestrator::wake_wait_any() {

@@ -11,6 +11,10 @@
 
 #include <gtest/gtest.h>
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -21,7 +25,6 @@
 #include <utility>
 #ifdef __linux__
 #include <sys/stat.h>
-#include <unistd.h>
 #endif
 
 #include "call_config.h"
@@ -128,6 +131,33 @@ struct OrchestratorFixture : public ::testing::Test {
 
     // Per-slot accessor -- slot state lives inside the Ring now.
     TaskSlotState &S(TaskSlot id) { return *allocator.slot_state(id); }
+
+    // Read exactly the shared image advertised to L2. Checking only the bytes
+    // in the input pools would miss stale descriptors in this image.
+    void read_group_image(TaskSlot slot, TaskArgs (&members)[2]) {
+        auto &state = S(slot);
+        ASSERT_TRUE(state.group_payload);
+        state.pipeline_lease = {0, 0, 1};
+        std::vector<char> mailbox(mailbox_size(1));
+        LocalMailboxEndpoint endpoint(state.target_worker_ids.front(), mailbox.data(), mailbox.size(), -1, 1);
+        endpoint.submit_progress(&allocator, WorkerDispatch{slot, 0, 1, false});
+        const auto *frame = mailbox.data() + MAILBOX_FIRST_TASK_FRAME * MAILBOX_FRAME_SIZE;
+        const auto *blob = frame + MAILBOX_OFF_TASK_ARGS_BLOB;
+        uint64_t bytes, generation;
+        std::memcpy(&bytes, frame + MAILBOX_OFF_CALLABLE, sizeof(bytes));
+        std::memcpy(&generation, blob + CTRL_SHM_NAME_BYTES + sizeof(uint64_t), sizeof(generation));
+        const auto path = "/" + std::string(blob, strnlen(blob, CTRL_SHM_NAME_BYTES));
+        std::vector<uint8_t> image(bytes);
+        const int fd = shm_open(path.c_str(), O_RDONLY, 0);
+        ASSERT_GE(fd, 0) << std::strerror(errno);
+        const auto count = pread(fd, image.data(), image.size(), 0);
+        close(fd);
+        ASSERT_EQ(count, static_cast<ssize_t>(image.size()));
+        for (size_t rank : {0u, 1u}) {
+            members[rank] = read_group_member(image.data(), image.size(), rank, 2, generation);
+            ASSERT_EQ(members[rank].tensor_count(), 2);
+        }
+    }
 
     // All members accepted and the terminal self-release. The caller still
     // holds the scope reference, so normal scope_end drives consumption.
@@ -508,9 +538,17 @@ TEST_F(OrchestratorFixture, GroupSnapshotsFollowWorkerOrderAndRecycleOnlyAfterCo
     auto submit = [&] {
         return orch.submit_next_level_group(C(1), *prepared, cfg, {}, {}, host_inputs()).task_slot;
     };
-    auto check = [&](size_t offset, uint8_t expected) {
+    auto check = [&](TaskSlot slot, size_t offset, uint8_t expected) {
+        TaskArgs members[2];
+        ASSERT_NO_FATAL_FAILURE(read_group_image(slot, members));
         for (size_t rank : {0u, 1u}) {
             const auto worker = 1 - rank;
+            auto id = identity_for(70 + worker);
+            id.generation = 1;
+            EXPECT_EQ(members[rank].tensor(0).buffer.identity, id);
+            EXPECT_EQ(members[rank].tensor(0).byte_offset, offset);
+            EXPECT_EQ(members[rank].tensor(1).buffer.identity, id);
+            EXPECT_EQ(members[rank].tensor(1).byte_offset, offset + 1024);
             EXPECT_EQ(pools[worker][offset], expected);
             EXPECT_EQ(pools[worker][offset + 1024], rows[rank]);
         }
@@ -522,9 +560,24 @@ TEST_F(OrchestratorFixture, GroupSnapshotsFollowWorkerOrderAndRecycleOnlyAfterCo
     ++shared;
     const auto before = allocator.heap_top(scope.current_depth());
     const auto overflow = submit();
-    check(0, 10);
-    check(2048, 11);
+    ++shared;
+    check(first, 0, 10);
+    check(second, 2048, 11);
     EXPECT_GT(allocator.heap_top(scope.current_depth()), before);
+    TaskArgs members[2];
+    ASSERT_NO_FATAL_FAILURE(read_group_image(overflow, members));
+    const auto *heap = static_cast<const uint8_t *>(allocator.heap_base(S(overflow).ring_idx));
+    for (size_t rank : {0u, 1u}) {
+        const auto &control = members[rank].tensor(0);
+        const auto &slice = members[rank].tensor(1);
+        ASSERT_TRUE(allocator.owns_heap(control.buffer));
+        ASSERT_TRUE(allocator.owns_heap(slice.buffer));
+        ASSERT_LT(control.byte_offset, control.buffer.nbytes);
+        ASSERT_LT(slice.byte_offset, slice.buffer.nbytes);
+        EXPECT_EQ(heap[control.byte_offset], 12);
+        EXPECT_EQ(heap[slice.byte_offset], rows[rank]);
+    }
+    EXPECT_EQ(members[0].tensor(0).byte_offset, members[1].tensor(0).byte_offset);
     finish_group(first);
     finish_group(second);
     finish_group(overflow);
@@ -532,9 +585,107 @@ TEST_F(OrchestratorFixture, GroupSnapshotsFollowWorkerOrderAndRecycleOnlyAfterCo
 
     orch.scope_begin();
     const auto next = submit();
-    check(0, 12);
+    check(next, 0, 13);
     finish_group(next);
     orch.scope_end();
+}
+
+TEST_F(OrchestratorFixture, GroupSnapshotKeepsMixedHeapAndPoolBroadcastsAcrossCallerEdits) {
+    alignas(1024) uint8_t pool[2048]{};
+    auto id = identity_for(70);
+    id.generation = 1;
+    orch.set_program_input_pool(0, reinterpret_cast<uintptr_t>(pool), sizeof(pool), id);
+    uint8_t first = 7, second = 9;
+    GroupTaskArgs plan;
+    plan.tensors.push_back({{host_byte(first)}, false, TensorArgType::INPUT, TensorTransfer::H2D, 0, 0, "upload"});
+    plan.tensors.push_back({{host_byte(first)}, false, TensorArgType::INPUT, TensorTransfer::NONE, 0, 0, "host"});
+    plan.scalars.emplace_back(uint64_t{17});
+    auto submit = [&](std::vector<int32_t> workers) {
+        const auto prepared = LocalGroupTemplate::prepare(plan, workers, {}, "9a805ff1");
+        return orch.submit_next_level_group(C(1), prepared.value(), cfg, {}, {}, host_inputs()).task_slot;
+    };
+    // Only worker 0 has a pool. Exercise both binding orders, destroying
+    // the prepared template and editing the caller's plan before either read.
+    const auto heap_first = submit({1, 0});
+    first = 0;
+    for (auto &column : plan.tensors)
+        column.sources[0] = host_byte(second, 43);
+    plan.scalars[0] = uint64_t{19};
+    const auto pool_first = submit({0, 1});
+    second = 0;
+    plan = {};
+
+    auto check = [&](TaskSlot slot, size_t pool_rank, size_t offset, uint8_t expected, uint64_t scalar) {
+        TaskArgs members[2];
+        ASSERT_NO_FATAL_FAILURE(read_group_image(slot, members));
+        const auto &upload = members[pool_rank].tensor(0);
+        EXPECT_EQ(upload.buffer.identity, id);
+        EXPECT_EQ(upload.byte_offset, offset);
+        EXPECT_EQ(pool[offset], expected);
+        const auto &snapshot = members[1 - pool_rank].tensor(0);
+        ASSERT_TRUE(allocator.owns_heap(snapshot.buffer));
+        ASSERT_LT(snapshot.byte_offset, snapshot.buffer.nbytes);
+        const auto *heap = static_cast<const uint8_t *>(allocator.heap_base(S(slot).ring_idx));
+        EXPECT_EQ(heap[snapshot.byte_offset], expected);
+        for (const auto &member : members) {
+            EXPECT_EQ(member.tensor(1).buffer, snapshot.buffer);
+            EXPECT_EQ(member.tensor(1).byte_offset, snapshot.byte_offset);
+            EXPECT_EQ(member.scalar(0), scalar);
+        }
+    };
+    check(heap_first, 1, 0, 7, 17);
+    check(pool_first, 0, 1024, 9, 19);
+}
+
+TEST_F(OrchestratorFixture, GroupSnapshotRebindsOnlyReadyRanksAndPreservesCallerViews) {
+    uint8_t rows[] = {0, 7, 8}, left = 9, right = 10;
+    auto row = host_byte(rows[0], 1);
+    row.buffer.nbytes = sizeof(rows);
+    GroupTaskArgs plan;
+    plan.tensors.push_back({{row}, false, TensorArgType::INPUT, std::nullopt, 1, 1, "row"});
+    plan.tensors.push_back(
+        {{host_byte(left, 2), host_byte(right, 3)}, true, TensorArgType::INPUT, std::nullopt, 0, 0, "per_rank"}
+    );
+    plan.scalars.emplace_back(std::vector<uint64_t>{17, 41});
+    const auto prepared = LocalGroupTemplate::prepare(plan, {1, 0}, {}, "9a805ff1");
+    ASSERT_TRUE(prepared);
+    // Only rank 1 depends on the pending write. Rank 0 snapshots byte 1,
+    // while rank 1 must keep a view of byte 2 in the original buffer.
+    auto pending = row;
+    pending.byte_offset = 2;
+    TaskArgs writes;
+    writes.add_tensor(pending, TensorArgType::OUTPUT_EXISTING);
+    orch.submit_next_level(C(1), writes, cfg, 0);
+    const auto slot = orch.submit_next_level_group(C(2), *prepared, cfg, {}, {}, host_inputs()).task_slot;
+    ASSERT_EQ(S(slot).state.load(), TaskState::PENDING);
+    rows[1] = left = right = 0;
+
+    TaskArgs members[2];
+    ASSERT_NO_FATAL_FAILURE(read_group_image(slot, members));
+    const auto *heap = static_cast<const uint8_t *>(allocator.heap_base(S(slot).ring_idx));
+    auto check = [&](const Tensor &view, uint8_t expected) {
+        ASSERT_TRUE(allocator.owns_heap(view.buffer));
+        ASSERT_LT(view.byte_offset, view.buffer.nbytes);
+        EXPECT_EQ(heap[view.byte_offset], expected);
+    };
+    check(members[0].tensor(0), 7);
+    EXPECT_EQ(members[1].tensor(0).buffer, pending.buffer);
+    EXPECT_EQ(members[1].tensor(0).byte_offset, pending.byte_offset);
+    check(members[0].tensor(1), 9);
+    check(members[1].tensor(1), 10);
+    EXPECT_EQ(members[0].scalar(0), 17u);
+    EXPECT_EQ(members[1].scalar(0), 41u);
+
+    const auto &columns = prepared->snapshot().tensors;
+    ASSERT_EQ(columns.size(), 2u);
+    ASSERT_EQ(columns[0].sources.size(), 1u);
+    EXPECT_FALSE(columns[0].per_rank);
+    EXPECT_EQ(columns[0].offset_bytes, 1);
+    EXPECT_EQ(columns[0].rank_stride_bytes, 1);
+    EXPECT_EQ(columns[0].sources[0].buffer, row.buffer);
+    ASSERT_EQ(columns[1].sources.size(), 2u);
+    for (size_t rank : {0u, 1u})
+        EXPECT_EQ(columns[1].sources[rank].buffer, plan.tensors[1].sources[rank].buffer);
 }
 
 TEST_F(OrchestratorFixture, CancelledUploadReleasesItsProgramInputRange) {
@@ -2517,20 +2668,57 @@ TEST_F(OrchestratorFixture, LostRouteFailsTaskAndRunWaitersWithoutPublishingPhys
     auto completion = std::make_shared<TaskCompletion>();
     auto task =
         orch.submit_next_level(C(77), single_tensor_args(0x7700, TensorArgType::OUTPUT), cfg, 0, {}, {}, completion);
+    S(task.task_slot).state.store(TaskState::RUNNING);
+    orch.mark_task_accepted(task.task_slot);
     orch.close_run_submission(run_id);
     const auto queued = orch.begin_run();
+    const auto pending = orch.submit_next_level(C(78), TaskArgs{}, cfg, 0);
     orch.close_run_submission(queued);
+    ASSERT_TRUE(orch.can_dispatch_run(run_id));
+    ASSERT_FALSE(orch.can_dispatch_run(queued));
+    EXPECT_EQ(orch.wait_any_run({run_id, queued}, 0.0), INVALID_RUN_ID);
     orch.note_l2_draining(run_id);
     orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost staging receipt")));
     EXPECT_TRUE(orch.run_l2_draining(run_id));
     EXPECT_FALSE(orch.run_l2_draining(queued));
     EXPECT_THROW((void)completion->wait(0.0), std::runtime_error);
-    EXPECT_THROW(orch.wait_run(run_id), ParentCancelCleanupFailed);
-    EXPECT_THROW(orch.wait_run(queued), ParentCancelCleanupFailed);
-    EXPECT_FALSE(orch.run_done(run_id));
-    EXPECT_THROW(orch.release_run(run_id), std::logic_error);
+    for (const auto id : {run_id, queued}) {
+        EXPECT_EQ(orch.wait_any_run({id}, 0.0), id);
+        try {
+            orch.wait_run(id);
+            FAIL() << "lost route reported success";
+        } catch (const ParentCancelCleanupFailed &exc) {
+            EXPECT_NE(std::string(exc.what()).find("lost staging receipt"), std::string::npos);
+        }
+        EXPECT_FALSE(orch.run_done(id));
+        EXPECT_THROW(orch.release_run(id), std::logic_error);
+    }
     EXPECT_THROW(orch.begin_run(), ParentCancelCleanupFailed);
-    EXPECT_NE(S(task.task_slot).state.load(), TaskState::CONSUMED);
+    EXPECT_EQ(S(task.task_slot).state.load(), TaskState::RUNNING);
+    EXPECT_NE(S(pending.task_slot).state.load(), TaskState::CONSUMED);
+}
+
+TEST_F(OrchestratorFixture, LostRouteWakesBlockedWaitAnyWithoutAnotherNotification) {
+    const auto slot = orch.submit_next_level(C(77), TaskArgs{}, cfg, 0).task_slot;
+    S(slot).state.store(TaskState::RUNNING);
+    orch.close_run_submission(run_id);
+    std::promise<void> waiting;
+    orch.set_test_hook([&](OrchestratorTestPoint point) {
+        if (point == OrchestratorTestPoint::RUN_WAIT_BLOCK) waiting.set_value();
+    });
+    auto observer = std::async(std::launch::async, [&] {
+        return orch.wait_any_run({run_id}, -1.0);
+    });
+    const auto limit = std::chrono::seconds(5);
+    EXPECT_EQ(waiting.get_future().wait_for(limit), std::future_status::ready);
+    orch.abandon_from_progress(run_id, std::make_exception_ptr(std::runtime_error("lost route")));
+    if (observer.wait_for(limit) != std::future_status::ready) {
+        orch.cancel_wait_any();
+        ADD_FAILURE() << "wait_any did not wake on route loss";
+    }
+    EXPECT_EQ(observer.get(), run_id);
+    orch.set_test_hook({});
+    EXPECT_FALSE(orch.run_done(run_id));
 }
 
 TEST_F(OrchestratorFixture, UnsettledParentCancelWakesWaitersWithoutReleasingTheRun) {

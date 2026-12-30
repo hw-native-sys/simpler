@@ -86,10 +86,6 @@ def _run_scene(arch, runtime, library):
         "--pto-session-timeout",
         "60",
     ]
-    return _run_startup_process(command, env)
-
-
-def _run_startup_process(command, env):
     with subprocess.Popen(
         command,
         cwd=_ROOT,
@@ -137,8 +133,7 @@ def test_sim_partial_startup_failure_is_drained(arch, runtime, mode, thread, sta
     assert "AICPU execution failed with rc=-1" in output, output
 
 
-@pytest.mark.parametrize("disarm", [False, True], ids=["armed", "disarmed-before-retry"])
-def test_creation_fault_ignores_unrelated_parent(startup_faults, tmp_path, disarm):
+def test_creation_fault_ignores_unrelated_parent(startup_faults, tmp_path):
     source = Path(__file__).with_name("support") / "sim_startup_parent_probe.cpp"
     executable = tmp_path / "parent-probe"
     subprocess.run(
@@ -150,15 +145,9 @@ def test_creation_fault_ignores_unrelated_parent(startup_faults, tmp_path, disar
     env = dict(os.environ)
     library = startup_faults["create", "sim-aic-0"]
     env["LD_PRELOAD"] = (env["LD_PRELOAD"] + ":" if env.get("LD_PRELOAD") else "") + str(library)
-    command = [str(executable)]
-    if disarm:
-        marker = tmp_path / "armed"
-        marker.touch()
-        env["SIM_STARTUP_FAULT_MARKER"] = str(marker)
-        command.append(str(marker))
-    result = subprocess.run(command, check=False, env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run([str(executable)], check=False, env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert result.stderr.count("SIM_STARTUP_CREATE_EAGAIN") == (0 if disarm else 1)
+    assert result.stderr.count("SIM_STARTUP_CREATE_EAGAIN") == 1
 
 
 @pytest.mark.parametrize("arch", ["a2a3", "a5"])

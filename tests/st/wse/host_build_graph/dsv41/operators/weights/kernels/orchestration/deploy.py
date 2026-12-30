@@ -16,7 +16,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
-from .....common import host_binding, indexer_exchange, indexer_runtime, peer_binding
+from .....common import host_binding, indexer_exchange, indexer_runtime
 from .....common.deployment import allocate_frames
 from .....common.host_binding import physical_core_words
 from .....common.tensor_transfer import Endpoint
@@ -114,7 +114,6 @@ class Prepared:
     partials: tuple
     reduced: tuple
     weight: Endpoint
-    tables: tuple
     owner: int
     writes: tuple
     cleanup: ExitStack
@@ -138,7 +137,6 @@ class Prepared:
             self.partials,
             self.reduced,
             self.weight,
-            self.tables,
             self.owner,
             self.writes,
             self.batch,
@@ -228,7 +226,7 @@ def _allocate(batch, memories, devices, plans, slots, ranks, arena_offset):
     return arenas, full, cleanup
 
 
-def _writers(batch, plans, arenas, writes, tables, immutable):
+def _writers(batch, writes, immutable):
     def write(ep, payload):
         if len(payload) != ep.nbytes:
             raise ValueError("weights physical span differs from encoded bytes")
@@ -239,18 +237,7 @@ def _writers(batch, plans, arenas, writes, tables, immutable):
         writes.append(storage.region("weights output", ep.address, ep.nbytes))
         batch.output(indexer_exchange.operand(batch, ep))
 
-    def table(rank, name, sources):
-        target = arenas[rank].slice(plans[rank].offsets[name], len(sources) * peer_binding.ENDPOINT_BYTES)
-        tables.append((name, rank, target, sources))
-        immutable.append(storage.region(name, target.address, target.nbytes))
-        peer_binding.prepare_sram_peers(
-            batch,
-            name=name,
-            sources=[indexer_exchange.operand(batch, e) for e in sources],
-            targets=[indexer_exchange.operand(batch, target)],
-        )
-
-    return write, output, table
+    return write, output
 
 
 def _validate_options(inputs, arena_offset, group_id):
@@ -307,10 +294,9 @@ def prepare(
     if arena_offset is not None:
         storage.begin_writes(worker, (storage.region("weights", e.address, e.nbytes) for e in full))
     writes = []
-    tables = []
 
     immutable = []
-    write, output, table = _writers(batch, plans, arenas, writes, tables, immutable)
+    write, output = _writers(batch, writes, immutable)
     targets = []
     operands = []
     partials = []
@@ -338,17 +324,17 @@ def prepare(
             target = e.slice(f.offsets["input"], 1024)
             write(target, np.ascontiguousarray(data, dtype="<f4").reshape(8, 32).tobytes())
             partial = target
-            if f.row < 8:
-                output(e.slice(f.offsets["partial"], 1024 if r == owner else 128))
             operands.append(target.tensor(shapes=(8, 32), dtype=DataType.FLOAT32))
+        if r == owner:
+            output(e.slice(f.offsets["reduced"], 1024))
+        ws_ep = e.slice(f.offsets["workspace"], L.WORKSPACE_BYTES)
+        # The kernel owns this state across launches. Host writes invalidate replay.
+        immutable.append(storage.region("weights collective state", ws_ep.address, ws_ep.nbytes))
+        batch.workspace(indexer_exchange.operand(batch, ws_ep), data=0)
         targets.append(target)
         partials.append(partial)
-    reduced = []
-    for row in range(8):
-        rank = (owner + row) % 80
-        table(rank, "reduction", tuple(ep.slice(128 * row, 128) for ep in partials))
-        reduced.append(arenas[rank].slice(plans[rank].reduced_offset(), 128))
-    table(owner, "gather", tuple(reduced[1:]))
+
+    reduced = [arenas[owner].slice(plans[owner].reduced_offset() + row * 128, 128) for row in range(8)]
     result = arenas[owner].slice(plans[owner].offsets["result"], 512)
     output(result)
     plan = None
@@ -371,7 +357,6 @@ def prepare(
         tuple(partials),
         tuple(reduced),
         result,
-        tuple(tables),
         owner,
         tuple(writes),
         cleanup,

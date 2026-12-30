@@ -11,6 +11,8 @@
 #include <array>
 #include <cstdint>
 #include <stdexcept>
+#include <poll.h>
+#include <unistd.h>
 
 #include "orchestration_api.h"
 #include "../common.h"
@@ -137,19 +139,27 @@ void submit_receiver(const ChipTaskArgs &args, int64_t context, int64_t epoch, i
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig
 aicpu_orchestration_config(const ChipTaskArgs &args) {
     (void)args;
-    return OrchestrationConfig{.expected_arg_count = 14};
+    return OrchestrationConfig{.expected_arg_count = 15};
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const int64_t context = args.scalar<int64_t>(0), role = args.scalar<int64_t>(1);
     const int64_t epoch = args.scalar<int64_t>(2), tag = args.scalar<int64_t>(3);
     const int64_t pressure = args.scalar<int64_t>(4), maximum_rows = args.scalar<int64_t>(5);
-    rt_set_outer_calendar_hash(simpler::hbg::config_hash(role, pressure));
+    const auto release = args.scalar<int64_t>(6);
+    if (!release) rt_set_outer_calendar_hash(simpler::hbg::config_hash(role, pressure));
     if (context == 0 || (role != 0 && role != 1) || epoch <= 0 || epoch > INT32_MAX || tag <= 0 || tag > kMaxTag ||
         (pressure != 0 && pressure != 1) || maximum_rows != kMaxRows)
         throw std::runtime_error("peer COUNTER requires the fixed two-rank tensor/scalar contract");
     SIMPLER_SCOPE() {
         if (role == 0) submit_source(args, context, epoch, tag, pressure);
         else submit_receiver(args, context, epoch, tag, pressure);
+    }
+    // A missing hash fails bind only after the caller observes the peer's registered wait.
+    if (release) {
+        pollfd gate{static_cast<int>(release - 1), POLLIN, 0};
+        char signal;
+        if (poll(&gate, 1, 15000) != 1 || read(gate.fd, &signal, 1) != 1)
+            throw std::runtime_error("peer wait registration was not acknowledged");
     }
 }

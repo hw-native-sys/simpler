@@ -9,6 +9,8 @@
 
 import contextlib
 import hashlib
+import os
+import select
 import struct
 import threading
 import time
@@ -345,6 +347,65 @@ def test_cancel_before_task_skips_callback_and_next_sequence_runs(monkeypatch):
         )
     assert replies == [(9, 108), (10, 0)]
     assert entries == [10]
+
+
+def test_nested_l3_reports_lost_execution_without_another_parent_command(monkeypatch):
+    digest = bytes(32)
+    task = wire.TaskPayloadWire(digest, CallConfig(), wire.RemoteTaskArgsWire((), (), (), b""))
+    monkeypatch.setattr(remote_l3_session, "decode_task_payload", lambda _: task)
+    frames = [
+        wire.Frame(wire.FrameHeader(wire.FrameType.TASK, 1, 0, 9), digest),
+        wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 10), b""),
+    ]
+    replies = []
+
+    def hold_sub(_args):
+        os.write(signal, b"E")
+        assert select.select([gate], [], [], 20)[0]
+        assert os.read(gate, 1) == b"G"
+
+    def graph(orch, _args, _config):
+        orch.submit_sub(sub)
+
+    def send(header, payload):
+        if header.frame_type == wire.FrameType.COMPLETION:
+            replies.append(payload)
+
+    def poll_parent_stage():
+        (run,) = worker._accepted_run_handles
+        assert not run.done, "the nested worker polled its idle parent despite an observable failure"
+        assert select.select([entered], [], [], 5)[0]
+        assert os.read(entered, 1) == b"E"
+        assert worker._orch is not None and run._run_id is not None
+        worker._orch._abandon_parent_cancel(run._run_id)
+        assert run.done
+
+    with contextlib.ExitStack() as stack:
+        entered, signal = os.pipe()
+        gate, release = os.pipe()
+        for fd in (entered, signal, gate, release):
+            stack.callback(os.close, fd)
+        worker = stack.enter_context(Worker(WorkerSpec(3, children=[WorkerSpec(kind="sub")])))
+        sub = worker.register(hold_sub, kind="sub")
+        worker.init()
+        channel = Mock(receive_frame=Mock(side_effect=frames), send_frame=send, poll_parent_stage=poll_parent_stage)
+        try:
+            remote_l3_session._run_command_loop(
+                channel,
+                _manifest(staging_grant=2),
+                worker,
+                dispatch_registry={digest: graph},
+                cancellation=SessionCancellation(),
+                poll_staging=True,
+            )
+            (failure,) = replies
+            assert struct.unpack_from("<Qi", failure) == (9, 1)
+            assert b"parent cancellation cleanup failed" in failure
+            (abandoned,) = worker._abandoned_run_handles
+            assert abandoned.finalized and abandoned._keepalive is not None
+        finally:
+            os.write(release, b"G")
+    assert abandoned._keepalive is None
 
 
 def test_active_cancel_retries_memory_error_and_ignores_retired_sequence():

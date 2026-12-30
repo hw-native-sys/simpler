@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 MISSING = 0xFFFFFFFF
 WK, WG, PARTIAL = 64, 65600, 131136
-FIELDS = ("table", "routes", "gamma", "carry", "next_carry", "rotation", "rotated", "normalized", "latent_table")
+FIELDS = ("exchange", "gamma", "carry", "next_carry", "rotation", "rotated", "normalized", "reserved0", "reserved1")
 
 
 @dataclass(frozen=True)
@@ -23,7 +23,6 @@ class Role:
     pool: int
     state: int
     latent: int
-    routes: bytes
 
     def state_offset(self, odd):
         token = 6 + odd
@@ -75,18 +74,7 @@ def roles(placement, targets, *, odd, batches):
     result = []
     for r in range(80):
         b = role(pool, r)
-        jobs = []
-        if b != MISSING:
-            for kind in range(2):
-                for t in range(max(0, 2 * b - odd), 2 * b + 2 - odd):
-                    jobs.extend(4 * (8 * kind + t) + chunk for chunk in range(4))
-        if odd and batches > 1 and b == 0:
-            jobs.extend(4 * (8 * kind + 7) + chunk for kind in range(2) for chunk in range(4))
-        if r < 8 and (odd or b != 3):
-            first = 4 * (6 + odd) + 2 * (r % 2)
-            jobs.extend((first, first + 1, first + 32, first + 33))
-        routes = bytes(receivers[j] for j in jobs if receivers[j] != r)
-        result.append(Role(role(receivers, r), b, r if r < 8 else MISSING, role(latent, r), routes))
+        result.append(Role(role(receivers, r), b, r if r < 8 else MISSING, role(latent, r)))
     return tuple(result)
 
 

@@ -4,7 +4,7 @@
 
 | Tensor | Logical shape and dtype | Device storage and partitioning |
 | ------ | ----------------------- | ------------------------------- |
-| X | BF16 [8,5120], normalized | The SRAM batch writes the complete X directly at each consuming Core. A local 40-byte Endpoint gives PE0 the source of K64 panels for Shared B. The row stride is 5120, the physical panel is [8,64], and the right operand has effective shape [64,8]. |
+| X | BF16 [8,5120], normalized | The SRAM batch writes the complete X directly at each consuming Core. The row stride is 5120, the physical panel is [8,64], and the right operand has effective shape [64,8]. |
 | W | BF16 [129280,5120] | Partitioned along the vocabulary axis; each Core stores [N,5120] in row-major order. Each PE's Local A panel is [16,64], reading the weights of 16 adjacent words. When binding existing weights, validate the local BF16 [vocab,hidden] layout for each owner. |
 | logits | BF16 [8,129280] | Each PE accumulates 80 K64 panels in FP32 [16,8]. At the final stage, it converts to BF16 in registers and uses native strided TSTORE (the source MSCATTER mapping) to write elements [word,token] into the local shard [token,n+word], where n is that PE's starting word column. |
 
@@ -20,7 +20,7 @@ The native input remains a `SharedTile<SharedMatrixRight<BF16,8,64>>` loaded wit
 
 All 120 ranks participate. The application retains the original 80 K64 groups, weight order, strided stores and logical output mapping. One submission dispatches one Task with 120 Blocks on one Device. The only shared-memory broadcast is local to a Core. No device task constructs a static replica.
 
-The initial batch uploads 1,323,827,200 B of weights, 9,830,400 B of X and 4,800 B of local Endpoint records. The output occupies 2,068,480 B of runtime storage. Each Core reserves one aligned activation and output frame plus its own weight allocation, at most 11,240,488 B before allocator alignment. A remapped resident invocation transfers the original allocation ownership and initializes only the 240 X and directory fields. Replay reuses that binding without initialization.
+The initial batch uploads 1,323,827,200 B of weights and 9,830,400 B of X. The output occupies 2,068,480 B of runtime storage. Each Core reserves one aligned activation and output frame plus its own weight allocation, at most 11,240,576 B. A remapped resident invocation transfers the original allocation ownership and initializes the 240 X fields. Replay reuses that binding without initialization.
 
 ## Connected projection
 

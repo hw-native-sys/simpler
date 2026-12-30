@@ -205,6 +205,7 @@ def test_barrier_restores_caller_context_and_confirms_stream_completion(host_res
         "host_urma",
         "host_urma_unsupported",
         "host_peer_prepare_failed",
+        "host_borrowed_failure",
         "host_ready_publish_failed",
         "host_aiv_preflight_failed",
         "host_urma_config",

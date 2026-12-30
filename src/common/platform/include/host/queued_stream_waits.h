@@ -99,6 +99,10 @@ public:
         if (entry == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         void *boundary_event = boundary_fence.boundary_event(boundary_owner, boundary_role);
         if (boundary_event == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        if (shape == Shape::CrossRun && entry->proof_release_pending) {
+            const int rc = release_proof(*entry);
+            if (rc != 0) return rc;
+        }
         if (shape == Shape::CrossRun && entry->proof_event == nullptr) {
             void *event = nullptr;
             int rc = ops_.create(&event);
@@ -237,6 +241,7 @@ public:
             // The events belonged to the invalidated generation; their handles
             // name nothing now, so they are forgotten rather than destroyed.
             entry.proof_event = nullptr;
+            entry.proof_release_pending = false;
             if (!entry.occupied) continue;
             if (entry.reference.valid()) {
                 int rc = entry.fence->discard_stale_wait_reference(entry.reference);
@@ -253,21 +258,15 @@ public:
     /** Destroy the proof events, keeping a handle whose destroy failed. */
     int release_events() {
         std::lock_guard<std::mutex> lock(mutex_);
-        int first_rc = 0;
-        for (Entry &entry : entries_) {
-            if (entry.occupied) {
-                if (first_rc == 0) first_rc = PTO_RUNTIME_ERR_INTERNAL;
-                continue;
-            }
-            if (entry.proof_event == nullptr) continue;
-            int rc = ops_.destroy(entry.proof_event);
-            if (rc != 0) {
-                if (first_rc == 0) first_rc = rc;
-                continue;
-            }
-            entry.proof_event = nullptr;
-        }
-        return first_rc;
+        bool released = false;
+        return release_proof_events_locked(/*idle_only=*/false, released);
+    }
+
+    /** Reclaim cached proofs under pressure. Set released on progress and leave live waits intact. */
+    int release_idle_events(bool &released) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return 0;
+        return release_proof_events_locked(/*idle_only=*/true, released);
     }
 
     /** How many waits are live. */
@@ -288,10 +287,36 @@ private:
         RunCompletionFence *fence{nullptr};
         RunCompletionFence::WaitReference reference{};
         void *proof_event{nullptr};
+        bool proof_release_pending{false};
         bool proof_recorded{false};
         bool occupied{false};
         EventObservationBudget observation_budget;
     };
+
+    int release_proof(Entry &entry) {
+        const int rc = ops_.destroy(entry.proof_event);
+        entry.proof_release_pending = rc != 0;
+        if (rc == 0) entry.proof_event = nullptr;
+        return rc;
+    }
+
+    int release_proof_events_locked(bool idle_only, bool &released) {
+        int first_rc = 0;
+        for (Entry &entry : entries_) {
+            if (entry.occupied || entry.reference.valid()) {
+                if (!idle_only && first_rc == 0) first_rc = PTO_RUNTIME_ERR_INTERNAL;
+                continue;
+            }
+            if (entry.proof_event == nullptr) continue;
+            const int rc = release_proof(entry);
+            if (rc != 0) {
+                if (first_rc == 0) first_rc = rc;
+                continue;
+            }
+            released = true;
+        }
+        return first_rc;
+    }
 
     std::optional<int> discharge_locked(
         const NativeRunIdentity &boundary_owner, bool boundaries_complete, int timeout_ms, bool wait_for_proofs,

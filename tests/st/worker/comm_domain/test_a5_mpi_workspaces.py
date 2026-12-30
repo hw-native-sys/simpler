@@ -95,7 +95,8 @@ def _run_device_scene(scene, st_platform, st_device_ids):
     "runtime",
     [pytest.param(_TMR, marks=pytest.mark.runtime(_TMR)), pytest.param(_HBG, marks=pytest.mark.runtime(_HBG))],
 )
-def test_native_mpi_host_mte(st_platform, st_device_ids, require_mpi, runtime):
+@pytest.mark.parametrize("borrow", [False, True], ids=["allocated", "borrowed"])
+def test_native_mpi_host_mte(st_platform, st_device_ids, require_mpi, runtime, borrow):
     from examples.a5.host_mte_domain import run as mte  # noqa: PLC0415
     from examples.a5.host_mte_domain.test_host_mte_domain import TestHostMteHbg, TestHostMteTmr  # noqa: PLC0415
 
@@ -110,6 +111,12 @@ def test_native_mpi_host_mte(st_platform, st_device_ids, require_mpi, runtime):
         assert worker._mpi_direct_worker_ids == [0, 1]
         outputs = [[worker.create_buffer(mte.NBYTES) for _ in range(2)] for _ in members]
         domains = []
+        windows = None
+        if borrow:
+            windows = {i: worker.create_buffer(mte.PREFIX_BYTES + mte.NBYTES) for i in members}
+            for member, window in windows.items():
+                with window.host_view() as data:
+                    data[mte.PREFIX_BYTES :] = inputs[mte._input_key("reverse", member, 1)].tobytes()
 
         def read_peer(orch, _args, config):
             domain = orch.get_or_allocate_domain(
@@ -118,10 +125,12 @@ def test_native_mpi_host_mte(st_platform, st_device_ids, require_mpi, runtime):
                 window_size=mte.PREFIX_BYTES + mte.NBYTES,
                 buffers=mte._specs(),
                 memory_source=AddressSpace.HOST,
+                window_buffers=windows,
                 retain_after_run=True,
             )
             domains.append(domain)
-            mte._write_host(domain, "reverse", len(domains), inputs)
+            if not borrow or len(domains) > 1:
+                mte._write_host(domain, "reverse", len(domains), inputs)
             tasks = []
             for rank, pair in enumerate(outputs):
                 args = TaskArgs()
@@ -146,6 +155,11 @@ def test_native_mpi_host_mte(st_platform, st_device_ids, require_mpi, runtime):
         mapping = domains[0].member(0).buffers["payload"].shm
         domains[0].release()
         assert domains[0].freed and mapping.buf is None
+        if windows:
+            for member, window in windows.items():
+                with window.host_view() as data:
+                    assert data[mte.PREFIX_BYTES :] == inputs[mte._input_key("reverse", member, 2)].tobytes()
+                worker.release_buffer(window)
         for pair in outputs:
             for result in pair:
                 worker.release_buffer(result)

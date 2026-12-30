@@ -27,7 +27,7 @@ struct TaskRecord {
     SyncCondition completion;
     SyncCondition *predecessors;
     TaskRecord *next_control;
-    uint32_t blocks, has_predicate, predecessor_count;
+    uint32_t blocks, has_predicate, predecessor_count, last_tick;
     SchedulerDispatchPredicate predicate;
     WseKernelMode mode;
 };

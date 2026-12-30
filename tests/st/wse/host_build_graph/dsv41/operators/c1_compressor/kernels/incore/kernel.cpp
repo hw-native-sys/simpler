@@ -15,8 +15,9 @@
 #include "../../../../common/linx_core_context.h"
 #include "../../../../common/c1_latent_norm.h"
 #include "../../../../common/index_cache_tile.h"
-#include "../../../../common/allreduce/inplace.h"
-#include "../../../../common/exchange/indexed_rows.h"
+#include "../../../../common/peer.h"
+#include <wse/collective.h>
+#include <wse/pipe_sync.h>
 #include "../orchestration/layout.h"
 namespace dsv41::compressor_wkv {
 namespace {
@@ -125,20 +126,6 @@ __attribute__((noinline)) void write_main_row(
     }
 }
 
-__attribute__((noinline)) void
-reduce_row(uint8_t *partial, const peer::Endpoint *table, unsigned row, unsigned rank, unsigned pe) {
-    uint64_t sources[ComputeCores];
-    for (unsigned r = 0; r < ComputeCores; ++r)
-        sources[r] = reinterpret_cast<uint64_t>(exchange::range(table[r], 0, 16384));
-    const peer::Group lane{partial, 16384, rank, ComputeCores, sources};
-    auto *first = reinterpret_cast<float *>(partial) + row * Channels + pe * ColsPerPe;
-    // Each N32 stays on its final row owner. Source rank order is independent of that owner.
-    for (unsigned chunk = 0; chunk < ColsPerPe; chunk += ChunkCols)
-        allreduce::sum_inplace<1, ChunkCols, Channels, ComputeCores>(
-            lane, {first + chunk}, allreduce::Phase::Reduce, rank
-        );
-}
-
 uint8_t *data(const Tensor &tensor) {
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) +
            tensor.start_offset * (tensor.dtype == DataType::BFLOAT16 ? 2 : 1);
@@ -146,8 +133,29 @@ uint8_t *data(const Tensor &tensor) {
 
 void compress(int64_t *args) {
     auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
+    if (args[2] == 80) {
+        if (!get_pe_id()) {
+            const uint64_t dev_core = static_cast<uint64_t>(args[3]);
+            const uint32_t device = static_cast<uint32_t>(dev_core);
+            const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
+            const unsigned count = static_cast<unsigned>(args[4]);
+            for (unsigned i = 0; i < count; ++i) {
+                const uint64_t w0 = static_cast<uint64_t>(args[5 + 2 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(args[6 + 2 * i]);
+                wse::CollectiveGroup<2> pair{
+                    0u, {{{device, local_core}, {device, static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
+                };
+                const wse::AllToAllVSend send{
+                    1u, static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w1 >> 40),
+                    static_cast<uint32_t>(w1)
+                };
+                wse::alltoallv(args, pair, &send, 1u, {});
+            }
+        }
+        return;
+    }
     const auto &layout = *reinterpret_cast<const Layout *>(base);
-    const unsigned rank = args[2], device = args[3], pe = get_pe_id(), batches = args[6];
+    const unsigned rank = args[2], pe = get_pe_id(), batches = args[6];
     const auto mode = static_cast<Mode>(args[5]);
     const auto row = layout.row;
     if (rank >= ComputeCores || (row != Missing && row >= Rows) ||
@@ -155,29 +163,54 @@ void compress(int64_t *args) {
         __builtin_trap();
     const auto block = wse::init_block_group(args);
     const auto group = wse::init_group(args, args[4]);
+    struct PeerSend {
+        uint32_t dst_core, src_off, dst_off, bytes, notify_off;
+    };
+    struct InputPhase {
+        uint32_t device, local_core;
+        uint32_t has_recv, recv_bytes, recv_src_core, recv_notify_off, send_count;
+    };
     for (unsigned b = 0; b < batches; ++b) {
         auto *partial = base + layout.partial[b];
         auto *x = b ? reinterpret_cast<uint8_t *>(args[7]) : data(*reinterpret_cast<const Tensor *>(args[1]));
-        if (layout.gathers & (1u << b)) {
-            exchange::gather_input(pe, *reinterpret_cast<const peer::Endpoint *>(x), base + layout.scratch, 1024);
-            pipe_sync();
-            block.sync();
-            x = base + layout.scratch;
+        auto *ws = base + layout.exchange + b * c1_compressor::BatchStride;
+        if (!pe) {
+            const auto *plan = ws + c1_compressor::InputPlanOff;
+            const auto &in = *reinterpret_cast<const InputPhase *>(plan);
+            const auto *sends = reinterpret_cast<const PeerSend *>(plan + sizeof(InputPhase));
+            for (unsigned i = 0; i < in.send_count; ++i) {
+                wse::CollectiveGroup<2> pair{0u, {{{in.device, in.local_core}, {in.device, sends[i].dst_core}}}};
+                const wse::AllToAllVSend s{1u, sends[i].src_off, sends[i].dst_off, sends[i].bytes, sends[i].notify_off};
+                wse::alltoallv(args, pair, &s, 1u, {});
+            }
+            if (in.has_recv) {
+                wse::CollectiveGroup<2> pair{1u, {{{in.device, in.recv_src_core}, {in.device, in.local_core}}}};
+                wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
+            }
         }
+        pipe_sync();
+        block.sync();
+        if (layout.gathers & (1u << b)) x = base + layout.scratch + 1024 * b;
         project_shard(
             reinterpret_cast<BF16 *>(x), reinterpret_cast<BF16 *>(base + sizeof(Layout)) + ColsPerPe * pe,
             reinterpret_cast<float *>(partial) + ColsPerPe * pe
         );
         pipe_sync();
         group.sync();
+        if (!pe) {
+            const auto &tbl =
+                *reinterpret_cast<const c1_compressor::Table<ComputeCores> *>(ws + c1_compressor::ReduceTblOff);
+            wse::allreduce<float>(args, tbl.group, tbl.buffers, c1_compressor::ReducePayload, wse::ReduceOp::SUM);
+        }
+        pipe_sync();
+        block.sync();
         if (row != Missing) {
-            const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table[b]);
-            if (table[rank].sram != reinterpret_cast<uint64_t>(partial) || table[rank].device_id != device ||
-                table[rank].core_id != unsigned(get_core_id(args)))
-                __builtin_trap();
-            reduce_row(partial, table, row, rank, pe);
+            auto *value = reinterpret_cast<float *>(ws + c1_compressor::ReduceDstOff) + row * Channels;
+            peer::copy_bytes(
+                partial + (row * Channels + pe * ColsPerPe) * sizeof(float), value + pe * ColsPerPe,
+                ColsPerPe * sizeof(float)
+            );
             pipe_sync();
-            auto *value = reinterpret_cast<float *>(partial) + row * Channels;
             if (mode == Mode::Normalize)
                 rmsnorm_shard(
                     value + pe * ColsPerPe, reinterpret_cast<float *>(base + layout.gamma) + pe * ColsPerPe,
@@ -188,16 +221,9 @@ void compress(int64_t *args) {
         pipe_sync();
         group.sync();
         if (mode != Mode::Cache) continue;
-        if (row != Missing) {
-            const auto *peers = reinterpret_cast<const peer::Endpoint *>(base + layout.peers[b]);
-            auto *out = reinterpret_cast<uint8_t *>(args[8]);
-            if (b) {
-                if (peers[8].device_id != device || peers[8].core_id != unsigned(get_core_id(args))) __builtin_trap();
-                out = exchange::range(peers[8], 0, 1024);
-            }
-            // Each K operand is a packed column of eight N64 subrows, including the local row.
-            for (unsigned t = pe; t < Rows; t += Pes)
-                exchange::read_indexed_row(peers[t], row, 128, 1, out + 128 * t);
+        if (!pe && row != Missing) {
+            const auto &col = *reinterpret_cast<const c1_compressor::Table<8> *>(ws + c1_compressor::ColTblOff);
+            wse::alltoall(args, col.group, col.buffers, 128u);
         }
         pipe_sync();
         group.sync();

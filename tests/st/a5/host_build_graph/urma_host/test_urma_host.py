@@ -27,9 +27,10 @@ class TestHbgHostGather(host_scene.TestHostCommDomain):
 @pytest.mark.manual(["a5"])
 @pytest.mark.direct_mpi
 @pytest.mark.requires_capability("host_urma_read")
-def test_mpi_host_urma(st_platform, st_device_ids, require_mpi):
+@pytest.mark.parametrize("borrow", [False, True], ids=["allocated", "borrowed"])
+def test_mpi_host_urma(st_platform, st_device_ids, require_mpi, borrow):
     require_mpi(native=True, default_mpich=True)
-    host_scene.run_mpi_host_urma(TestHbgHostGather, st_platform, st_device_ids)
+    host_scene.run_mpi_host_urma(TestHbgHostGather, st_platform, st_device_ids, borrow=borrow)
 
 
 if __name__ == "__main__":

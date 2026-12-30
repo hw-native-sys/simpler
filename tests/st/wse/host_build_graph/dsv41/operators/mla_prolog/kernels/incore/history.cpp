@@ -8,13 +8,17 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "delivery.h"
+#include "tensor.h"
+#include "intrinsic.h"
 #include "../orchestration/history_layout.h"
 #include <wse/collective.h>
+#include <wse/group.h>
 
 extern "C" void kernel_entry(int64_t *args) {
     if (get_pe_id(args) == 0) {
-        const auto &scratch = *reinterpret_cast<const dsv41::mla_prolog::HistoryScratch *>(mla_address(args[2]));
+        const auto &t = *reinterpret_cast<const Tensor *>(args[2]);
+        const auto &scratch =
+            *reinterpret_cast<const dsv41::mla_prolog::HistoryScratch *>(t.buffer.addr + t.start_offset);
         wse::alltoallv(args, scratch.group, &scratch.send, scratch.group.rank() < 80 ? 1u : 0u, scratch.receive);
     }
     wse::init_block_group(args).sync();

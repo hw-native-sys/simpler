@@ -10,9 +10,11 @@
  */
 #include "tensor.h"
 #include "intrinsic.h"
-#include "wse/urma.h"
-#include "../../../../common/allreduce/inplace.h"
-#include "../../../../common/exchange/rows.h"
+#include <wse/collective.h>
+#include <wse/pipe_sync.h>
+#include "../../../../common/ep2_exchange.h"
+
+#include "../../../../common/peer.h"
 #include "../../../../common/linx_core_context.h"
 #include "select_topk.h"
 #include "gate_math.h"
@@ -75,11 +77,6 @@ int choice(const Selection &s, unsigned expert) {
 }  // namespace
 
 // Stage 39, gate_sum: reduces 80 K-slice partial sums into complete logits[8,384].
-void gate_sum(unsigned rank, unsigned pe, float *scores, const peer::Group &lane, allreduce::Phase phase) {
-    if (rank >= 80) return;
-    allreduce::Fp32View<2, 384, 384> view{scores + 768 * pe};
-    allreduce::sum_inplace<2, 384, 384, 80>(lane, view, phase);
-}
 
 // Stage 40, gate_select: each query root computes sqrtsoftplus + top-6.
 // Each of 8 query roots (ranks 0..7) selects 6 experts from 384 scores.
@@ -164,8 +161,8 @@ inline void pack_routed_input(
             auto *s = packed_s + 160 * r + g;
             if (tag.rank) {
                 // Remote rows retain their exchanged FP8 codes and E8M0 scales.
-                exchange::copy_bytes(q, external_q + 5120 * row + 32 * g, 32 * gate_math::QuantGroups);
-                exchange::copy_bytes(s, external_s + 160 * row + g, gate_math::QuantGroups);
+                peer::copy_bytes(q, external_q + 5120 * row + 32 * g, 32 * gate_math::QuantGroups);
+                peer::copy_bytes(s, external_s + 160 * row + g, gate_math::QuantGroups);
             } else {
                 // Local rows quantize their BF16 input to FP8 E4M3 and E8M0.
                 // Recipes routing-v2 rounds the MX32 E8M0 scale up for local routed rows.
@@ -225,13 +222,10 @@ void dispatch_ep2(
     if (!pe) {
         const unsigned peer_rank = uint64_t(args[2]) >> 32;
         const uint64_t local_tx = args[6], remote_tx = args[7];
-        auto event = wse::urma_write(
-            args, local_tx, peer_rank, remote_tx + sizeof(Packet), sizeof(Packet), remote_tx + dsv41::gate::ReadyOffset,
-            1
+        // Each layer owns a fresh counter and receives exactly one packet per routed root.
+        dsv41::ep2::exchange(
+            args, peer_rank, local_tx, remote_tx, sizeof(Packet), sizeof(Packet), dsv41::gate::ReadyOffset, 1
         );
-        wse::urma_wait(args, event);
-        wse::urma_release(args, event);
-        wse::urma_wait_notify(args, local_tx + dsv41::gate::ReadyOffset, 1);
     }
     block.sync();
     for (unsigned r = pe; r < 16; r += 4) {
@@ -248,29 +242,161 @@ void dispatch_ep2(
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
+    const unsigned cap = args[1], external = args[2], ids = args[5], pe = get_pe_id();
+    const uint32_t device = static_cast<uint32_t>(args[3]);
+    const uint64_t word = args[4];
+    const unsigned score = (word >> 8) & 127;
+    const unsigned ext_count = static_cast<unsigned>(word >> 48);
+    if (ext_count) {
+        if (!pe) {
+            const uint32_t local_core = static_cast<uint32_t>((word >> 40) & 0xffu);
+            for (unsigned i = 0; i < ext_count; ++i) {
+                const uint64_t w0 = static_cast<uint64_t>(args[6 + 2 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(args[7 + 2 * i]);
+                wse::CollectiveGroup<2> pair{
+                    0u, {{{device, local_core}, {device, static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
+                };
+                const wse::AllToAllVSend send{
+                    1u, static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w1 >> 40),
+                    static_cast<uint32_t>(w1)
+                };
+                wse::alltoallv(args, pair, &send, 1u, {});
+            }
+        }
+        pipe_sync();
+        return;
+    }
     const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     auto *a = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
     const auto &l = *reinterpret_cast<const dsv41::gate::Layout *>(a);
-    const unsigned cap = args[1], external = args[2], device = args[3], ids = args[5], pe = get_pe_id();
-    const uint64_t word = args[4];
-    const unsigned score = (word >> 8) & 127;
     const unsigned layer_tag = word >> 42;
     uint32_t meta[] = {unsigned(word >> 16) & 7, unsigned(word >> 19) & 127, unsigned(word >> 26) & 65535, external};
-    auto peers = [&](unsigned table) {
-        return reinterpret_cast<const peer::Endpoint *>(a + table);
+    struct PeerSend {
+        uint32_t dst_core, src_off, dst_off, bytes, notify_off;
     };
-    auto source = [&](unsigned table, unsigned index) {
-        return reinterpret_cast<uint8_t *>(peers(table)[index].sram);
+    struct InputPhase {
+        uint32_t has_recv, recv_bytes, recv_src_core, recv_notify_off, send_count;
+    };
+    auto *ws = a + l.workspace;
+    const auto &hdr = *reinterpret_cast<const dsv41::gate::CommHeader *>(ws + dsv41::gate::HeaderOff);
+    auto transfer_input = [&]() {
+        if (!pe) {
+            const auto *plan = ws + dsv41::gate::InputPlanOff;
+            const auto &in = *reinterpret_cast<const InputPhase *>(plan);
+            const auto *sends = reinterpret_cast<const PeerSend *>(plan + sizeof(InputPhase));
+            for (unsigned i = 0; i < in.send_count; ++i) {
+                wse::CollectiveGroup<2> pair{0u, {{{hdr.device, hdr.local_core}, {hdr.device, sends[i].dst_core}}}};
+                const wse::AllToAllVSend s{1u, sends[i].src_off, sends[i].dst_off, sends[i].bytes, sends[i].notify_off};
+                wse::alltoallv(args, pair, &s, 1u, {});
+            }
+            if (in.has_recv) {
+                wse::CollectiveGroup<2> pair{1u, {{{hdr.device, in.recv_src_core}, {hdr.device, hdr.local_core}}}};
+                wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
+            }
+        }
+        pipe_sync();
+        wse::init_group(args, ids >> 3).sync();
+    };
+    auto transfer_collect = [&]() {
+        using namespace dsv41::gate;
+        auto dispatch = wse::init_group(args, ids >> 3);
+        for (unsigned g = 0; g < 4; ++g) {
+            if (!pe && (hdr.hidden_gather_mask & (1u << g))) {
+                const uint8_t *tbl = ws + HiddenGatherTblBase + g * HiddenGatherTblStride;
+                if (hdr.hidden_gather_n[g] == 20u) {
+                    const auto &t = *reinterpret_cast<const Table<20> *>(tbl);
+                    wse::gather(args, t.group, t.buffers, HiddenChunkBytes);
+                } else {
+                    const auto &t = *reinterpret_cast<const Table<21> *>(tbl);
+                    wse::gather(args, t.group, t.buffers, HiddenChunkBytes);
+                }
+            }
+            pipe_sync();
+            dispatch.sync();
+        }
+        if (hdr.hidden_rep_slot) {
+            if (!pe) {
+                const auto *perm = ws + PermOff;
+                for (unsigned local = 0; local < 20; ++local)
+                    peer::copy_bytes(
+                        ws + HiddenRetSrcOff + local * HiddenChunkBytes,
+                        ws + HiddenGatherDstOff + perm[local] * HiddenChunkBytes, HiddenChunkBytes
+                    );
+                pipe_sync();
+                const auto &ag = *reinterpret_cast<const Table<4> *>(ws + HiddenAgTblOff);
+                wse::allgather(args, ag.group, ag.buffers, HiddenRetBytes);
+                pipe_sync();
+                for (unsigned g = 0; g < 4; ++g) {
+                    for (unsigned k = 0; k < 20; ++k) {
+                        const unsigned shard = g * 20u + k;
+                        for (unsigned row = 0; row < 8; ++row) {
+                            peer::copy_bytes(
+                                a + l.full + (row * 80u + shard) * 128u,
+                                ws + HiddenAgDstOff + shard * HiddenChunkBytes + row * 128u, 128u
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        pipe_sync();
+        dispatch.sync();
+        if (!pe && hdr.sel_gather_n) {
+            const uint8_t *tbl = ws + SelGatherTblOff;
+            if (hdr.sel_gather_n == 8u) {
+                const auto &t = *reinterpret_cast<const Table<8> *>(tbl);
+                wse::gather(args, t.group, t.buffers, SelBytes);
+            } else {
+                const auto &t = *reinterpret_cast<const Table<9> *>(tbl);
+                wse::gather(args, t.group, t.buffers, SelBytes);
+            }
+        }
+        pipe_sync();
+        dispatch.sync();
+        if (!pe && hdr.sel_is_root) {
+            const auto *perm = ws + PermOff + 32;
+            for (unsigned i = 0; i < 8; ++i)
+                peer::copy_bytes(
+                    ws + SelBcastSrcOff + i * SelBytes, ws + SelGatherDstOff + perm[i] * SelBytes, SelBytes
+                );
+            pipe_sync();
+        }
+        if (!pe && meta[0] >= 1 && meta[0] <= 3 && hdr.is_slot_root) {
+            const auto &sb = *reinterpret_cast<const Table<3> *>(ws + SelBcastTblOff);
+            wse::broadcast(args, sb.group, sb.buffers, SelFullBytes);
+        }
+        pipe_sync();
+        dispatch.sync();
+    };
+    auto transfer_dispatch = [&]() {
+        using namespace dsv41::gate;
+        if (!pe && hdr.disp_bcast_n) {
+            if (hdr.is_slot_root) {
+                uint8_t *field = a + (meta[0] == 4 ? l.full : l.dispatch);
+                peer::copy_bytes(ws + DispBcastSrcOff, field, hdr.disp_bcast_bytes);
+                pipe_sync();
+            }
+            const uint8_t *tbl = ws + DispBcastTblOff;
+            if (hdr.disp_bcast_n == 24u) {
+                const auto &t = *reinterpret_cast<const Table<24> *>(tbl);
+                wse::broadcast(args, t.group, t.buffers, hdr.disp_bcast_bytes);
+            } else {
+                const auto &t = *reinterpret_cast<const Table<36> *>(tbl);
+                wse::broadcast(args, t.group, t.buffers, hdr.disp_bcast_bytes);
+            }
+        }
+        pipe_sync();
+        wse::init_group(args, ids >> 3).sync();
     };
     operator_linx::invoke(args, [&] {
         auto dispatch = wse::init_group(args, ids >> 3);
         pipe_sync();
         dispatch.sync();
+        transfer_input();
         if (score < 80) {
             auto barrier = wse::init_group(args, ids & 7);
-            auto lane = peer::mixed_group(a + l.scores, 12288, score, 80, peers(l.score_peers), device, &barrier);
-            auto *x = l.x ? a + l.x : source(l.source, 0);
-            if (l.source && l.x) exchange::gather_input(pe, peers(l.source)[0], x, 1024);
+            auto *x = l.x ? a + l.x :
+                            reinterpret_cast<uint8_t *>(reinterpret_cast<const peer::Endpoint *>(a + l.source)->sram);
             pipe_sync();
             barrier.sync();
             auto *scores = reinterpret_cast<float *>(a + l.scores);
@@ -279,14 +405,15 @@ extern "C" void kernel_entry(int64_t *args) {
             );
             pipe_sync();
             barrier.sync();
-            gate_sum(score, pe, scores, lane, allreduce::Phase::Reduce);
-            pipe_sync();
-            barrier.sync();
-            gate_sum(score, pe, scores, lane, allreduce::Phase::Gather);
+            if (!pe) {
+                const auto *group_tbl = reinterpret_cast<const wse::CollectiveGroup<80> *>(a + l.collective_table);
+                const auto *bufs = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(group_tbl + 1);
+                wse::allreduce<float>(args, *group_tbl, *bufs, 12288, wse::ReduceOp::SUM);
+            }
             pipe_sync();
             barrier.sync();
             gate_select(
-                score, pe, scores, reinterpret_cast<float *>(a + l.bias),
+                score, pe, reinterpret_cast<float *>(a + l.reduced), reinterpret_cast<float *>(a + l.bias),
                 reinterpret_cast<Selection *>(a + l.selection),
                 reinterpret_cast<gate_math::RadixScratch *>(a + l.scratch)
             );
@@ -298,25 +425,7 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *count = reinterpret_cast<uint64_t *>(meta[0] ? s + cap * 160 : q);
         auto *map = reinterpret_cast<Origin *>(count + 1);
         auto *full = reinterpret_cast<__bf16 *>(a + l.full);
-        if (meta[0] && !meta[1]) {
-            exchange::gather_rows(
-                pe, 8, 80, exchange::UniformColumns{128},
-                [&](unsigned i, uint64_t) {
-                    return source(l.x_peers, i);
-                },
-                a + l.full
-            );
-            if (meta[0] != 4)
-                exchange::gather_rows(
-                    pe, 1, 8, exchange::UniformColumns{48},
-                    [&](unsigned i, uint64_t) {
-                        return source(l.selection_peers, i);
-                    },
-                    a + l.selected
-                );
-        }
-        pipe_sync();
-        dispatch.sync();
+        transfer_collect();
         if (meta[0] && meta[0] != 4 && !meta[1]) {
             auto *selected = reinterpret_cast<Selection *>(a + l.selected);
             auto *pairs = reinterpret_cast<Pair *>(a + l.pair);
@@ -336,13 +445,7 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         pipe_sync();
         dispatch.sync();
-        if (meta[1]) {
-            if (meta[0] == 4) {
-                exchange::gather_input(pe, peers(l.shared)[0], a + l.full, 81920);
-            } else exchange::gather_input(pe, peers(l.root)[0], q, 8 + cap * 5288);
-        }
-        pipe_sync();
-        dispatch.sync();
+        transfer_dispatch();
         if (meta[0] == 4) {
             pack_shared_input(pe, meta, count, map, full, q, s);
         }

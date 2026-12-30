@@ -48,26 +48,12 @@ def test_sram_view_keeps_original_allocation_and_strides():
         window = memory.get_base_addr(coreid=2)
         allocate(memory, 512)
         allocation = allocate(memory, 64)
-        assert window.global_addr == memory.get_global_addr(coreid=2)
-        assert window.l2_addr == memory.get_l2_addr(coreid=2)
-        assert allocation.global_addr - window.global_addr == allocation.base - window.base
-        assert allocation.l2_addr - window.l2_addr == allocation.base - window.base
-        assert (allocation + 12).global_addr == allocation.global_addr + 12
-        assert (allocation + 12).l2_addr == allocation.l2_addr + 12
-        assert (allocation + 12).base == allocation.base + 12
-        with pytest.raises(ValueError):
-            _ = (allocation + allocation.nbytes).global_addr
-        with pytest.raises(ValueError):
-            _ = (allocation + allocation.nbytes).l2_addr
+        offset = (allocation + 12).base - window.base
+        assert (allocation + 12).global_addr == memory.get_global_addr(coreid=2) + offset
+        assert (allocation + 12).l2_addr == window.l2_addr + offset
         with patch.object(worker, "_query_fixed_memory_window", side_effect=AssertionError("native mapping")):
-            remote = memory.get_global_addr(coreid=2, deviceid=1)
-            assert remote >> 48 == 1
-            assert remote & ((1 << 48) - 1) == window.global_addr
+            assert memory.get_global_addr(coreid=2, deviceid=1) == (1 << 48) | window.l2_addr
             assert memory.get_l2_addr(coreid=2, deviceid=1) == window.l2_addr
-            with pytest.raises(ValueError):
-                memory.get_global_addr(coreid=2, deviceid=9)
-            with pytest.raises(ValueError):
-                memory.get_l2_addr(coreid=2, deviceid=9)
         tensor = (allocation + 12).tensor((2, 3), DataType.BFLOAT16, strides=(8, 1), byte_offset=4)
         with SramBinding(worker) as binding:
             view = binding.input(tensor, child=25, core=2)

@@ -150,11 +150,11 @@ def _require_worker_id(value: Any, *, argument: str, role: str = "NEXT_LEVEL") -
 
 
 def _split_next_level_args(
-    args: TaskArgs, chip: ChipCallable | None, worker: Any = None
+    args: TaskArgs, chip: ChipCallable | None, worker: Any = None, peer_bindings: dict | None = None
 ) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
     if not isinstance(args, TaskArgs):
         raise TypeError("NEXT_LEVEL submit expects TaskArgs")
-    sidecar = _remote_sidecar_for(args)
+    sidecar = _remote_sidecar_for(args, peer_bindings)
     if chip is not None:
         if worker is not None and worker._host_buffers is not None:
             # A caller can reuse mutable TaskArgs between Host admission and native publication.
@@ -921,16 +921,15 @@ class Orchestrator:
             )
             if any(remote_chips) and domains:
                 _bind_group_domain_slots(plan, domains, worker_ids, args_list)
-        c_args_list = []
-        explicit_remote_sidecars = []
-        has_explicit_remote_sidecar = False
+        c_args_list, explicit_remote_sidecars, peer_bindings = [], [], {}
         for args, target_id in zip(args_list, worker_ids):
-            c_args, sidecar = _split_next_level_args(args, chip, self._worker if template is None else None)
+            c_args, sidecar = _split_next_level_args(
+                args, chip, self._worker if template is None else None, peer_bindings
+            )
             if sidecar is not None and self._worker is not None:
                 c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id, context_domains)
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
-            has_explicit_remote_sidecar = has_explicit_remote_sidecar or sidecar is not None
         if target_namespace == "REMOTE_TASK_DISPATCHER" or any(remote_chips):
             remote_sidecars = [
                 (sidecar if sidecar is not None else _empty_remote_sidecar_for(c_args))
@@ -942,7 +941,7 @@ class Orchestrator:
                 if sidecar is not None and target_namespace != "REMOTE_TASK_DISPATCHER" and not remote_chip:
                     raise TypeError("RemoteTensorRef requires a remote target")
         else:
-            if has_explicit_remote_sidecar:
+            if any(sidecar is not None for sidecar in explicit_remote_sidecars):
                 raise TypeError("RemoteTensorRef is only supported for Direct MPI NEXT_LEVEL submits")
             remote_sidecars = None
         if remote_sidecars is not None:
@@ -991,7 +990,9 @@ class Orchestrator:
                 )
                 if worker._names_device_allocation(c_args):
                     member_checks.append((g, c_args))
-        needs_prov = bool(member_checks or ccu_domains)
+        if peer_bindings and (worker is None or not local_group or not worker._fixed_global_windows):
+            raise ValueError("peer Tensor arguments require a local WSE group with logical addressing")
+        needs_prov = bool(member_checks or ccu_domains or peer_bindings)
         prov_guard: Any = worker._child_prov_lock if worker is not None and needs_prov else contextlib.nullcontext()
         with prov_guard:
             group_uses = None
@@ -1019,6 +1020,8 @@ class Orchestrator:
                         eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
                         worker_ids[index],
                     )
+            if peer_bindings and worker is not None:
+                worker._bind_wse_peer_tensors(worker_ids, c_args_list, [peer_bindings.get(a, ()) for a in args_list])
             bind_arguments(self._worker, worker_ids, c_args_list, args_list)
             views = (
                 worker._prepare_mpi_submission(remote_sidecars)
@@ -1134,7 +1137,7 @@ class Orchestrator:
     # duration of the alloc / release handshake)
     # ------------------------------------------------------------------
 
-    def allocate_domain(
+    def allocate_domain(  # noqa: PLR0913 -- domain configuration and storage options
         self,
         *,
         name: str,
@@ -1146,6 +1149,7 @@ class Orchestrator:
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
+        window_buffers: dict[int, Buffer] | None = None,
         bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Create a domain using L3 chip ids or L4 ``(node, chip)`` members.
@@ -1184,6 +1188,12 @@ class Orchestrator:
         submit tasks, issue Worker/control operations, or release the domain.
         Failure rolls back creation; live CPU exports can defer physical cleanup.
 
+        Alternatively, pass ``window_buffers={member_id: buffer, ...}`` to borrow
+        one live Host Buffer per member from this Worker's create_buffer().
+        Their common size determines window_size. Contents are preserved.
+        Do not combine with initializer or bindings. Order conflicting uses
+        yourself and wait for domain.freed before releasing the Buffers.
+
         On L3 wsesim, ``bindings={name: {"source": gm_tensor, "reader_ranks": [...]}}``
         maps existing home-GM pages read-only into selected members instead of allocating.
         Reader ranks index ``members``. Sources must be contiguous, exclusive, exact
@@ -1207,6 +1217,7 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            window_buffers=window_buffers,
             bindings=bindings,
             reuse=False,
         )
@@ -1222,11 +1233,13 @@ class Orchestrator:
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
+        window_buffers: dict[int, Buffer] | None = None,
         bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Return the same live handle on an exact configuration match, otherwise create it.
 
         Member order, full buffer definitions, window request, retention and topology must match.
+        Borrowed windows must match by Buffer identity and generation in member order.
         A hit neither allocates nor initializes the existing window, even if a
         different ``initializer`` is supplied. The callback is not retained or
         compared as configuration. Recreating a released domain initializes again.
@@ -1241,11 +1254,12 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            window_buffers=window_buffers,
             bindings=bindings,
             reuse=True,
         )
 
-    def _domain(
+    def _domain(  # noqa: PLR0913 -- shared domain configuration
         self,
         name,
         members,
@@ -1256,6 +1270,7 @@ class Orchestrator:
         workspace_engines=(),
         memory_source=AddressSpace.DEVICE,
         initializer=None,
+        window_buffers=None,
         bindings=None,
         reuse,
     ):
@@ -1271,6 +1286,7 @@ class Orchestrator:
             workspace_engines=workspace_engines,
             memory_source=memory_source,
             initializer=initializer,
+            window_buffers=window_buffers,
             bindings=bindings,
         )
 
@@ -1693,9 +1709,6 @@ class Orchestrator:
         finally:
             # The handle can cache a native error and its traceback.
             del task
-
-    def _wait_run_accepted(self, task: _RootTask) -> None:
-        self._o._wait_run_accepted(task)
 
     def _run_accepted(self, run_id: int) -> bool:
         return bool(self._o._run_accepted(run_id))

@@ -169,9 +169,10 @@ def _host_urma_skips(host, scene):
     skips = {
         f"{host}::{scene}::test_run[{blocks}-{mode}]": pcie_reason
         for blocks in ("single_aiv", "multi_aiv")
-        for mode in ("serial", "staged")
+        for mode in ("serial", "staged", "borrowed")
     }
-    skips[f"{host}::test_mpi_host_urma"] = pcie_reason
+    for mode in ("allocated", "borrowed"):
+        skips[f"{host}::test_mpi_host_urma[{mode}]"] = pcie_reason
     return skips
 
 

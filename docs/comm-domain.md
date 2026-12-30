@@ -197,11 +197,19 @@ retained resources can queue early when they target the same set of
 chips and submit one call per chip with no pending dependencies or
 diagnostics. Submit calls individually or through
 `submit_next_level_group`. L3 compares the chip sets while preserving
-each group's argument order. Every
-participating chip must accept the predecessor and prepare the successor
-for native launch. A recorded predecessor error prevents early activation.
+each group's argument order. The predecessor must have closed submission
+and every chip must have accepted its dispatch without a known error.
 No declaration is needed, even when both runs read the same Device or
 local Host window.
+
+When all local chips support staging a second run, L3 can authorize
+each call in its initial `TASK_READY` frame. This applies to individual
+calls, Groups and runs that combine both. Each chip binds and enqueues
+behind its own predecessor as soon as local resources allow, even while
+another chip is preparing. If the frame was staged before permission
+arrived, a prepared chip can receive `ACTIVATE` independently.
+An explicit `success_predecessor` holds execution until the predecessor
+succeeds.
 
 **Ordered activation on A3 and A5 Direct MPI.** With `host_build_graph`,
 a standalone or parent-dispatched L3 can enqueue two adjacent runs using
@@ -343,7 +351,53 @@ default domain also exposes imported peer windows. On A5, URMA and RDMA domains
 leave peer window slots zero and provide peer MRs in their respective workspaces.
 For Host-source domains, peer access follows the platform rules below. Use `buffers[name].tensor(shapes, dtype)` to pass a local slice to a task.
 
-On both A5 and A2/A3, each owner reserves its POSIX backing before mapping and
+### Borrow existing Host Buffers
+
+An initialized L3 Worker can lend a whole Host Buffer to each domain member.
+For example, create and populate the Buffers once, then bind them in the
+Worker's orchestration callback before submitting any tasks.
+
+```python
+windows = {member: worker.create_buffer(32768) for member in (0, 1)}
+for member, source in windows.items():
+    with source.host_view() as data:
+        data[:] = bytes([member + 1]) * len(data)
+
+def model(orch, args, config):
+    domain = orch.get_or_allocate_domain(
+        name="table",
+        members=[0, 1],
+        window_buffers=windows,
+        buffers=[CommBufferSpec("table", "float32", 8192, 32768)],
+        memory_source=AddressSpace.HOST,
+        retain_after_run=True,
+    )
+    # Submit consumers of domain.member(rank).buffers["table"] here.
+```
+
+Both allocation methods accept `window_buffers`. Keys must match the public
+Worker IDs in `members` exactly. Member order determines rank. Supply distinct, live,
+read/write Host Buffers from this Worker's `create_buffer()`. Their common
+positive, 64-byte-aligned byte size determines `window_size`. An explicit
+size must match. The same `buffers` layout applies to every rank. Reuse checks
+each Buffer's identity and generation in rank order. Omit `initializer` and
+`bindings` when lending storage.
+
+Binding neither clears the data nor allocates another payload window. Each L2
+imports only the windows its engine needs. The Buffer layer maps named shared
+memory or a descriptor received through same-host Direct MPI. The domain keeps
+these process-local mappings separate from the task import cache. The platform
+registers their addresses and unregisters them before L2 returns the mappings.
+ACL registration can cover full pages, while the domain exposes exactly the
+Buffer's logical size. Order conflicting accesses through all aliases, including
+the original Buffer. A retained domain holds the storage across Runs. Calling
+`release()` inside a callback can leave readers in flight. Wait for `domain.freed`
+before releasing the original Buffers with `worker.release_buffer()`.
+Each domain returns only its own borrow. If another domain still holds the same
+Buffer, the release error identifies that domain. Tasks and CPU views must also
+finish using the Buffer. If cleanup is unconfirmed the Worker protects storage through teardown.
+
+Without `window_buffers`, each L2 on A5 and A2/A3 reserves its POSIX backing before mapping and
 registering it. If tmpfs lacks space, domain creation fails and the existing
 rollback releases the partial allocation.
 
@@ -352,16 +406,16 @@ rollback releases the partial allocation.
 L3 A5 `tensormap_and_ringbuffer` and `host_build_graph` domains
 accept `memory_source=AddressSpace.HOST` with `workspace_engines=()` for
 synchronous peer MTE reads on PR and DT.
-The default remains `AddressSpace.DEVICE`. Each participating L2 owns independent
-Host shared memory, maps it to its Device, and optionally registers an URMA
+The default remains `AddressSpace.DEVICE`. Each participating L2 maps its Host
+window to its Device and optionally registers an URMA
 workspace with `workspace_engines=("urma",)` on TMR or HBG. Other Host workspace engines and
 L4 Host domains are rejected before allocation.
 
 The L3 creator accesses the rank's entire Host window through
 `domain.member(rank).buffers[name].shm.buf` and selects a named slice with
 `domain.buffer_range(name)`. Its `.tensor(...)` already addresses the named
-slice through the owning Device's mapping. L2 owns allocation and unlink;
-L3 borrows the `SharedMemory` mapping until domain release. CPU access is explicit and
+slice through the owning Device's mapping. L3 borrows the CPU view until
+domain release. CPU access is explicit and
 requires ordering against Device tasks. With an empty workspace list, each requester
 imports peer Host windows and registers its own Device mappings, indexed by
 domain member order in `windowsIn`. Only local `windowsOut` is populated.
@@ -375,7 +429,7 @@ addressing, and the retained Engram-table example.
 ### A2/A3 Host-source windows
 
 Onboard L3 `tensormap_and_ringbuffer` domains use the same Host-source API.
-As on A5, L2 creates and unlinks its rank's POSIX backing and L3 borrows the CPU
+Unless a Buffer is supplied, L2 creates and unlinks its rank's POSIX backing and L3 borrows the CPU
 mapping. Worker teardown reclaims orphan windows in the startup namespace after
 the relevant L2 children or enclosing process group have exited.
 Local reads use MTE. Request `workspace_engines=("sdma",)` to map peer windows
@@ -383,7 +437,7 @@ and publish the local Worker's SDMA workspace in the domain's `CommContext`.
 The kernel reads the source address from `windowsIn[peer]`. CPU access and
 release use the same borrowed views and fences as on A5.
 
-Both MTE and SDMA require the installed stack to register POSIX mappings.
+Both MTE and SDMA require the installed stack to register the Host mappings.
 The CANN 9.0 [`aclrtHostRegister` documentation](https://www.hiascend.com/doc_center/source/zh/canncommercial/900/API/runtimeapi/aclcppdevg_03_1804.html)
 specifies runtime-allocated page-locked memory on Linux 5.10 and earlier.
 A3 onboard MTE and SDMA passed with CANN 9.0.0 on HCE kernel `5.10.0-182.0.0.95.r1941_123.hce2.aarch64`.
@@ -1546,17 +1600,17 @@ whole-operator completion boundary. The kernels run in order on each chip.
 For [ordered activation](#declaring-domains-for-early-enqueue), the
 predecessor must have closed submission, all dispatches must be accepted,
 and no error may be known. Both runs must retain their runtime resources.
-Each successor callable must be natively prepared before the group can
-activate. Local completion cannot fence a remote read. Follow the
+An eligible local Group can receive permission before any member has
+finished native preparation. Local completion cannot fence a remote read.
+Follow the
 [two caller obligations](#caller-responsibilities-for-asynchronous-runs).
 
 For a successor made of singles, a complete declaration can independently
 authorize activation before all chips are prepared. The declaration must
 establish disjoint domains and no conflicting tensor accesses against
-every earlier parent. A group always requires the full set of
-native preparations for ordered activation, even without a domain fence.
-If neither condition for early activation holds, the communication
-constraint keeps the whole-parent physical END fence.
+every earlier parent. Groups require ordered activation even without a
+domain fence. If neither condition for early activation holds, the
+communication constraint keeps the whole-parent physical END fence.
 
 This constraint is registered before allocation side effects and removed only after confirmed physical release (or confirmed rejection on every rank); logical release and unknown cleanup do not remove it. Multiple allocations retain independent constraints. Releasing the last one restores ordinary early activation. No Python result observation or cleanup is required to advance this execution boundary. An explicit success predecessor separately holds activation until its complete result succeeds, even when resource declarations are independent. On A2/A3, a resource-complete held successor with native owner proof can enqueue behind a device execution gate. Its private AICPU and AICore streams wait on notifications from an independent release stream. GO requires complete predecessor success and the local execution queue front; CANCEL exits both entry wrappers before user work. The private streams do not queue a predecessor event wait, so cancellation can drain independently. This path excludes caller-owned submissions, auxiliary communication workspaces and device diagnostics. Other supported paths retain preparation-only admission until activation. Executable ABI 2 symbols are verified before accepting the device binaries. Unknown partial submission retains resources and poisons admission; it is not reported as a clean cancellation. The existing failure contract remains conservative: all launched consumers must prove last use before their loans retire. Result observation retains the SDK stream synchronization verdict; a device completion record alone does not replace it. An unknown drain or partially failed launch retains storage, and poisoned communication cleanup refuses domain release, session destruction and reset. This does not promise transparent recovery after a failed communication run. Explicit domain release continues to use ordered cleanup.
 

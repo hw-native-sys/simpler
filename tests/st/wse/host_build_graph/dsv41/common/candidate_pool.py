@@ -166,7 +166,7 @@ class Publication:
                     or destination.device_id != self.devices[destination.child]
                     or frame is None
                     or frame.root != (root.child, root.core)
-                    or frame.slots["block"][1] != (40 if destination is root else 80)
+                    or frame.slots["block"][1] != 40
                 ):
                     raise ValueError("C1 candidate copy differs from the ordered root")
         expected = tuple(scan.outputs["selection_fa"].values()) + tuple(pool.values())

@@ -541,7 +541,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                     // Shared lock-free words survive the real Worker's fork on both
                     // supported host OSes, without a process-shared pthread extension.
                     struct SharedProgress {
-                        int values[46];
+                        int values[48];
                         bool echo_inputs = false;
                         bool refuse_allocation = false;
                         bool declined_overlap = false;
@@ -637,6 +637,8 @@ def kernel_symbol_runtime(tmp_path_factory):
                     int simpler_launch_run(DeviceContextHandle, RuntimeHandle storage) {
                         auto *run = static_cast<ProgressRun *>(storage);
                         if (const int refusal = test_progress_get(7)) return refusal;
+                        if (run->ordinal == 1 && test_progress_get(46) && !test_progress_wait(47, 1, 10000))
+                            return -93;
                         if (run->descriptor.accepted_state)
                             __atomic_store_n(run->descriptor.accepted_state,
                                 run->descriptor.accepted_value, __ATOMIC_RELEASE);
@@ -1428,13 +1430,20 @@ class TestWorkerNativeChip:
         try:
             assert control.test_progress_wait(30, 1, 3000)
             control.test_progress_set(9, 0)
+            # B needs A's acceptance to receive permission on its first frame.
+            deadline = time.monotonic() + 3
+            while not worker._orch._run_accepted(first._run_id):  # noqa: SLF001
+                assert time.monotonic() < deadline, "A never reached native acceptance"
+                time.sleep(0.001)
             observer.start()
             wait_for_word(request_words, 1)
             second = worker.submit(handle)
-            wait_for_word(frame_states, worker_module._PREPARE_READY)
+            wait_for_word(frame_states, worker_module._TASK_READY)
             control.test_progress_set(31, 1)
 
             assert control.test_progress_wait(0, 2, 2000), "B must prepare while A's result is still pending"
+            assert control.test_progress_wait(1, 2, 2000), "B must launch before A's observer returns"
+            assert control.test_progress_get(40) == 1, "B must join A's FIFO"
             assert observer.is_alive()
         finally:
             for release in (31, 28, 16, 3):
@@ -1495,8 +1504,10 @@ class TestWorkerNativeChip:
         worker, control, handle = l3_progress_owner
         control.test_progress_set(26, 1)
         control.test_progress_set(29, 1)
+        # Hold A's native acceptance until the parent has sent B without
+        # permission. This exercises a real delayed ACTIVATE.
+        control.test_progress_set(46, 1)
         first = worker.submit(handle)
-        assert control.test_progress_wait(1, 1, 5000)
         second = worker.submit(handle)
         result = []
         waiter = None
@@ -1549,6 +1560,9 @@ class TestWorkerNativeChip:
                 result.append(error)
 
         try:
+            wait_entry(2, lambda row: row["state"] == worker_module._IDLE)
+            assert control.test_progress_get(1) == 0
+            control.test_progress_set(47, 1)
             assert control.test_progress_wait(27, 1, 5000), "B must be inside the existing native prepare leaf"
             waiter = threading.Thread(target=wait_first)
             waiter.start()
@@ -1596,6 +1610,7 @@ class TestWorkerNativeChip:
             assert not result, "A observer must still be held by the existing transport leaf"
             assert launched == 2, "A's requested observer blocked the already parent-authorized successor B"
         finally:
+            control.test_progress_set(47, 1)
             control.test_progress_set(31, 1)
             control.test_progress_set(28, 1)
             control.test_progress_set(3, 1)

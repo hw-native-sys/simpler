@@ -43,32 +43,23 @@ struct WseLaunchRecords {
     std::vector<WseTensorWait> tensor_waits;
     std::vector<WseReleaseUse> releases;
     std::vector<WseGroupDefinition> groups;
-    std::vector<WseBoundaryView> boundary_views;
     std::unordered_map<uint32_t, uint32_t> current_groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
-};
-struct WseIndependentGmView {
-    WseBoundaryView view;
-    uint32_t task;
 };
 struct WseLaunchState {
     explicit WseLaunchState(
         const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
         const std::vector<wse::SramAllocation> &local_windows, uint32_t device, const ChipTaskArgs &boundary,
-        const PlatformChipArgs &accepted, int32_t pool_count, bool communication_enabled
+        const PlatformChipArgs &accepted, int32_t pool_count
     ) :
         global_windows(windows),
         sync_windows(sync),
-        communication_enabled(communication_enabled),
         sram(local_windows, device, boundary, accepted, pool_count) {
         launches.device_id = device;
     }
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
     const std::vector<wse::KernelSyncWindow> &sync_windows;
-    bool communication_enabled;
-    // Actual ordinary task operands/Graph invocation boundaries; not registrations or persistent grants.
-    std::vector<WseIndependentGmView> independent_gm_views;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
     wse::AutoSram sram;

@@ -101,7 +101,7 @@ class FixedDeviceMemory:
         source = self.device_id
         with worker._fixed_memory_lock:
             origins = {
-                window.identity: worker._fixed_global_base(source, core)
+                window.identity: worker._fixed_global_windows.get((source, core))
                 for (device, core), window in worker._fixed_sram_windows.items()
                 if device == source
             }

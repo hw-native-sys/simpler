@@ -450,7 +450,7 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
         domains = {device // width for device in devices}
         expected = {"gm", "address-space"} | {f"{kind}-{domain}" for kind in ("sram", "sync") for domain in domains}
         if width == 1 and hardware_spec().get("batcher_gm_bytes", 0):
-            expected |= {"batcher-space", *(f"batcher-{device}" for device in devices)}
+            expected.update(f"batcher-{device}" for device in devices)
         assert {path.name for path in directory.iterdir()} == expected
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0

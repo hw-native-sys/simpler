@@ -51,7 +51,8 @@ class Program:
     def register(self, worker, args=None):
         signature = [D.INOUT] * 120 + [D.SCALAR] * 123
         if args is not None:
-            signature = [D.INOUT] * 120 + [D.IN] * (args.tensor_count() - 120) + [D.SCALAR] * args.scalar_count()
+            blocks = args.scalar_count() - 3
+            signature = [D.INOUT] * blocks + [D.IN] * (args.tensor_count() - blocks) + [D.SCALAR] * args.scalar_count()
         return worker.register(
             ChipCallable.build(
                 platform=self.platform,
@@ -145,7 +146,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, compensated_projec
             ),
         )
 
-    compute = core("compensated" if compensated_projection else "standard", [D.INOUT] + [D.SCALAR] * 4)
+    compute = core("compensated" if compensated_projection else "standard", [D.INOUT, D.IN] + [D.SCALAR] * 14)
     source = root / "orchestration/orchestration.cpp"
     orchestration = compiler.compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return Program(compute, orchestration, platform)
@@ -204,13 +205,13 @@ def _header(binding, *, group_ids):
 
 
 def stage_views(binding, *, group_ids):
-    return root_arguments(binding, _header(binding, group_ids=group_ids), ())
+    return root_arguments(binding, _header(binding, group_ids=group_ids), (), ranks=len(binding["words"]))
 
 
 def arguments(binding, *, group_ids):
     header = _header(binding, group_ids=group_ids)
     sources = tuple(view for row in binding["sources"] for view in row.values())
-    return root_arguments(binding, header, sources)
+    return root_arguments(binding, header, sources, ranks=len(binding["words"]))
 
 
 def launch(worker, program, binding, *, group_ids, config=None):
@@ -281,7 +282,7 @@ def build_combine_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.INOUT, D.INOUT, D.IN] + [D.SCALAR] * 4,
+        signature=[D.INOUT, D.IN] + [D.SCALAR] * 16,
         binary=compiler.compile_incore(
             str(root / "incore/combine.cpp"),
             core_type="",

@@ -14,8 +14,9 @@
 #include "index_projection.h"
 #include "../../../../common/linx_core_context.h"
 #include "../../../../common/index_cache_tile.h"
-#include "../../../../common/allreduce/inplace.h"
-#include "../../../../common/exchange/indexed_rows.h"
+#include <wse/collective.h>
+#include "../../../../common/peer.h"
+#include "../../../../common/peer_binding.h"
 #include "../orchestration/layout.h"
 
 namespace {
@@ -36,76 +37,6 @@ using namespace dsv41::c2_compressor;
 uint8_t *data(const Tensor &tensor) {
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) +
            tensor.start_offset * (tensor.dtype == DataType::BFLOAT16 ? 2 : 1);
-}
-
-inline unsigned offset(unsigned job, unsigned pe) { return job / 4 * 2048 + pe * 512 + job % 4 * 128; }
-
-void reduce(const Layout &layout, uint8_t *base, unsigned pe) {
-    if (layout.reducer == Missing) return;
-    auto *partial = base + Partial;
-    const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table);
-    uint64_t sources[80];
-    for (unsigned i = 0; i < 80; ++i)
-        sources[i] = reinterpret_cast<uint64_t>(exchange::range(table[i], 0, 32768));
-    // The receiver owns a chunk number, while the table preserves the original projection rank order.
-    const peer::Group lane{partial, 32768, layout.reducer, 80, sources};
-    allreduce::sum_inplace<2 * Rows, ColsPerPe, Channels, 80>(
-        lane, {reinterpret_cast<float *>(partial) + pe * ColsPerPe}, allreduce::Phase::Reduce
-    );
-}
-
-unsigned gather_pairs(const Layout &layout, uint8_t *base, unsigned pe, bool odd) {
-    if (layout.pool == Missing) return 0;
-    const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table);
-    const auto *routes = base + layout.routes;
-    unsigned next = 0;
-    for (unsigned kind = 0; kind < 2; ++kind)
-        for (unsigned side = odd && !layout.pool; side < 2; ++side) {
-            const auto token = 2 * layout.pool + side - unsigned(odd);
-            for (unsigned chunk = 0; chunk < ChunksPerRow; ++chunk) {
-                const unsigned job = (kind * Rows + token) * ChunksPerRow + chunk;
-                if (job == layout.reducer) continue;
-                const unsigned at = offset(job, pe);
-                exchange::read_indexed_row(table[routes[next++]], at / 128, 128, 1, base + Partial + at);
-            }
-        }
-    return next;
-}
-
-void save_carry(const Layout &layout, uint8_t *base, unsigned pe, unsigned next) {
-    const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table);
-    const auto *routes = base + layout.routes;
-    for (unsigned kind = 0; kind < 2; ++kind)
-        for (unsigned chunk = 0; chunk < ChunksPerRow; ++chunk) {
-            const auto job = (kind * Rows + Rows - 1) * ChunksPerRow + chunk;
-            const auto at = offset(job, pe);
-            auto *out = base + layout.next_carry + kind * 2048 + pe * 512 + chunk * 128;
-            exchange::read_indexed_row(table[routes[next++]], at / 128, 128, 1, out);
-        }
-}
-
-void save_state(const Layout &layout, uint8_t *base, unsigned pe, unsigned next, bool odd) {
-    const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.table);
-    const auto *routes = base + layout.routes;
-    const unsigned token = odd ? 7 : 6;
-    const unsigned first = 4 * token + 2 * (layout.state % 2);
-    const bool shared = !odd && layout.pool == 3;
-    const bool in_gate = layout.reducer == first + 32 || layout.reducer == first + 33;
-    auto *target = base + Partial + token * 2048 + 256 * layout.state + (in_gate ? 16384 - 256 : 0);
-    if (shared) {
-        // The pooled left token already supplied both branches. The public state is contiguous K then G.
-        if (pe < 2) peer::copy_bytes(target + 256 + pe * 128, target + 16384 + pe * 128, 128);
-        return;
-    }
-    for (unsigned i = 0; i < 4; ++i) {
-        const unsigned job = first + (i / 2) * 32 + i % 2;
-        if (job == layout.reducer) continue;
-        if (pe == i) {
-            const auto at = offset(job, layout.state / 2);
-            exchange::read_indexed_row(table[routes[next]], at / 128, 128, 1, target + i * 128);
-        }
-        ++next;
-    }
 }
 
 __attribute__((noinline)) void write_main_row(
@@ -138,7 +69,7 @@ void pool_and_normalize(
 ) {
     const unsigned col = pe * ColsPerPe;
     const unsigned right_token = 2 * layout.pool + 1 - unsigned(odd);
-    auto *right = reinterpret_cast<float *>(base + Partial) + right_token * Channels + col;
+    auto *right = reinterpret_cast<float *>(base + layout.exchange + ArDstOff) + right_token * Channels + col;
     const auto from_carry = odd && layout.pool == 0;
     auto *left = from_carry ? reinterpret_cast<float *>(base + (batch ? layout.next_carry : layout.carry)) + col :
                               right - Channels;
@@ -153,6 +84,9 @@ void pool_and_normalize(
     };
     auto *a = output(2 * pe), *b = output(2 * pe + 1);
     normalize_and_store(first, second, reinterpret_cast<float *>(base + layout.gamma) + col, a, b);
+    pipe_sync();
+    peer::copy_bytes(base + layout.exchange + PoolPackOff + (2 * pe) * 128, a, 128);
+    peer::copy_bytes(base + layout.exchange + PoolPackOff + (2 * pe + 1) * 128, b, 128);
     if (home) {
         pipe_sync();
         write_main_row(
@@ -163,7 +97,45 @@ void pool_and_normalize(
 
 void compress(int64_t *args) {
     auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
+    struct StridedSend {
+        uint32_t dst_core, src_off, dst_off, notify_off;
+        uint32_t count, stride, bytes;
+    };
+    struct InputPhase {
+        uint32_t device, local_core;
+        uint32_t has_recv, recv_bytes, recv_src_core, recv_notify_off, send_count;
+    };
+    auto push_strided = [&](uint32_t device, uint32_t local_core, const StridedSend &s) {
+        wse::AllToAllVSend entries[8];
+        for (uint32_t j = 0; j < s.count; ++j)
+            entries[j] = {1u, s.src_off + j * s.stride, s.dst_off + j * s.bytes, s.bytes, s.notify_off};
+        wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, s.dst_core}}}};
+        wse::alltoallv(args, pair, entries, s.count, {});
+    };
+    if (args[2] == 80) {
+        if (!get_pe_id()) {
+            const uint64_t dev_core = static_cast<uint64_t>(args[3]);
+            const uint32_t device = static_cast<uint32_t>(dev_core);
+            const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
+            const unsigned count = static_cast<unsigned>(args[4]);
+            for (unsigned i = 0; i < count; ++i) {
+                const uint64_t w0 = static_cast<uint64_t>(args[5 + 3 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(args[6 + 3 * i]);
+                const uint64_t w2 = static_cast<uint64_t>(args[7 + 3 * i]);
+                StridedSend s{
+                    static_cast<uint32_t>((w1 >> 32) & 0xffu), static_cast<uint32_t>(w0),
+                    static_cast<uint32_t>(w0 >> 32),           static_cast<uint32_t>(w1),
+                    static_cast<uint32_t>(w1 >> 40),           static_cast<uint32_t>(w2),
+                    static_cast<uint32_t>(w2 >> 32),
+                };
+                push_strided(device, local_core, s);
+            }
+        }
+        return;
+    }
     const auto &layout = *reinterpret_cast<const Layout *>(base);
+    auto *ws = base + layout.exchange;
+    const auto &hdr = *reinterpret_cast<const CommHeader *>(ws + HeaderOff);
     const unsigned pe = get_pe_id(), batches = args[6];
     const bool odd = args[5] & 1;
     const unsigned rank = args[2];
@@ -171,12 +143,6 @@ void compress(int64_t *args) {
         (layout.pool != Missing && (layout.pool >= PooledRows || layout.latent >= 8)) ||
         (layout.latent != Missing) != bool(args[8] || ((layout.flags >> 16) & 0x7fff)))
         __builtin_trap();
-    if (layout.reducer != Missing) {
-        const auto &own = reinterpret_cast<const peer::Endpoint *>(base + layout.table)[rank];
-        if (layout.reducer >= 64 || own.device_id != unsigned(args[3]) || own.core_id != unsigned(get_core_id(args)) ||
-            own.sram != reinterpret_cast<uint64_t>(base + Partial))
-            __builtin_trap();
-    }
     auto barrier = wse::init_group(args, args[4]);
     auto block = wse::init_block_group(args);
     auto *destination = base + (((layout.flags >> 16) & 0x7fff) * 64);
@@ -185,49 +151,90 @@ void compress(int64_t *args) {
     for (unsigned batch = 0; batch < batches; ++batch) {
         if (batch && args[8]) {
             const auto &next = *reinterpret_cast<const peer::Endpoint *>(destination);
-            if (next.device_id != unsigned(args[3]) || next.core_id != unsigned(get_core_id(args)) ||
-                next.extent != 512)
-                __builtin_trap();
-            prefix = exchange::range(next, 0, 512);
+            if (next.device_id != hdr.device || next.core_id != hdr.local_core || next.extent != 512) __builtin_trap();
+            prefix = reinterpret_cast<uint8_t *>(next.sram);
         }
         auto *x = batch ? reinterpret_cast<uint8_t *>(args[7]) : data(*reinterpret_cast<const Tensor *>(args[1]));
-        if (layout.flags & (1u << batch)) {
-            const auto *table = reinterpret_cast<const peer::Endpoint *>(x);
-            x = base + ((layout.flags >> 2 & 16383) * 64);
-            for (unsigned row = pe; row < Rows; row += 4)
-                exchange::read_indexed_row(table[row], 0, 128, 1, x + 128 * row);
-            pipe_sync();
-            block.sync();
+        if (!pe) {
+            const auto *plan = ws + batch * InputBatchStride + InputPlanOff;
+            const auto &in = *reinterpret_cast<const InputPhase *>(plan);
+            const auto *sends = reinterpret_cast<const StridedSend *>(plan + sizeof(InputPhase));
+            for (unsigned i = 0; i < in.send_count; ++i)
+                push_strided(in.device, in.local_core, sends[i]);
+            if (in.has_recv) {
+                wse::CollectiveGroup<2> pair{1u, {{{in.device, in.recv_src_core}, {in.device, in.local_core}}}};
+                wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
+            }
         }
+        pipe_sync();
+        block.sync();
+        if (layout.flags & (1u << batch)) x = base + ((layout.flags >> 2 & 16383) * 64) + 1024 * batch;
         project_shard(
             reinterpret_cast<BF *>(x), reinterpret_cast<BF *>(base + Wk) + 128 * pe,
             reinterpret_cast<BF *>(base + Wg) + 128 * pe, k + 128 * pe, g + 128 * pe
         );
         pipe_sync();
         barrier.sync();
-        reduce(layout, base, pe);
+        if (!pe) {
+            const auto &ar = *reinterpret_cast<const Table<80> *>(ws + ReduceTblOff);
+            wse::allreduce<float>(args, ar.group, ar.buffers, ReducePayload, wse::ReduceOp::SUM);
+        }
         pipe_sync();
         barrier.sync();
-        const auto next = gather_pairs(layout, base, pe, odd);
         const bool final = batch + 1 == batches;
-        if (!final && odd && layout.pool == 0) save_carry(layout, base, pe, next);
         if (layout.pool != Missing) {
             pipe_sync();
             pool_and_normalize(base, layout, pe, odd, batch, args[9], prefix);
+            if (!final && odd && layout.pool == 0) {
+                const uint8_t *ar_dst = ws + ArDstOff;
+                peer::copy_bytes(base + layout.next_carry + pe * 512, ar_dst + 7 * 2048 + pe * 512, 512);
+                peer::copy_bytes(base + layout.next_carry + 2048 + pe * 512, ar_dst + 16384 + 7 * 2048 + pe * 512, 512);
+            }
             pipe_sync();
             block.sync();
         }
-        if (final && layout.state != Missing) {
-            // Only the first batch consumes the optional carry route preceding the state sources.
-            const auto state_start = next + (layout.next_carry ? 2 * ChunksPerRow : 0);
-            save_state(layout, base, pe, state_start, odd);
+        if (final && layout.state != Missing && !pe) {
+            const unsigned first = 4 * (6 + odd) + 2 * (layout.state % 2);
+            const bool gate = layout.reducer == first + 32 || layout.reducer == first + 33;
+            auto *dest = base + Partial + 2048 * (6 + odd) + 256 * layout.state + (gate ? 16384 - 256 : 0);
+            const unsigned src_col = (layout.state / 2) * 512 + (layout.state % 2) * 256;
+            const uint8_t *ar_dst = ws + ArDstOff;
+            peer::copy_bytes(dest, ar_dst + (6 + odd) * 2048 + src_col, 256);
+            peer::copy_bytes(dest + 256, ar_dst + 16384 + (6 + odd) * 2048 + src_col, 256);
         }
         pipe_sync();
         barrier.sync();
-        if ((final || args[8]) && layout.latent != Missing && pe != layout.pool) {
-            const auto *table = reinterpret_cast<const peer::Endpoint *>(base + layout.latent_table);
-            const auto index = pe - unsigned(pe > layout.pool);
-            exchange::read_indexed_row(table[index], 0, 128, 1, prefix + pe * 128);
+        if (hdr.run_phase4_mask & (1u << batch)) {
+            if (!pe && layout.pool != Missing) {
+                const auto &g4 = *reinterpret_cast<const Table<4> *>(ws + GatherTblOff);
+                wse::gather(args, g4.group, g4.buffers, 1024u);
+            }
+            pipe_sync();
+            barrier.sync();
+            if (!pe && hdr.is_pool0) {
+                for (unsigned s = 0; s < 8; ++s) {
+                    const unsigned pos = hdr.scatter_pos[s];
+                    for (unsigned p = 0; p < 4; ++p)
+                        peer::copy_bytes(
+                            ws + ScatterSrcOff + (pos * 4 + p) * 128, ws + GatherDstOff + (p * 8 + s) * 128, 128
+                        );
+                }
+                pipe_sync();
+            }
+            if (!pe && hdr.scatter_n) {
+                if (hdr.scatter_n == 8u) {
+                    const auto &sc = *reinterpret_cast<const Table<8> *>(ws + ScatterTblOff);
+                    wse::scatter(args, sc.group, sc.buffers, 512u);
+                } else {
+                    const auto &sc = *reinterpret_cast<const Table<9> *>(ws + ScatterTblOff);
+                    wse::scatter(args, sc.group, sc.buffers, 512u);
+                }
+            }
+            pipe_sync();
+            barrier.sync();
+            if (!pe && hdr.has_latent) peer::copy_bytes(prefix, ws + ScatterDstOff, 512u);
+            pipe_sync();
+            barrier.sync();
         }
         // All 80 Cores retire the first distributed K prefix before any normalization storage is reused.
         if (!final && (layout.flags & 0x80000000u)) {

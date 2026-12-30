@@ -117,7 +117,12 @@ def prepare_tail(binding, inputs, front, attention):
         hc_inputs=_hc_sources(binding, front),
     )
     packed = binding.stages["wo_input"]
-    local_packets = len(packed["attention"]) == 16 and not packed["remote"]
+    wo_cores = set(packed["cores"])
+    local_packets = (
+        len(packed["attention"]) == 16
+        and not packed["remote"]
+        and all(view.core in wo_cores for view in packed["attention"])
+    )
     projection, hc = binding.tail_groups
     return bind_output_ffn(
         binding, projection_group=projection, hc_group=hc, score_group=hc, local_packets=local_packets

@@ -34,6 +34,7 @@
 #include "task_args.h"
 #include "tensormap.h"
 #include "types.h"
+#include "worker_manager.h"
 
 namespace {
 
@@ -225,6 +226,46 @@ TEST(PendingQueue, SuccessorIsPreparableWhileThePredecessorStillExecutes) {
     h.complete(second.second);
     h.orch.release_run(first.first);
     h.orch.release_run(second.first);
+}
+
+TEST(PendingQueue, LocalSinglesCanFollowAGroupOnLastAcceptanceBeforeAnySuccessorFrame) {
+    Ring allocator;
+    allocator.init(/*heap_bytes=*/1ULL << 20);
+    TensorMap tm;
+    Scope scope;
+    ReadyQueue sub;
+    NextLevelReadyQueues next;
+    std::vector<std::vector<char>> mailboxes(2, std::vector<char>(mailbox_size(2)));
+    WorkerManager manager;
+    for (auto &mailbox : mailboxes) {
+        manager.add_next_level(mailbox.data(), mailbox.size(), -1, 2, /*local_chip=*/true);
+    }
+    manager.start(&allocator, {}, {});
+    next.reset(manager.next_level_worker_ids());
+    Orchestrator orch;
+    orch.init(&tm, &allocator, &scope, &sub, &next, &manager);
+    orch.configure_pipeline_depth(2);
+    orch.set_comm_execution_fence(71, true);
+    const auto close = [&](RunId run) {
+        orch.seal_run_resources(run, {71}, /*complete=*/true, /*runtime_resources_retained=*/true);
+        orch.close_run_submission(run);
+    };
+    const auto first = orch.begin_run();
+    const auto slot = orch.submit_next_level_group(CallableIdentity{}, {TaskArgs{}, TaskArgs{}}, {}, {0, 1}).task_slot;
+    close(first);
+    const auto second = orch.begin_run();
+    orch.submit_next_level(CallableIdentity{}, TaskArgs{}, {}, 1);
+    orch.submit_next_level(CallableIdentity{}, TaskArgs{}, {}, 0);
+    close(second);
+    orch.mark_task_accepted(slot);
+    EXPECT_FALSE(orch.run_activation_authorized(second));
+    orch.mark_task_accepted(slot);
+    EXPECT_FALSE(orch.run_done(first));
+    EXPECT_FALSE(manager.has_staged_run(second));
+    EXPECT_TRUE(orch.run_activation_authorized(second));
+    EXPECT_EQ(orch.early_launch_run_ids(), (std::vector<RunId>{second}));
+    manager.stop();
+    allocator.shutdown();
 }
 
 // Both dispatch shapes read `TaskSlotState::pipeline_lease` before choosing

@@ -1356,6 +1356,21 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_
         );
     }
+    // Domain imports use the same ordered socket and acknowledgement as task
+    // imports. Strip the two process-local descriptors before encoding CONTROL.
+    const bool importing = control_name == remote_l3::ControlName::IMPORT_HOST_FD;
+    constexpr size_t key_size = 20;
+    int32_t local_fds[2]{};
+    std::string import_key;
+    if (importing) {
+        if (!caps_.local_host || command_bytes.size() != sizeof(local_fds) + key_size + 9)
+            throw std::invalid_argument("invalid local Host FD control");
+        std::memcpy(local_fds, command_bytes.data(), sizeof(local_fds));
+        import_key.assign(
+            command_bytes.begin() + sizeof(local_fds), command_bytes.begin() + sizeof(local_fds) + key_size
+        );
+        if (host_imports_.count(import_key)) throw std::invalid_argument("duplicate Host domain import");
+    }
     const bool lease = control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
     const bool send_command = !pending_lease_reply_;
     if (!send_command && (!lease || pending_lease_reply_->command_name != control_name ||
@@ -1373,13 +1388,20 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             remote_l3::ControlPayload control;
             control.control_name = control_name;
             control.control_version = 1;
-            control.command_bytes = command_bytes;
+            control.command_bytes.assign(
+                command_bytes.begin() + (importing ? sizeof(local_fds) : 0), command_bytes.end()
+            );
             remote_l3::FrameHeader header;
             header.frame_type = remote_l3::FrameType::CONTROL;
             header.session_id = session_id_;
             header.worker_id = caps_.worker_id;
             header.sequence = sequence;
             request = remote_l3::encode_frame(header, remote_l3::encode_control(control));
+            if (importing) {
+                // RELEASE must reach L2 even if its import acknowledgement is lost.
+                host_imports_.insert(import_key);
+                send_host_fd(local_fds[0], local_fds[1], import_key);
+            }
         } else {
             sequence = pending_lease_reply_->sequence;
         }

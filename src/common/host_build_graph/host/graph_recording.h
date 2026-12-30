@@ -334,6 +334,8 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
 
 std::optional<Graph> graph_layout_image(const GraphRecording &recording);
 
-bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std::byte *image);
+bool graph_pack_image(
+    const GraphRecording &recording, Graph recorded_graph, std::byte *image, bool respect_early_dispatch = true
+);
 
 const Graph *graph_from_image(const std::byte *data, size_t bytes);

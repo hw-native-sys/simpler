@@ -3,7 +3,7 @@
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
 [in-kernel groups](groups-and-peer-dma.md). For DMA between Cores in one GM domain,
 see [DMA sources and completion](sram.md#asynchronous-dma-pulls-and-pushes).
-For reads and writes between GM domains, see [URMA](sram.md#cross-domain-urma-reads-and-writes).
+For reads and writes between Devices, see [URMA](sram.md#cross-device-urma-reads-and-writes).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.
@@ -21,6 +21,8 @@ result record. The scheduler and Group services keep their own execution
 identity for graph validation and coordination.
 
 See [same-domain collectives](collectives.md) for static SRAM layouts and per-stage notifications.
+To share completed `TSTORE` writes across Cores and tasks in one Device Run,
+see [scalar publication](collectives.md#scalar-publication-after-tstore).
 
 ## Build and test
 

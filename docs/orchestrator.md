@@ -223,19 +223,25 @@ for room in the FIFO under the current admission capacity. A successor
 can begin building before a lease is available. Closing its submission
 makes the run eligible for a lease, which `refresh_leases_locked`
 assigns in FIFO order. Existing leases survive a capacity reduction.
-Physical retirement returns the lease and applies the smallest endpoint
-capacity report before waking waiting callers. See
+Physical retirement removes the run from the FIFO, returns its leases
+and closes its ready queues once. Admission uses the smallest reported
+endpoint capacity. A later result wakes result waiters and applies any
+changed capacity reports without repeating execution retirement. See
 [automatic run admission](task-flow.md#automatic-run-admission).
 
 The active head can dispatch tasks while its callback is still building.
-A successor can stage an eligible single or a local group with `prepare_only`.
-A group needs [ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
-on every participating chip to enqueue before FIFO promotion.
-Early activation of staged work requires every earlier run to close submission and all
-its dispatches to reach acceptance without error. Both the scheduler and
-explicit observers consult this same contiguous prefix. The backend checks
-whether it can enqueue the successor and order its execution behind the
-predecessor. Physical retirement still controls FIFO head promotion.
+Early activation of a successor requires every earlier run to close
+submission and all its dispatches to reach acceptance without a known
+error. Both the scheduler and explicit observers consult this same
+contiguous prefix. Local chip tasks sharing a domain also need
+[ordered activation](comm-domain.md#declaring-domains-for-early-enqueue)
+on every participating chip. If permission is available at dispatch,
+L3 sends each chip `TASK_READY`. Otherwise the scheduler can stage
+eligible work with `prepare_only`. A prepare-only request needs activation,
+and `success_predecessor` holds execution until the predecessor succeeds.
+The backend checks whether it can enqueue the successor and order its
+execution behind the predecessor. Physical retirement still controls
+FIFO head promotion.
 
 An [independent L4 request](worker-topology.md#independent-l4-requests)
 can use a different child's active lane without waiting for the FIFO
@@ -458,8 +464,11 @@ checks both vector sizes before claiming the Group for dispatch.
 
 The scheduler checks every target before claiming the group FIFO head.
 Ordinary dispatch uses a free active lane and request capacity on each
-target. A Group from a later run can prepare while those lanes are busy
-under the [cross-run ordering rules](comm-domain.md#declaring-domains-for-early-enqueue).
+target. A Group from a later run can use staged lanes while the active
+lanes are busy under the [cross-run ordering rules](comm-domain.md#declaring-domains-for-early-enqueue).
+For an authorized local CHIP Group the initial frame lets each L2 bind
+and enqueue independently. No member waits for its peers to finish Host
+preparation or for a separate `ACTIVATE`.
 
 Both [local request forms](worker-manager.md#34-frame-layout) dispatch
 member `i` to `workers[i]`. For an explicit multi-member group the endpoint
@@ -488,14 +497,19 @@ submitted, its dispatch releases the consumer's queue-order wait.
 Other dependencies still apply. Producer completion propagates errors
 and does not release that wait a second time.
 
-The run needs a second pipeline slot to overlap Groups. L3 checks that
-every target has accepted or finished the preceding Group and can take
-the next request. L2 preserves execution order on each chip. When the
-endpoints or available capacity cannot support this, the scheduler uses
-ordinary dispatch and honors all completion waits.
+The run needs a second pipeline slot to overlap Groups. Every target must
+have room for the next request and must have accepted the preceding Group
+into its native queue or finished it. A frame copy alone does not establish
+acceptance. L3 sends `TASK_READY` on the staged lane of a busy chip and
+the active lane of an idle chip. L2 preserves execution order on each chip.
+When the endpoints or available capacity cannot support this, the scheduler
+uses ordinary dispatch and honors all completion waits.
 
-The first member failure cancels pending dependents even through an
-already queued Group. Published work keeps its resources until drained.
+The first member failure stops further dispatch for the run and cancels
+pending dependents even through an already queued Group. Peers may have
+launched and written outputs. L3 requests cancellation of unlaunched
+members and drains outstanding work. If completion remains unconfirmed,
+the Worker retains the affected resources through teardown.
 A Device consumer can start early, but its successful feedback waits for
 the producer's final status. A producer error reaches both the dependent
 feedback and the run fence. The caller must
@@ -804,8 +818,10 @@ registration wakes the affected task's feedback immediately, including
 when a resident callback is waiting before it can close. Later tasks
 cannot register against partial edges. Close cancels unstarted work.
 An execution or registration error reaches `RunHandle.wait()` after
-running tasks return their resources. It cannot escape through an unrelated
-submission. `Worker.run()` waits for the same outcome.
+running tasks return their resources or the Worker
+[isolates resources with unconfirmed completion](execution-model.md#errors-and-cancellation).
+It cannot escape through an unrelated submission. `Worker.run()` waits
+for the same outcome.
 
 A failed producer prevents unstarted consumers from dispatching. A running
 consumer keeps its resources through terminal delivery and cannot report

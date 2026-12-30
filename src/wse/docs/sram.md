@@ -761,176 +761,80 @@ the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
 ## Cross-Device URMA reads and writes
 
-With one Device per Die, the local L3 Worker establishes the global address
-directory and attaches each Device's independent Batcher GM to the
-communication backend at initialization (default 100 MiB per Device).
-Ordinary business memory is not registered per Task. The canonical grouped
-Device owns one resident URMA progress thread and its Batcher DMA worker;
-run-local request state and bindings retire independently. An auxiliary
-context can still attach ordinary GM/SRAM without becoming a Batcher owner.
-Unencodable Device IDs disable this optional capability, not ordinary L2
-memory or DMA. Both Write and Read
-stage into the destination Batcher GM, then use the destination URMA
-service's internal DMA to commit to the final application SRAM or GM.
-Staging allocation, release and internal control are invisible to operators. The receive DMA is a separate simulated
-worker with eight internal outstanding slots; it does not use the public
-per-Core DMA worker or model shared hardware bandwidth. The operator owns the source and final destination
-business buffers; the destination URMA service owns the temporary range.
-Initialization maps/registers communication backing, not individual
-application buffers. Logical address lookup does not replace ordinary
-Tensor bindings or reference lifetime.
+URMA moves data between application SRAM and home GM in any combination.
+Use a local L3 Worker with one Device per GM domain, 16-bit Device IDs and
+Batcher GM enabled. Submit both Devices in the same group. A PE in a
+`MULTI_THREAD` Block issues a Write at the source or a Read at the destination.
+Its local SRAM operands must belong to the issuing Core.
 
-Use the ordinary GM fixed-address model, SRAM allocation ledger and
-Tensor interfaces. `urma_alloc("global", offset=..., shape=..., dtype=...)`
-selects and validates an ordinary home-GM view at an explicit byte offset
-(including zero); the existing GM backing and root identity are unchanged.
-It does not allocate, reserve, or cap a new region, and the caller plans GM
-placements and lifetime. `urma_alloc("local", coreid=..., shape=..., dtype=...)`
-delegates to the original `alloc_local([coreid], ...)`. `urma_free` delegates
-SRAM to `free_local`; for a live home-GM view it performs a known-use check
-and is a no-op, not a fence. The caller must drain all related uses before
-reusing a GM range. Existing native Tensor, DMA, GM grant/import and SRAM
-allocation behavior are unchanged.
+On the Host, `urma_alloc("global", offset=..., shape=..., dtype=...)` selects
+an existing GM range. The caller manages its placement. For SRAM, use
+`urma_alloc("local", coreid=..., shape=..., dtype=...)`. After all uses drain,
+`urma_free` releases the SRAM allocation and leaves GM in place.
 
-Public URMA addressing is **peer rank + owning-Device L2 PA for both
-endpoints and Notify**. L2 PA is the local WSE simulated byte address;
-L3 VA is the flattened WSE global address. A fixed-memory address exposes
-the original `base` (native mapping for ordinary Tensor/DMA use),
-`l2_addr` (L2 PA), and separate `global_addr` (L3 VA). The internal protocol
-encodes the physical Device ID in the high 16 bits and the L2 PA in the
-low 48 bits. Two Devices may use the same L2 PA; the Device prefix
-distinguishes their L3 VAs. A group rank selects the remote Device, not
-its physical ID. The owning L2 resolves PA to its native mapping only
-inside the simulator; the operator does not compute L3 VA or use native
-pointers as URMA operands. Public DMA and ordinary Tensor compute retain
-their original address semantics. `get_l2_addr` can query an L2 PA
-region base without importing remote data or taking a run fence. Obtain
-actual allocated/sliced addresses from their owner rather than assuming
-equal offsets on all Devices.
-`urma_alloc` checks the owning GM/SRAM region's logical address before
-selecting a GM view or allocating SRAM. If the directory or region is
-unavailable (e.g. legacy shared-GM topology or an unencodable standalone
-Device ID), it raises ValueError without creating any native window mapping
-or SRAM allocation. This directory lookup is independent of Batcher
-capacity and requires neither mailbox access nor a run fence. A valid
-logical directory with Batcher disabled still allows these business
-memory operations; actual communication requires URMA capability.
-Ordinary native memory interfaces remain available.
+For ordinary submissions and Graph replay, bind each communication Tensor
+on its owner. A Graph request must use data and counters within the
+issuing Graph's `GraphTaskArgs` on the local Device. On the peer, each
+range must fit a Graph boundary Tensor submitted in this run. Binding
+only `ChipTaskArgs` on the peer is insufficient. Graph-private SRAM stays
+local.
+
+In a per-member `TaskArgs` list, add peer views after all local Tensors.
+The owner must bind the same view with compatible access. Use `INPUT` for
+a Read source and `OUTPUT` for a Write destination or its counter.
 
 ```python
-# Suppose the group is submitted in Worker slots [0, 1] order.
-source_memory = worker.device_memory(worker_id=0)
-destination_memory = worker.device_memory(worker_id=1)
-local = source_memory.urma_alloc("global", offset=0x2000, shape=(4096,), dtype=DataType.UINT8)
-destination = destination_memory.urma_alloc("local", coreid=8, shape=(4096,), dtype=DataType.UINT8)
-ready = destination_memory.urma_alloc("local", coreid=8, shape=(1,), dtype=DataType.UINT32)
-peer_rank = 1  # group_index, not physical Device ID
-src_l2, dst_l2, ready_l2 = local.l2_addr, destination.l2_addr, ready.l2_addr
-# Initialize ready, bind ordinary tensors on both owning Devices and run the group.
-# Pass peer_rank and both endpoints' actual L2 logical addresses as scalars.
-# After the group and all references have drained:
-source_memory.urma_free(local)  # checked no-op for GM
-destination_memory.urma_free(destination)
-destination_memory.urma_free(ready)
+args.add_tensor(local_src, TensorArgType.INOUT)
+args.add_peer_tensor(peer_dst, TensorArgType.OUTPUT)
 ```
 
-Use `submit_next_level_group` within one Worker. Rank is the order of actual
-participants in that submission, including reordered or sparse subgroups.
-Both endpoints must belong to the admitted group. Read source bindings
-must be entry-readable (IN/INOUT). A PE issuing Write may also use a
-locally produced OUT buffer as the source, provided normal producer
-ordering guarantees it is ready. Independent home-GM operands and actual
-Graph invocation boundaries contribute their ordinary roles in task order:
-a later local consumer of an output-only range does not make it readable
-on entry to the run. Replayed Graphs use the invocation's real GM address,
-not the recording template's original address. The ordinary binding must permit
-destination/Notify writes (OUT/INOUT), including actual occupied bytes of
-strided views. A single ordinary view must cover each whole transfer
-endpoint: adjacent independent bindings are not implicitly combined.
-Private graph pools are not URMA targets. Keep application
-notification words disjoint from all in-flight data ranges, aligned to four
-bytes and explicitly initialized. Only PE workers in a MULTI_THREAD Block
-can issue URMA. Each endpoint may independently be application SRAM or
-home GM. SRAM's Core is inferred from its address, and the issuing
-endpoint's SRAM must be on the issuing Core.
-
-Write on the sending PE (Device 3 Core 2 to Device 7 Core 8):
+Each peer view uses `2 + ndims` scalar slots in the callable signature.
+A Core task has 16 scalar slots. For a peer at scalar offset zero, use
+`rt_wse_add_peer_tensor(task, args, 0)` in the chip entry. For a Graph,
+append peer views last with `rt_wse_add_peer_tensor(graph, args, 0)`.
+Inside the Graph body, `rt_wse_forward_peer_args(task, args, first)`
+forwards all scalar slots from the first peer onward. Keep the same peer
+view ranks across replays. The owner can rebind addresses, but its Graph
+boundary Tensors must retain the recorded shapes, strides, data types,
+access tags, buffer sizes and alias relationships.
 
 ```cpp
-// src_l2 and dst_l2 are the actual owning Devices' L2 logical byte addresses.
-auto event = wse::urma_write(args, src_l2, peer_rank, dst_l2, 4096,
-                             remote_ready_l2, 1);
-wse::urma_wait(args, event);
-wse::urma_release(args, event);
+const auto &src = *reinterpret_cast<const Tensor *>(args[0]);
+auto dst = wse::urma_peer_arg(args, 1);  // First peer slot after one local Tensor.
+auto event = wse::urma_write(args, dst, src, bytes);
+wse::urma_wait_source(args, event);
 ```
 
-The receiver uses `wse::urma_wait_notify(args, local_ready_l2, 1)` to
-observe application Notify after final destination DMA, with its own
-L2 logical Notify address.
+For a peer counter, forward a second view and pass it as the optional
+Notify argument. For strided views use `urma_submit` with disjoint
+destination rows. Explicit `urma_peer_tensor` also accepts a global
+address, byte span, access and optional `TensorByteLayout`.
 
-Read on the destination PE uses the same source/destination data direction.
-The source URMA service handles the request and sends the source data to
-the requester's Batcher GM; no matching source PE submission is required.
+The raw overloads of `urma_write` and `urma_read` take destination and source
+`l2_addr` values, peer rank in `submit_next_level_group` order, byte count and
+an optional destination L2 counter address. The caller supplies valid ranges
+and permissions, ensures source readiness and keeps buffers alive until all
+users finish. Recreate peer references for each run.
 
-```cpp
-auto event = wse::urma_read(args, peer_rank, src_l2, dst_l2, 4096);
-wse::urma_wait(args, event);
-wse::urma_release(args, event);
-```
+Requests from one Device to the same peer complete in order. Different peers
+may complete independently. Each PE has two tickets. `urma_wait_source` waits
+for the entire transfer and releases its ticket. Call it once per Event
+before returning, even if `urma_test` reports completion.
 
-For pitched rows, use `urma_submit(args, UrmaTransfer{...})` with field
-order: src_addr, dst_addr, peer_rank, rows, row_bytes, src_stride_bytes,
-dst_stride_bytes, notify_addr, notify_value, operation. For both Write and Read, source, destination and optional Notify are
-L2 logical addresses on their respective owning Devices. Notify is always
-on the destination Device. No native pointers or L3 encoded addresses
-are required as URMA operands.
+Notify adds visible payload bytes to a separate, aligned destination SRAM
+`uint32_t` counter. For a Write to SRAM, the counter and destination
+payload must belong to the same Core. Initialize the counter and prevent
+wraparound. On the receiver, `urma_wait_notify` waits for the cumulative
+threshold set by `urma_subscribe` without resetting the counter. The
+threshold can be reached before the Event completes.
 
-| Operation | Contract |
-| --------- | -------- |
-| `urma_submit` | Two outstanding tickets per PE. Write is issued by the source Core; Read by the destination Core. Supply peer rank, local and remote L2 business addresses, rows, row bytes and byte strides. |
-| `urma_write` / `urma_read` | Contiguous payload convenience wrappers around the same asynchronous submission. |
-| `urma_test` / `urma_wait` | Success includes final destination completion and optional application Notify, not just Batcher arrival. Wait defaults to 30 seconds. |
-| `urma_release` | The issuing PE releases each completed ticket once before kernel return. Batcher space is reclaimed after final DMA or rollback, independently of PE ticket release. |
-| `urma_wait_notify` | The destination PE acquires the exact nonzero epoch from a local aligned 32-bit SRAM word addressed by L2 PA. The application initializes the word and coordinates reuse. Default timeout is 30 seconds. |
-
-The application publishes source readiness before a Read, protects source
-until completion and destination until the consumer finishes. Source rows
-may overlap (including zero stride); destination rows must be disjoint.
-Omit both Notify fields for no Notify. Notification-only transfers use zero
-rows and row bytes with a valid Notify. Events can complete out of order
-across peers: wait for and release each Event. Read acts as a barrier for
-later requests in the same initiating-Device-to-peer direction. Requests
-are limited to 256 KiB of payload. Run failure stops admissions and drains
-in-flight resources; a peer that retires before quiescing is still checked
-for liveness. Successful retirement requires explicit quiescence of every
-participant; a failed drain that cannot prove safe cessation prevents
-reuse and fails the affected Device process. Cancellation prevents uncommitted requests from publishing
-success; already committed requests are not rolled back. Batcher allocation
-uses per-peer FIFO queues, round-robin selection and bounded bypass to
-prevent starvation of the oldest large request.
-
-The [KV page example](../../../tests/st/wse/host_build_graph/urma/kernels/kv_exchange.cpp)
-reuses ordinary Device GM pools over repeated ready, three pulls, validation
-and acknowledgement phases with no per-round registration.
-
-### Optional URMA event log
-
-Set `SIMPLER_WSE_URMA_TRACE` to a local JSON Lines file before starting
-the Worker. Participating Devices append events with `monotonic_ns`.
-Join ticket records by (run, engine, ticket) and transport records by
-(run, op, src, dst, seq). Transfer records contain the global `src_addr`
-and `dst_addr`, endpoint Device/Core IDs and row layout. Join Notify
-and consume by (run, dst, dst_core, notify, epoch). Events include
-submit, ipc_ready, grant, read_response, stage_ready, dma_submit,
-dma_complete, rx_write, notify, commit, wait_done and release.
-Timeout and cancel indicate failures. No payload content is logged.
-These are simulator wall-clock timestamps, not hardware cycle counts.
+See the [Tensor and Graph replay tests](../../../tests/st/wse/host_build_graph/urma/test_tensor_binding.py)
+and [raw address examples](../../../tests/st/wse/host_build_graph/urma/test_urma.py).
 
 ## Lifetime
 
-The Worker owns the fixed physical windows. The original `alloc_local` /
-`free_local` reserve and revoke application SRAM subranges; GM uses
-explicit fixed-window views, without a new allocator or physical release. Window identity and the existing run-borrowing rules protect
+The Worker owns the fixed windows. `malloc` and `free` are unsupported on
+this platform. Window identity and the existing run-borrowing rules protect
 in-flight device work. Closing the Worker invalidates its addresses after
 execution drains. Device contexts have independent windows and ownership
 registries. The kernel and calendar sync areas are zero on Worker initialization and

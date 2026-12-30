@@ -402,7 +402,7 @@ bool GroupTemplatePool::trim_idle() {
 
 std::shared_ptr<PosixShmHolder> GroupTemplatePool::stage(
     const GroupTaskArgs &plan, size_t count, const GroupTaskArgs::Contexts &contexts, const std::string &token,
-    size_t bytes
+    size_t bytes, const GroupWireBindings *bindings
 ) {
     // A killed nested L3 cannot unlink its templates. The root knows the
     // tree token and waits for this entire process group before cleanup.
@@ -440,7 +440,9 @@ std::shared_ptr<PosixShmHolder> GroupTemplatePool::stage(
     }
     block->image = {slot->index, ++storage_->generation};
     block->image_bytes = bytes;
-    write_group_wire(static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation);
+    write_group_wire(
+        static_cast<uint8_t *>(block->addr()), bytes, plan, count, contexts, block->image.generation, bindings
+    );
     return std::shared_ptr<PosixShmHolder>(lease, block.get());
 }
 
@@ -512,8 +514,8 @@ void validate_mailbox_region(
 }  // namespace
 
 LocalMailboxEndpoint::LocalMailboxEndpoint(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare, GroupTemplatePool *templates, MailboxLayout layout
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool local_chip,
+    GroupTemplatePool *templates, MailboxLayout layout
 ) :
     mailbox_(mailbox),
     templates_(templates),
@@ -540,7 +542,7 @@ LocalMailboxEndpoint::LocalMailboxEndpoint(
     // needs somewhere for a successor to go while a predecessor runs.
     caps_.max_inflight_tasks = static_cast<uint32_t>(entries_.size());
     caps_.supports_frame_staging = granted_sets > 1;
-    caps_.supports_cohort_prepare = supports_cohort_prepare;
+    caps_.local_chip = local_chip;
     next_liveness_check_ = std::chrono::steady_clock::now() + kChildLivenessPollPeriod;
 }
 
@@ -724,9 +726,8 @@ void WorkerThread::start(
     }
 }
 
-void WorkerThread::dispatch(WorkerDispatch d, std::string *owned_error) {
+bool WorkerThread::dispatch(WorkerDispatch d, std::string *owned_error) {
     d.prepare_only = false;
-    d.active_prepare = false;
     bool lane_occupied = false;
     {
         std::lock_guard<std::mutex> lane_lk(lane_mu_);
@@ -740,7 +741,7 @@ void WorkerThread::dispatch(WorkerDispatch d, std::string *owned_error) {
     }
     if (lane_occupied) {
         complete_unpublished(d, "WorkerThread::dispatch: active lane is occupied");
-        return;
+        return false;
     }
     SubmitDispatchResult result;
     try {
@@ -748,97 +749,39 @@ void WorkerThread::dispatch(WorkerDispatch d, std::string *owned_error) {
     } catch (const std::exception &e) {
         release_lane_unconditional(kActiveLane);
         complete_unpublished(d, std::string("WorkerThread::dispatch: submit failed: ") + e.what());
-        return;
+        return false;
     } catch (...) {
         release_lane_unconditional(kActiveLane);
         complete_unpublished(d, "WorkerThread::dispatch: submit failed");
-        return;
+        return false;
     }
-    // PUBLICATION_REPORTED included: this dispatch's terminal has already been
-    // delivered, by the endpoint or by fail_submission, so reporting again here
-    // would be a second completion for one task.
-    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED) return;
+    // A reported failure is already on its terminal path. Only that path
+    // can release an endpoint-owned lane.
+    if (result == SubmitDispatchResult::SUBMITTED) return true;
+    if (result == SubmitDispatchResult::PUBLICATION_REPORTED) return false;
     release_lane_unconditional(kActiveLane);
     if (result == SubmitDispatchResult::STOPPING) {
         complete_unpublished(d, "WorkerThread::dispatch: worker is stopping");
     } else {
         complete_unpublished(d, "WorkerThread::dispatch: endpoint capacity exceeded");
     }
+    return false;
 }
 
-void WorkerThread::dispatch_active_prepared(WorkerDispatch d, std::string *owned_error) {
-    d.prepare_only = false;
-    d.active_prepare = true;
-    if (!caps().supports_cohort_prepare) {
-        complete_unpublished(
-            d, "WorkerThread::dispatch_active_prepared: endpoint does not support active cohort staging"
-        );
-        return;
-    }
-    if (ring_ == nullptr) {
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: null ring");
-        return;
-    }
-    TaskSlotState *slot = ring_->slot_state(d.task_slot);
-    if (slot == nullptr || slot->run_id == INVALID_RUN_ID) {
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: dispatch has no run identity");
-        return;
-    }
-    bool lane_occupied = false;
-    {
-        std::lock_guard<std::mutex> lane_lk(lane_mu_);
-        LaneState &active = lane(LaneKind::ACTIVE);
-        if (active.occupied) {
-            lane_occupied = true;
-        } else {
-            active = {};
-            active.occupied = true;
-            active.run_id = slot->run_id;
-            active.awaiting_cohort_activation = true;
-        }
-    }
-    if (lane_occupied) {
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: active lane is occupied");
-        return;
-    }
-    SubmitDispatchResult result;
-    try {
-        result = submit_dispatch(d, kActiveLane, slot->run_id, owned_error);
-    } catch (const std::exception &e) {
-        release_lane_unconditional(kActiveLane);
-        complete_unpublished(d, std::string("WorkerThread::dispatch_active_prepared: submit failed: ") + e.what());
-        return;
-    } catch (...) {
-        release_lane_unconditional(kActiveLane);
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: submit failed");
-        return;
-    }
-    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED) return;
-    release_lane_unconditional(kActiveLane);
-    if (result == SubmitDispatchResult::STOPPING) {
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: worker is stopping");
-    } else if (result == SubmitDispatchResult::CAPACITY_EXCEEDED) {
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: endpoint capacity exceeded");
-    } else {
-        complete_unpublished(d, "WorkerThread::dispatch_active_prepared: active lane identity changed");
-    }
-}
-
-void WorkerThread::dispatch_prepared(WorkerDispatch d, std::string *owned_error) {
-    d.prepare_only = true;
-    d.active_prepare = false;
+bool WorkerThread::dispatch_prepared(WorkerDispatch d, std::string *owned_error, bool authorized) {
+    d.prepare_only = !authorized;
     if (!caps().supports_frame_staging) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: endpoint does not support frame staging");
-        return;
+        return false;
     }
     if (ring_ == nullptr) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: null ring");
-        return;
+        return false;
     }
     TaskSlotState *slot = ring_->slot_state(d.task_slot);
     if (slot == nullptr || slot->run_id == INVALID_RUN_ID) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: dispatch has no run identity");
-        return;
+        return false;
     }
     size_t staged_index = 0;
     {
@@ -848,17 +791,12 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d, std::string *owned_error)
             LaneState &staged = lane_at(staged_index);
             staged.occupied = true;
             staged.run_id = slot->run_id;
-            if (slot->queued_after != INVALID_SLOT) {
-                // All preceding members have been accepted. The endpoint
-                // still checks this Group's native preparation barrier.
-                d.prepare_only = false;
-                staged.activation_handed_off = true;
-            }
+            staged.activation_handed_off = authorized;
         }
     }
     if (staged_index >= lanes_.size()) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: worker has no free staged lane");
-        return;
+        return false;
     }
     SubmitDispatchResult result;
     try {
@@ -866,14 +804,15 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d, std::string *owned_error)
     } catch (const std::exception &e) {
         release_lane_unconditional(staged_index);
         complete_unpublished(d, std::string("WorkerThread::dispatch_prepared: submit failed: ") + e.what());
-        return;
+        return false;
     } catch (...) {
         release_lane_unconditional(staged_index);
         complete_unpublished(d, "WorkerThread::dispatch_prepared: submit failed");
-        return;
+        return false;
     }
     // See the ordinary lane on PUBLICATION_REPORTED.
-    if (result == SubmitDispatchResult::SUBMITTED || result == SubmitDispatchResult::PUBLICATION_REPORTED) return;
+    if (result == SubmitDispatchResult::SUBMITTED) return true;
+    if (result == SubmitDispatchResult::PUBLICATION_REPORTED) return false;
     release_lane_unconditional(staged_index);
     if (result == SubmitDispatchResult::STOPPING) {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: worker is stopping");
@@ -882,6 +821,7 @@ void WorkerThread::dispatch_prepared(WorkerDispatch d, std::string *owned_error)
     } else {
         complete_unpublished(d, "WorkerThread::dispatch_prepared: staged lane identity changed before submission");
     }
+    return false;
 }
 
 WorkerThread::SubmitDispatchResult
@@ -992,61 +932,6 @@ bool WorkerThread::activate_prepared(RunId run_id) {
     active.activation_requested = true;
     staged = {};
     return true;
-}
-
-bool WorkerThread::activate_active_cohort(RunId run_id) {
-    if (run_id == INVALID_RUN_ID) return false;
-    std::lock_guard<std::mutex> admission_lk(admission_mu_);
-    if (shutdown_.load(std::memory_order_acquire)) return false;
-    {
-        std::lock_guard<std::mutex> lane_lk(lane_mu_);
-        LaneState &active = lane(LaneKind::ACTIVE);
-        if (!active.occupied || !active.awaiting_cohort_activation || active.run_id != run_id ||
-            active.dispatch_id == 0 || active.activation_requested) {
-            return false;
-        }
-        active.activation_requested = true;
-    }
-    try {
-        if (endpoint_->activate_progress(run_id)) {
-            std::lock_guard<std::mutex> lane_lk(lane_mu_);
-            LaneState &active = lane(LaneKind::ACTIVE);
-            if (active.occupied && active.run_id == run_id) {
-                active.activation_handed_off = true;
-            }
-        }
-    } catch (const std::exception &e) {
-        fail_progress_driver(std::string("activate_progress failed: ") + e.what());
-    } catch (...) {
-        fail_progress_driver("activate_progress failed with unknown exception");
-    }
-    return true;
-}
-
-void WorkerThread::release_active_cohort() {
-    RunId run_id = INVALID_RUN_ID;
-    {
-        std::lock_guard<std::mutex> lane_lk(lane_mu_);
-        const LaneState &active = lane(LaneKind::ACTIVE);
-        if (active.occupied && active.awaiting_cohort_activation && !active.activation_requested &&
-            active.dispatch_id != 0) {
-            run_id = active.run_id;
-        }
-    }
-    if (run_id != INVALID_RUN_ID) (void)activate_active_cohort(run_id);
-}
-
-WorkerThread::ActiveCohortStatus WorkerThread::active_cohort_status() const {
-    std::lock_guard<std::mutex> lane_lk(lane_mu_);
-    const LaneState &active = lane(LaneKind::ACTIVE);
-    ActiveCohortStatus status;
-    status.occupied = active.occupied;
-    status.awaiting_activation =
-        active.occupied && active.awaiting_cohort_activation && !active.activation_requested && active.dispatch_id != 0;
-    status.staged = active.cohort_staged;
-    status.run_id = active.run_id;
-    status.disposition = active.preparation_disposition;
-    return status;
 }
 
 bool WorkerThread::authorize_staged_launch(RunId run_id) {
@@ -1330,15 +1215,9 @@ void WorkerThread::finish_progress_dispatch(const WorkerEndpointProgress &progre
         // disposition so authorization waits for normal head activation.
         {
             std::lock_guard<std::mutex> lane_lk(lane_mu_);
-            LaneState &active = lane(LaneKind::ACTIVE);
-            if (active.occupied && active.dispatch_id == dispatch.dispatch_id) {
-                active.preparation_disposition = progress.preparation_disposition;
-                active.cohort_staged = true;
-            } else {
-                const size_t staged_index = staged_lane_for_dispatch_locked(dispatch.dispatch_id);
-                if (staged_index < lanes_.size()) {
-                    lane_at(staged_index).preparation_disposition = progress.preparation_disposition;
-                }
+            const size_t staged_index = staged_lane_for_dispatch_locked(dispatch.dispatch_id);
+            if (staged_index < lanes_.size()) {
+                lane_at(staged_index).preparation_disposition = progress.preparation_disposition;
             }
         }
         // Announced because this is one of the two orders in which a staged run
@@ -1634,12 +1513,6 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
     record.slot_id = slot_id;
     record.generation = state.pipeline_lease.generation;
     record.group_size = group_size;
-    if (group_size > 1 && state.pending_host_prepares.load(std::memory_order_acquire) != 0) {
-        record.preparation.attach(state.pending_host_prepares);
-        // A direct dispatch already has permission from the scheduler. Its
-        // child must still stage and wait for the other members of this group.
-        record.activation_requested = !dispatch.prepare_only && !dispatch.active_prepare;
-    }
     record.request_frame = frame_index;
     record.request_frame_generation = frame_generation;
     record.entry_generation = entry_generation;
@@ -1649,12 +1522,7 @@ void LocalMailboxEndpoint::submit_progress(Ring *ring, const WorkerDispatch &dis
 
     // Last: the frame's state word releases every byte written above it, on both
     // the frame and the entry it names.
-    const MailboxState initial_state =
-        dispatch.prepare_only ?
-            MailboxState::PREPARE_READY :
-            (dispatch.active_prepare || record.preparation.attached() ? MailboxState::ACTIVE_PREPARE_READY :
-                                                                        MailboxState::TASK_READY);
-    write_mailbox_state(initial_state, frame);
+    write_mailbox_state(dispatch.prepare_only ? MailboxState::PREPARE_READY : MailboxState::TASK_READY, frame);
 }
 
 bool LocalMailboxEndpoint::entry_identity_matches(const EntryRecord &record, const MailboxRunEntry *entry) const {
@@ -1673,17 +1541,6 @@ bool LocalMailboxEndpoint::try_publish_activation(EntryRecord &record, MailboxRu
     if (!record.activation_requested || record.activation_published) return record.activation_published;
     if (!entry_identity_matches(record, entry)) {
         poison_progress("stale staged run-state entry identity before activation");
-        return false;
-    }
-    // Peer cancellation must wake the child to abandon its prepared run even
-    // though the failed peer will never report a native preparation.
-    if (record.preparation.attached() && !load_entry_i32(&entry->peer_cancel_requested) &&
-        record.preparation.waiting()) {
-        // A staged FIFO successor may still need authorization to bind at
-        // the front. Grant preparation only, keeping device execution blocked.
-        if (record.reported_disposition == MailboxPreparationDisposition::VALIDATED_ONLY &&
-            !load_entry_i32(&entry->prepare_ordered))
-            store_entry_i32(&entry->prepare_ordered, 1);
         return false;
     }
     // The progress lock serializes ACTIVATE with CANCEL_STAGED. A failed
@@ -1742,6 +1599,7 @@ WorkerCompletion LocalMailboxEndpoint::terminal_completion(
     if (state == MailboxState::TASK_FAILED || error_code != 0) {
         const size_t text_len = ::strnlen(entry->error_text, MAILBOX_ERROR_MSG_SIZE);
         completion.outcome = EndpointOutcome::TASK_FAILURE;
+        completion.execution_unconfirmed = error_code == MAILBOX_ERROR_EXECUTION_UNCONFIRMED;
         completion.error_message = "LocalMailboxEndpoint child failed (worker_id=" + std::to_string(caps_.worker_id) +
                                    ", code=" + std::to_string(error_code) +
                                    "): " + std::string(entry->error_text, text_len);
@@ -1944,7 +1802,6 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
             if (report) {
                 record.staged_reported = true;
                 record.reported_disposition = disposition;
-                if (disposition == MailboxPreparationDisposition::NATIVE_PREPARED) record.preparation.arrive();
             }
             if (record.activation_requested) {
                 (void)try_publish_activation(record, entry);
@@ -1993,9 +1850,8 @@ bool LocalMailboxEndpoint::poll_progress(WorkerEndpointProgress &progress) {
         }
 
         if (state != MailboxState::IDLE && state != MailboxState::TASK_READY && state != MailboxState::PREPARE_READY &&
-            state != MailboxState::ACTIVE_PREPARE_READY && state != MailboxState::ACTIVATE &&
-            state != MailboxState::TASK_LAUNCHED && state != MailboxState::TASK_ENDED &&
-            state != MailboxState::CANCEL_STAGED) {
+            state != MailboxState::ACTIVATE && state != MailboxState::TASK_LAUNCHED &&
+            state != MailboxState::TASK_ENDED && state != MailboxState::CANCEL_STAGED) {
             poison_progress("run-state entry entered an invalid state " + std::to_string(static_cast<int32_t>(state)));
             break;
         }
@@ -2092,7 +1948,6 @@ bool LocalMailboxEndpoint::authorize_held_enqueue(RunId run_id) {
             poison_progress("stale run-state entry identity before held enqueue authorization");
             return false;
         }
-        if (record.preparation.waiting()) continue;
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
         if (state == MailboxState::TASK_DONE || state == MailboxState::TASK_FAILED ||
             state == MailboxState::CANCEL_STAGED || load_entry_i32(&entry->peer_cancel_requested) != 0)
@@ -2112,11 +1967,9 @@ bool LocalMailboxEndpoint::activate_progress(RunId run_id) {
     bool matched = false;
     for (size_t index = 0; index < entries_.size(); ++index) {
         EntryRecord &record = entries_[index];
-        if (!record.occupied || (!record.dispatch.prepare_only && !record.dispatch.active_prepare) ||
-            record.run_id != run_id) {
+        if (!record.occupied || !record.dispatch.prepare_only || record.run_id != run_id ||
+            record.cancellation_requested)
             continue;
-        }
-        if (record.cancellation_requested) continue;
         matched = true;
         if (record.activation_published) continue;
 #if SIMPLER_HOST_STRACE
@@ -2162,23 +2015,22 @@ bool LocalMailboxEndpoint::report_submission_error(const WorkerDispatch &dispatc
 // =============================================================================
 
 void WorkerManager::add_next_level(
-    void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool supports_cohort_prepare,
-    MailboxLayout layout
+    void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool local_chip, MailboxLayout layout
 ) {
     add_next_level_at(
-        static_cast<int32_t>(next_level_entries_.size()), mailbox, mailbox_bytes, child_pid, granted_sets,
-        supports_cohort_prepare, layout
+        static_cast<int32_t>(next_level_entries_.size()), mailbox, mailbox_bytes, child_pid, granted_sets, local_chip,
+        layout
     );
 }
 
 void WorkerManager::add_next_level_at(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets,
-    bool supports_cohort_prepare, MailboxLayout layout
+    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets, bool local_chip,
+    MailboxLayout layout
 ) {
     if (worker_id < 0) throw std::invalid_argument("WorkerManager::add_next_level_at: negative worker_id");
     validate_mailbox_region("WorkerManager::add_next_level_at", mailbox, mailbox_bytes, granted_sets, layout);
     next_level_entries_.push_back(
-        LocalNextLevelEntry{worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, supports_cohort_prepare, layout}
+        LocalNextLevelEntry{worker_id, mailbox, mailbox_bytes, child_pid, granted_sets, local_chip, layout}
     );
 }
 
@@ -2232,7 +2084,7 @@ void WorkerManager::start(
             auto wt = std::make_unique<WorkerThread>();
             auto endpoint = std::make_unique<LocalMailboxEndpoint>(
                 entry.worker_id, entry.mailbox, entry.mailbox_bytes, entry.child_pid, entry.granted_sets,
-                entry.supports_cohort_prepare, templates_, entry.layout
+                entry.local_chip, templates_, entry.layout
             );
             wt->start(ring, on_complete, on_accept, on_staged, std::move(endpoint));
             wt->set_on_ended(on_ended);
@@ -2308,14 +2160,6 @@ bool WorkerManager::progress(bool *sub_progress) {
 void WorkerThread::request_peer_cancel(RunId run_id) {
     if (run_id == INVALID_RUN_ID) return;
     endpoint_->request_peer_cancel(run_id);
-    bool activate_cohort = false;
-    {
-        std::lock_guard<std::mutex> lane_lk(lane_mu_);
-        const LaneState &active = lane(LaneKind::ACTIVE);
-        activate_cohort = active.occupied && active.run_id == run_id && active.awaiting_cohort_activation &&
-                          !active.activation_requested && active.dispatch_id != 0;
-    }
-    if (activate_cohort) (void)activate_active_cohort(run_id);
 }
 
 void LocalMailboxEndpoint::request_peer_cancel(RunId run_id) {
@@ -2328,10 +2172,11 @@ void LocalMailboxEndpoint::request_peer_cancel(RunId run_id) {
         const auto state = static_cast<MailboxState>(load_entry_i32(&entry->state));
         if (state != MailboxState::TASK_DONE && state != MailboxState::TASK_FAILED) {
             store_entry_i32(&entry->peer_cancel_requested, 1);
+            // A launched peer may need a bounded stream wait even without a result waiter.
+            store_entry_i32(&entry->observation_requested, 1);
             // A cancelled successor cannot receive normal FIFO activation. Wake the child
             // to abandon it, including when cancellation arrives before FRAME_STAGED.
-            if ((record.dispatch.active_prepare || record.dispatch.prepare_only) && !record.activation_published &&
-                !record.cancellation_requested) {
+            if (record.dispatch.prepare_only && !record.activation_published && !record.cancellation_requested) {
                 record.activation_requested = true;
                 (void)try_publish_activation(record, entry);
             }
@@ -2983,20 +2828,6 @@ bool WorkerManager::any_busy() const {
     return false;
 }
 
-bool WorkerManager::any_sub_busy() const {
-    for (const auto &wt : sub_threads_)
-        if (wt->busy()) return true;
-    return false;
-}
-
-size_t WorkerManager::cohort_prepare_worker_count() const {
-    size_t count = 0;
-    for (const auto &wt : next_level_threads_) {
-        if (wt->caps().supports_cohort_prepare) ++count;
-    }
-    return count;
-}
-
 bool WorkerManager::has_staged_run(RunId run_id) const {
     for (const auto &worker : next_level_threads_)
         if (worker->has_staged_run(run_id)) return true;
@@ -3029,18 +2860,6 @@ bool WorkerManager::activate_prepared_run(RunId run_id) {
     for (const auto &worker : next_level_threads_)
         activated = worker->activate_prepared(run_id) || activated;
     return activated;
-}
-
-bool WorkerManager::activate_active_cohort(RunId run_id) {
-    bool activated = false;
-    for (const auto &worker : next_level_threads_)
-        activated = worker->activate_active_cohort(run_id) || activated;
-    return activated;
-}
-
-void WorkerManager::release_all_active_cohorts() {
-    for (const auto &worker : next_level_threads_)
-        worker->release_active_cohort();
 }
 
 bool WorkerManager::authorize_staged_launch(RunId run_id) {

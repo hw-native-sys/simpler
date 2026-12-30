@@ -266,6 +266,8 @@ struct RunState {
     // Generation zero means no native pipeline slot is held.
     PipelineSlotLease lease{};
     PipelineSlotLease group_lease{};
+    // Protected by runs_mu_. A retired run can still owe a result.
+    bool execution_retired{false};
     // Scheduler-only. Allocations and SUB tasks never occupy a chip queue.
     std::unordered_map<int32_t, TaskSlot> last_task_by_chip;
     TaskSlot record_chip_submission(TaskSlot slot, const std::vector<int32_t> &targets);
@@ -292,7 +294,6 @@ struct RunState {
     bool submission_failed{false};
     bool cancel_cleanup_failed{false};  // Protected by completion_mu. Resources remain owned until teardown.
     bool l2_draining{false};            // Protected by completion_mu, independent of which task failed first.
-    bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.
     size_t pending_physical_tasks{0};
@@ -691,7 +692,7 @@ struct TaskSlotState : TaskSubmission {
     std::vector<GroupMemberState> group_member_states;
     std::vector<EndpointOutcome> group_member_outcomes;
     std::atomic<int32_t> group_terminal_count{0};
-    // Local chip endpoints report preparation under separate progress locks.
+    // Direct MPI members share a Host staging barrier.
     // The group slot outlives every member's terminal event.
     std::atomic<int32_t> pending_host_prepares{0};
     size_t retained_stage_bytes{0};

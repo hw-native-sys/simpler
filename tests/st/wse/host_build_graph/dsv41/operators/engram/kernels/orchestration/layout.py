@@ -10,12 +10,13 @@
 """Engram SRAM offsets. The optional tail belongs only to actual lookup owners."""
 
 STATS = 0
-PACKET = 384
-WEIGHT = 51072
-WEIGHT_SCALES = 2017152
-GATE_WEIGHT = 2078592
-IMAGE_MASK = 2079616
-KV = 2079680
+READY_BYTES = 64
+PACKET = 17856
+WEIGHT = PACKET + 50688
+WEIGHT_SCALES = WEIGHT + 1966080
+GATE_WEIGHT = WEIGHT_SCALES + 61440
+IMAGE_MASK = GATE_WEIGHT + 1024
+KV = IMAGE_MASK + 64
 ROWS = KV + 5120
 CODES = ROWS + 768
 SCALES = CODES + 49152
@@ -27,10 +28,8 @@ BUCKETS = 64
 OFFSETS = 160
 COUNT = 256
 TABLE_IDS = 260
-
-
-def directory(rank):
-    return (80 if rank < 4 else 4) * 40
+TABLE_BYTES = 4608
+LOOKUP_EXTRA = 51200
 
 
 def lookup_base(rank, observe):
@@ -49,4 +48,7 @@ def arena_bytes(rank, observe, count):
     end = lookup_base(rank, observe)
     if count:
         end += table_codes(count) + count * 264
-    return (end + 63) // 64 * 64
+    end = (end + 63) // 64 * 64
+    if rank < 4:
+        end += LOOKUP_EXTRA
+    return end

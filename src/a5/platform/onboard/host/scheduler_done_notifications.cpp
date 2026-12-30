@@ -14,7 +14,6 @@
 #include "common/unified_log.h"
 
 #include <acl/acl.h>
-#include <algorithm>
 #include <ascend_hal.h>
 #include <dlfcn.h>
 #include <runtime/rts/rts_device.h>
@@ -70,32 +69,30 @@ public:
         return table(count);
     }
 
-    SchedulerDoneNotifications prepare_ordered(size_t minimum, size_t stream_pairs) override {
+    SchedulerDoneNotifications prepare_ordered(size_t minimum) override {
         if (retiring) throw std::invalid_argument("invalid CntNotify pool acquire");
-        const size_t available = available_counters();
-        const size_t events = 2 * stream_pairs;
-        const size_t limit = available > events ? available - events : 0;
-        const size_t target = std::min(limit, std::max(minimum, available * 3 / 4));
-        try {
-            // The shared HAL snapshot can exceed the local allocation domain.
-            // Verify one counter per fresh stream alongside the calendar grant,
-            // then return those handles unmapped for the SDK's first event records.
-            if (target >= minimum) {
-                notifications_.reserve(target + events);
-                while (notifications_.size() < target + events) {
-                    if (create_handle() != 0) break;
-                }
-            }
-            const size_t acquired = notifications_.size();
-            const size_t grant = acquired > events ? acquired - events : 0;
+        const auto calendar_grant = [minimum](size_t available) {
+            const size_t grant = available * 3 / 4;
             if (grant < minimum)
                 throw SchedulerNotificationQuotaExceeded(
                     "CntNotify initial calendar grant shortfall: requested=" + std::to_string(minimum) +
-                    ", granted=" + std::to_string(grant) + ", stream events=" + std::to_string(events)
+                    ", granted=" + std::to_string(grant)
                 );
-            while (notifications_.size() > grant) {
-                check(aclrtCntNotifyDestroy(notifications_.back().handle), "return stream event capacity");
-                notifications_.pop_back();
+            return grant;
+        };
+        size_t grant = calendar_grant(available_counters());
+        try {
+            notifications_.reserve(grant);
+            while (notifications_.size() < grant) {
+                if (create_handle() == 0) continue;
+                // The HAL snapshot can exceed the local SDK quota. Apply the
+                // same split to the handles actually acquired before mapping.
+                grant = calendar_grant(notifications_.size());
+                while (notifications_.size() > grant) {
+                    check(aclrtCntNotifyDestroy(notifications_.back().handle), "release excess CntNotify");
+                    notifications_.pop_back();
+                }
+                break;
             }
             for (auto &notification : notifications_)
                 map_handle(notification);

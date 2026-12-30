@@ -55,6 +55,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     COMM_CONTEXT_ABI,
     MAILBOX_ARGS_CAPACITY,
     MAILBOX_ERROR_DEFERRED,
+    MAILBOX_ERROR_EXECUTION_UNCONFIRMED,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -273,6 +274,7 @@ __all__ = [
     "MAILBOX_FRAME_SIZE",
     "MAILBOX_OFF_ERROR_MSG",
     "MAILBOX_ERROR_DEFERRED",
+    "MAILBOX_ERROR_EXECUTION_UNCONFIRMED",
     "MAILBOX_ERROR_MSG_SIZE",
     "MAILBOX_STATE_VALUES",
     "MAILBOX_PREPARATION_DISPOSITION_VALUES",
@@ -891,6 +893,7 @@ class _RemoteTaskArgsStorage:
     sidecars: list[_RemoteTensorSidecar | None]
     inline_payload: bytearray
     domain_contexts: list[_DomainContextBinding]
+    peer_tensors: tuple[tuple[int, Tensor, int], ...] = ()
 
 
 _TASK_ARGS_CLEAR = getattr(TaskArgs.clear, "_simpler_native_fn", TaskArgs.clear)
@@ -1024,7 +1027,7 @@ def _task_args_add_remote_tensor(
         if created_storage:
             with _REMOTE_TASK_ARGS_STORAGE_LOCK:
                 if _REMOTE_TASK_ARGS_STORAGE.get(self) is storage and not (
-                    storage.sidecars or storage.inline_payload or storage.domain_contexts
+                    storage.sidecars or storage.inline_payload or storage.domain_contexts or storage.peer_tensors
                 ):
                     _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
         raise
@@ -1053,9 +1056,32 @@ def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
     worker.alloc_shared_tensor() intermediates across runs, even with FORK_SHM.
     """
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
-        if self in _REMOTE_TASK_ARGS_STORAGE or self in _CALLABLE_ARGUMENTS:
+        storage = _REMOTE_TASK_ARGS_STORAGE.get(self)
+        if self in _CALLABLE_ARGUMENTS or (
+            storage is not None and (not storage.peer_tensors or storage.domain_contexts or any(storage.sidecars))
+        ):
             return None
-        return _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
+        snapshot = _TASK_ARGS_SNAPSHOT_FOR_REPLAY(self)
+        if snapshot is not None and storage is not None:
+            # Retain immutable views only. The group resolves their live addresses on each submission.
+            _REMOTE_TASK_ARGS_STORAGE[snapshot] = _RemoteTaskArgsStorage([], bytearray(), [], storage.peer_tensors)
+        return snapshot
+
+
+def _task_args_add_peer_tensor(self: TaskArgs, tensor: Tensor, tag: TensorArgType) -> None:
+    """Append a WSE group member's boundary view after local tensors (2 + ndims scalar slots)."""
+    if not isinstance(tensor, Tensor) or tensor.buffer.address_space != AddressSpace.DEVICE:
+        raise TypeError("add_peer_tensor requires a Device Tensor")
+    if not 1 <= tensor.ndims <= MAX_TENSOR_DIMS or not all(tensor.shapes):
+        raise ValueError("invalid WSE peer Tensor shape")
+    access = _required_remote_access_for_tag(tag)
+    storage = _storage_for_remote_task_args(self)
+    first = self.scalar_count()
+    self.add_scalar(0)  # Resolved from the owner's live binding at group submission.
+    self.add_scalar(tensor.ndims | (tensor.dtype << 8) | (access << 16))
+    for size, stride in zip(tensor.shapes, tensor.strides):
+        self.add_scalar((size << 32) | stride)
+    storage.peer_tensors += ((first, tensor, access),)
 
 
 def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
@@ -1080,6 +1106,7 @@ _register_remote_add_tensor_hook(_task_args_add_remote_tensor)
 TaskArgs.add_handle = _task_args_add_handle
 TaskArgs.handle = _task_args_handle
 TaskArgs.add_domain_context = _task_args_add_domain_context
+TaskArgs.add_peer_tensor = _task_args_add_peer_tensor
 TaskArgs.clear = _task_args_clear
 TaskArgs.snapshot_for_replay = _task_args_snapshot_for_replay
 
@@ -1142,13 +1169,19 @@ def _empty_remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar:
     return _RemoteTaskArgsSidecar(tuple(None for _ in range(TaskArgs.tensor_count(args))), b"")
 
 
-def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
+def _remote_sidecar_for(args: TaskArgs, peer_bindings: dict | None = None) -> _RemoteTaskArgsSidecar | None:
     if not _REMOTE_TASK_ARGS_STORAGE:
         return None
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:
             return None
+        if storage.peer_tensors:
+            if peer_bindings is None:
+                raise ValueError("WSE peer Tensor arguments require submit_next_level_group")
+            peer_bindings[args] = storage.peer_tensors
+            if not storage.domain_contexts and not any(storage.sidecars):
+                return None
         # The wire form is one slot per arg; local args added after the last remote ref are the
         # tail `sidecars` does not reach. More slots than args is storage for a different arg list.
         missing = TaskArgs.tensor_count(args) - len(storage.sidecars)
@@ -2321,6 +2354,8 @@ class ChipWorker:
                 raise RuntimeError("ChipWorker.run: retained argument mappings require successful finalize()")
             config = self._run_config(config, kwargs)
             if isinstance(args, TaskArgs):
+                if _remote_sidecar_for(args) is not None:
+                    raise ValueError("ChipWorker.run requires local arguments")
                 args = _ti_module._snapshot_local_task_args(args)
                 _validate_chip_directions(state.target, args)
                 for i in range(args.tensor_count()):

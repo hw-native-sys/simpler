@@ -59,7 +59,6 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/host/orch_ops.h"
 #include "submission.h"
-#include "ordinary_boundary.h"
 #include "host_build_graph/host/graph_recorder_pool.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
@@ -641,8 +640,6 @@ bool create_scheduler_state(
     const auto &tensor_waits = launch_records.tensor_waits;
     auto releases = launch_records.releases;
     const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
-    const auto &boundary = launch_records.boundary_views;
-    const auto boundary_offset = reserve(boundary.size() * sizeof(WseBoundaryView), alignof(WseBoundaryView));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
     const auto storage_offset =
         reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
@@ -915,9 +912,6 @@ bool create_scheduler_state(
     descriptor->releases_offset = releases_offset;
     descriptor->release_count = releases.size();
     copy_table(releases_offset, releases);
-    descriptor->boundary_offset = boundary_offset;
-    descriptor->boundary_count = boundary.size();
-    copy_table(boundary_offset, boundary);
     descriptor->pool_offset = pool_offset;
     descriptor->pool_count = launch_records.pools.size();
     copy_table(pool_offset, launch_records.pools);
@@ -1081,8 +1075,7 @@ int32_t run_host_orchestration(
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
     void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
     const std::vector<wse::GlobalMemoryWindow> &global_windows, const std::vector<wse::KernelSyncWindow> &sync_windows,
-    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted,
-    bool communication_enabled
+    const std::vector<wse::SramAllocation> &sram, uint32_t device_id, const PlatformChipArgs &accepted
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1117,8 +1110,7 @@ int32_t run_host_orchestration(
     OrchestratorState orchestrator{};
     const auto *entry_points = static_cast<const HostOrchEntryPoints *>(host_orch_func_ptr);
     WseLaunchState launch_state(
-        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count,
-        communication_enabled
+        global_windows, sync_windows, sram, device_id, orch_l2, accepted, entry_points->pool_count
     );
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
@@ -1319,15 +1311,6 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
-    if (communication_enabled) {
-        if (!wse::collect_graph_home_gm_views(*graph_state, launch_state)) {
-            LOG_ERROR("host-orch: invalid Graph boundary roles for WSE communication");
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        wse::record_boundary_views(
-            launch_state.launches, orch_l2, accepted, entry_points->pool_count, launch_state.independent_gm_views
-        );
-    }
     plan.launches = std::move(launch_state.launches);
     return total_tasks;
 }
@@ -1523,7 +1506,7 @@ extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *worker_layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
     const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
-    uint32_t device_id, bool communication_enabled
+    uint32_t device_id
 ) {
     if (worker_layout == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (runtime == nullptr) {
@@ -1738,7 +1721,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan, global_windows, sync_windows, sram, device_id, *orch_args, communication_enabled
+            *plan, global_windows, sync_windows, sram, device_id, *orch_args
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

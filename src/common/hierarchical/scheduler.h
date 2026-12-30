@@ -198,6 +198,7 @@ private:
     std::atomic<DispatchMode> dispatch_mode_{DispatchMode::RUNNING};
     std::atomic<bool> running_{false};
     struct NextLevelGroupDispatchResult {
+        bool publication_failed{false};
         std::unordered_set<int32_t> reserved_worker_ids;
         TaskSlot blocked_group_slot{INVALID_SLOT};
         std::vector<int32_t> busy_target_worker_ids;
@@ -238,16 +239,16 @@ private:
 
     void try_consume(TaskSlot slot);
     void dispatch_ready(bool scan_preparable);
-    void dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, bool prepared, bool active_prepare = false);
-    bool use_active_cohort_prepare(const std::optional<RunId> &run_snapshot, const WorkerThread *worker) const;
-    void release_active_cohort_if_ready(RunId active_run, const NextLevelGroupDispatchResult &group_result);
+    enum class DispatchLane { ACTIVE, PREPARE, ORDERED };
+    bool dispatch_claimed(WorkerThread *worker, WorkerDispatch dispatch, DispatchLane lane);
     void dispatch_preparable_next_level();
-    void stage_preparable_run(RunId run_id);
+    void stage_preparable_run(RunId run_id, DispatchLane lane);
     void stage_nested_singles(RunId run_id);
     bool can_stage_on_worker(RunId run_id, WorkerThread *worker, int32_t worker_id) const;
     NextLevelGroupDispatchResult
-    dispatch_next_level_group(const std::optional<RunId> &run_snapshot, bool prepare_only = false);
-    bool dispatch_next_level_singles(
+    dispatch_next_level_group(const std::optional<RunId> &run_snapshot, DispatchLane lane = DispatchLane::ACTIVE);
+    enum class SinglesDispatchResult { COMPLETE, GROUP_ARRIVED, PUBLICATION_FAILED };
+    SinglesDispatchResult dispatch_next_level_singles(
         const std::unordered_set<int32_t> &reserved_worker_ids, const std::optional<RunId> &run_snapshot,
         bool verify_group_barrier
     );

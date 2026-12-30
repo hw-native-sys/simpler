@@ -421,7 +421,7 @@ def _resident_source(inputs, memories, devices, cores, owners, rows, placement, 
     return qr, rows, occupied
 
 
-def prepare(batch, inputs, *, device_ids, arena_offset=0x10000, placement=None, qa=None, producer=None):
+def prepare(batch, inputs, *, device_ids, arena_offset=0x40000, placement=None, qa=None, producer=None):
     """Bind the standalone observable route images and any actual projection roles."""
     if inputs["quant_mode"] not in (0, 1, 2):
         raise ValueError("unknown Q quantization profile")
@@ -580,6 +580,8 @@ def prepare_rows(batch, inputs, *, device_ids, qr, active, weights, post_group=N
         for name in ("other", "rope", "record", "weight_row"):
             if name in f.offsets:
                 batch.output(_operand(batch, f.endpoint(name)))
+        if "post_comm" in f.offsets:
+            batch.workspace(_operand(batch, f.endpoint("post_comm")), data=0)
 
     readonly = []
 

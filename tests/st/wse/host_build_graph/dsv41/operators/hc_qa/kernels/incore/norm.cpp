@@ -9,7 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "frame.h"
-#include "../../../../common/exchange/rows.h"
+#include <wse/collective.h>
+#include "../../../../common/peer.h"
 #include "coefficient_cube.h"
 
 using hc_qa_math::mix_chunk;
@@ -26,6 +27,7 @@ static void prepare_token(uint8_t *local, unsigned pe, unsigned t, BF *input, fl
         mix_chunk<32>(x + k, width, pre_mix + 4 * t, y + k, scratch, x2, y2);
     stat[24] = x2;
     stat[25] = y2;
+    std::fill_n(stat + 26, 6, 0.0f);
 }
 
 static void apply_norm32(BF *y, BF *gamma, float inv, BF *out, F8 *codes, E8 *scale_byte, F8 *cube, E8 *cube_scale) {
@@ -64,36 +66,90 @@ static void prepare_local(uint8_t *local, unsigned pe, BF *x, float *pre_mix) {
     );
 }
 
+// Keep the original FP32 rank order. A tree sum can round across a downstream BF16 boundary.
+static void sum_statistics(uint8_t *local, unsigned pe) {
+    using Row = global_tensor<float, RowMajor<26, 1>>;
+    using Values = VecTileM32<float, 32, 1, 26, 1>;
+    for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t) {
+        auto *src = at<float>(local, layout::COMM_DST) + 32 * t;
+        Row first(src);
+        Values total;
+        TLOAD(total, first);
+        for (unsigned rank = 1; rank < FrontMembers; ++rank) {
+            Row row(src + rank * (layout::STAT_PAYLOAD / sizeof(float)));
+            Values input;
+            TLOAD(input, row);
+            TADD(total, total, input);
+        }
+        auto *dst = at<float>(local, layout::COMM_SRC) + 32 * t;
+        Row result(dst);
+        TSTORE(result, total);
+        std::fill_n(dst + 26, 6, 0.0f);
+    }
+}
+
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = address(args[0]);
-    auto *endpoints = reinterpret_cast<peer::Endpoint *>(address(args[1]));
-    const unsigned rank = args[4], device = args[5], pe = get_pe_id(args);
-    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[7]));
-    auto barrier = wse::init_group(args, args[6]);
-    const auto lane = peer::mixed_group(local, layout::ARENA_BYTES, rank, FrontMembers, endpoints, device, &barrier);
-    if (args[8]) {
-        barrier.sync();
+    const unsigned pe = get_pe_id(args);
+    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[6]));
+    auto group = wse::init_group(args, args[5]);
+    auto block = wse::init_block_group(args);
+    synchronize_inputs(group);
+    if (args[7]) {
+        const uint32_t remote_mask = *reinterpret_cast<const uint32_t *>(local + layout::INPUT_MASK_OFF);
+        const auto *plan = local + layout::INPUT_PLAN_OFF;
+        const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<FrontMembers> *>(plan);
+        const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
+        const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4);
+        const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
+        if (!pe && (send_count || recv.remote_bytes)) wse::alltoallv(args, hdr, sends, send_count, recv);
         for (unsigned field = 0; field < 2; ++field) {
-            if (!(args[8] & (1u << field))) continue;
-            auto source = [&](unsigned, uint64_t) {
-                const auto &t = tensor(args[2 + field]);
-                return reinterpret_cast<const uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
-            };
-            exchange::gather_rows(
-                pe, 1, 1, exchange::UniformColumns{field ? 128u : 4096u}, source, local + (field ? 4096 : 0)
-            );
+            if (!((args[7] & ~remote_mask) & (1u << field))) continue;
+            const auto &t = tensor(args[1 + field]);
+            const auto *src_base =
+                reinterpret_cast<const uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
+            auto *dst_base = local + (field ? 4096 : 0);
+            const unsigned bytes = field ? 128u : 4096u;
+            const unsigned chunk = bytes / 4;
+            if (field == 0) {
+                for (unsigned off = 0; off < chunk; off += 128) {
+                    Memory<uint8_t, 128> src(const_cast<uint8_t *>(src_base + pe * chunk + off));
+                    Memory<uint8_t, 128> dst(dst_base + pe * chunk + off);
+                    Vector<uint8_t, 128> v;
+                    TLOAD(v, src);
+                    TSTORE(dst, v);
+                }
+            } else if (pe == 0) {
+                Memory<uint8_t, 128> src(const_cast<uint8_t *>(src_base));
+                Memory<uint8_t, 128> dst(dst_base);
+                Vector<uint8_t, 128> v;
+                TLOAD(v, src);
+                TSTORE(dst, v);
+            }
         }
         pipe_sync();
-        barrier.sync();
+        block.sync();
     }
     operator_linx::invoke(args, [&] {
         prepare_local(local, pe, at<BF>(local, 0), at<float>(local, 4096));
-        reduce<26, 32>(local, pe, layout::STATISTICS, lane);
+        pipe_sync();
+        block.sync();
+        const auto &stat_table = *reinterpret_cast<const layout::Table<FrontMembers> *>(local + layout::STAT_TABLE_OFF);
+        if (pe == 0) wse::gather(args, stat_table.group, stat_table.buffers, layout::STAT_PAYLOAD);
+        pipe_sync();
+        block.sync();
+        if (stat_table.group.rank() == 0) sum_statistics(local + args[8], pe);
+        pipe_sync();
+        block.sync();
+        if (pe == 0) {
+            const auto &bcast_table =
+                *reinterpret_cast<const layout::Table<FrontMembers> *>(local + layout::STAT_BCAST_TABLE_OFF);
+            wse::broadcast(args, bcast_table.group, bcast_table.buffers, layout::STAT_PAYLOAD);
+        }
+        pipe_sync();
+        block.sync();
         for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t)
             normalize_quantize(local, pe, t, rms_epsilon);
         pipe_sync();
     });
-    // The 80-Core Group includes every QA NORM writer. A completed K201 task therefore
-    // implies that every remote BF16 NORM shard is visible to the KV Hidden readers.
-    barrier.sync();
 }

@@ -10,10 +10,12 @@
  */
 #pragma once
 #include "wse/barrier_trace.h"
+#include "wse/sa_types.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstddef>
+#include <stdexcept>
 #include <type_traits>
 #include "calendar_sync.h"
 #include "../common/kernel_mode.h"
@@ -21,7 +23,6 @@
 #include "wse/urma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
-#include "task_interface/data_type.h"
 
 inline constexpr uint32_t WSE_PE_PER_CORE = wse::PE_PER_CORE;
 
@@ -39,12 +40,6 @@ struct WseBlockPlan {
 static_assert(std::is_trivially_copyable_v<WseBlockPlan> && std::is_standard_layout_v<WseBlockPlan>);
 
 enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
-
-// IDs are local to a destination Core and one submission. ID zero is valid.
-struct WseCounterRef {
-    uint32_t core;
-    uint32_t id{UINT32_MAX};
-};
 
 struct WseCommPlan {
     WseCommKind kind;
@@ -174,17 +169,6 @@ inline bool wse_release_covers_task(const WseReleaseUse *contributors, uint64_t 
     return count && source.entry && count == source.blocks && contributors[0].task == contributors[count - 1].task;
 }
 
-// Compact, ordinary callable-boundary metadata. A dense inner run is repeated
-// over the remaining physical axes (largest stride first); holes are not owned.
-inline constexpr uint32_t WseBoundaryRead = 1, WseBoundaryWrite = 2;
-struct WseBoundaryView {
-    uint64_t base, bytes, dense_bytes;
-    uint64_t strides[MAX_TENSOR_DIMS];
-    uint32_t shapes[MAX_TENSOR_DIMS];
-    uint32_t dims, access;
-};
-static_assert(std::is_trivially_copyable_v<WseBoundaryView> && std::is_standard_layout_v<WseBoundaryView>);
-
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
     uint64_t storage_offset, storage_count, pool_offset, pool_count;
@@ -200,8 +184,6 @@ struct WseGraphDescriptor {
     uint64_t calendar_indices_offset, calendar_rows_offset;
     uint32_t group_count;
     uint64_t groups_offset;
-    // Descriptor-relative table of the ordinary callable boundary views.
-    uint64_t boundary_offset, boundary_count;
 
     // A later row on this Core observes the whole producer's retirement.
     // A remote push can outlive its row and must retain its arrival wait.
@@ -224,6 +206,24 @@ struct WseGraphDescriptor {
     }
 };
 static_assert(std::is_trivially_copyable_v<WseGraphDescriptor> && std::is_standard_layout_v<WseGraphDescriptor>);
+
+namespace wse {
+// A reserved empty table may have a nonzero offset, which still must be valid.
+inline const std::byte *descriptor_region(
+    const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count, uint64_t stride, uint64_t alignment
+) {
+    if (count == 0 && offset == 0) return nullptr;
+    if (!stride || !alignment || offset < sizeof(WseGraphDescriptor) || offset > descriptor.descriptor_bytes ||
+        offset % alignment || count > (descriptor.descriptor_bytes - offset) / stride)
+        throw std::invalid_argument("invalid WSE descriptor table");
+    return reinterpret_cast<const std::byte *>(&descriptor) + offset;
+}
+
+template <class T>
+const T *descriptor_table(const WseGraphDescriptor &descriptor, uint64_t offset, uint64_t count) {
+    return reinterpret_cast<const T *>(descriptor_region(descriptor, offset, count, sizeof(T), alignof(T)));
+}
+}  // namespace wse
 
 enum class WseEventKind : uint32_t {
     CONFIG_READY,
@@ -332,7 +332,7 @@ WseRun *wse_create_run_with_gm_windows(
     const WseCalendarBinding *sync, uint32_t swimlane_level, char *error, size_t error_size,
     const wse::DmaPort *dma_ports = nullptr, const wse::GlobalMemoryWindow *global_windows = nullptr,
     size_t global_window_count = 0, const wse::GroupPort *groups = nullptr,
-    const wse::BarrierTracePort *trace = nullptr, const wse::UrmaPort *urma = nullptr
+    const wse::BarrierTracePort *trace = nullptr, const wse::SaPort *sa = nullptr, const wse::UrmaPort *urma = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

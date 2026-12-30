@@ -156,9 +156,17 @@ timeout does not cancel the run. If an explicit success predecessor
 fails, the runtime cancels the held successor before its device execution.
 It cannot undo Host side effects that have already happened.
 
+Local chips may start device work while peers are still binding arguments,
+whether submitted separately or in a [Group](orchestrator.md#group-ordering-within-a-run).
+A chip failure fails the run and any Group containing that task. The runtime stops
+dispatch for that run, requests cancellation of unlaunched work and
+drains launched members. A peer's device writes can persist. Treat all
+outputs of the failed run as unspecified.
+
 An error alone does not prove that work stopped or that storage is safe
 to reuse. The runtime must establish [completion](design/run-completion-fence.md)
 or retain the affected resources for cleanup. If a hierarchical
 [`completion_callback`](design/hierarchical-success-dependencies.md) receives
 `RunReclamationUnconfirmed`, the caller must retain the run's resources
-until the entire Worker has been torn down successfully.
+until the entire Worker has been torn down successfully. Use a fresh
+Worker for subsequent submissions.

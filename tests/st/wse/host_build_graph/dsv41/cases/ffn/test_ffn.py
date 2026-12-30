@@ -126,3 +126,43 @@ def test_resident_gate_dispatch(worker, tmp_path):
         binding["batch"].close()
         worker.unregister(entry)
     assert retained.isdisjoint(worker._fixed_allocations)
+
+
+def test_resident_gate_dispatch_disjoint_slot0(worker, tmp_path):
+    """Verify FFN consumes Gate Slot 0 when all 24 Gate replicas lie outside the 120 FFN Cores."""
+    case = "fixed_batch"
+    gate_inputs = gate_golden.make_inputs(case)
+    producer = gate.prepare(worker, gate_inputs)
+    run, (producer_entry,) = gate.launch(worker, gate.build(build_dir=tmp_path / "gate"), producer, group_ids=(0, 1))
+    producer["batch"].wait(run, timeout=300)
+    worker.unregister(producer_entry)
+    views = gate_runner.collect(worker, producer)
+    errors, count = wse_views.check_precision(case, views)
+    assert count > 0 and not errors, errors
+
+    slot0_gate_cores = {producer["owners"][r] for r in EXPERT_UP[0]}
+    ffn_placement = tuple(core for core in range(144) if core not in slot0_gate_cores)
+    assert len(ffn_placement) == CORES
+    inputs = ffn_case.golden.make_inputs(case)
+    binding = ffn.prepare(worker, dict(inputs, gate=producer), placement=ffn_placement)
+    assert slot0_gate_cores.isdisjoint(set(binding["owners"]))
+
+    run, (entry,) = ffn.launch(worker, ffn.build(build_dir=tmp_path / "ffn"), binding, group_ids=(0,))
+    try:
+        binding["batch"].wait(run, timeout=300)
+        actual = ffn_runner.collect(worker, binding)
+        for slot in range(4):
+            prefix = f"slot{slot}_"
+            rows = int(wse_views.gather(views[prefix + "slot_count"])[0].view("<u8").item())
+            codes = wse_views.gather(views[prefix + "expert_input_q"])[0, :rows]
+            scales = wse_views.gather(views[prefix + "expert_input_s"])[0, :rows]
+            expected = ffn_case.golden.expert_rows(inputs, slot, codes, scales)
+            fields = ("expert_full_q", "expert_full_s", "result")
+            for field, kind, reference in zip(fields, ("codes", "scales", "result"), expected, strict=True):
+                for observed in actual[prefix + field].values():
+                    verdict = ffn_case.golden.measure(observed[:rows], reference, kind)
+                    assert verdict["passed"], (slot, field, verdict)
+                    np.testing.assert_array_equal(observed[rows:], 0)
+    finally:
+        binding["batch"].close()
+        worker.unregister(entry)

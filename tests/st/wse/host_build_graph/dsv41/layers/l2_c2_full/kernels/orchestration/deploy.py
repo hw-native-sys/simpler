@@ -223,11 +223,16 @@ class Producer:
         if front["outputs"]["window"]["image"] != self.window or tuple(map(len, self.window)) != (256 * 544, 32):
             raise ValueError("Window initial records or ordered writes changed")
         query = front["outputs"]["query"]
-        targets, tables = front["delivery"]["query"]
+        targets, sources = front["delivery"]["query"]
         cache = front["cache"]
         receivers = {core for row in cache["outputs"]["window"]["operands"] for core in row}
         expected = 0 if "ranks" in query else 80
-        if len(targets) != expected or not len(tables) == len(cache["slots"]) == len(receivers) == 80:
+        if not (
+            len(sources) == 64
+            and len(targets) == expected
+            and len(cache["slots"]) == len(receivers) == 80
+            and len(cache["workspace"]) == 120
+        ):
             raise ValueError("incomplete Query or Window delivery")
         if not receivers.issubset(cache["workspace"]):
             raise ValueError("missing Window receiver workspace")

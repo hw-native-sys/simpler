@@ -31,13 +31,13 @@ class Ep2Config:
             raise ValueError("expected EP2 backbone layer 0..39")
 
     def endpoints(self, stage):
-        """TX-first spans: TX, RX, ready, then ACK for reusable Combine only."""
+        """TX, RX, Ready, then the ACK counter and separate sink for Combine."""
         if stage == "gate":
             spans = self.workspace["gate", self.layer]
             count, size = 3, 84612
         elif stage == "combine":
-            spans = tuple(ep.slice(1024, 6152) for ep in self.workspace["combine"][3])
-            count, size = 80, 6152
+            spans = tuple(ep.slice(1024, 6156) for ep in self.workspace["combine"][3])
+            count, size = 80, 6156
         else:
             raise ValueError("unknown EP2 stage")
         if len(spans) != count or any(ep.nbytes != size or ep.address.l2_addr % 4 for ep in spans):

@@ -14,10 +14,9 @@ from collections.abc import Mapping
 from simpler.task_interface import DataType, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle
 
-from .....common.deployment import FA_GROUPS, FrameInputs, allocate_frames, logical_core_rows
+from .....common.deployment import FA_GROUPS, allocate_frames, logical_core_rows
 from .....common.host_binding import physical_core_words, tensor_endpoint
 from .....common.orchestration.native_arguments import NativeBindings
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import CORES, physical_core_id, region_owner
 from ....hc_qa.kernels.orchestration import deploy as hc_qa
@@ -86,18 +85,21 @@ def _delivery_arguments(binding, kind):
     for values, tag in zip(binding["delivery"][kind], (TensorArgType.INOUT, TensorArgType.INPUT), strict=True):
         for tensor in values:
             args.add_tensor(tensor, tag)
-    # Hidden receivers share the KV Group: both launches use the same 40 Core endpoints.
-    group = binding["group_ids"][0 if kind == "qr" else 2 if kind == "hidden" else 1]
-    if kind == "hidden":
-        default = tuple(physical_core_id(region_owner(rank % 4, 20 + rank // 4)) for rank in range(40))
-        selected = tuple(binding["qkv"]["kv_cores"])
-    elif kind == "qr":
+    for tensor in binding["delivery_frames"][kind]:
+        args.add_tensor(tensor, TensorArgType.INOUT)
+    group = binding["group_ids"][0 if kind == "qr" else 1]
+    if kind == "qr":
         default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(20))
         selected = tuple(core for shard in range(4) for core in binding["qr_cores"][shard])
     else:
         default = tuple(physical_core_id(region_owner(shard, i)) for shard in range(4) for i in range(30))
         selected = tuple(binding["physical_cores"])
     words = () if selected == default else physical_core_words(selected)
+    if kind == "hidden" and not binding["delivery"]["hidden"][0]:
+        expected_kv = tuple(binding["physical_cores"][region_owner(r % 4, 20 + r // 4)] for r in range(40))
+        kv_cores = tuple(binding["qkv"]["kv_cores"])
+        if kv_cores != expected_kv:
+            words = physical_core_words(selected) + physical_core_words(kv_cores)
     for value in (group, *words):
         args.add_scalar(value)
     return args
@@ -130,19 +132,20 @@ def _bind_root(result):
 
 
 def delivery_storage(batch, core_ids):
-    """Reserve the read-only peer tables for a standard MLA placement."""
+    """Reserve the reusable collective workspaces for a standard MLA placement."""
     memory = batch.worker.device_memory()
-    tables = {}
-    for name, owners, width in (
-        ("hidden", range(20, 30), 2),
-        ("qr", range(16), 80),
-        ("query", [i for i in range(30) if i % 3 != 2], 32),
-    ):
-        cores = tuple(core_ids[region_owner(shard, i)] for shard in range(4) for i in owners)
-        addresses = memory.alloc_local(cores, shape=(40 * width,), dtype=DataType.UINT8)
-        batch.callback(memory.free_local, addresses)
-        tables[name] = dict(zip(cores, addresses, strict=True))
-    return tables
+    all_cores = tuple(core_ids[region_owner(shard, i)] for shard in range(4) for i in range(30))
+    fa_cores = tuple(core_ids[region_owner(shard, i)] for shard in range(4) for i in range(30) if i % 3 != 2)
+    q_branch = memory.alloc_local(all_cores, shape=(100352,), dtype=DataType.UINT8)
+    batch.callback(memory.free_local, q_branch)
+    hidden = memory.alloc_local(all_cores, shape=(4096,), dtype=DataType.UINT8)
+    batch.callback(memory.free_local, hidden)
+    q_map = dict(zip(all_cores, q_branch, strict=True))
+    return {
+        "q_branch": q_map,
+        "hidden": dict(zip(all_cores, hidden, strict=True)),
+        "query": {core: q_map[core] for core in fa_cores},
+    }
 
 
 def prepare(
@@ -246,29 +249,40 @@ def prepare(
     delivery = {}
     delivery_tables = inputs.get("delivery_tables")
 
-    def gather(name, rows, sources, targets, width, starts):
-        nbytes = 40 * width
-        if delivery_tables is None:
-            addresses, release = allocate(rows, nbytes)
-            cleanup.callback(release.pop_all().close)
+    delivery_frames = {}
+    q_branch_bytes = 100352
+    if delivery_tables is None:
+        q_branch_allocs, q_branch_release = allocate((physical,), q_branch_bytes)
+        cleanup.callback(q_branch_release.pop_all().close)
+        q_branch_addrs = q_branch_allocs[0]
+    else:
+        q_branch_addrs = tuple(delivery_tables["q_branch"][core] for core in physical)
+    q_branch_ws = {}
+    for core, address in zip(physical, q_branch_addrs, strict=True):
+        tensor = address.tensor((q_branch_bytes,), DataType.UINT8)
+        batch.workspace(batch.view(tensor, child=0, core=core, address=address), data=0)
+        q_branch_ws[core] = tensor
+
+    def gather(name, sources, targets):
+        if name == "qr":
+            delivery_frames[name] = tuple(q_branch_ws[core] for row in qr_cores for core in row)
+        elif name == "query":
+            delivery_frames[name] = tuple(q_branch_ws[core] for core in physical)
         else:
-            addresses = tuple(tuple(delivery_tables[name][core] for core in row) for row in rows)
-        tables = []
-        groups = {}
-        for rank, first in enumerate(starts):
-            shard = rank % 4
-            child = 0
-            core = rows[shard][rank // 4]
-            address = addresses[shard][rank // 4]
-            table = batch.view(address.tensor((nbytes,), DataType.UINT8), child=child, core=core, address=address)
-            groups.setdefault(first, []).append(table)
-            tables.append(table.tensor)
-        if not graph_inputs and len(tables) != len(targets):
-            raise ValueError("delivery requires one ordered source list per target")
-        for first, group in groups.items():
-            prepare_sram_peers(batch, name=name, sources=sources[first : first + width], targets=group)
-        FrameInputs(batch).retain(cleanup, (v for group in groups.values() for v in group))
-        delivery[name] = (targets, tuple(tables))
+            frame_bytes = 4096
+            if delivery_tables is None:
+                frames, release = allocate((physical,), frame_bytes)
+                cleanup.callback(release.pop_all().close)
+                hidden_addrs = frames[0]
+            else:
+                hidden_addrs = tuple(delivery_tables["hidden"][core] for core in physical)
+            workspaces = []
+            for core, address in zip(physical, hidden_addrs, strict=True):
+                tensor = address.tensor((frame_bytes,), DataType.UINT8)
+                batch.workspace(batch.view(tensor, child=0, core=core, address=address), data=0)
+                workspaces.append(tensor)
+            delivery_frames[name] = tuple(workspaces)
+        delivery[name] = (targets, tuple(source.tensor for source in sources))
 
     def ranked(rows, windows):
         return [windows[r % 4][rows[r % 4][r // 4]] for r in range(4 * len(rows[0]))]
@@ -288,11 +302,8 @@ def prepare(
 
     gather(
         "hidden",
-        kv_cores,
         sources(hc, hc_qa.FIELDS["norm"][0], qa_cores, 1024),
         [x.tensor for x in qkv["activations"]["hidden"]],
-        2,
-        range(0, 80, 2),
     )
     qr_sources = [
         batch.view(
@@ -305,11 +316,8 @@ def prepare(
     ]
     gather(
         "qr",
-        query_cores,
         qr_sources,
         [v.address.tensor((10560,), DataType.UINT8) for v in qkv["activations"]["qr_input"]],
-        80,
-        [0] * 64,
     )
     qkv_query_sources = [
         batch.view(
@@ -322,11 +330,8 @@ def prepare(
     ]
     gather(
         "query",
-        receivers,
         qkv_query_sources,
         () if graph_inputs else ranked(receivers, compact["windows"]),
-        32,
-        (32 * (r // 4 % 2) for r in range(80)),
     )
     result = Binding(
         worker=worker,
@@ -341,6 +346,7 @@ def prepare(
         group_ids=tuple(group_ids),
         physical_cores=physical,
         delivery=delivery,
+        delivery_frames=delivery_frames,
         dependencies=tuple(inputs.get("dependencies", ())),
     )
     result["outputs"] = dict(

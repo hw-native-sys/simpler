@@ -30,7 +30,7 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, fused_q=False
     root = Path(__file__).parent / "kernels"
     compiler = compiler_with_flags(platform, "-ffp-contract=off", *(["-DDSV41_C2_FUSED_Q"] if fused_q else []))
     return CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.SCALAR],
+        signature=[D.INOUT, D.IN, D.IN] + [D.SCALAR] * 13,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -58,7 +58,7 @@ def prepare(
     inputs,
     *,
     device_ids=None,
-    arena_offset=0x10000,
+    arena_offset=0x40000,
     placement=None,
     producer=(),
     qa_inputs=None,

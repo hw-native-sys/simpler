@@ -6,20 +6,18 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""WSE logical address encoding and fixed-memory directory control."""
+"""WSE logical address encoding and fixed-memory startup directory."""
 
 from __future__ import annotations
 
 import struct
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
 L2_ADDRESS_BITS = 48
 _L2_ADDRESS_LIMIT = 1 << L2_ADDRESS_BITS
 _L2_ADDRESS_MASK = _L2_ADDRESS_LIMIT - 1
 _DEVICE_ID_LIMIT = 1 << (64 - L2_ADDRESS_BITS)
 
-CTRL_LOGICAL_WINDOWS = 34
-CTRL_BATCHER_ATTACH = 35
 _LOGICAL_HEADER = struct.Struct("<I4x")
 _LOGICAL_REGION = struct.Struct("<i4xQQ")
 
@@ -38,9 +36,7 @@ def offset_global_address(global_base: int, offset: int, window_bytes: int) -> i
     return global_base + offset
 
 
-def device_logical_windows(
-    physical: int, regions: Iterable[tuple[int, int, int]]
-) -> dict[tuple[int, int], tuple[int, int]]:
+def device_logical_windows(physical: int, regions: Iterable[tuple[int, int, int]]) -> dict[tuple[int, int], int]:
     """Validate one Device's logical intervals and attach its global prefix."""
     if not device_id_supported(physical):
         raise ValueError("WSE global address Device ID out of range")
@@ -53,51 +49,27 @@ def device_logical_windows(
         if key in directory:
             raise ValueError("duplicate WSE L2 logical interval")
         ranges.append((base, base + extent))
-        directory[key] = ((physical << L2_ADDRESS_BITS) | base, extent)
+        directory[key] = (physical << L2_ADDRESS_BITS) | base
     ranges.sort()
     if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
         raise ValueError("overlapping WSE L2 logical intervals")
     return directory
 
 
-def write_logical_windows(payload: memoryview, get_regions: Callable[[], Sequence[tuple[int, int, int]]]) -> None:
-    """Reply to the count query or fill the caller's exact-size immutable directory frame."""
+def write_logical_windows(payload: memoryview, regions: Sequence[tuple[int, int, int]]) -> None:
+    if _LOGICAL_HEADER.size + len(regions) * _LOGICAL_REGION.size > len(payload):
+        raise ValueError("WSE logical directory exceeds startup mailbox")
+    _LOGICAL_HEADER.pack_into(payload, 0, len(regions))
+    for index, region in enumerate(regions):
+        _LOGICAL_REGION.pack_into(payload, _LOGICAL_HEADER.size + index * _LOGICAL_REGION.size, *region)
+
+
+def read_logical_windows(physical: int, payload: memoryview) -> dict[tuple[int, int], int]:
     if len(payload) < _LOGICAL_HEADER.size:
         raise ValueError("invalid WSE logical directory header")
-    (requested,) = _LOGICAL_HEADER.unpack_from(payload)
-    regions = get_regions()
-    count = len(regions)
-    if len(payload) == _LOGICAL_HEADER.size and requested == 0:
-        _LOGICAL_HEADER.pack_into(payload, 0, count)
-    else:
-        if requested != count or len(payload) != (_LOGICAL_HEADER.size + count * _LOGICAL_REGION.size):
-            raise ValueError("invalid WSE logical directory frame")
-        for index, region in enumerate(regions):
-            _LOGICAL_REGION.pack_into(payload, _LOGICAL_HEADER.size + index * _LOGICAL_REGION.size, *region)
-
-
-def collect_logical_directory(
-    devices: Sequence[int], chips: Iterable[int], control: Callable[[int, int, bytes], bytes]
-) -> dict[tuple[int, int], tuple[int, int]] | None:
-    """Collect L2-owned logical geometry, then confirm peer Batcher attachment."""
-    if any(not device_id_supported(physical) for physical in devices):
-        # The entire group lacks the optional global-address capability;
-        # native Device addressing does not use the global prefix.
-        return None
-    directory = {}
-    children = sorted(chips)
-    for child in children:
-        reply = control(child, CTRL_LOGICAL_WINDOWS, bytes(_LOGICAL_HEADER.size))
-        (count,) = _LOGICAL_HEADER.unpack(reply)
-        if not count:
-            continue
-        frame = bytearray(_LOGICAL_HEADER.size + count * _LOGICAL_REGION.size)
-        _LOGICAL_HEADER.pack_into(frame, 0, count)
-        reply = control(child, CTRL_LOGICAL_WINDOWS, bytes(frame))
-        if len(reply) != len(frame) or _LOGICAL_HEADER.unpack_from(reply)[0] != count:
-            raise ValueError("invalid WSE logical directory size")
-        regions = _LOGICAL_REGION.iter_unpack(reply[_LOGICAL_HEADER.size :])
-        directory.update(device_logical_windows(devices[child], regions))
-    for child in children:
-        control(child, CTRL_BATCHER_ATTACH, b"\0")
-    return directory
+    (count,) = _LOGICAL_HEADER.unpack_from(payload)
+    end = _LOGICAL_HEADER.size + count * _LOGICAL_REGION.size
+    if end > len(payload):
+        raise ValueError("invalid WSE logical directory size")
+    records = bytes(payload[_LOGICAL_HEADER.size : end])
+    return device_logical_windows(physical, _LOGICAL_REGION.iter_unpack(records))

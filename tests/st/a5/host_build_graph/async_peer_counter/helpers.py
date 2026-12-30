@@ -114,7 +114,7 @@ def compile_peer_counter(platform):
         "orchestration": {
             "source": str(HERE / "kernels/orchestration/peer_counter.cpp"),
             "function_name": "aicpu_orchestration_entry",
-            "signature": [D.INOUT] * 8 + [D.SCALAR] * 6,
+            "signature": [D.INOUT] * 8 + [D.SCALAR] * 7,
         },
         "incores": [
             {
@@ -161,17 +161,27 @@ class PeerCounterRunner:
             close_after_failure(self.worker)
             raise
 
-    def _args(self, domain, role, epoch, value_tag):
+    def args(self, domain, role, epoch, value_tag, *, registration=None, release_fd=-1):
         args = TaskArgs()
         for name, count in WINDOW_SHAPES.items():
             args.add_tensor(domain[role].buffers[name].tensor((count,), DataType.INT32), TensorArgType.INOUT)
         for tensor, dtype in (
             (self.diag[role], DataType.INT64),
             (self.output[role], DataType.INT32),
-            (self.registration[role], DataType.INT64),
         ):
             args.add_tensor(self.worker.make_tensor_arg(tensor, (tensor.numel(),), dtype), TensorArgType.INOUT)
-        for value in (domain.device_context(role), role, epoch, value_tag, int(self.pressure), MAX_ROWS):
+        if registration is None:
+            registration = self.worker.make_tensor_arg(self.registration[role], (DIAG_WORDS,), DataType.INT64)
+        args.add_tensor(registration, TensorArgType.INOUT)
+        for value in (
+            domain.device_context(role),
+            role,
+            epoch,
+            value_tag,
+            int(self.pressure),
+            MAX_ROWS,
+            release_fd + 1,
+        ):
             args.add_scalar(int(value))
         return args
 
@@ -235,7 +245,7 @@ class PeerCounterRunner:
                 rank_config.output_prefix = str(capture / f"rank_{rank}")
                 Path(rank_config.output_prefix).mkdir()
                 orch.submit_next_level(
-                    self.callable_handle, self._args(domain, rank, epoch, value_tag), rank_config, worker=rank
+                    self.callable_handle, self.args(domain, rank, epoch, value_tag), rank_config, worker=rank
                 )
 
         failure = None

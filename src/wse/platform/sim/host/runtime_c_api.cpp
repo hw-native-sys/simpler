@@ -149,10 +149,12 @@ DeviceContextHandle create_device_context(void) {
     }
 }
 
-DeviceContextHandle
-create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id) {
+using DeviceGroup = wse::SramStorage::DeviceGroup;
+static DeviceContextHandle create_group_context(
+    const char *directory, const int32_t *device_ids, size_t count, int32_t device_id, DeviceGroup::Role role
+) {
     try {
-        wse::SramStorage::DeviceGroup group{directory ? directory : "", {}, device_id};
+        DeviceGroup group{directory ? directory : "", {}, device_id, role};
         if (device_ids && count) group.devices.assign(device_ids, device_ids + count);
         return new DeviceRunner(std::move(group));
     } catch (...) {
@@ -160,18 +162,15 @@ create_device_context_for_group(const char *directory, const int32_t *device_ids
     }
 }
 
+DeviceContextHandle
+create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id) {
+    return create_group_context(directory, device_ids, count, device_id, DeviceGroup::Role::Attachment);
+}
+
 DeviceContextHandle create_device_context_for_group_owner(
     const char *directory, const int32_t *device_ids, size_t count, int32_t device_id
 ) {
-    try {
-        wse::SramStorage::DeviceGroup group{
-            directory ? directory : "", {}, device_id, wse::SramStorage::DeviceGroup::Role::Owner
-        };
-        if (device_ids && count) group.devices.assign(device_ids, device_ids + count);
-        return new DeviceRunner(std::move(group));
-    } catch (...) {
-        return nullptr;
-    }
+    return create_group_context(directory, device_ids, count, device_id, DeviceGroup::Role::Owner);
 }
 
 /* ===========================================================================

@@ -645,7 +645,7 @@ private:
 class DeterministicProgressEndpoint final : public WorkerEndpoint {
 public:
     explicit DeterministicProgressEndpoint(
-        int32_t worker_id = 0, uint32_t max_inflight_tasks = 2, bool supports_cohort_prepare = false,
+        int32_t worker_id = 0, uint32_t max_inflight_tasks = 2, bool local_chip = false,
         WorkerEndpointKind kind = WorkerEndpointKind::LOCAL_MAILBOX
     ) {
         caps_.kind = kind;
@@ -656,7 +656,7 @@ public:
         caps_.worker_id = worker_id;
         caps_.max_inflight_tasks = max_inflight_tasks;
         caps_.supports_frame_staging = true;
-        caps_.supports_cohort_prepare = supports_cohort_prepare;
+        caps_.local_chip = local_chip;
     }
 
     const WorkerEndpointCaps &caps() const override {
@@ -756,8 +756,7 @@ public:
         }
         for (const auto &[dispatch_id, outstanding] : outstanding_) {
             (void)dispatch_id;
-            if ((outstanding.dispatch.prepare_only || outstanding.dispatch.active_prepare) &&
-                outstanding.run_id == run_id) {
+            if (outstanding.dispatch.prepare_only && outstanding.run_id == run_id) {
                 if (declined_activation_attempts_ != 0) {
                     --declined_activation_attempts_;
                     return false;
@@ -3137,7 +3136,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
     virtual uint32_t endpoint0_capacity() const { return 2; }
     virtual std::vector<uint32_t> endpoint_capacities() const { return {endpoint0_capacity(), 2}; }
     virtual uint32_t granted_sets() const { return 2; }
-    virtual bool supports_cohort_prepare() const { return false; }
+    virtual bool local_chip() const { return false; }
     virtual bool independent_subtrees_enabled() const { return false; }
     virtual bool early_launch_enabled() const { return false; }
     virtual bool child_dispatch() const { return false; }
@@ -3148,7 +3147,7 @@ struct ProgressSchedulerFixture : public ::testing::Test {
         const std::vector<uint32_t> capacities = endpoint_capacities();
         for (size_t worker_id = 0; worker_id < capacities.size(); ++worker_id) {
             auto endpoint = std::make_unique<DeterministicProgressEndpoint>(
-                static_cast<int32_t>(worker_id), capacities[worker_id], supports_cohort_prepare(), endpoint_kind()
+                static_cast<int32_t>(worker_id), capacities[worker_id], local_chip(), endpoint_kind()
             );
             endpoints.push_back(endpoint.get());
             manager.add_next_level_endpoint(std::move(endpoint));
@@ -4054,18 +4053,18 @@ struct EarlyLaunchProgressSchedulerFixture : public ProgressSchedulerFixture {
         ASSERT_TRUE(worker->native_staged(second));
     }
 
-    void submit_groups(const std::vector<uint64_t> &domains) {
-        const auto submit = [&](const std::vector<int32_t> &targets) {
-            const RunId run = orchestrator.begin_run();
+    void submit_groups(const std::vector<uint64_t> &domains, bool held = false) {
+        const auto submit = [&](const std::vector<int32_t> &targets, bool hold) {
+            const RunId run = orchestrator.begin_run(hold, /*enqueue_before_success=*/hold);
             orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, targets);
             orchestrator.seal_run_resources(run, domains, !domains.empty(), /*runtime_resources_retained=*/true);
             orchestrator.close_run_submission(run);
             return run;
         };
-        first = submit({0, 1});
+        first = submit({0, 1}, false);
         for (auto *endpoint : endpoints)
             ASSERT_TRUE(endpoint->wait_submitted(1));
-        second = submit({1, 0});
+        second = submit({1, 0}, held);
         for (auto *endpoint : endpoints) {
             ASSERT_TRUE(endpoint->wait_submitted(2));
             ASSERT_TRUE(endpoint->submitted().back().prepare_only);
@@ -4324,7 +4323,7 @@ TEST_F(DirectMpiEarlyLaunchFixture, ColdFdOnLastMemberKeepsEntireGroupAtFifoHead
     drain();
 }
 
-TEST_F(EarlyLaunchProgressSchedulerFixture, UndeclaredSharedDomainRequiresBothNativePreparations) {
+TEST_F(EarlyLaunchProgressSchedulerFixture, GenericEndpointsRequireBothNativePreparationsForSharedDomain) {
     check_shared_domain();
 }
 
@@ -4334,7 +4333,7 @@ TEST_F(EarlyLaunchProgressSchedulerFixture, ReorderedSharedDomainGroupNeedsEvery
     check_last_predecessor_acceptance();
 }
 
-TEST_F(EarlyLaunchProgressSchedulerFixture, ValidatedOnlyGroupPeerBlocksEarlyActivationEvenWithoutDomainFence) {
+TEST_F(EarlyLaunchProgressSchedulerFixture, GenericGroupNeedsNativePreparationEvenWithoutDomainFence) {
     ASSERT_NO_FATAL_FAILURE(submit_groups({}));
     // The peer reports validation before its acceptance event on the same FIFO.
     endpoint1->emit_staged(endpoint1->submitted().back(), MailboxPreparationDisposition::VALIDATED_ONLY);
@@ -5106,7 +5105,6 @@ struct GroupPublicationFailureTest : ThreeChipEarlyLaunchProgressSchedulerFixtur
                     if (sent.size() <= prior) continue;
                     EXPECT_EQ(sent.back().task_slot, group.task_slot);
                     EXPECT_EQ(sent.back().prepare_only, staged);
-                    EXPECT_EQ(sent.back().active_prepare, !staged && supports_cohort_prepare());
                     EXPECT_EQ(endpoints[i]->cancelled_run.load(), run);
                 }
             }
@@ -5166,11 +5164,11 @@ TEST_F(DirectMpiGroupPublicationFailureTest, StagedFailureAfterPublicationWaitsF
     check_failure(/*staged=*/true, /*rejected=*/1, /*endpoint_owned=*/true);
 }
 
-struct CohortGroupPublicationFailureTest : GroupPublicationFailureTest {
-    bool supports_cohort_prepare() const override { return true; }
+struct LocalChipGroupPublicationFailureTest : GroupPublicationFailureTest {
+    bool local_chip() const override { return true; }
 };
 
-TEST_F(CohortGroupPublicationFailureTest, ActiveCohortStopsAfterMiddleRejection) {
+TEST_F(LocalChipGroupPublicationFailureTest, LocalGroupStopsAfterMiddleRejection) {
     check_failure(/*staged=*/false, /*rejected=*/1, /*endpoint_owned=*/false);
 }
 
@@ -7436,75 +7434,55 @@ TEST_F(GroupSchedulerFixture, GroupDependencyChain) {
     (void)a;  // suppress unused
 }
 
-struct CohortPrepareProgressSchedulerFixture : public ProgressSchedulerFixture {
+struct SingleSlotLocalChipSchedulerFixture : public ProgressSchedulerFixture {
     std::vector<uint32_t> endpoint_capacities() const override { return {1, 1, 1}; }
     uint32_t granted_sets() const override { return 1; }
-    bool supports_cohort_prepare() const override { return true; }
+    bool local_chip() const override { return true; }
 
-    bool wait_worker_staged_and_scheduler_settled(int32_t worker_id) {
-        WorkerThread *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
-        if (worker == nullptr) return false;
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
-        while (!worker->active_cohort_status().staged) {
-            if (std::chrono::steady_clock::now() >= deadline) return false;
-            scheduler.notify_ready();
-            std::this_thread::yield();
-        }
-        for (int pass = 0; pass < 2; ++pass) {
-            const uint64_t before = scheduler.dispatch_round_count();
-            scheduler.notify_ready();
-            while (scheduler.dispatch_round_count() <= before) {
-                if (std::chrono::steady_clock::now() >= deadline) return false;
-                std::this_thread::yield();
-            }
+    void check_single_publication_failure(bool endpoint_owned) {
+        if (endpoint_owned) endpoint0->throw_after_next_submit_publication(/*hold_terminal=*/true);
+        else endpoint0->throw_before_next_submit_publication();
+        RunId run;
+        auto queued = std::make_shared<TaskCompletion>();
+        // Both calls must be READY in the same dispatch pass while the callback is open.
+        scheduler.invoke([&] {
+            run = orchestrator.begin_run();
+            orchestrator.submit_next_level(C(1), TaskArgs{}, config, 0);
+            orchestrator.submit_next_level(C(2), TaskArgs{}, config, 1, {}, {}, queued);
+        });
+        const bool reported = endpoint0->wait_progress_error();
+        if (reported) {
             std::scoped_lock lock(scheduler.loop_mutex());
+            EXPECT_TRUE(orchestrator.run_failed(run));
+            EXPECT_TRUE(queued->done());
+            EXPECT_TRUE(endpoint1->submitted().empty());
+            if (endpoint_owned) {
+                EXPECT_EQ(endpoint0->cancelled_run.load(), run);
+                EXPECT_EQ(terminals.load(), 0);
+            }
         }
-        return true;
+        orchestrator.close_run_submission(run);
+        if (endpoint_owned) {
+            EXPECT_FALSE(orchestrator.run_done(run));
+            endpoint0->force_stop_terminalization();
+        }
+        ASSERT_TRUE(reported);
+        EXPECT_THROW((void)queued->wait(0.0), std::runtime_error);
+        EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+        EXPECT_EQ(terminals.load(), 1);
+        if (orchestrator.run_done(run)) orchestrator.release_run(run);
     }
 };
 
-TEST_F(CohortPrepareProgressSchedulerFixture, StaggeredActiveCardsPrepareInParallelAndActivateTogether) {
-    DeterministicProgressEndpoint *endpoint2 = endpoints[2];
-    const RunId run = orchestrator.begin_run();
-
-    const SubmitResult t0 =
-        orchestrator.submit_next_level(C(31), single_tensor_args(0x3100, TensorArgType::OUTPUT), config, 0);
-    const SubmitResult t1 =
-        orchestrator.submit_next_level(C(32), single_tensor_args(0x3200, TensorArgType::OUTPUT), config, 1);
-    const SubmitResult t2 =
-        orchestrator.submit_next_level(C(33), single_tensor_args(0x3300, TensorArgType::OUTPUT), config, 2);
-
-    ASSERT_TRUE(endpoint0->wait_submitted(1) && endpoint1->wait_submitted(1) && endpoint2->wait_submitted(1));
-    const WorkerDispatch d0 = endpoint0->submitted().front();
-    const WorkerDispatch d1 = endpoint1->submitted().front();
-    const WorkerDispatch d2 = endpoint2->submitted().front();
-    EXPECT_EQ(d0.task_slot, t0.task_slot);
-    EXPECT_EQ(d1.task_slot, t1.task_slot);
-    EXPECT_EQ(d2.task_slot, t2.task_slot);
-    EXPECT_TRUE(d0.active_prepare && d1.active_prepare && d2.active_prepare);
-
-    endpoint0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
-    ASSERT_TRUE(wait_worker_staged_and_scheduler_settled(0));
-    EXPECT_FALSE(endpoint0->wait_activated(run, std::chrono::milliseconds(0)));
-
-    endpoint1->emit_staged(d1, MailboxPreparationDisposition::NATIVE_PREPARED);
-    ASSERT_TRUE(wait_worker_staged_and_scheduler_settled(1));
-    EXPECT_FALSE(endpoint0->wait_activated(run, std::chrono::milliseconds(0)));
-    EXPECT_FALSE(endpoint1->wait_activated(run, std::chrono::milliseconds(0)));
-
-    endpoint2->emit_staged(d2, MailboxPreparationDisposition::NATIVE_PREPARED);
-    ASSERT_TRUE(endpoint0->wait_activated(run) && endpoint1->wait_activated(run) && endpoint2->wait_activated(run));
-    orchestrator.close_run_submission(run);
-
-    for (auto [ep, d] : {std::pair{endpoint0, d0}, std::pair{endpoint1, d1}, std::pair{endpoint2, d2}}) {
-        ep->emit(WorkerProgressKind::ACCEPTED, d);
-        ep->emit(WorkerProgressKind::COMPLETED, d);
-    }
-    ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
-    orchestrator.release_run(run);
+TEST_F(SingleSlotLocalChipSchedulerFixture, SingleRejectionStopsOpenSubmissionBeforeNextChip) {
+    check_single_publication_failure(/*endpoint_owned=*/false);
 }
 
-TEST_F(CohortPrepareProgressSchedulerFixture, OpenSubmissionSingleTaskAndHeapRingBackpressureProceedBeforeClose) {
+TEST_F(SingleSlotLocalChipSchedulerFixture, SingleOwnedFailureStopsOpenSubmissionBeforeTerminal) {
+    check_single_publication_failure(/*endpoint_owned=*/true);
+}
+
+TEST_F(SingleSlotLocalChipSchedulerFixture, OpenSubmissionSingleTaskAndHeapRingBackpressureProceedBeforeClose) {
     constexpr uint32_t kFirstBytes = 600 * 1024;
     constexpr uint32_t kNextBytes = 512 * 1024;
     auto shared_args = [this](uint64_t va, uint32_t nbytes, uint64_t id_num) {
@@ -7561,7 +7539,7 @@ TEST_F(CohortPrepareProgressSchedulerFixture, OpenSubmissionSingleTaskAndHeapRin
                 if (!signal_cv.wait_for(lk, std::chrono::seconds(3), [&] {
                         return card0_signaled;
                     })) {
-                    throw std::runtime_error("open callback timed out waiting for card 0 activation");
+                    throw std::runtime_error("open callback timed out waiting for card 0 dispatch");
                 }
             }
             orchestrator.scope_begin();
@@ -7579,76 +7557,287 @@ TEST_F(CohortPrepareProgressSchedulerFixture, OpenSubmissionSingleTaskAndHeapRin
         }
     });
 
-    const bool sub0 = endpoint0->wait_submitted(1);
-    WorkerDispatch d0{};
-    bool activated0 = false;
-    if (sub0) {
-        d0 = endpoint0->submitted().front();
-        endpoint0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
-        activated0 = endpoint0->wait_activated(run, std::chrono::seconds(1));
-    }
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const WorkerDispatch d0 = endpoint0->submitted().front();
+    ASSERT_FALSE(d0.prepare_only);
     {
         std::lock_guard<std::mutex> lk(signal_mu);
         card0_signaled = true;
     }
     signal_cv.notify_all();
-    if (activated0) {
-        endpoint0->emit(WorkerProgressKind::ACCEPTED, d0);
-        endpoint0->emit(WorkerProgressKind::COMPLETED, d0);
-    } else {
-        allocator.shutdown();
-    }
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, d0);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, d0);
     builder.join();
-    ASSERT_TRUE(sub0 && d0.active_prepare && activated0);
     if (builder_error != nullptr) std::rethrow_exception(builder_error);
 
     ASSERT_TRUE(endpoint1->wait_submitted(1));
     const WorkerDispatch d1 = endpoint1->submitted().front();
-    endpoint1->emit_staged(d1, MailboxPreparationDisposition::NATIVE_PREPARED);
-    ASSERT_TRUE(endpoint1->wait_activated(run));
+    ASSERT_FALSE(d1.prepare_only);
     endpoint1->emit(WorkerProgressKind::ACCEPTED, d1);
     endpoint1->emit(WorkerProgressKind::COMPLETED, d1);
     ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
     orchestrator.release_run(run);
 }
 
-TEST_F(CohortPrepareProgressSchedulerFixture, PeerFailureAndParentCancelWakeStagedCohortMembers) {
+TEST_F(SingleSlotLocalChipSchedulerFixture, LocalGroupLaunchesBeforePeerPreparationAndDrainsOnFailure) {
     for (const bool parent_cancel : {false, true}) {
-        const size_t before0 = endpoint0->submitted().size();
-        const size_t before1 = endpoint1->submitted().size();
+        const size_t before = endpoint0->submitted().size();
         const RunId run = orchestrator.begin_run();
-        orchestrator.submit_next_level_group(
-            C(parent_cancel ? 73 : 51),
-            {single_tensor_args(0x5100, TensorArgType::OUTPUT), single_tensor_args(0x5200, TensorArgType::OUTPUT)},
-            config, {0, 1}
-        );
+        auto done = std::make_shared<TaskCompletion>();
+        orchestrator.submit_next_level_group(C(51), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, done);
         orchestrator.close_run_submission(run);
-
-        ASSERT_TRUE(endpoint0->wait_submitted(before0 + 1) && endpoint1->wait_submitted(before1 + 1));
-        const WorkerDispatch d0 = endpoint0->submitted().back();
-        const WorkerDispatch d1 = endpoint1->submitted().back();
-        // The group guard must already exist before either chip can report preparation.
-        EXPECT_EQ(allocator.slot_state(d0.task_slot)->pending_host_prepares.load(), 2);
-        endpoint0->emit_staged(d0, MailboxPreparationDisposition::NATIVE_PREPARED);
-        ASSERT_TRUE(wait_worker_staged_and_scheduler_settled(0));
-        EXPECT_FALSE(endpoint0->wait_activated(run, std::chrono::milliseconds(0)));
-
-        if (parent_cancel) {
-            orchestrator.request_parent_cancel(run);
-            ASSERT_TRUE(endpoint0->wait_activated(run, std::chrono::milliseconds(500)));
-            endpoint0->emit_failure(d0, "peer failed in the same run before activation");
-            endpoint1->emit_failure(d1, "peer failed in the same run before activation");
-        } else {
-            endpoint1->emit_failure(d1, "prepare failed");
-            ASSERT_TRUE(endpoint0->wait_activated(run, std::chrono::milliseconds(500)));
-            endpoint0->emit_failure(d0, "peer cancelled");
+        for (auto *endpoint : {endpoint0, endpoint1}) {
+            ASSERT_TRUE(endpoint->wait_submitted(before + 1));
+            const auto dispatch = endpoint->submitted().back();
+            EXPECT_FALSE(dispatch.prepare_only);
+            EXPECT_EQ(allocator.slot_state(dispatch.task_slot)->pending_host_prepares.load(), 0);
         }
+        const auto fast = endpoint0->submitted().back();
+        endpoint0->emit(WorkerProgressKind::ACCEPTED, fast);
+        if (parent_cancel) orchestrator.request_parent_cancel(run);
+        endpoint1->emit_failure(endpoint1->submitted().back(), "prepare failed");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (endpoint0->cancelled_run.load() != run && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        EXPECT_EQ(endpoint0->cancelled_run.load(), run);
+        EXPECT_FALSE(done->done());
+        EXPECT_EQ(endpoint0->activation_attempts(run), 0u);
+        endpoint0->emit_failure(fast, "peer cancelled");
+        EXPECT_THROW((void)done->wait(3.0), std::runtime_error);
         EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
         orchestrator.release_run(run);
     }
 }
 
-TEST_F(CohortPrepareProgressSchedulerFixture, PreOwnershipSubmitThrowDoesNotSelfDeadlockSchedulerThread) {
+TEST_F(SingleSlotLocalChipSchedulerFixture, LocalGroupFailureStopsAnOpenCallbackBeforePeerRetirement) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    ASSERT_TRUE(endpoint0->wait_submitted(1) && endpoint1->wait_submitted(1));
+    auto queued = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, queued);
+    endpoint1->emit_failure(endpoint1->submitted().front(), "prepare failed");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (endpoint0->cancelled_run.load() != run && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    ASSERT_EQ(endpoint0->cancelled_run.load(), run);
+    EXPECT_FALSE(orchestrator.can_dispatch_run(run));
+    EXPECT_TRUE(queued->done());
+    EXPECT_FALSE(orchestrator.run_done(run));
+    orchestrator.close_run_submission(run);
+    endpoint0->emit_failure(endpoint0->submitted().front(), "peer cancelled");
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), std::runtime_error);
+    EXPECT_EQ(endpoint0->submitted().size(), 1u);
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+    if (orchestrator.run_done(run)) orchestrator.release_run(run);
+}
+
+TEST_F(SingleSlotLocalChipSchedulerFixture, InterruptedGroupCancellationRetainsTheRunAndWakesWaiters) {
+    const auto run = orchestrator.begin_run();
+    orchestrator.submit_next_level_group(C(1), {TaskArgs{}, TaskArgs{}}, config, {0, 1});
+    ASSERT_TRUE(endpoint0->wait_submitted(1) && endpoint1->wait_submitted(1));
+    auto queued = std::make_shared<TaskCompletion>();
+    orchestrator.submit_next_level_group(C(2), {TaskArgs{}, TaskArgs{}}, config, {0, 1}, {}, {}, queued);
+    orchestrator.close_run_submission(run);
+    scheduler.invoke([&] {
+        orchestrator.set_test_hook([](OrchestratorTestPoint point) {
+            if (point == OrchestratorTestPoint::FAILURE_FANIN_SNAPSHOT) throw std::bad_alloc();
+        });
+    });
+    endpoint1->emit_failure(endpoint1->submitted().front(), "prepare failed");
+    EXPECT_THROW((void)orchestrator.wait_run_for(run, 3.0), ParentCancelCleanupFailed);
+    EXPECT_THROW((void)queued->wait(0.0), std::runtime_error);
+    EXPECT_FALSE(orchestrator.run_done(run));
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+    endpoint0->emit_failure(endpoint0->submitted().front(), "peer cancelled");
+}
+
+struct LocalChipGroupSchedulerFixture : EarlyLaunchProgressSchedulerFixture {
+    bool local_chip() const override { return true; }
+
+    void prepare_held_group() {
+        orchestrator.set_comm_execution_fence(71, true);
+        ASSERT_NO_FATAL_FAILURE(submit_groups({71}, /*held=*/true));
+        for (auto *endpoint : endpoints)
+            endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+        orchestrator.wait_run_accepted(first);
+        ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+        ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+        EXPECT_EQ(orchestrator.held_enqueue_run_ids(), std::vector<RunId>{second});
+        expect_no_early_activation();
+    }
+};
+
+TEST_F(LocalChipGroupSchedulerFixture, StagedGroupActivatesEachPreparedChipAfterLastPredecessorAcceptance) {
+    orchestrator.set_comm_execution_fence(71, true);
+    ASSERT_NO_FATAL_FAILURE(submit_groups({71}));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().front());
+    endpoint1->emit_staged(endpoint1->submitted().back(), MailboxPreparationDisposition::VALIDATED_ONLY);
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    ASSERT_FALSE(orchestrator.run_accepted(first));
+    expect_no_early_activation();
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted().front());
+    ASSERT_TRUE(endpoint0->wait_activated(second));
+    EXPECT_EQ(endpoint1->activation_attempts(second), 0u);
+    activate_and_drain();
+}
+
+TEST_F(LocalChipGroupSchedulerFixture, HeldGroupWaitsForExplicitSuccessAfterPredecessorEnds) {
+    ASSERT_NO_FATAL_FAILURE(prepare_held_group());
+    finish_first(1);
+    ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
+    expect_no_early_activation();
+    orchestrator.resolve_held_run(second, true);
+    for (auto *endpoint : endpoints)
+        ASSERT_TRUE(endpoint->wait_activated(second));
+    drain();
+}
+
+TEST_F(LocalChipGroupSchedulerFixture, FailedPredecessorCancelsBothHeldGroupMembersWithoutActivation) {
+    ASSERT_NO_FATAL_FAILURE(prepare_held_group());
+    for (auto *endpoint : endpoints)
+        endpoint->emit_failure(endpoint->submitted().front(), "predecessor failed");
+    EXPECT_THROW((void)orchestrator.wait_run_for(first, 3.0), std::runtime_error);
+    expect_no_early_activation();
+    orchestrator.resolve_held_run(second, false);
+    for (auto *endpoint : endpoints) {
+        EXPECT_TRUE(endpoint->staged_cancel_requested(second));
+        EXPECT_EQ(endpoint->activation_attempts(second), 0u);
+        endpoint->emit_failure(endpoint->submitted().back(), "cancelled before launch");
+    }
+    EXPECT_THROW((void)orchestrator.wait_run_for(second, 3.0), std::runtime_error);
+    orchestrator.release_run(first);
+    orchestrator.release_run(second);
+}
+
+struct LocalChipSubmission {
+    const char *name;
+    std::vector<int32_t> group;
+    std::vector<int32_t> singles;
+};
+
+struct OrderedLocalChipSchedulerFixture : EarlyLaunchProgressSchedulerFixture,
+                                          ::testing::WithParamInterface<LocalChipSubmission> {
+    bool local_chip() const override { return true; }
+    std::vector<uint32_t> endpoint_capacities() const override { return {2, 2, 2, 2}; }
+
+    RunId submit(bool held = false) {
+        const auto run = orchestrator.begin_run(held);
+        const auto &form = GetParam();
+        if (!form.group.empty())
+            orchestrator.submit_next_level_group(C(1), std::vector<TaskArgs>(form.group.size()), config, form.group);
+        for (int32_t chip : form.singles)
+            orchestrator.submit_next_level(C(1), TaskArgs{}, config, chip);
+        orchestrator.seal_run_resources(run, {71}, true, true);
+        orchestrator.close_run_submission(run);
+        return run;
+    }
+
+    void wait_frames(size_t count, bool prepare_only) {
+        for (auto *endpoint : endpoints) {
+            ASSERT_TRUE(endpoint->wait_submitted(count));
+            EXPECT_EQ(endpoint->submitted().back().prepare_only, prepare_only);
+        }
+    }
+
+    void accept_fast_chip_then_peers(RunId run) {
+        const int before = accepts.load();
+        auto *fast = endpoints[2];
+        fast->emit(WorkerProgressKind::ACCEPTED, fast->submitted().back());
+        // The scheduler polls endpoints before servicing a command.
+        scheduler.invoke([] {});
+        EXPECT_EQ(accepts.load(), before + 1);
+        EXPECT_FALSE(orchestrator.run_accepted(run));
+        for (auto *endpoint : endpoints) {
+            if (endpoint != fast) endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().back());
+        }
+        scheduler.invoke([] {});
+        ASSERT_TRUE(orchestrator.run_accepted(run));
+    }
+
+    void finish(RunId run, size_t index) {
+        for (auto *endpoint : endpoints)
+            endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted()[index]);
+        ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+        orchestrator.release_run(run);
+    }
+};
+
+TEST_P(OrderedLocalChipSchedulerFixture, ActiveAndOrderedSuccessorGrantPermissionWithFirstFrame) {
+    orchestrator.set_comm_execution_fence(71, true);
+    first = submit();
+    ASSERT_NO_FATAL_FAILURE(wait_frames(1, false));
+    ASSERT_NO_FATAL_FAILURE(accept_fast_chip_then_peers(first));
+    second = submit();
+    ASSERT_NO_FATAL_FAILURE(wait_frames(2, false));
+    ASSERT_NO_FATAL_FAILURE(accept_fast_chip_then_peers(second));
+    EXPECT_FALSE(orchestrator.run_done(first));
+    for (auto *endpoint : endpoints) {
+        EXPECT_EQ(endpoint->activation_attempts(first), 0u);
+        EXPECT_EQ(endpoint->activation_attempts(second), 0u);
+    }
+    ASSERT_NO_FATAL_FAILURE(finish(first, 0));
+    finish(second, 1);
+}
+
+TEST_P(OrderedLocalChipSchedulerFixture, StagedChipActivatesBeforePeerPreparesOncePredecessorAccepts) {
+    orchestrator.set_comm_execution_fence(71, true);
+    first = submit();
+    ASSERT_NO_FATAL_FAILURE(wait_frames(1, false));
+    second = submit();
+    ASSERT_NO_FATAL_FAILURE(wait_frames(2, true));
+    for (int32_t chip : {0, 1, 2})
+        endpoints[chip]->emit(WorkerProgressKind::ACCEPTED, endpoints[chip]->submitted().front());
+    ASSERT_NO_FATAL_FAILURE(stage_chip(2));
+    EXPECT_FALSE(orchestrator.run_activation_authorized(second));
+    EXPECT_EQ(endpoints[2]->activation_attempts(second), 0u);
+    endpoints[3]->emit(WorkerProgressKind::ACCEPTED, endpoints[3]->submitted().front());
+    ASSERT_TRUE(endpoints[2]->wait_activated(second));
+    EXPECT_TRUE(endpoints[2]->activation_while_older_run_outstanding(second));
+    EXPECT_EQ(endpoints[3]->activation_attempts(second), 0u);
+    endpoints[2]->emit(WorkerProgressKind::ACCEPTED, endpoints[2]->submitted().back());
+    scheduler.invoke([] {});
+    EXPECT_EQ(accepts.load(), 5);
+    for (int32_t chip : {0, 1, 3}) {
+        ASSERT_NO_FATAL_FAILURE(stage_chip(chip));
+        ASSERT_TRUE(endpoints[chip]->wait_activated(second));
+        endpoints[chip]->emit(WorkerProgressKind::ACCEPTED, endpoints[chip]->submitted().back());
+    }
+    ASSERT_NO_FATAL_FAILURE(finish(first, 0));
+    finish(second, 1);
+}
+
+TEST_P(OrderedLocalChipSchedulerFixture, SuccessDependencyHoldsAllChipsUntilResolved) {
+    orchestrator.set_comm_execution_fence(71, true);
+    first = submit();
+    ASSERT_NO_FATAL_FAILURE(wait_frames(1, false));
+    ASSERT_NO_FATAL_FAILURE(accept_fast_chip_then_peers(first));
+    second = submit(/*held=*/true);
+    ASSERT_NO_FATAL_FAILURE(wait_frames(2, true));
+    for (int32_t chip : {0, 1, 2, 3})
+        ASSERT_NO_FATAL_FAILURE(stage_chip(chip));
+    ASSERT_NO_FATAL_FAILURE(finish(first, 0));
+    EXPECT_FALSE(orchestrator.run_activation_authorized(second));
+    for (auto *endpoint : endpoints)
+        EXPECT_EQ(endpoint->activation_attempts(second), 0u);
+    orchestrator.resolve_held_run(second, true);
+    for (auto *endpoint : endpoints)
+        ASSERT_TRUE(endpoint->wait_activated(second));
+    ASSERT_NO_FATAL_FAILURE(accept_fast_chip_then_peers(second));
+    finish(second, 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SubmissionForm, OrderedLocalChipSchedulerFixture,
+    ::testing::Values(
+        LocalChipSubmission{"Singles", {}, {0, 1, 2, 3}}, LocalChipSubmission{"Group", {0, 1, 2, 3}, {}},
+        LocalChipSubmission{"Mixed", {0, 1}, {2, 3}}
+    ),
+    [](const auto &info) {
+        return info.param.name;
+    }
+);
+
+TEST_F(SingleSlotLocalChipSchedulerFixture, PreOwnershipSubmitThrowDoesNotSelfDeadlockSchedulerThread) {
     const uint64_t failures_before = task_failed_count.load();
     endpoint0->throw_before_next_submit_publication();
 
@@ -7676,8 +7865,8 @@ TEST_F(CohortPrepareProgressSchedulerFixture, PreOwnershipSubmitThrowDoesNotSelf
     orchestrator.close_run_submission(run2);
     ASSERT_TRUE(endpoint1->wait_submitted(1));
     const WorkerDispatch d1 = endpoint1->submitted().front();
-    endpoint1->emit_staged(d1, MailboxPreparationDisposition::NATIVE_PREPARED);
-    ASSERT_TRUE(endpoint1->wait_activated(run2));
+    ASSERT_FALSE(d1.prepare_only);
+    EXPECT_EQ(endpoint1->activation_attempts(run2), 0u);
     endpoint1->emit(WorkerProgressKind::ACCEPTED, d1);
     endpoint1->emit(WorkerProgressKind::COMPLETED, d1);
     ASSERT_TRUE(orchestrator.wait_run_for(run2, 2.0));

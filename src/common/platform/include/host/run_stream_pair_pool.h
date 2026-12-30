@@ -12,12 +12,14 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
 #include <utility>
 #include <vector>
 
+#include "common/unified_log.h"
 #include "run_stream_pair.h"
 
 /**
@@ -34,10 +36,16 @@
  */
 class RunStreamPairPool {
 public:
-    RunStreamPairPool(RunStreamIdentities &ids, RunStreamPair::CreateFn create, RunStreamPair::DestroyFn destroy) :
+    using InitializeFn = std::function<int(void *aicpu, void *aicore)>;
+
+    RunStreamPairPool(
+        RunStreamIdentities &ids, RunStreamPair::CreateFn create, RunStreamPair::DestroyFn destroy,
+        InitializeFn initialize_exclusive = {}
+    ) :
         identities_(ids),
         create_(std::move(create)),
         destroy_(std::move(destroy)),
+        initialize_exclusive_(std::move(initialize_exclusive)),
         shared_(create_, destroy_) {}
 
     RunStreamPair &shared_pair() { return shared_; }
@@ -62,8 +70,23 @@ public:
             }
             selected = exclusive_.back().get();
         }
-        const int rc = selected->ensure();
+        bool created = false;
+        const int rc = selected->ensure(&created);
         if (rc != 0) return rc;
+        if (created && initialize_exclusive_) {
+            const int init_rc = initialize_exclusive_(selected->aicpu(), selected->aicore());
+            if (init_rc != 0) {
+                // No lease has escaped. Failed destroys stay owned by the pool for retry.
+                const int destroy_rc = selected->destroy();
+                if (destroy_rc != 0) {
+                    LOG_ERROR(
+                        "Exclusive stream pair initialization failed (%d) and cleanup failed (%d)", init_rc, destroy_rc
+                    );
+                    return destroy_rc;
+                }
+                return init_rc;
+            }
+        }
         lease = selected->retain_aicore();
         pair = selected;
         return 0;
@@ -131,6 +154,7 @@ private:
     RunStreamIdentities &identities_;
     RunStreamPair::CreateFn create_;
     RunStreamPair::DestroyFn destroy_;
+    InitializeFn initialize_exclusive_;
     RunStreamPair shared_;
     mutable std::mutex mutex_;
     std::vector<std::unique_ptr<RunStreamPair>> exclusive_;

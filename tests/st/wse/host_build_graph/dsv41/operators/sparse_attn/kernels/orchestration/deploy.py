@@ -25,7 +25,7 @@ from tests.st.wse.host_build_graph.dsv41.common.topology import (
 )
 
 from .layout import (
-    ALL_STATS,
+    DELIVERY,
     FIELDS,
     GATHERED_O,
     MASK_BYTES,
@@ -232,7 +232,7 @@ def _workspace(batch, field, initialized, *, compact, root):
             padding = field(start + 8192, (8192,))
             batch.input(padding, data=0)
             initialized.append(padding)
-    batch.workspace(field(ALL_STATS, (GATHERED_O - ALL_STATS,)))
+    batch.workspace(field(DELIVERY, (GATHERED_O - DELIVERY,)))
     if root:
         batch.output(field(GATHERED_O, (WORKSPACE_BYTES - GATHERED_O,)))
 

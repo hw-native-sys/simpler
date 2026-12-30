@@ -128,20 +128,27 @@ def check(case, actual, expected):
 
 
 def selection_source(worker, arena):
-    """Locate the second Endpoint in a receiving Scan Block's header directory."""
+    """Locate the header Endpoint in a receiving Scan Block's directory."""
     control = read(worker, arena.slice(0, 128), "<u4", (32,))
     assert control[2] & 2048
-    return arena.slice(int(control[26]) + 40, 8)
+    return arena.slice(int(control[26]), 8)
 
 
 def verify_selection(binding, token, stripe):
     l20, l24 = binding.layers[20], binding.layers[24]
     root = l24.outputs["selection_fa"][token, 0, 0]
     assert not same_span(root, l20.outputs["selection_fa"][token, 0, 0])
+    root_arena = l24.stages["reindex"].arenas[token, 0]
+    root_control = read(binding.worker, root_arena.slice(0, 128), "<u4", (32,))
+    assert root_control[2] & 8
+    root_source = read(binding.worker, root_arena.slice(int(root_control[26]), 8), "<u8", (1,))
+    assert root_source[0] == root.address.base, f"token {token} stripe {stripe}: wrong L24 selection source"
+    target = l24.outputs["selection_fa"][token, stripe // 5, stripe % 5]
+    assert not same_span(target, l20.outputs["selection_fa"][token, stripe // 5, stripe % 5])
     arena = l24.stages["reindex"].arenas[token, stripe]
     peer = selection_source(binding.worker, arena)
-    source = read(binding.worker, peer, "<u8", (1,))
-    assert source[0] == root.address.base, f"token {token} stripe {stripe}: wrong L24 selection source"
+    destination = read(binding.worker, peer, "<u8", (1,))
+    assert destination[0] == target.address.base, f"token {token} stripe {stripe}: wrong L24 selection destination"
 
 
 def verify_resident(binding, inputs):

@@ -1127,14 +1127,14 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, uint64_t max_conflict_checks
+    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, uint64_t max_conflict_checks, bool respect_early_dispatch
 ) {
     peak_out = 0;
     if (buffers.empty()) return true;
     if (fanins.size() != ed_flags.size()) return false;
 
     CompAncGraph graph;
-    if (!graph.init(static_cast<int32_t>(fanins.size()), fanins, ed_flags, /*respect_ed=*/true)) {
+    if (!graph.init(static_cast<int32_t>(fanins.size()), fanins, ed_flags, respect_early_dispatch)) {
         return false;
     }
 

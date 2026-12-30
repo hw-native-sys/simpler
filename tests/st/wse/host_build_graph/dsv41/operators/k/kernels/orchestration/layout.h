@@ -10,14 +10,30 @@
  */
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <wse/collective_group.h>
+#include <wse/collective_requirements.h>
 
 namespace dsv41::k {
+template <size_t N>
+struct Table {
+    wse::CollectiveGroup<N> group;
+    std::array<wse::CollectiveBuffer, N> buffers;
+};
 struct Layout {
-    uint32_t wk, partial, sum_table, record_peer;
+    uint32_t wk, partial, lanes, comm;
     uint32_t gamma, sine, cosine, ht;
     uint32_t rope, output, records;
     uint32_t split[2], combined[2], first_row;
 };
 static_assert(sizeof(Layout) == 64);
+
+struct CollectiveTables {
+    uint8_t ready[64];
+    Table<8> gather;
+    Table<8> bcast;
+};
+inline constexpr unsigned LanesBytes = 768;
+static_assert(sizeof(CollectiveTables) <= LanesBytes);
 }  // namespace dsv41::k

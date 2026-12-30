@@ -132,42 +132,14 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l
 
 ## Single-Device Retrieval
 
-Use `operators/retrieval/program.py::build_device_program` with a level-2
-Worker and the standard 144-Core wsesim runtime. The standalone C1 and C2
-full-history scans use 120 distinct Cores. Pass `core_ids[owner]` to
-`deploy_device` in logical owner order. The default maps each 30-owner
-set to the first 30 Cores in one 36-Core synchronization region, using
-Core IDs 0–29, 36–65, 72–101 and 108–137.
-`LI_GROUPS[token][stripe]` selects the logical owner. Physical Core numbers
-do not determine the order of scores, reductions or result rows.
-
-One Chip call submits a single task with 120 Blocks. All 480 PEs join
-the same synchronized start. Each token keeps four independent Groups,
-one per PE lane with 15 ordered members. Logical Group ID
-`4 * token + pe` selects the lane. Each region hosts two tokens and
-uses 8 of its 16 local slots. The 8 cross-region slots remain free.
-The 24 unselected Cores have empty PE calendars.
-
-| Chip argument | Slots | Content |
-| ------------- | ----: | ------- |
-| INOUT | 120 | One bounded SRAM view per stripe, including the scan workspace, query, weights and split page table |
-| IN | 16 | One split-key and one scale Tensor per token, read directly from their mapped SRAM owners |
-| Scalar | 15 | Eight Core IDs per 64-bit word, low byte first, in token and stripe order |
-
-The signature uses 136 Tensor and 15 Scalar slots with the WSE limits from #4027.
-The compressed pool has one GM backing.
-The Host validates placement and SRAM bounds before upload. C1 also publishes
-the selected positions to ten attention readers per token. The bound single-Device
-Scan entry covers candidate rescoring and in-graph handoffs to paged Attention.
-
-The default test runs C1 with a history of 513 and permutes the selected
-Cores within each region, including Core 143.
-Include the manual tests to cover the C1 128K context and C2 cross-page
-selection. Each case checks the scores and ordered IDs against the NumPy
-reference, plus the physical placement, cache bindings and idle PE calendars.
+Retrieval is exercised through the host-build-graph C1 and C2 cases. The
+deployment builds the scan Groups, local buffers and platform collective plans
+in C++ orchestration. The cases cover remapped placement, candidate rescoring,
+cross-page selection and replay.
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval \
+  tests/st/wse/host_build_graph/dsv41/cases/c2_retrieval \
   --platform wsesim --runtime host_build_graph --device 0 --manual include
 ```
 
@@ -179,7 +151,8 @@ kernel memory instructions or synchronization words.
 ```bash
 SIMPLER_WSE_CAPTURE_SYNC=1 SIMPLER_WSE_CAPTURE_MEMORY=0 \
 SIMPLER_WSE_MEMORY_CAPTURE_ID=$(python -c 'import uuid; print(uuid.uuid4().hex)') \
-python -m pytest tests/st/wse/host_build_graph/dsv41/test_retrieval.py \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval \
+  tests/st/wse/host_build_graph/dsv41/cases/c2_retrieval \
   --platform wsesim --runtime host_build_graph --device 0 --enable-chip-swimlane 2
 ```
 
@@ -214,14 +187,17 @@ before binding. A placement by itself performs no migration.
 
 ## WO Input and HC FFN collectives
 
-WO Input launches 64 Blocks and HC FFN launches 80 Blocks on the executing Device.
-The original synchronized starts and input reads remain in place. Participating Cores
-read resident inputs directly, so a remote source needs no extra Block.
-Input barriers protect the producer data. The collectives themselves use
-point-to-point DMA notifications.
+WO Input launches 64 compute Blocks and HC FFN launches 80 compute Blocks on the
+executing Device, plus sender-only exchange Blocks for any remapped remote source
+Core outside the compute set. The original synchronized starts and input reads
+remain in place. All remote WO Input attention and rotation inputs and all remote
+HC FFN resident activations are staged in each consumer's local workspace by the
+C++-planned AllToAllV exchange before the kernel reads them. Input barriers
+protect producer data and exchange completion.
 
-- WO Input reads attention rows and rotation data before packing. PE 0
-  gathers the eight packets with [AllGather](../../../../../src/wse/docs/collectives.md).
+- WO Input stages remote attention rows and rotation data with AllToAllV, then
+  reads the local copies before packing. PE 0 gathers the eight packets with
+  [AllGather](../../../../../src/wse/docs/collectives.md).
   The three steps receive 4224, 8448 and 16896 bytes. Four PEs unpack
   the result after a Block barrier.
 - HC FFN widens the residual, attention and coefficients to FP64. One PE

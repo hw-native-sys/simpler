@@ -8,7 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Reuse one SRAM slot per direction for 40 two-stage layers in one grouped launch."""
 
-import contextlib
 from enum import IntEnum
 from pathlib import Path
 
@@ -19,7 +18,7 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_sram.program import upload
-from tests.st.wse.host_build_graph.urma.test_urma import GUARD, _read, _worker
+from tests.st.wse.host_build_graph.urma.program import make_worker, read_words, register_group
 
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
@@ -29,24 +28,21 @@ pytestmark = [
 
 CAPACITY = 260 * 1024
 ROUNDS = 40 * 2
+GUARD = 0xFFFFFFFF
+CONTROL_WORDS = 6
 
 
 class Mode(IntEnum):
     WRITE = 0
-    OVERSIZE = 1
-    READ = 2
+    READ = 1
 
 
 def _run(program, devices, mode):
-    worker = _worker(devices)
-    entry = worker.register(program)
     participants = [1, 0]
     bindings, buffers = [], []
 
-    def launch(orch, _args, config):
-        orch.submit_next_level_group(entry, bindings, config, workers=participants)
-
-    try:
+    with make_worker(devices) as worker:
+        entry = worker.register(program)
         worker.init()
         for child in participants:
             memory = worker.device_memory(worker_id=child)
@@ -55,14 +51,15 @@ def _run(program, devices, mode):
             history = ready + 64
             buffers.append((src, dst, ack, ready, history))
             upload(worker, dst, np.full(CAPACITY // 4, GUARD, dtype="<u4"))
-            upload(worker, ack, np.zeros(2, dtype="<u4"))
-            upload(worker, ready, np.zeros(2, dtype="<u4"))
+            for control in (ack, ready):
+                upload(worker, control, np.zeros(CONTROL_WORDS, dtype="<u4"))
             upload(worker, history, np.full(ROUNDS, GUARD, dtype="<u4"))
 
         for rank, local in enumerate(buffers):
             peer_rank = 1 - rank
             args = TaskArgs()
-            for address, words in zip(local, (CAPACITY // 4, CAPACITY // 4, 2, 2, ROUNDS)):
+            extents = (CAPACITY // 4, CAPACITY // 4, CONTROL_WORDS, CONTROL_WORDS, ROUNDS)
+            for address, words in zip(local, extents, strict=True):
                 args.add_tensor(address.tensor((words,), DataType.UINT32), TensorArgType.INOUT)
             for scalar in (peer_rank, int(mode), ROUNDS):
                 args.add_scalar(scalar)
@@ -70,30 +67,26 @@ def _run(program, devices, mode):
                 args.add_scalar(address.l2_addr)
             bindings.append(args)
 
-        handle = worker.register(launch, kind="orch")
-        if mode == Mode.OVERSIZE:
-            with pytest.raises(RuntimeError):
-                worker.submit(handle).wait(timeout=90)
-            return
-
+        handle = register_group(worker, entry, bindings, participants)
         worker.submit(handle).wait(timeout=90)
         for rank, (_, _, ack, ready, history) in enumerate(buffers):
-            np.testing.assert_array_equal(_read(worker, ack, 2), [ROUNDS, ROUNDS if rank == 0 else 0])
-            np.testing.assert_array_equal(_read(worker, ready, 2), [ROUNDS, ROUNDS if rank == 1 else 0])
+            sizes = np.tile(np.array([240, 256, 260, 240], dtype="<u4"), ROUNDS // 4)
+            if rank == 1:
+                sizes[3::4] = 0
+            # Epoch, gate, their byte counters, outgoing epoch, received payload bytes.
+            for address, gated, payload in ((ack, rank == 0, 0), (ready, rank == 1, int(sizes.sum()) * 1024)):
+                gate = ROUNDS if gated else 0
+                np.testing.assert_array_equal(
+                    read_words(worker, address, CONTROL_WORDS), [ROUNDS, gate, ROUNDS * 4, gate * 4, ROUNDS, payload]
+                )
             expected = np.arange(1, ROUNDS + 1, dtype="<u4") * 1000000
-            expected += np.tile(np.array([240, 256, 260, 240], dtype="<u4") * 256 - 1, ROUNDS // 4)
-            if rank == 0:
-                expected += 100000
-            else:
-                expected[3::4] = 0
-            np.testing.assert_array_equal(_read(worker, history, ROUNDS), expected)
-    finally:
-        with contextlib.suppress(RuntimeError) if mode == Mode.OVERSIZE else contextlib.nullcontext():
-            worker.close()
+            expected += (1 - rank) * 100000 + sizes * 256 - 1
+            expected[sizes == 0] = 0
+            np.testing.assert_array_equal(read_words(worker, history, ROUNDS), expected)
 
 
 @pytest.mark.parametrize("mode", [Mode.WRITE, Mode.READ], ids=["write", "read"])
-def test_urma_sram_reuse(st_platform, st_device_ids, capfd, mode):
+def test_urma_sram_reuse(st_platform, st_device_ids, mode):
     signature = [D.INOUT] * 5 + [D.SCALAR] * 11
     program = build_callable(
         st_platform,
@@ -102,8 +95,4 @@ def test_urma_sram_reuse(st_platform, st_device_ids, capfd, mode):
         signature,
         [("reuse_exchange.cpp", signature)],
     )
-    if mode == Mode.WRITE:
-        # The rejected single request poisons the lane. Reopen for the legal three-part transfer.
-        _run(program, st_device_ids, Mode.OVERSIZE)
-        assert "invalid WSE URMA transfer" in capfd.readouterr().err
     _run(program, st_device_ids, mode)

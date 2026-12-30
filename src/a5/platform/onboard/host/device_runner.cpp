@@ -273,12 +273,7 @@ int DeviceRunner::acquire_scheduler_notifications(
     const auto rc = aclrtGetCurrentContext(&context);
     if (rc != ACL_SUCCESS) return rc;
     if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_ordered_calendar_reservation(slot)) {
-        // Automatic admission sizes a directory of potential slots. Only the
-        // initial run and its joined successor need fresh pairs at bootstrap.
-        const auto pairs = std::min<size_t>(run_resource_grant(), kDefaultRunResourceSets);
-        return scheduler_notifications_.acquire_ordered(
-            context, count, pairs, make_scheduler_notification_storage, out
-        );
+        return scheduler_notifications_.acquire_ordered(context, count, make_scheduler_notification_storage, out);
     }
     const bool can_wait = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
     return scheduler_notifications_.acquire(
@@ -286,13 +281,76 @@ int DeviceRunner::acquire_scheduler_notifications(
     );
 }
 
+int DeviceRunner::release_idle_stream_events(bool &released) {
+    // A retained result can move the previous slot backing into retirement.
+    // Its events have their own lifetime, guarded by arm and retire.
+    std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    const auto release_idle = [&](const auto &slots) {
+        for (const auto &storage : slots) {
+            if (int rc = storage->caller_order->release_idle_events(released); rc != 0) return rc;
+            if (int rc = storage->fence->release_idle_events(released); rc != 0) return rc;
+        }
+        return 0;
+    };
+    if (int rc = release_idle(submission_storage_); rc != 0) return rc;
+    if (int rc = release_idle(retired_submission_storage_); rc != 0) return rc;
+    return queued_waits_->release_idle_events(released);
+}
+
+int DeviceRunner::admit_program_streams(void *aicpu, void *aicore) {
+    std::lock_guard<std::mutex> lock(stream_admission_mu_);
+    // Only the runner owns the lifetime of both default streams. A new
+    // caller stream can reuse the address of one the caller destroyed.
+    const bool default_pair = aicpu == stream_aicpu_ && aicore == stream_aicore_;
+    if (default_pair && default_streams_admitted_) return 0;
+    // Retry any failed destruction before acquiring another event.
+    const int retry_rc = release_stream_admission_event();
+    if (retry_rc != 0) return retry_rc;
+    aclrtEvent event = nullptr;
+    int rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
+    if (rc != ACL_SUCCESS) return rc;
+    stream_admission_event_ = event;
+    // Check our own stream before touching a caller's queue. Only an SDK
+    // record shortage can benefit from dropping retired event bindings.
+    bool released = false;
+    for (void *stream : {aicore, aicpu}) {
+        rc = aclrtRecordEvent(event, stream);
+        if (!released && (rc == ACL_ERROR_RT_RESOURCE_ALLOC_FAIL || rc == ACL_ERROR_RT_NO_NOTIFY_RESOURCE)) {
+            const int reclaim_rc = release_idle_stream_events(released);
+            if (reclaim_rc != 0) rc = reclaim_rc;
+            else if (released) rc = aclrtRecordEvent(event, stream);
+        }
+        if (rc != ACL_SUCCESS) break;
+    }
+    // This event has no waiters. Its last successful record can hold a
+    // counter even after a refused pair's streams have been destroyed.
+    const int destroy_rc = release_stream_admission_event();
+    if (destroy_rc != 0 && rc != ACL_SUCCESS) {
+        LOG_ERROR("A5 stream admission record failed (%d) and event cleanup failed (%d)", rc, destroy_rc);
+    }
+    if (destroy_rc != 0) return destroy_rc;
+    if (rc == ACL_SUCCESS && default_pair) default_streams_admitted_ = true;
+    return rc;
+}
+
+int DeviceRunner::release_stream_admission_event() {
+    if (stream_admission_event_ == nullptr) return 0;
+    const auto rc = aclrtDestroyEvent(stream_admission_event_);
+    if (rc == ACL_SUCCESS) stream_admission_event_ = nullptr;
+    return rc;
+}
+
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
+    default_streams_admitted_ = false;
     if (abandon_device_resources) {
         run_streams_.abandon();
+        stream_admission_event_ = nullptr;
         scheduler_notifications_.abandon();
     } else {
         const int stream_rc = run_streams_.destroy();
         if (stream_rc != 0) return stream_rc;
+        const int event_rc = release_stream_admission_event();
+        if (event_rc != 0) return event_rc;
         const int notify_rc = scheduler_notifications_.release();
         if (notify_rc != 0) {
             LOG_ERROR("A5 CntNotify resource release failed: %d", notify_rc);
@@ -717,6 +775,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         if (rc != 0) {
             return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
         }
+    }
+    if (prepared.stream_owner == nullptr && !prepared.caller_owns_submission &&
+        execution_mode_latch_.latched_mode() == SIMPLER_MODE_PROGRAM) {
+        const int rc = admit_program_streams(streams.aicpu, streams.aicore);
+        if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
     Runtime &runtime = *prepared.runtime;

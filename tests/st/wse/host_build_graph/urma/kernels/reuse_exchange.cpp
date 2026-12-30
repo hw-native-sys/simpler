@@ -10,16 +10,15 @@
  */
 #include "wse/urma.h"
 #include "tensor.h"
-#include <algorithm>
 #include <stdexcept>
 
 namespace {
 constexpr uint32_t KiB = 1024;
 constexpr uint32_t Capacity = 260 * KiB;
 constexpr uint32_t Word = sizeof(uint32_t);
-// The second ACK/Ready words carry Paused/Release, never permission to reuse.
-constexpr uint32_t GateOffset = Word;
-enum class Mode { Write, Oversize, Read };
+// Both cores receive an epoch and a separate pause/release gate, each with its own counter.
+enum Control : uint32_t { Epoch, Gate, EpochBytes, GateBytes, Outgoing, PayloadBytes };
+enum class Mode { Write, Read };
 
 uint32_t *data(int64_t arg) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
@@ -50,64 +49,62 @@ extern "C" void kernel_entry(int64_t *args) {
     const uint64_t src = args[8], dst = args[9], ack = args[10], ready = args[11];
     const uint64_t peer_src = args[12], peer_dst = args[13], peer_ack = args[14], peer_ready = args[15];
     const bool producer = get_core_id() == 2;
-    auto complete = [&](wse::UrmaEvent event) {
-        wse::urma_wait(args, event);
-        if (!wse::urma_test(args, event)) throw std::runtime_error("URMA event incomplete after wait");
-        wse::urma_release(args, event);
+    const auto local = producer ? ack : ready;
+    const auto remote = producer ? peer_ready : peer_ack;
+    auto *control = data(args[producer ? 2 : 3]);
+    auto send = [&](Control slot) {
+        const auto counter = remote + (EpochBytes + slot) * Word;
+        wse::urma_wait_source(
+            args, wse::urma_write(args, remote + slot * Word, local + Outgoing * Word, peer, Word, counter)
+        );
     };
-    auto notify = [&](uint32_t offset, uint32_t epoch) {
-        const auto notice = (producer ? peer_ready : peer_ack) + offset;
-        complete(wse::urma_write(args, producer ? src : dst, peer, producer ? peer_dst : peer_src, 0, notice, epoch));
+    auto receive = [&](Control slot, uint32_t epoch) {
+        const auto counter = local + (EpochBytes + slot) * Word;
+        wse::urma_wait_notify(args, wse::urma_subscribe(args, counter, epoch * Word));
+        if (control[slot] != epoch) throw std::runtime_error("URMA stale control epoch");
     };
 
-    if (mode == Mode::Oversize) {
-        if (rank == 0 && producer) complete(wse::urma_write(args, src, peer, peer_dst, Capacity));
-        return;
-    }
-
+    uint32_t received = 0;
     for (uint32_t epoch = 1; epoch <= rounds; ++epoch) {
+        control[Outgoing] = epoch;
         if (producer) {
-            if (__atomic_load_n(data(args[2]), __ATOMIC_ACQUIRE) != epoch - 1)
-                throw std::runtime_error("URMA SRAM reused before consumption ACK");
+            if (control[Epoch] != epoch - 1) throw std::runtime_error("URMA SRAM reused before consumption ACK");
             const auto bytes = size_bytes(epoch, rank);
             auto *source = data(args[0]);
             for (uint32_t i = 0; i < bytes / Word; ++i)
                 source[i] = pattern(epoch, rank) + i;
-            if (mode == Mode::Write) {
-                // Single ticket at 240/256 KiB; 128 + 128 + 4 KiB above the limit.
-                const auto chunk = bytes == Capacity ? 128 * KiB : bytes;
-                for (uint32_t offset = 0; offset < bytes; offset += chunk) {
-                    const auto count = std::min(chunk, bytes - offset);
-                    complete(wse::urma_write(args, src + offset, peer, peer_dst + offset, count));
-                }
+            if (mode == Mode::Write && bytes) {
+                // One request even at 260 KiB: the engine stages it across the 256 KiB boundary.
+                const auto counter = peer_ready + PayloadBytes * Word;
+                wse::urma_wait_source(args, wse::urma_write(args, peer_dst, src, peer, bytes, counter));
             }
-            notify(0, epoch);
+            send(Epoch);
             if (rank == 0) {
                 // All transport events have completed, but the consumer still owns the slot.
-                wse::urma_wait_notify(args, ack + GateOffset, epoch);
-                if (__atomic_load_n(data(args[2]), __ATOMIC_ACQUIRE) != epoch - 1)
+                receive(Gate, epoch);
+                const auto consumed = wse::urma_subscribe(args, ack + EpochBytes * Word, epoch * Word);
+                if (wse::urma_test(args, consumed) || control[Epoch] != epoch - 1)
                     throw std::runtime_error("URMA consumption ACK arrived while consumer paused");
-                notify(GateOffset, epoch);
+                send(Gate);
             }
-            wse::urma_wait_notify(args, ack, epoch);
+            receive(Epoch, epoch);
             continue;
         }
 
-        wse::urma_wait_notify(args, ready, epoch);
+        receive(Epoch, epoch);
         const auto bytes = size_bytes(epoch, peer);
-        if (mode == Mode::Read) {
-            for (uint32_t offset = 0; offset < bytes; offset += 128 * KiB) {
-                const auto count = std::min(128 * KiB, bytes - offset);
-                complete(wse::urma_read(args, peer, peer_src + offset, dst + offset, count));
-            }
-        }
+        const auto counter = ready + PayloadBytes * Word;
+        if (mode == Mode::Read && bytes)
+            wse::urma_wait_source(args, wse::urma_read(args, dst, peer_src, peer, bytes, counter));
+        received += bytes;
+        wse::urma_wait_notify(args, wse::urma_subscribe(args, counter, received));
         const auto *target = data(args[1]);
         if (rank == 1) {
             check_payload(target, epoch, peer);
-            notify(GateOffset, epoch);
-            wse::urma_wait_notify(args, ready + GateOffset, epoch);
+            send(Gate);
+            receive(Gate, epoch);
         }
         data(args[4])[epoch - 1] = check_payload(target, epoch, peer);
-        notify(0, epoch);
+        send(Epoch);
     }
 }

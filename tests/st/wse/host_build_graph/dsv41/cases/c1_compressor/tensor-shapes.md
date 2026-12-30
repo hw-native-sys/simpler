@@ -11,9 +11,10 @@ bounded indexed gather into local SRAM before projection. All registered sources
 until consumption drains.
 
 Each PE keeps its N128 partition through eight N16 Cube blocks. A single Shared load and TMOV
-supply X to all four PEs. After a Group drain, each row owner reduces four N32 chunks per PE
-in projection rank order 0 through 79. All 128 N32 sums land directly in their final FP32 rows.
-Only these eight receivers hold a reduction table and, for normalization, gamma.
+supply X to all four PEs. After a Group drain, all 80 projection ranks reduce the 16,384-byte
+FP32 partial buffer in place via `wse::allreduce<float>(80, SUM)` into `ReduceDstOff` (offset
+`8192` within each `73,728`-byte batch slice). Each row owner then copies its reduced 512-column
+row back into `partial` before normalization. Only the eight row owners hold gamma for normalization.
 
 ## Standalone and cache outputs
 
@@ -27,8 +28,9 @@ on their eight receivers. All other projection ranks reuse private partials afte
 
 For cache writes the eight row owners share the K input sites. PE0 computes the original
 32 by 16 normalization reduction for its entire row. Four PEs then encode a 320-byte GM record
-using the prevalidated page slot. PE3 rotates the final 64 channels. Each K receiver reads
-one unrotated BF16 N64 slice from every normalized row into its padded input. The final Group
+using the prevalidated page slot. PE3 rotates the final 64 channels. The eight row owners
+(ordered by `row = 0..7`) then execute `wse::alltoall(8, 128 B)` to transpose their unrotated
+BF16 rows into each K receiver's `[8, 64]` padded input. The final Group
 drain precedes K132. The `k_prefix0` and `k_prefix1` views point to separate K inputs for the
 two batches of a cross-page invocation.
 

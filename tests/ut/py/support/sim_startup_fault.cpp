@@ -11,13 +11,10 @@
 
 #include <atomic>
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <pthread.h>
-#include <sys/file.h>
 #include <unistd.h>
 
 namespace {
@@ -50,10 +47,6 @@ int fault_setspecific(Set real, pthread_key_t key, const void *value) {
     pthread_getname_np(pthread_self(), name, sizeof(name));
     if (std::strcmp(name, trigger) == 0 && matching_bindings.fetch_add(1) >= skip_bindings &&
         !triggered.exchange(true)) {
-        // A peer can abort a group before this process reaches the selected thread.
-        // Let the test disarm all children before retrying the same submission.
-        const char *armed = std::getenv("SIM_STARTUP_FAULT_MARKER");
-        if (armed && access(armed, F_OK) != 0) return real(key, value);
         if (!fail_creation) {
             const char message[] = "SIM_STARTUP_BIND_ENOMEM\n";
             (void)write(2, message, sizeof(message) - 1);
@@ -70,32 +63,9 @@ int fault_setspecific(Set real, pthread_key_t key, const void *value) {
 int fault_create(Create real, pthread_t *thread, const pthread_attr_t *attr, void *(*entry)(void *), void *arg) {
     if (reject_next_create.load() && pthread_equal(pthread_self(), target_creator) &&
         reject_next_create.exchange(false)) {
-        // A nonempty marker allows one child to create its next worker before the other fails.
-        // A peer can cancel the launch after this process armed creation but
-        // before it attempted the next worker thread. The test removes the marker
-        // once that failed submission has drained: a pending arm must then
-        // pass through, not turn the disarm's ENOENT into another fault.
-        bool armed = true;
-        if (const char *marker = std::getenv("SIM_STARTUP_FAULT_MARKER")) {
-            const int fd = open(marker, O_RDWR);
-            if (fd < 0) {
-                if (errno != ENOENT) return errno;
-                armed = false;
-            } else {
-                if (flock(fd, LOCK_EX) == 0 && lseek(fd, 0, SEEK_END) > 0) {
-                    const int rc = real(thread, attr, entry, arg);
-                    if (rc == 0) (void)ftruncate(fd, 0);
-                    close(fd);
-                    return rc;
-                }
-                close(fd);
-            }
-        }
-        if (armed) {
-            const char message[] = "SIM_STARTUP_CREATE_EAGAIN\n";
-            (void)write(2, message, sizeof(message) - 1);
-            return EAGAIN;
-        }
+        const char message[] = "SIM_STARTUP_CREATE_EAGAIN\n";
+        (void)write(2, message, sizeof(message) - 1);
+        return EAGAIN;
     }
     auto *payload = new (std::nothrow) Start{entry, arg, pthread_self()};
     if (payload == nullptr) return ENOMEM;

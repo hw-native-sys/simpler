@@ -2234,7 +2234,7 @@ protected:
     void allocate_host(bool retained, uint32_t workspace = 0, const std::vector<uint32_t> &ranks = {0, 1}) {
         worker.comm_alloc_host_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t,
                                                        uint32_t, const char *, uint64_t *ctx, uint64_t *base,
-                                                       size_t *size, const CommWorkspaceConfig *) {
+                                                       size_t *size, const CommWorkspaceConfig *, const uint64_t *) {
             *ctx = 0x10000;
             *base = 0x12000;
             *size = 4096;

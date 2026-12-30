@@ -3,10 +3,9 @@
 One L3 owns two independent single-device L2 domains. Each plans a 144-Core
 profile with 120 logical owners, its own tokens, expert weights, KV state,
 index and compression pools. One grouped launch runs both graphs. Only
-Gate dispatch and FFN return traffic use URMA. The new K136 return path uses
-strided SRAM DMA for foreign Cores and local PTO copies for colocated rows.
-Existing single-rank operators also use PGAS peer views; not every intra-Chip
-access is a DMA submission.
+Gate dispatch and FFN return traffic use URMA. K136 uses the existing
+intra-Chip AllToAllV, gather and broadcast collectives. The routed Down
+exchange moves both origins' rows to their Hidden owners before URMA.
 
 ## Running on Linux
 
@@ -44,16 +43,22 @@ scratch filesystem for both `TMPDIR` and `DSV41_MULTI_WORK`.
 Each depth writes `l0_l39_ep2_<depth>/summary.json` (SRAM per Core, trace
 path and checked per-direction payload totals) and `layers.jsonl` (one
 record per layer and rank). The raw trace is per test, in pytest's temporary
-directory. The test checks each expected submit, destination copy, notify,
-acquire and ticket release and rejects extra traffic, cancellation or timeout.
+directory. `DSV41_EP2_TRACE` records one JSON array per completed PE0 exchange:
+peer rank, physical Core, local TX, remote destination and counter L2 addresses,
+bytes, subscription threshold, Event ID, ticket slot, and monotonic times in ns
+before submit, after source wait and after the reciprocal Notify wait.
+Failures propagate through the grouped launch. Tests reject missing, extra
+or out-of-order exchanges and compare final SRAM payloads and counters.
+This is application instrumentation, not a trace of internal DMA segments.
 
 ## Addressing and ownership
 
 Use the [public URMA API](../../../../../../../../src/wse/docs/sram.md#cross-device-urma-reads-and-writes)
 from [PR 4043](https://github.com/hw-native-sys/simpler/pull/4043) at
-`f5b635a02`. The profile enables 100 MiB of Batcher GM per Device.
-The simulator owns staging grants and destination DMA. Ordinary INOUT
-Tensor bindings authorize the full frames, including notification words.
+`fbe721db6`. The profile enables 100 MiB of Batcher GM per Device.
+The simulator owns staging and destination DMA. Ordinary INOUT bindings
+keep the complete frames alive. The raw L2 API requires the caller to
+validate endpoint ranges and permissions.
 
 `rank_plans` selects actual L3 children by Device ID. The index in the
 submitted child list determines the communication rank. Each rank records
@@ -61,7 +66,7 @@ its own Gate and Combine allocations. After planning, `paired_records`
 adds both TX logical L2 addresses per slot or owner to the signed argument
 table. Each kernel derives RX and notification addresses relative to the
 corresponding side's TX. No address equality between Devices is required.
-Native pointers remain local. Only the trace uses global addresses.
+Native pointers remain local. The trace uses the same L2 addresses as the PE.
 
 The relaunch test reserves four simulator IDs but runs only the first and
 last. It pads all active Cores of one child, checks distinct TX addresses,
@@ -76,7 +81,9 @@ virtual rank is selected. This is not a 192-expert split or general sparse
 EP128 routing. The source's unbiased Gate weights are applied once at K136.
 The CPU evaluates peer matrices only after execution, using the origin's
 activation and the destination's expert seed. No peer MX rows or Down
-returns are supplied by the host.
+returns are supplied by the host. The validated route list already
+contains both origins, so the Gate and FFN collective frames use exactly
+16 rows instead of reserving eight additional rows for variable routes.
 
 - K238 already gathers each complete activation at three routed roots.
   Use the actual physical root from the role word on both devices. Packet
@@ -92,32 +99,33 @@ returns are supplied by the host.
   direction sends 80 × 3,072 = 245,760 bytes per layer, in BF16, before
   weighted reduction, shared addition and HC. Keeping the transfers on
   the existing owners avoids another full-die gather, scatter and calendar
-  group. PE0–2 stage one expert each, PE3 stages the shared half-shard.
-  Each DMA completes before the block barrier and PE0's URMA submission.
+  group. PE0–2 interleave one expert each into TX after the local collectives.
+  A block barrier precedes PE0's URMA submission.
   This is not a dedicated communication-Core performance model.
-- Each sender waits and releases one ticket before sending another.
+- `urma_wait_source` waits and releases the ticket in one operation.
   Each Gate slot owns 84,612 bytes: TX, RX and an explicitly zeroed
-  32-bit Ready at offset 84,608. Gate uses epoch 1 and never
+  32-bit Ready at offset 84,608. Gate subscribes to 42,304 bytes and never
   overwrites a previous layer's destination and needs no ACK. Combine
   reuses one explicit workspace Tensor per owner after consumer ACK.
-  Each direction issues 3 dispatches, 80 returns and 80 zero-byte ACKs
-  per layer. No request exceeds 256 KiB. Per-layer traffic totals exclude
+  Each direction issues 3 dispatches, 80 returns and 80 four-byte ACKs
+  per layer. Per-layer traffic totals exclude
   control descriptors and do not estimate physical UB bandwidth.
 
 ## Reuse and validation
 
-Each Combine owner starts with a zeroed 7,176-byte workspace. Shared
+Each Combine owner starts with a zeroed 7,180-byte workspace. Shared
 scratch occupies the first 1,024 bytes. TX, RX, Ready and ACK start at
-1,024, 4,096, 7,168 and 7,172 respectively. After the block drains its
-local DMA, PE0 writes the payload with Ready = layer + 1, waits and releases
-the event, then waits for local Ready. Event completion means visibility,
-not consumption. Only after all four PEs drain their RX reads and synchronize
-does PE0 send a notification-only ACK and wait for its peer's ACK.
+1,024, 4,096, 7,168 and 7,172 respectively. The last word at 7,176
+receives the peer's ACK payload, separate from both counters. PE0
+subscribes to `3072 * (layer + 1)` visible bytes, writes its payload,
+waits for source completion and then waits for the subscription.
+Only after all four PEs drain RX and synchronize does PE0 send the first
+four drained TX bytes to the peer's ACK sink and await `4 * (layer + 1)`
+ACK bytes. The sink value has no protocol meaning. Neither counter is
+reset between layers. Zero-byte writes cannot advance byte counters.
 
-Trace validation matches global addresses, Devices, physical Cores, epochs,
-sequence and ticket completion. Payloads require a Batcher grant, stage
-publication and completed internal DMA. ACKs require none of these.
 At 40 layers expect 240 dispatches (10,152,960 bytes), 6,400 returns
-(19,660,800 bytes) and 6,400 ACKs. Check 39 handoffs per rank, cache
+(19,660,800 bytes) and 6,400 ACKs (25,600 bytes): 13,040 requests and
+29,839,360 bytes including ACKs. Check 39 handoffs per rank, cache
 reuse and the original matched-input owner NRMS limit of 0.008.
 The independently advanced CPU chain reports accumulated drift separately.

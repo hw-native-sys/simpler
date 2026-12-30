@@ -36,7 +36,9 @@ class Program:
     def register(self, worker, args=None):
         signature = [D.INOUT] * 120 + [D.SCALAR] * 123
         if args is not None:
-            signature = [D.INOUT] * 120 + [D.IN] * (args.tensor_count() - 120) + [D.SCALAR] * args.scalar_count()
+            # EP2 appends six endpoint scalars without adding any frame tensors.
+            blocks = 120
+            signature = [D.INOUT] * blocks + [D.IN] * (args.tensor_count() - blocks) + [D.SCALAR] * args.scalar_count()
         return worker.register(
             ChipCallable.build(
                 platform=self.platform,
@@ -76,7 +78,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.SCALAR] * 7,
+        signature=[D.INOUT] + [D.SCALAR] * 9,
         binary=compiler.compile_incore(
             str(root / "incore/kernel.cpp"),
             core_type="",
@@ -124,12 +126,12 @@ def _header(binding, *, group_ids):
 
 
 def stage_views(binding, *, group_ids):
-    return root_arguments(binding, _header(binding, group_ids=group_ids), ())
+    return root_arguments(binding, _header(binding, group_ids=group_ids), (), ranks=len(binding["owners"]))
 
 
 def arguments(binding, *, group_ids):
     header = _header(binding, group_ids=group_ids)
-    return root_arguments(binding, header, binding["sources"])
+    return root_arguments(binding, header, binding["sources"], ranks=len(binding["owners"]))
 
 
 def launch(worker, program, binding, *, group_ids, config=None):
@@ -148,7 +150,7 @@ def resident_outputs(binding):
         ("slot_map", cap * 5280 + 8, cap * 8),
     ):
         fields[name] = tuple(
-            p.endpoint("dispatch").slice(offset, size) if "dispatch" in p.sizes else None for p in plans
+            p.endpoint("dispatch").slice(offset, size) if "dispatch" in p.sizes else None for p in plans[:120]
         )
     return fields
 

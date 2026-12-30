@@ -15,10 +15,9 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from .....common.deployment import FrameInputs, allocate_frames
 from .....common.host_binding import physical_core_words, resident_dependencies
 from .....common.host_binding import tensor_endpoint as endpoint
-from .....common.peer_binding import prepare_sram_peers
 from .....common.tensor_transfer import Endpoint
 from .....common.topology import device_id, physical_core_id, region_owner
-from .layout import ARENA_BYTES, FIELDS
+from .layout import ARENA_BYTES, FIELDS, FRAME_BYTES
 
 OPERANDS = ("x", "pre_mix", "fn", "gamma", "scales", "base", "wqa", "wscale")
 SPECS = {
@@ -77,11 +76,10 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
     devices = (device_id(batch.worker, device_ids),)
     rows = _group(cores, rms_epsilon, group_id, inputs, pending_x)
     sources = _sources(batch, inputs, devices)
-    flat, cleanup = allocate_frames(batch, tuple(core for row in rows for core in row), ARENA_BYTES + 3200)
+    flat, cleanup = allocate_frames(batch, tuple(core for row in rows for core in row), FRAME_BYTES)
     frames = tuple(flat[i : i + 20] for i in range(0, len(flat), 20))
     initial = FrameInputs(batch)
     allocations = [dict(zip(row, frame, strict=True)) for row, frame in zip(rows, frames, strict=True)]
-    arenas, tables = [], []
     mask = int("x" in sources) + 2 * int("pre_mix" in sources)
     operands = []
     for rank in range(80):
@@ -94,8 +92,7 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
             start = base + offset
             return batch.view(start.tensor((length,), DataType.UINT8), address=start, child=c, core=k)
 
-        arenas.append(view(0, ARENA_BYTES))
-        tables.append(view(ARENA_BYTES, 3200))
+        batch.workspace(view(ARENA_BYTES, FRAME_BYTES - ARENA_BYTES), data=0)
         col = slice(64 * rank, 64 * (rank + 1))
         pair = slice(2 * rank, 2 * rank + 2)
         fields = []
@@ -140,8 +137,7 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
                 initial.write(view(offset + width, stride - width), bytes([pad]) * (stride - width))
             # Only the 24 coefficients and two squared sums take part in the collective.
             batch.workspace(view(FIELDS["statistics"][0] + token * 128, 26 * 4))
-    peers = prepare_sram_peers(batch, name="HC", sources=arenas, targets=tables)
-    initial.retain(cleanup, tables)
+    initial.retain(cleanup)
     outputs = {
         name: dict(
             windows=tuple(
@@ -162,9 +158,8 @@ def prepare(batch, inputs, *, device_ids, cores, rms_epsilon, group_id, pending_
         cores=rows,
         allocations=allocations,
         windows=tuple(
-            {core: base.tensor((ARENA_BYTES,), DataType.UINT8) for core, base in row.items()} for row in allocations
+            {core: base.tensor((FRAME_BYTES,), DataType.UINT8) for core, base in row.items()} for row in allocations
         ),
-        tables=peers.endpoints,
         outputs=outputs,
         operands=operands,
         resident=sources,
@@ -263,8 +258,6 @@ def arguments(binding):
         shard, local = rank % 4, rank // 4
         core = binding["cores"][shard][local]
         args.add_tensor(binding["windows"][shard][core], TensorArgType.INOUT)
-    for table in binding["tables"]:
-        args.add_tensor(table, TensorArgType.INPUT)
     for fields in binding["operands"]:
         for index, value in enumerate(fields):
             if binding["mask"] & (1 << index):

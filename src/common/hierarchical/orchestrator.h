@@ -313,11 +313,9 @@ public:
     /**
      * Record what one endpoint reports it can hold.
      *
-     * Kept rather than applied: a run reaches its terminal on each endpoint
-     * separately, and acting on the first report would widen admission before
-     * the tighter endpoint has spoken. The reports are folded together when the
-     * whole run retires, which is the one point at which every endpoint that
-     * executed any of its tasks has reported for it.
+     * Reports are folded at execution retirement so a single early report
+     * cannot widen admission ahead of a tighter endpoint. Final results can
+     * update the capacity again after physical END.
      *
      * Zero is "no report" and changes nothing.
      */
@@ -485,6 +483,8 @@ private:
     // endpoint without a report is absent from the fold. The arena grant
     // bounds the resulting admission depth.
     std::unordered_map<int32_t, uint32_t> endpoint_capacity_;
+    // Even an identical report can supersede a direct admission depth update.
+    bool endpoint_capacity_pending_{false};
     // Only for detecting newly authorized successors and waking the scheduler.
     RunId last_authorized_successor_{INVALID_RUN_ID};
     RunId last_held_enqueue_{INVALID_RUN_ID};
@@ -577,6 +577,7 @@ private:
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
     void request_run_observation(RunState &run);
     bool wait_root_since(RunState &run, std::chrono::steady_clock::time_point start, double timeout_seconds);
+    void cancel_run(RunId run_id, const std::string &message);
     void cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message);
     void register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members = 1);
     void clear_run_ready_queues(RunId run_id);

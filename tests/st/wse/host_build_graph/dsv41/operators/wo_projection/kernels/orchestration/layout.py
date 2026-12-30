@@ -11,6 +11,6 @@ OUT = 0
 PARTIAL = 1024
 SCRATCH = PARTIAL + 8 * 5120 * 4
 ACTIVATION = 8 * (4096 + 128)
-TABLE_BYTES = 64 * 40
+WORKSPACE_BYTES = 149504
 WEIGHTS = (("wa", (4096, 128)), ("sa", (128, 128)), ("wb", (128, 5120)), ("sb", (5120, 4)))
 WEIGHT_BYTES = sum(rows * cols for _, (rows, cols) in WEIGHTS)

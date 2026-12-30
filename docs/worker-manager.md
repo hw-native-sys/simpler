@@ -70,7 +70,7 @@ dispatch identity after the frame is reusable.
 
 | Event | Scheduler action |
 | ----- | ---------------- |
-| FRAME_STAGED | Record the preparation disposition. Count a chip toward its Group's preparation barrier once it reports NATIVE_PREPARED. |
+| FRAME_STAGED | Record whether the child validated the frame or prepared a native run. |
 | ACCEPTED | Mark this dispatch as accepted into the native queue. The next Group still needs room on each target. |
 | ENDED | Return execution capacity once. Host results can still be pending. |
 | COMPLETED | Settle the member's outcome and any remaining execution credit. The Scheduler aggregates Group results and propagates failures. |
@@ -79,11 +79,19 @@ An endpoint with only a terminal report returns its execution capacity
 at that point. A route failure with unconfirmed execution stops dispatch
 and retains the affected run's resources for teardown.
 
-A local Group publication error stops further members immediately. A
-rejected member with no published frame fails locally. If the endpoint
+A local chip publication error stops further dispatch for that run.
+A rejected call with no published frame fails locally. If the endpoint
 already owns the frame, it reports the error synchronously to the
 Scheduler and still owes a terminal event. This preserves the lane's
 capacity accounting during peer cancellation.
+
+A chip can fail to bind after a peer has launched. The Scheduler stops
+dispatch for the failed run and requests cancellation and result
+observation. Launched peers can then drain with a bounded stream wait
+even if no caller is waiting for the result. If a local CHIP run requires
+owner recovery, its child reports `MAILBOX_ERROR_EXECUTION_UNCONFIRMED`.
+The Worker retains the affected lease, mappings and windows until
+teardown. CCU uses its [own recovery protocol](design/ccu-native-abi.md#prepare-and-activation).
 
 The endpoint reserves one active lane and sizes its staging capacity
 from the endpoint grant.
@@ -91,18 +99,15 @@ from the endpoint grant.
 - The **active lane** accepts ordinary tasks from the FIFO head or an
   [independent L4 request](worker-topology.md#independent-l4-requests).
   `idle()` refers to this lane.
-- A **staged lane** holds an eligible NEXT_LEVEL single or one group member
-  from a prepared successor Run, or a ready single within a nested L3 Run.
+- A **staged lane** holds an eligible NEXT_LEVEL single or Group member
+  from a successor run or from overlapping work in the same L3 run.
   Staging follows FIFO order on the target worker.
   Early activation preserves the task's staged lane while the predecessor
   owns the active lane. FIFO promotion moves the task to the active lane.
-- A local group can stage only when all target workers can take their
+- A local Group can stage only when all target workers can take their
   members. For [overlapping Groups in one run](orchestrator.md#group-ordering-within-a-run),
   a busy worker uses its staged lane and an idle worker uses its active
-  lane. On local chips with group preparation, both receive
-  `ACTIVE_PREPARE_READY`. The endpoint records the scheduler's permission
-  to activate and waits for every member to report `NATIVE_PREPARED`
-  before publishing `ACTIVATE`. Each chip preserves its own execution order.
+  lane. Both receive `TASK_READY` when L3 has authorized execution.
 
 For a multi-member group the Scheduler issues one dispatch per target,
 using the specified NEXT_LEVEL workers or distinct idle SUB workers.
@@ -156,9 +161,9 @@ validates that the mailbox has room for all entries in this grant.
 | Field | Writer and phase | Reader |
 | ----- | ---------------- | ------ |
 | `E.identity{…}`, `E.entry_generation` | parent, on allocate and free | child, identity check |
-| `F.state` (`TASK_READY`) | parent | child, acquire |
+| `F.state` (`TASK_READY` or `PREPARE_READY`) | parent | child, acquire |
 | `E.frame_consumed_generation` | **child**, once | parent — a **level** |
-| `E.state` at `FRAME_STAGED` | parent, identity-checked CAS to `ACTIVATE` or `CANCEL_STAGED` | child, acquire |
+| `E.state` at `FRAME_STAGED` for a dispatch awaiting permission | parent, identity-checked CAS to `ACTIVATE` or `CANCEL_STAGED` | child, acquire |
 | `E.error`, `E.error_text` | parent initializes each generation, then the child may replace the result | parent, after acquiring the terminal state |
 | `E.state` at completion | child, terminal release store as its final entry access | parent, acquire |
 | `E.accepted` | **child's native runner**, at the kernel-launch marker | parent and child |
@@ -278,15 +283,12 @@ A `LocalMailboxEndpoint` with a grant greater than one advertises
 frames and progresses native work. Request frames limit concurrent handoffs.
 The run-state table retains each dispatch beyond that handoff.
 
-The ordinary active dispatch and the staged successor use distinct initial
-states:
+The initial request state specifies whether the child may execute.
+The following paths show successful preparation.
 
 ```text
-active:    IDLE -> TASK_READY    -> FRAME_STAGED -> TASK_LAUNCHED
-                                                   -> TASK_DONE | TASK_FAILED
-successor: IDLE -> PREPARE_READY -> FRAME_STAGED -> ACTIVATE
-                                                   -> TASK_LAUNCHED
-                                                   -> TASK_DONE | TASK_FAILED
+authorized     TASK_READY    -> FRAME_STAGED -> TASK_LAUNCHED
+prepare only   PREPARE_READY -> FRAME_STAGED -> ACTIVATE -> TASK_LAUNCHED
 ```
 
 `FRAME_STAGED` means that the child validated the dispatch, resolved the
@@ -297,15 +299,17 @@ A validated-only CHIP entry waits for native preparation. A nested
 orchestration callback can activate after validation to build the run
 whose chip tasks will report their own preparation.
 
-A local multi-chip group stages even on direct dispatch. Each chip
-can run Host orchestration as soon as its request arrives. The parent
-counts each member once when it reports `NATIVE_PREPARED` and keeps
-activation and held enqueue blocked until the whole group is prepared.
-If a member fails to bind, peer cancellation wakes prepared children
-to abandon their runs. This check is independent of run-wide cohort
-scheduling and also applies when a SubWorker is busy.
+For local chip tasks submitted individually or in Groups, L3 sends
+`TASK_READY` whenever the task has permission at dispatch.
+This includes [eligible successors across runs](comm-domain.md#declaring-domains-for-early-enqueue).
+Each L2 runs Host orchestration for this invocation, binds its arguments
+and enqueues as soon as its own FIFO and resources allow. A fast chip
+can launch while a peer is still preparing. The parent sends no
+`ACTIVATE` for these frames.
 
-The parent retains activation requests until the matching entry is
+When permission is pending, for example under `success_predecessor`,
+L3 can send `PREPARE_READY` first.
+The parent retains later activation requests until the matching entry is
 staged. It uses a generation-checked compare/exchange to publish
 `ACTIVATE`. The child processes dispatch identities in order. It can
 enqueue a prepared successor before its predecessor finishes when the
@@ -567,8 +571,8 @@ fork across many dispatches.
 
 The builder fills a parent slot and transfers it to the Scheduler by
 command. The Scheduler alone attaches dependencies and updates published
-execution state. Endpoint progress uses the prepared payload and a
-per-member preparation counter. Children see the mailbox and any shared
+execution state. Local endpoint progress uses the prepared payload and
+each member's run-state entry. Children see the mailbox and any shared
 payload, never the parent's DAG. See [task-flow.md](task-flow.md) §11.
 
 ### 5.3 Why one progress owner for every child?

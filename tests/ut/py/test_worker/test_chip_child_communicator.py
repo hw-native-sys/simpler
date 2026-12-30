@@ -254,7 +254,7 @@ def test_bootstrap_handle_is_forwarded_without_mutating_runtime(monkeypatch):
 
 @pytest.mark.parametrize(
     ("mailbox", "host_name", "workspace_mask", "retention"),
-    [(False, b"host", 0, 1), (True, b"", 0, 1), (True, b"host", 1, 1), (True, b"host", 0, 2)],
+    [(False, b"host", 0, 1), (True, b"", 0, 1), (True, b"host", 1, 1), (True, b"host", 0, 4)],
     ids=["direct-mpi", "device", "workspace", "invalid-flag"],
 )
 def test_child_rejects_invalid_host_retention_before_allocation(mailbox, host_name, workspace_mask, retention):
@@ -266,7 +266,7 @@ def test_child_rejects_invalid_host_retention_before_allocation(mailbox, host_na
         assert buf is not None
         header.pack_into(buf, 0, 7, 1, 0, 64, 0)
         struct.pack_into("<I", buf, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET, workspace_mask)
-        struct.pack_into("<I", buf, worker_mod._DOMAIN_RETAIN_HOST_OFFSET, retention)
+        struct.pack_into("<I", buf, worker_mod._DOMAIN_HOST_FLAGS_OFFSET, retention)
         struct.pack_into("<I32s", buf, header.size, 0, host_name)
         with pytest.raises(ValueError, match="Host domain retention"):
             worker_mod._allocate_native_windows(chip, request.name, "unused", 1, mailbox=mailbox)

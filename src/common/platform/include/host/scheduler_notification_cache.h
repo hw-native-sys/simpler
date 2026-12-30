@@ -32,7 +32,7 @@ public:
     virtual ~SchedulerNotificationStorage() = default;
     virtual size_t capacity() const = 0;
     virtual SchedulerDoneNotifications prepare(size_t count) = 0;
-    virtual SchedulerDoneNotifications prepare_ordered(size_t /*minimum*/, size_t /*stream_pairs*/) {
+    virtual SchedulerDoneNotifications prepare_ordered(size_t /*minimum*/) {
         throw std::logic_error("ordered scheduler notifications are unsupported");
     }
     virtual int release() = 0;
@@ -43,7 +43,7 @@ public:
 
 // Isolated publications prevent reuse, including captured runs. Ordered
 // publications share immutable mappings; their execution order is caller-proven.
-// The runner retains every pool through explicit close or post-reset abandon.
+// The cache owns each pool until successful release or post-reset abandon.
 template <class Mutex>
 class BasicSchedulerNotificationCache {
 public:
@@ -81,6 +81,13 @@ public:
             if (!selected || selected->context != context) return -1;
             bank.push_back(selected);
         }
+        // Partial allocations consume quota until release succeeds. Failed releases remain retryable.
+        const auto retire_selected = [&] {
+            selected->retiring = true;
+            const int rc = selected->release();
+            if (rc == 0) bank.erase(std::find(bank.begin(), bank.end(), selected));
+            return rc;
+        };
         try {
             SchedulerDoneNotifications result;
             for (;;) {
@@ -94,17 +101,13 @@ public:
                     const auto calendar = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER;
                     const int rc = reclaim_idle(context, selected.get(), calendar, reclaimed, leased);
                     if (rc != 0) {
-                        selected->retiring = true;
+                        retire_selected();
                         return rc;
                     }
                     if (reclaimed) continue;
                     if (calendar && leased && can_wait_for_retirement) {
-                        // Give back any partial growth while the saved plan waits.
-                        selected->retiring = true;
-                        const int release_rc = selected->release();
-                        if (release_rc != 0) return release_rc;
-                        bank.erase(std::find(bank.begin(), bank.end(), selected));
-                        return SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+                        const int release_rc = retire_selected();
+                        return release_rc != 0 ? release_rc : SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
                     }
                     throw;
                 }
@@ -113,15 +116,14 @@ public:
             *out = std::move(result);
             return 0;
         } catch (...) {
-            selected->retiring = true;
+            retire_selected();
             throw;
         }
     }
 
     template <class Create>
     // The caller orders every use of this context's grant, including counter initialization.
-    int
-    acquire_ordered(void *context, size_t count, size_t stream_pairs, Create create, SchedulerDoneNotifications *out) {
+    int acquire_ordered(void *context, size_t count, Create create, SchedulerDoneNotifications *out) {
         if (out == nullptr || context == nullptr) return -1;
         *out = {};
         std::lock_guard lock(mutex_);
@@ -136,7 +138,7 @@ public:
             ordered_pool_ = create(context, SchedulerNotificationPurpose::CALENDAR_COUNTER);
             if (!ordered_pool_ || ordered_pool_->context != context) return -1;
             try {
-                ordered_mapping_ = ordered_pool_->prepare_ordered(count, stream_pairs);
+                ordered_mapping_ = ordered_pool_->prepare_ordered(count);
                 ordered_mapping_.owner.reset();
             } catch (...) {
                 ordered_pool_->retiring = true;

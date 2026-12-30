@@ -455,6 +455,41 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     return true;
 }
 
+// Published entries are immutable. A lookahead can read the first entry of
+// the next row, and two entries share a cache line. Observe each line once
+// per scan, including when pending bits are sparse.
+struct CalendarConditionScan {
+    __gm__ PercounterAsyncCompletion &group;
+    uint32_t observed_line{UINT32_MAX};
+
+    inline __aicore__ const __gm__ DeferredCompletionEntry &read(uint32_t index) {
+        constexpr uint32_t line_bytes = 64;
+        static_assert(offsetof(PercounterAsyncCompletion, entries) % line_bytes == 0);
+        static_assert(line_bytes % sizeof(DeferredCompletionEntry) == 0);
+        const uint32_t line = index / (line_bytes / sizeof(DeferredCompletionEntry));
+        auto &entry = group.entries[index];
+        if (line != observed_line) {
+            percounter_observe_cache_line(&entry);
+            observed_line = line;
+        }
+        return entry;
+    }
+
+    // The sender is shared by the sealed group. Only consecutive pending
+    // targets with the same workspace and physical row share a claim.
+    inline __aicore__ uint64_t urma_prefix(const CompletionToken &first, uint64_t conditions) {
+        uint64_t rest = conditions & (conditions - 1);
+        while (rest) {
+            const auto &next = read(static_cast<uint32_t>(__builtin_ctzll(rest)));
+            if (next.engine != first.engine || next.completion_type != first.completion_type ||
+                next.backend_cookie != first.backend_cookie || (next.addr >> 32) != (first.addr >> 32))
+                break;
+            rest &= rest - 1;
+        }
+        return conditions ^ rest;
+    }
+};
+
 static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_service_defer(
     const LaneConfig &cfg, uint32_t task, uint64_t *cursor, CalendarUrmaFastPoll *fast = nullptr
 ) {
@@ -567,19 +602,24 @@ static inline __attribute__((noinline, cold)) __aicore__ bool percounter_calenda
     auto *probe = fast && (!fast->ref || !multiple) ? &fast->urma : nullptr;
     const uint64_t saved_address = probe ? probe->probe_address : 0;
     if (probe) probe->probe_address = 0;
-    for (uint64_t conditions = pending; conditions != 0; conditions &= conditions - 1) {
+    CalendarConditionScan scan{group};
+    for (uint64_t conditions = pending; conditions != 0;) {
         const uint32_t index = static_cast<uint32_t>(__builtin_ctzll(conditions));
-        auto &entry = group.entries[index];
-        percounter_observe_cache_line(&entry);
+        const auto &entry = scan.read(index);
         const CompletionToken token{
             entry.addr, entry.expected_value, entry.engine, entry.completion_type, entry.backend_cookie
         };
-        const auto result = percounter_poll_valid_completion(token, cfg.control, group, probe);
+        const uint64_t bit = uint64_t{1} << index;
+        const uint64_t targets =
+            token.engine == COMPLETION_ENGINE_URMA && conditions != bit ? scan.urma_prefix(token, conditions) : bit;
+        conditions ^= targets;
+        const auto result = targets == bit ? percounter_poll_valid_completion(token, cfg.control, group, probe) :
+                                             poll_urma_prefix(token, *cfg.control, group, targets, remaining, probe);
         if (result.state == CompletionPollState::FAILED) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;
         }
-        if (result.state == CompletionPollState::READY) remaining &= ~(uint64_t{1} << index);
+        if (result.state == CompletionPollState::READY) remaining &= ~targets;
     }
     if (remaining != pending) percounter_gm_store(group.pending_mask, remaining);
     if (probe) {

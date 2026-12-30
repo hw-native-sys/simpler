@@ -27,22 +27,19 @@ class Frame:
         split = batches == 2 and owner and mode != CACHE
         if split:
             self.reserve("partial1", 16384)
-        if owner:
-            if mode != PROJECT:
-                self.reserve("gamma", 2048)
-            self.reserve("table0", 3200)
-            if split:
-                self.reserve("table1", 3200)
+        if owner and mode != PROJECT:
+            self.reserve("gamma", 2048)
+        self.reserve("exchange", 73728 * batches)
         for b in range(batches):
             if owner and mode != PROJECT:
                 self.reserve(f"normalized{b}", 1024)
-            if mode == CACHE and owner:
-                self.reserve(f"peers{b}", 40 * (ROWS + b))
+            if mode == CACHE and owner and b:
+                self.reserve("next_prefix", 40)
         if mode == CACHE and owner:
             self.reserve("rotation", 256 * batches)
             self.reserve("rotated", 128)
         if gathers:
-            self.reserve("scratch", 1024)
+            self.reserve("scratch", 1024 * batches)
         self.workspace = self.size
         for b in range(batches):
             if host[b]:
@@ -65,13 +62,13 @@ class Frame:
             self.gathers,
             self.offset("partial0"),
             self.offset("partial1") or self.offset("partial0"),
-            self.offset("table0"),
-            self.offset("table1") or self.offset("table0"),
+            self.offset("exchange"),
             self.offset("gamma"),
             self.offset("normalized0"),
             self.offset("normalized1"),
-            self.offset("peers0"),
-            self.offset("peers1"),
+            self.offset("next_prefix"),
+            0,
+            0,
             self.offset("rotation"),
             self.offset("rotated"),
             *slots,

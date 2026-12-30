@@ -263,11 +263,6 @@ AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const
     return {src, {kind, dst, t, target, generation, previous}};
 }
 
-void AutoSram::require_outside_pools(uint64_t start, uint64_t bytes) const {
-    for (const auto &[core, pool] : pools_)
-        require(!overlaps(pool.base, pool.bytes, start, bytes), "fixed operand overlaps WSE graph pool");
-}
-
 // A boundary OUT can be forwarded only after the graph has written the exact run.
 bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
     // An explicit boundary view constrains access even inside a writable GM mapping.
@@ -287,9 +282,11 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
         const auto delta = start - base;
         if (delta >= length || bytes > length - delta) continue;
         if (!arg.is_contiguous) {
-            TensorByteLayout layout{};
-            tensor_byte_layout(arg, layout);
-            if (!occupied_bytes(layout, delta, bytes)) continue;
+            bool covered = false;
+            ranges(arg, [&](uint64_t pos, uint64_t width) {
+                if (pos <= delta && bytes <= width && delta - pos <= width - bytes) covered = true;
+            });
+            if (!covered) continue;
         }
         return direction != ArgDirection::OUT;
     }
@@ -416,7 +413,13 @@ void AutoSram::track_block(
             storage.version = v.version;
         } else {
             require(v.buffer.addr < logical_base, "foreign WSE logical storage");
-            require_outside_pools(region.address, region.bytes);
+            for (const auto &entry : pools_) {
+                const auto &pool = entry.second;
+                require(
+                    !overlaps(pool.base, pool.bytes, region.address, region.bytes),
+                    "fixed operand overlaps WSE graph pool"
+                );
+            }
             if (v.manual_dep || dir == TensorArgType::NO_DEP) {
                 ranges(v, [&](uint64_t pos, uint64_t size) {
                     const auto start = region.address + pos;

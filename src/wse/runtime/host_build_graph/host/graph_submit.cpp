@@ -1048,7 +1048,8 @@ bool OrchestratorState::graph_end() {
             image = record.spill.data();
         }
     }
-    const bool built = layout.has_value() && graph_pack_image(*recording, *layout, image);
+    const bool built =
+        layout.has_value() && graph_pack_image(*recording, *layout, image, state->heap_respect_early_dispatch);
     if (built) {
         ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildGraphImage, recording->task_count, entry->submit_idx);
     }

@@ -150,6 +150,20 @@ native NONE and H2D entries keep their own address and transfer. Canonical Buffe
 identity remains common for grants, aliasing and dependency tracking. Overlapping
 H2D/MAP arguments with a callable writer are rejected before preparation.
 
+For both individual tasks and Group members, the chip child decodes the
+arguments into owned storage and returns the request frame before resolving
+addresses. Each invocation binds its current views, directions, transfers and
+scalars. The native reader compares the incoming descriptor with the live
+registration, so replacing or removing a registration takes effect on the next
+lookup. New imports still check the concrete owner and any required file
+attachment before reusing an adapter decision for the same endpoint relation.
+
+For a mailbox endpoint with an inherited-address adapter, a `FORK_SHM` address
+comes from the current descriptor. Native binding and the import resolver
+share a loan table for the duration of that argument batch. Reusing an identity
+with a conflicting descriptor fails within the batch. The table is cleared on
+success and on error, allowing a different address in the next batch.
+
 A `Tensor` occupies 168 bytes, including the 88-byte `BufferDescriptor`.
 In a mailbox tensor slot, byte 165 carries `TensorTransfer`, byte 166 carries
 `TensorArgType`, and byte 167 is reserved. No mapping reference is stored in

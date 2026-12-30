@@ -154,7 +154,7 @@ def prepare(batch, inputs, *, device_ids, cores, group_id, rms_epsilon, compute_
     static.retain(cleanup)
     members = tuple(core for row in selected for core in row)
     memory = worker.device_memory()
-    buffers = memory.alloc_local(members, shape=(8192,), dtype=DataType.UINT8)
+    buffers = memory.alloc_local(members, shape=(24576,), dtype=DataType.UINT8)
     cleanup.callback(memory.free_local, buffers)
     workspace = {
         core: batch.workspace(base.tensor((base.nbytes,), DataType.UINT8), child=0, core=core, address=base, data=0)

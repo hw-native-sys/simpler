@@ -92,13 +92,16 @@ public:
     /**
      * Ready the pair for a launch: both streams on first use, and a
      * replacement AICore stream when a code publication marked it stale.
+     * If supplied, created starts false and becomes true only after this
+     * call successfully creates the initial or replacement AICore stream.
      *
      * A live owner blocks only the replacement: readying the pair for a run
      * that joins one already submitted must leave that run's stream and its
      * recorded state alone.
      */
-    int ensure() {
+    int ensure(bool *created = nullptr) {
         std::lock_guard lock(mutex_);
+        if (created) *created = false;
         const int reclaim_rc = reclaim_locked();
         if (reclaim_rc != 0) return reclaim_rc;
         if (aicpu_ == nullptr) {
@@ -132,6 +135,7 @@ public:
         }
         lease_->aicpu = aicpu_;
         lease_->aicore = aicore_;
+        if (created) *created = true;
         created_count_.fetch_add(1, std::memory_order_relaxed);
         stale_ = false;
         last_retired_owner_ = nullptr;

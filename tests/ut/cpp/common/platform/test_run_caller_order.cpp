@@ -29,6 +29,7 @@ protected:
     int created = 0, destroyed = 0, operation = 0, fail_at = 0;
     int sync_error = 0;
     int fail_create_at = -1;
+    bool fail_destroy = false;
     bool completed = false;
     std::vector<std::string> trace;
     void *caller = &tokens[10], *cpu = &tokens[11], *core = &tokens[12];
@@ -51,6 +52,7 @@ protected:
                 return completed ? 0 : -91;
             },
             [this](void *) {
+                if (fail_destroy) return -102;
                 ++destroyed;
                 return 0;
             },
@@ -116,6 +118,10 @@ TEST_F(CallerOrderTest, ColdPreparationCreatesAllEdgesWithoutBindingOrSubmitting
 
 TEST_F(CallerOrderTest, UnusedColdResourcesCanBeReleased) {
     ASSERT_EQ(order.prepare_resources(), 0);
+    bool released = false;
+    EXPECT_EQ(order.release_idle_events(released), 0);
+    EXPECT_FALSE(released);
+    EXPECT_EQ(destroyed, 0);
     EXPECT_EQ(order.release(), 0);
     EXPECT_EQ(destroyed, 3);
     EXPECT_TRUE(trace.empty());
@@ -165,6 +171,10 @@ TEST_F(CallerOrderTest, CallerWaitPinsTheKernelFenceUntilItsOwnProofCompletes) {
     EXPECT_NE(fence.retire(kRun), 0);
     EXPECT_NE(fence.arm(kNext), 0);
     EXPECT_NE(order.release(), 0);
+    bool released = false;
+    EXPECT_EQ(order.release_idle_events(released), 0);
+    EXPECT_FALSE(released);
+    EXPECT_EQ(destroyed, 0);
     EXPECT_EQ(order.poll(kRun), RunCallerOrder::Completion::Pending);
     EXPECT_NE(order.discharge(kRun, 100), 0);
     EXPECT_NE(fence.retire(kRun), 0);
@@ -173,11 +183,20 @@ TEST_F(CallerOrderTest, CallerWaitPinsTheKernelFenceUntilItsOwnProofCompletes) {
     EXPECT_EQ(order.retire(kRun), 0);
     EXPECT_EQ(fence.retire(kRun), 0);
     const int allocations = created;
-    EXPECT_EQ(order.arm(kNext, &tokens[13], cpu, core), 0);
+    ASSERT_EQ(order.arm(kNext, &tokens[13], cpu, core), 0);
     EXPECT_EQ(created, allocations);
+    // Re-arming protects the previous bindings even before this run submits anything.
+    EXPECT_EQ(order.release_idle_events(released), 0);
+    EXPECT_FALSE(released);
+    EXPECT_EQ(destroyed, 0);
+    ASSERT_EQ(order.retire(kNext), 0);
+    EXPECT_EQ(order.release_idle_events(released), 0);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(destroyed, 3);
+    ASSERT_EQ(order.arm(kNext, caller, cpu, core), 0);
+    EXPECT_EQ(created, allocations + 3);
     EXPECT_EQ(order.retire(kNext), 0);
     EXPECT_EQ(order.release(), 0);
-    EXPECT_EQ(destroyed, 3);
 }
 
 TEST_F(CallerOrderTest, CooperativeTailWaitRetainsTheCallerReferenceOnExpiry) {
@@ -443,7 +462,15 @@ TEST_F(CallerOrderTest, PublicationWithoutACallerOrdersBothPrivateStreams) {
     ASSERT_EQ(order.discharge(kRun, 100, true), 0);
     EXPECT_EQ(trace.size(), 3U) << "run boundaries consume the entry wait without a whole-stream sync";
     EXPECT_EQ(order.retire(kRun), 0);
-    EXPECT_EQ(order.release(), 0);
+    bool released = false;
+    fail_destroy = true;
+    EXPECT_EQ(order.release_idle_events(released), -102);
+    EXPECT_EQ(order.arm(kNext, nullptr, cpu, core), -102);
+    EXPECT_FALSE(released);
+    EXPECT_EQ(destroyed, 0);
+    fail_destroy = false;
+    EXPECT_EQ(order.release_idle_events(released), 0);
+    EXPECT_TRUE(released);
     EXPECT_EQ(destroyed, 1);
 }
 

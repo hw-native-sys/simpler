@@ -106,6 +106,88 @@ TEST(PercounterScalarMemory, UrmaPollingKeepsTheCallersTracePolicy) {
     EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue), 0);
 }
 
+struct UrmaTargetTrace : testing::Test {
+    simpler::test::UrmaQueueFixture queues;
+    UrmaRowOwner owners[simpler::test::kRows]{};
+    struct Image {
+        PercounterControl control;
+        UrmaRunBinding domain;
+    } image{};
+    LaneConfig cfg{};
+    PercounterCounter counter{};
+    PercounterAsyncCompletion group{};
+    alignas(32) uint32_t done = 0;
+
+    UrmaTargetTrace() {
+        image.domain = {queues.addr(), queues.workspace_size(), reinterpret_cast<uint64_t>(owners), 1, 4, 2, 2};
+        image.control.urma = {offsetof(Image, domain), 1, 0};
+        image.control.image_bytes = sizeof(image);
+        cfg.control = &image.control;
+        cfg.counters = &counter;
+        cfg.async_completions = &group;
+        cfg.async_completion_capacity = 1;
+        group.calendar_defer_owner = percounter_calendar_owner_id(cfg);
+        group.urma_sender_plus_one = 1;
+        group.completion_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    }
+};
+
+TEST_F(UrmaTargetTrace, InterleavedRowsObserveEachEntryLineOnce) {
+    group.pending_mask = 15;
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t row = i % 2;
+        const uint32_t seq = i / 2;
+        group.entries[i] = {
+            (uint64_t{row} << 32) | (seq + 1),
+            queues.addr(),
+            seq + 1,
+            COMPLETION_ENGINE_URMA,
+            COMPLETION_TYPE_URMA_EVENT_HANDLE,
+            0
+        };
+        queues.set_cqe(row, seq, true);
+    }
+    uint64_t ref = 1;
+    Observation observation;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &ref));
+    const auto phases = observation.phases();
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::DcciSingle), 2);
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicCas), 4);
+    EXPECT_EQ(queues.cq_tail[0], 2U);
+    EXPECT_EQ(queues.cq_tail[1], 2U);
+    EXPECT_EQ(done, 1U);
+}
+
+TEST_F(UrmaTargetTrace, SameRowTargetsShareOneClaimAndPublishOneVerifiedPrefix) {
+    group.pending_mask = 7;
+    for (uint32_t i = 0; i < 3; ++i) {
+        group.entries[i] = {i + 1, queues.addr(), i + 1, COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, 0};
+        queues.set_cqe(0, i, i < 2);
+    }
+
+    uint64_t ref = 1;
+    CalendarUrmaFastPoll fast{};
+    Observation observation;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &ref, &fast));
+    const auto phases = observation.phases();
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicCas), 1);
+    EXPECT_EQ(std::count(phases.begin(), phases.end(), ProfilePhase::BypassStoreIssue), 3);
+    EXPECT_EQ(queues.cq_tail[0], 2U);
+    EXPECT_EQ(queues.sq_tail[0], 2U);
+    EXPECT_EQ(queues.cq_doorbell[0], 2U);
+    EXPECT_EQ(owners[0].verified_targets, (uint64_t{2} << 32) | 2);
+    EXPECT_EQ(owners[0].value, 0U);
+    EXPECT_EQ(group.pending_mask, 4U);
+    EXPECT_EQ(done, 0U);
+    ASSERT_EQ(fast.ref, 1U);
+    EXPECT_EQ(fast.urma.target_cqe, 3U);
+    queues.set_cqe(0, 2, true);
+    ref = 1;
+    ASSERT_TRUE(percounter_calendar_service_defer(cfg, 0, &ref, &fast));
+    EXPECT_EQ(queues.cq_tail[0], 3U);
+    EXPECT_EQ(done, 1U);
+}
+
 TEST(PercounterScalarMemory, PacketOwnsOuterSlotsWhileGraphBodyUsesList) {
     PercounterControl control{};
     PercounterCounter counters[2]{};

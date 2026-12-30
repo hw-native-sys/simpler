@@ -336,29 +336,39 @@ atomically. ADD and OR have no return value. A consumer observes the resulting
 word with a separate load from SET. The kernel output fence precedes either
 completion command on the producer.
 
-For ordinary Program runs, the first calendar preparation queries the driver's
-available CntNotify count. SDK events use the same resource. The first event on
-each fresh AICPU or AICore stream needs one counter. Preparation leaves room for
-both streams of the first run and both streams of its joined successor (four
-counters, or two for a single-slot context). An automatic admission directory
-can name many more slots than this initial pair of runs.
+For ordinary Program runs, the first calendar preparation queries the
+driver for the available CntNotify count `C`. The calendar requests exactly
+`floor(3 * C / 4)` handles, independent of the slot directory size and the
+first request. It leaves the remaining counters in the shared pool for SDK
+events. With 2,047 available counters it creates and maps 1,535 handles.
+The other 512 stay in the pool throughout preparation.
 
-The calendar targets three quarters of the available count, rounded down.
-It raises that target when the first request needs more and caps it at the
-capacity left after accounting for stream events. The shared snapshot may
-overstate what a virtual device can allocate. Preparation therefore creates
-handles for the target and the stream allowance together. A quota error from
-handle creation can reduce the grant. The runtime returns the stream allowance
-unmapped and maps only the calendar handles. For example, with twelve available
-counters the two-slot grant is eight. A five-word request needs at least nine
-available counters for two slots or seven for one slot.
+If the first request exceeds the grant, preparation fails before creating
+any handles. The driver can overstate the local quota. If SDK creation
+stops early at `A` handles due to quota exhaustion, the calendar applies
+the same fraction to `A` and releases the excess before mapping. If the
+reduced grant is too small or another SDK operation fails, preparation
+publishes no table. The runtime releases any partial allocation and keeps
+failed cleanup retryable.
 
-If the first request and stream allowance cannot both fit, preparation fails
-before launch. Query, non-quota creation, ID, mapping and validation failures
-also publish no table. The runtime releases any partial allocation and keeps
-failed cleanup retryable. A subsequent preparation can retry. The returned
-stream capacity is shared, so concurrent allocation by another user or extra
-streams retained beyond this initial depth can still exhaust the SDK pool.
+Each fresh AICPU or AICore stream needs one counter for its first event.
+The remaining counters are shared, so a successful calendar grant cannot
+guarantee stream capacity. Before the first kernel launch, the runner records
+a dedicated event on the AICore stream and then on the AICPU stream. This
+acquires the SDK counters for a new exclusive pair, a replacement AICore
+stream or the default single-slot pair. Reuse of an admitted pair adds no
+records or Host waits. Program runs with a caller-provided stream check both
+streams on each launch because the caller controls the stream lifetime.
+
+A completed event can retain a counter after its stream is destroyed. If a
+record fails for lack of counters, the runner releases idle completion,
+caller-order and cross-run proof events, including those on old slot storage
+retained by a result. It retries the failed record once if it released any
+events. Active boundaries and pending waits stay intact.
+The admission event has no waiters and is destroyed on success or failure.
+If admission fails, the runner returns `NotStarted` before kernel submission
+and releases any unpublished exclusive pair. Live streams can still hold
+counters. Failed event destruction is retried before reuse or at close.
 
 A successful grant stays fixed for the context lifetime. One word is reserved
 for START/EXIT and every round can use all remaining business words for DONE,
@@ -366,8 +376,15 @@ fan-in and Graph-run progress. Further preparations share the immutable SET
 address table, even while an earlier result retains its lease. Binding derives
 ADD aliases from the aligned SET addresses and performs no physical allocation
 or mapping. A request larger than the published grant fails bind with the
-requested and granted counts. Close and reinitialize the Worker to obtain a
-different grant.
+requested and granted counts. To query the quota again, close the Worker
+and create and initialize a new Worker. Unchanged availability can yield
+the same grant.
+
+For example, with 18 available counters the grant is 13 words. Requests
+of 4 then 13 or 13 then 4 share the same table. Five counters remain, enough
+for two fresh stream pairs. A third concurrent pair needs a sixth counter
+and is refused before launch. With 21 available counters the grant is 15,
+leaving six for three pairs.
 
 The native-run admission contract serializes these Program runs. A joined
 successor queues the predecessor's whole-operator completion wait before its
@@ -382,8 +399,9 @@ physical release. Close stops further acquisition and releases only unleased
 resources; a failed release remains retryable. Device reset abandons old handles
 without SDK release calls, and a new context explicitly reopens the cache.
 
-Quota exhaustion in isolated preparations also fails bind before launch. This makes the
-counter demand visible at the point of failure so it can be investigated.
+Quota exhaustion in isolated preparations also fails bind before launch.
+The cache immediately releases the failed pool's partial allocation and
+retains any handles that could not be released for cleanup on retry or close.
 The `complete SoC SRAM lease required` error reports `requested`, `received`
 and `status`. Check the requested slot count and the SDK allocation error in
 the preceding `scheduler notification acquire failed` message when diagnosing
@@ -609,6 +627,18 @@ check exactly those rows. On shared rows observers take a claim while checking C
 and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
 first. When the earlier observer finds its target already reached, it leaves
 the queue counters in place and publishes its own completion credit.
+
+Within a registration, consecutive pending URMA targets for the same
+workspace and physical row share one row claim. The observer checks each
+target against the locally verified SQ and CQ tails. It publishes the
+verified prefix once before releasing the row, even if a later check fails.
+The first missing CQE stays pending for this claim, even if hardware
+completes it during the scan. Later targets still undergo consistency
+checks, but only targets independent of that CQE can advance. The next
+claim reads the slot afresh. Targets retired before the claim use the
+existing tail checks because their slots may already have been reused.
+Other rows and engines can still make progress, and a single remaining
+URMA target can use the usual probe.
 
 The Host leaves paced counter polling off for waits on producers that may
 defer. During a direct dependency wait or a non-summarized follower wait,
