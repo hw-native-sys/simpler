@@ -32,6 +32,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from tests.st.worker.test_a5_direct_mpi import _check_cleanup
 
 pytestmark = pytest.mark.manual(["a5"])
 
@@ -175,13 +176,30 @@ def test_unenabled_domain_rejects_ccu_registration(st_platform, st_device_ids, t
 @pytest.mark.device_count(2)
 @pytest.mark.parametrize("replace_callable", [False, True])
 def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, replace_callable):
+    _two_missions(st_platform, st_device_ids, tmp_path, request, replace_callable, "mailbox")
+
+
+@pytest.mark.platforms(["a5"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+def test_mpi_ccu_rebind_after_reallocation(st_platform, st_device_ids, tmp_path, request, require_mpi, capfd):
+    require_mpi(native=True, default_mpich=True)
+    _two_missions(st_platform, st_device_ids, tmp_path, request, True, "mpi")
+    _check_cleanup(capfd.readouterr().out, ["L3", "L2", "L2"])
+
+
+def _two_missions(st_platform, st_device_ids, tmp_path, request, replace_callable, transport):
     rounds = request.config.getoption("--rounds")
     assert rounds > 0
+    if transport == "mpi":
+        rounds = max(rounds, 2)
     target = _build_callable(tmp_path)
     worker = Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=int(device)) for device in st_device_ids[:2]]),
         platform=st_platform,
         runtime=_RUNTIME,
+        transport=transport,
     )
     retained = []
     try:
@@ -215,7 +233,10 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
                 args = TaskArgs()
                 for output in outputs[rank]:
                     args.add_tensor(output.tensor((8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING)
-                args.add_scalar(domain.device_context(rank))
+                if transport == "mpi":
+                    args.add_domain_context(domain, rank)
+                else:
+                    args.add_scalar(domain.device_context(rank))
                 args.add_scalar(round_index * 100 + rank * 10)
                 orch.submit_next_level(selected, args, config, worker=rank, ccu_bindings=bindings[rank])
 
@@ -224,12 +245,12 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
             worker.run(run_round_entry)
             for rank in range(2):
                 value = round_index * 100 + rank * 10
-                assert [struct.unpack_from("<Q", output.shm.buf)[0] for output in outputs[rank]] == [
-                    value + 2,
-                    value + 1,
-                    value,
-                ]
-                assert struct.unpack_from("<Q", outputs[rank][0].shm.buf, 8)[0] == value + 3
+                actual = []
+                for output in outputs[rank]:
+                    with output.host_view() as view:
+                        actual.append(struct.unpack_from("<QQ", view))
+                assert [item[0] for item in actual] == [value + 2, value + 1, value]
+                assert actual[0][1] == value + 3
             if round_index in (1, rounds) or round_index % 100 == 0:
                 print(
                     f"CCU round={round_index}/{rounds}: B-before-A, dynamic parameters and confirmed stop passed",

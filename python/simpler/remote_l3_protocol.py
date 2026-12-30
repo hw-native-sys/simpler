@@ -122,6 +122,7 @@ class StageAck(enum.IntEnum):
     QUEUED = 4
     IMPORTED = 5
     IMPORT_REJECTED = 6
+    RETAINED = 7  # Launch denied. CCU terminal cleanup still owns the preparation.
 
 
 class ControlName(enum.IntEnum):
@@ -166,6 +167,7 @@ class ControlName(enum.IntEnum):
     CLOSE_HOST_INOUT = 52
     TAKE_HOST_CHUNK = 53
     ZERO_HOST_RANGE = 55
+    CHIP_CCU = 56
 
 
 class RemoteRegistryTarget(enum.IntEnum):
@@ -260,6 +262,7 @@ class RemoteTaskArgsWire:
     inline_payload: bytes
     domain_contexts: tuple[DomainContextBinding, ...] = ()
     callable_refs: tuple[bytes, ...] = ()
+    ccu_bindings: tuple[tuple[int, int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -651,6 +654,21 @@ def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int, buffer: Buff
             raise ValueError("remote_wire: remote descriptor buffer_id and generation must be non-zero")
 
 
+def _decode_reference_count(reader: _Reader):
+    ref_count = reader.u32()
+    # The high bit selects L2 registration references instead of L3 callable references.
+    bindings = ()
+    if ref_count & (1 << 31):
+        count = ref_count & 0x7FFFFFFF
+        if not 0 < count <= MAX_CALLABLE_REFERENCES:
+            raise ValueError("remote_wire: invalid CCU reference count")
+        bindings = tuple((reader.u64(), reader.u64(), reader.u32()) for _ in range(count))
+        if any(not a or not r or c == 0xFFFFFFFF for a, r, c in bindings):
+            raise ValueError("remote_wire: invalid CCU reference")
+        ref_count = 0
+    return ref_count, bindings
+
+
 def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
     reader = _Reader(data)
     tensor_count = reader.u32()
@@ -687,7 +705,7 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         if scalars[binding.scalar_index] != 0:
             raise ValueError("remote_wire: domain scalar must be an unbound placeholder")
         indices.add(binding.scalar_index)
-    ref_count = reader.u32()
+    ref_count, bindings = _decode_reference_count(reader)
     if ref_count > MAX_CALLABLE_REFERENCES:
         raise ValueError("remote_wire: too many callable references")
     refs = tuple(reader.raw(CALLABLE_REFERENCE_BYTES, "callable reference") for _ in range(ref_count))
@@ -701,7 +719,7 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         if sidecar.present:
             assert sidecar.desc is not None
             _validate_desc(sidecar.desc, len(inline_payload), tensor.buffer)
-    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, domains, refs)
+    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, domains, refs, bindings)
 
 
 def decode_task_payload(data: bytes) -> TaskPayloadWire:

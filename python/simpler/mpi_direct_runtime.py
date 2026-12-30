@@ -674,6 +674,62 @@ class _ExecutorChannel:
                 raise _L2EndpointFailure("L2 submission rollback unconfirmed") from exc
             raise
 
+    def _check_retirement(self, run, native, ccu, exc):
+        from .remote_l3_session import _confirmed_run_failure, _L2EndpointFailure  # noqa: PLC0415
+
+        # A partially started mission must keep a healthy command route
+        # for the coordinated stop, even if local retirement is uncertain.
+        if not (ccu is not None and ccu.started) and not _confirmed_run_failure(run, native, exc):
+            raise _L2EndpointFailure("L2 run retirement unconfirmed") from exc
+        self._check_retirement_channel(exc)
+
+    def _check_retirement_channel(self, exc):
+        from .remote_l3_session import _L2EndpointFailure  # noqa: PLC0415
+
+        # Job failure also signals the native cancellation flag. A retired
+        # run cannot make a failed command channel safe to acknowledge.
+        if self._failure is not None and self._failure.requested.is_set():
+            raise _L2EndpointFailure(_RUNTIME_FAILURE) from exc
+        if self._health_error is not None:
+            raise _L2EndpointFailure("executor heartbeat failed") from self._health_error
+
+    def _prepare_ccu_front(self, sequence, stage_command, run, native, cancelled):
+        from .remote_l3_session import (  # noqa: PLC0415
+            RunPreparationRefused,
+            _ChipRunCancelledBeforeLaunch,
+            _L2EndpointFailure,
+        )
+
+        try:
+            if not cancelled and native.preparation_disposition.name != "NATIVE_PREPARED":
+                try:
+                    native._prepare_front()  # noqa: SLF001
+                except RunPreparationRefused:
+                    # The lane rolled back the reservation. Publish that
+                    # result on the Python handle before returning credit.
+                    run.wait()
+                    raise
+                try:
+                    cancelled = self._peer_cancel_requested(sequence, stage_command, before_submit=True)
+                except Exception as exc:
+                    raise _L2EndpointFailure("CCU preparation channel failed") from exc
+            if not cancelled and native.preparation_disposition.name == "NATIVE_PREPARED":
+                return
+            native.abandon()
+            run.wait()
+            if cancelled:
+                raise _ChipRunCancelledBeforeLaunch("peer failed before CCU activation")
+            raise RuntimeError("CCU requires native preparation before activation")
+        except _L2EndpointFailure:
+            raise
+        except BaseException as exc:
+            self._check_retirement_channel(exc)
+            if not run.finalized:
+                # A native rollback failure still needs the live channel for
+                # coordinated shutdown. No local discard is safe yet.
+                raise RuntimeError(f"CCU preparation retirement unconfirmed: {exc}") from exc
+            raise
+
     def run_l2_task(
         self,
         worker,
@@ -686,8 +742,9 @@ class _ExecutorChannel:
         staged_run=None,
         activate=None,
         report_progress=None,
+        ccu=None,
     ) -> None:
-        from .remote_l3_session import _confirmed_run_failure, _L2EndpointFailure  # noqa: PLC0415
+        from .remote_l3_session import _CcuLaneFenced, _L2EndpointFailure  # noqa: PLC0415
 
         try:
             cancellation_received = self._peer_cancel_requested(sequence, stage_command, before_submit=True)
@@ -695,6 +752,8 @@ class _ExecutorChannel:
             raise _L2EndpointFailure(str(exc)) from exc
         run, request_cancel = staged_run or self._submit_front(worker, target, args, config, cancellation_received)
         native = worker._chip_run_for(run._run_id)  # noqa: SLF001
+        if ccu is not None:
+            self._prepare_ccu_front(sequence, stage_command, run, native, cancellation_received)
         try:
             if cancellation_received and staged_run is not None:
                 request_cancel()
@@ -711,22 +770,22 @@ class _ExecutorChannel:
                     if report_progress is not None:
                         report_progress(sequence, native)
                     cancellation_received = self._peer_cancel_requested(sequence, stage_command)
+                except _CcuLaneFenced as exc:
+                    exc.front = (run, request_cancel)
+                    request_cancel()
+                    raise
                 except BaseException as exc:
                     self._fail_l2_progress(run, native, request_cancel, exc)
                 if cancellation_received:
                     request_cancel()
             run.wait()
+        except _CcuLaneFenced as exc:
+            self._check_retirement_channel(exc)
+            raise
         except _L2EndpointFailure:
             raise
         except BaseException as exc:
-            if not _confirmed_run_failure(run, native, exc):
-                raise _L2EndpointFailure("L2 run retirement unconfirmed") from exc
-            # Job failure also signals the native cancellation flag. A retired
-            # run cannot make a failed command channel safe to acknowledge.
-            if self._failure is not None and self._failure.requested.is_set():
-                raise _L2EndpointFailure(_RUNTIME_FAILURE) from exc
-            if self._health_error is not None:
-                raise _L2EndpointFailure("executor heartbeat failed") from self._health_error
+            self._check_retirement(run, native, ccu, exc)
             raise
 
     def receive_frame(self) -> Frame:
@@ -886,6 +945,8 @@ def _subworker_tensors(args):
 
     if args.callable_refs:
         raise ValueError("MPI SubWorker arguments cannot carry callable references")
+    if args.ccu_bindings:
+        raise ValueError("MPI SubWorker arguments cannot carry CCU bindings")
     if args.domain_contexts:
         raise ValueError("MPI SubWorker requires Host arguments")
     if len(args.tensors) != len(args.remote_desc):

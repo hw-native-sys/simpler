@@ -629,6 +629,7 @@ def test_a5_native_mpi_domains_use_l3_local_communicator_order(runtime, monkeypa
         local_domains = [
             {"workspace_engines": ("sdma",)},
             {"workspace_engines": ("urma",)},
+            {"workspace_engines": ("ccu",)},
             {"memory_source": AddressSpace.HOST},
         ]
         if runtime == "tensormap_and_ringbuffer":
@@ -645,7 +646,7 @@ def test_a5_native_mpi_domains_use_l3_local_communicator_order(runtime, monkeypa
         with pytest.raises(ValueError, match="dense prefix"):
             worker._domain_config((2, 0), 4096, (), False, **host)
         with pytest.raises(ValueError, match="CCU"):
-            worker._domain_config((0, 2), 4096, (), False, ("ccu",))
+            worker._domain_config((0, 2), 4096, (), False, ("sdma", "ccu"))
         with pytest.raises(ValueError, match="only the URMA"):
             worker._domain_config((0, 2), 4096, (), False, ("sdma",), AddressSpace.HOST)
 
@@ -1437,6 +1438,14 @@ def test_subworker_rejects_callable_references_before_calling_python():
     args = wire.RemoteTaskArgsWire((), (), (), b"", callable_refs=(bytes(32),))
     with pytest.raises(ValueError, match="SubWorker.*callable references"):
         runtime_mod._execute_subworker_task(lambda _: pytest.fail("callable reference reached callback"), args)
+
+
+def test_subworker_rejects_ccu_bindings_before_calling_python():
+    payload = struct.pack("<IIIIQQII", 0, 0, 0, 0x80000001, 42, 99, 3, 0)
+    args = wire.decode_remote_task_args(payload)
+    assert args.ccu_bindings == ((42, 99, 3),)
+    with pytest.raises(ValueError, match="SubWorker.*CCU bindings"):
+        runtime_mod._execute_subworker_task(lambda _: pytest.fail("CCU binding reached callback"), args)
 
 
 def test_subworker_rejects_oversized_inline_input_before_calling_python():

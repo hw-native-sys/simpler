@@ -111,7 +111,11 @@ On A5 TMR and HBG, the native communicator serves Device domains with SDMA
 or URMA workspaces and Host domains with MTE or URMA. A5 Device RDMA
 requires TMR.
 Host URMA members must form a dense prefix in local communicator order.
-That order excludes remote L2 ranks. CCU requires mailbox workers.
+That order excludes remote L2 ranks.
+A5 TMR and HBG also support a Device window with `workspace_engines=("ccu",)`.
+Register each CCU definition on the target member with `handle.get_or_register_ccu()`
+and pass the resulting handles as `ccu_bindings` on a directed or group submission.
+An L4 can dispatch to a remote L3 whose CCU members all run on that L3's host.
 Pass `args.add_domain_context(handle, rank)` to bind the context on the target.
 All native domain members must reside on the L3 host. Other L2 ranks in the same Worker
 can reside on remote hosts. Direct MPI returns all slice references in

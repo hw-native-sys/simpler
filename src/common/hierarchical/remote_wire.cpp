@@ -161,6 +161,7 @@ bool valid_control_name(uint32_t v) {
     case ControlName::INIT_CHIP_COMM:
     case ControlName::ALLOC_CHIP_DOMAIN:
     case ControlName::RELEASE_CHIP_DOMAIN:
+    case ControlName::CHIP_CCU:
     case ControlName::ALLOC_DOMAIN:
     case ControlName::RELEASE_DOMAIN:
     case ControlName::UNMAP_DOMAIN:
@@ -791,6 +792,17 @@ RemoteTensorDesc decode_remote_tensor_desc(const uint8_t *data, size_t size, siz
     return desc;
 }
 
+// L3 callbacks take callable references, L2 tasks take registration references.
+// The high bit discriminates these mutually exclusive lists without growing ordinary frames.
+static constexpr uint32_t CCU_REFERENCES = 1U << 31;
+
+static void validate_ccu_reference(const CcuTaskBinding &entry) {
+    ensure(
+        entry.allocation_id && entry.registration_id && entry.ccu_id != UINT32_MAX && entry.reserved == 0,
+        "remote_wire: invalid CCU reference"
+    );
+}
+
 static void validate_domain_contexts(const RemoteTaskArgsWire &args) {
     ensure(args.domain_contexts.size() <= args.scalars.size(), "remote_wire: too many domain contexts");
     std::vector<bool> seen(args.scalars.size(), false);
@@ -865,9 +877,23 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         put_u32(out, binding.domain_rank);
         put_u32(out, binding.scalar_index);
     }
-    put_u32(out, static_cast<uint32_t>(args.callable_refs.size()));
-    for (const auto &ref : args.callable_refs)
-        put_bytes(out, ref.data(), ref.size());
+    if (args.ccu_bindings.empty()) {
+        put_u32(out, static_cast<uint32_t>(args.callable_refs.size()));
+        for (const auto &ref : args.callable_refs)
+            put_bytes(out, ref.data(), ref.size());
+    } else {
+        ensure(
+            args.callable_refs.empty() && args.ccu_bindings.size() <= MAX_CALLABLE_REFERENCES,
+            "remote_wire: invalid CCU reference list"
+        );
+        put_u32(out, CCU_REFERENCES | static_cast<uint32_t>(args.ccu_bindings.size()));
+        for (const auto &entry : args.ccu_bindings) {
+            validate_ccu_reference(entry);
+            put_u64(out, entry.allocation_id);
+            put_u64(out, entry.registration_id);
+            put_u32(out, entry.ccu_id);
+        }
+    }
     put_u32(out, static_cast<uint32_t>(args.inline_payload.size()));
     put_bytes(out, args.inline_payload.data(), args.inline_payload.size());
     return out;
@@ -915,13 +941,25 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
     }
     validate_domain_contexts(args);
 
-    const auto ref_count = get_u32(data, size, offset);
+    const auto refs = get_u32(data, size, offset);
+    const auto ref_count = refs & ~CCU_REFERENCES;
     ensure(ref_count <= MAX_CALLABLE_REFERENCES, "remote_wire: too many callable references");
-    const size_t ref_bytes = ref_count * sizeof(CallableReference);
-    ensure_available(size, offset, ref_bytes, "callable references");
-    args.callable_refs.resize(ref_count);
-    if (ref_bytes) std::memcpy(args.callable_refs.data(), data + offset, ref_bytes);
-    offset += ref_bytes;
+    if (refs & CCU_REFERENCES) {
+        ensure(ref_count != 0, "remote_wire: empty CCU reference list");
+        args.ccu_bindings.resize(ref_count);
+        for (auto &entry : args.ccu_bindings) {
+            entry.allocation_id = get_u64(data, size, offset);
+            entry.registration_id = get_u64(data, size, offset);
+            entry.ccu_id = get_u32(data, size, offset);
+            validate_ccu_reference(entry);
+        }
+    } else {
+        const size_t ref_bytes = ref_count * sizeof(CallableReference);
+        ensure_available(size, offset, ref_bytes, "callable references");
+        args.callable_refs.resize(ref_count);
+        if (ref_bytes) std::memcpy(args.callable_refs.data(), data + offset, ref_bytes);
+        offset += ref_bytes;
+    }
     uint32_t inline_len = get_u32(data, size, offset);
     ensure(inline_len <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
     ensure_available(size, offset, inline_len, "inline payload");

@@ -317,7 +317,7 @@ void MpiDirectTransportHub::route_frame(
             using Ack = remote_l3::StageAck;
             if (header.flags || header.payload_bytes != 1 ||
                 frame[remote_l3::FRAME_HEADER_BYTES] < static_cast<uint8_t>(Ack::VALIDATED) ||
-                frame[remote_l3::FRAME_HEADER_BYTES] > static_cast<uint8_t>(Ack::IMPORT_REJECTED))
+                frame[remote_l3::FRAME_HEADER_BYTES] > static_cast<uint8_t>(Ack::RETAINED))
                 raise_locked("invalid MPI staging receipt");
             auto it = route.staging_replies.find(header.sequence);
             if (it == route.staging_replies.end() || it->second.disposition != 0)
@@ -325,8 +325,9 @@ void MpiDirectTransportHub::route_frame(
             const auto request = it->second.request;
             const auto disposition = static_cast<Ack>(frame[remote_l3::FRAME_HEADER_BYTES]);
             const bool import_reply = disposition == Ack::IMPORTED || disposition == Ack::IMPORT_REJECTED;
+            const bool cancel_reply = disposition == Ack::CANCELLED || disposition == Ack::RETAINED;
             if ((request == remote_l3::FrameType::TASK_IMPORT_FD) != import_reply ||
-                (request == remote_l3::FrameType::TASK_CANCEL) != (disposition == Ack::CANCELLED) ||
+                (request == remote_l3::FrameType::TASK_CANCEL) != cancel_reply ||
                 (request == remote_l3::FrameType::TASK_PREPARE && disposition == Ack::QUEUED))
                 raise_locked("MPI staging receipt does not match the request");
             it->second.disposition = frame[remote_l3::FRAME_HEADER_BYTES];

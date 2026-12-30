@@ -5247,16 +5247,17 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_submit_chip_run_direct",
             [](ChipWorker &self, int32_t callable_id, nb::handle raw_args, const CallConfig &config,
-               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch) {
+               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch,
+               uint64_t dispatch_id) {
                 const auto args = chip_args_view(raw_args);
                 nb::gil_scoped_release release;
                 return self.submit_chip_run(
                     callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
-                    std::move(peer_cancel), defer_launch
+                    std::move(peer_cancel), defer_launch, dispatch_id
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
-            nb::arg("peer_cancel").none() = nb::none(), nb::arg("defer_launch") = false,
+            nb::arg("peer_cancel").none() = nb::none(), nb::arg("defer_launch") = false, nb::arg("dispatch_id") = 0,
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
             "successor. With defer_launch=True, unavailable successor capacity raises RunPreparationRefused instead "

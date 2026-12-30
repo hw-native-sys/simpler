@@ -170,16 +170,20 @@ from .task_interface import (
     get_element_size,
 )
 from .worker import (
+    _CCU_DOMAIN_REQUEST,
+    _CCU_RECLAIM,
     RunHandle,
     Worker,
     _forward_delegated_region,
     _level_capture_prefix,
     _MpiHostWindow,
     _NoBufferConsumerError,
+    _PreparationCleanupError,
     _provider_sweep_debt_errors,
 )
 
 if TYPE_CHECKING:
+    from .ccu import ChipCcuRunSet
     from .mpi_direct_runtime import _ExecutorChannel
 
 
@@ -445,6 +449,7 @@ def _resolve_task_scalars(args: RemoteTaskArgsWire, resolve_domain_context: Call
 
 def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], None] | None = None) -> Exception | None:
     first_error = None
+    pending = []
     for backing in backings:
         try:
             if release is None:
@@ -452,9 +457,11 @@ def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], N
             else:
                 release(backing)
         except Exception as exc:  # noqa: BLE001 -- each backing has a separate lifetime.
+            pending.append(backing)
             logging.getLogger(__name__).exception("Failed to close a remote TASK inline buffer")
             if first_error is None:
                 first_error = exc
+    backings[:] = pending
     return first_error
 
 
@@ -1209,6 +1216,12 @@ class _L2EndpointFailure(RuntimeError):
     """Do not acknowledge an ordered completion on an unsafe command path."""
 
 
+class _CcuLaneFenced(RuntimeError):
+    """A successor closed the shared native lane while a front was still active."""
+
+    front: tuple[RunHandle, Callable[[], None]] | None = None
+
+
 def _confirmed_run_failure(run: RunHandle, native: Any, error: BaseException) -> bool:
     return (
         native is not None
@@ -1259,6 +1272,8 @@ class _PreparedTask:
     staged_run: tuple[RunHandle, Callable[[], None]] | None = None
     phase: _StagePhase = _StagePhase.VALIDATED
     nested: _NestedRun | None = None
+    ccu: ChipCcuRunSet | None = None
+    bindings: tuple[tuple[int, int, int], ...] = ()
 
 
 class _DelegatedRegions:
@@ -1489,7 +1504,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             attributes = " ".join(f"{name}={value}" for name, value in fields.items())
             print(f"S9_L2 {event} worker={worker_id} token={token} ns={time.monotonic_ns()} {attributes}", flush=True)
 
+    # None when idle, False for an ordinary front, True for a CCU front.
+    ccu_front: bool | None = None
+
     def prepare(task: TaskPayloadWire) -> _PreparedTask:
+        bindings = getattr(task.args, "ccu_bindings", ())
+        if bindings and (inner_worker.level != 2 or not manifest.get("local_mpi_chip") or run_task is None):
+            raise ValueError("CCU requires a co-located MPI L2")
         task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
         if inner_worker.level == 2:
             target = _resolve_chip_handle(inner_handles, task.callable_digest)
@@ -1515,7 +1536,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 and supports_mpi_l2_host_none(str(manifest.get("platform", "")), str(manifest.get("runtime", "")))
             ),
         )
-        return _PreparedTask(task, target, args, backings, writebacks)
+        return _PreparedTask(task, target, args, backings, writebacks, bindings=bindings)
 
     def take_staged(token: int) -> _PreparedTask | Exception:
         if token not in staged:
@@ -1537,10 +1558,35 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             raise RuntimeError("MPI staged task lost its native run")
         return native
 
+    def submit_deferred(task: _PreparedTask) -> None:
+        options: dict[str, Any] = {}
+        if task.bindings:
+            dispatch, task.ccu = inner_worker._prepare_mpi_ccu(task.bindings)  # noqa: SLF001
+            options["dispatch_id"] = dispatch
+        try:
+            task.staged_run = inner_worker._submit_cancellable_l2(  # noqa: SLF001
+                task.target, task.args, task.wire.config, cancel_requested=False, defer_launch=True, **options
+            )
+        except BaseException as exc:
+            if task.ccu is not None and inner_worker._source_context_failed is True:  # noqa: SLF001
+                raise _PreparationCleanupError(
+                    f"{type(exc).__name__}: {exc}; L2 submission rollback unconfirmed"
+                ) from exc
+            if task.ccu is not None:
+                try:
+                    task.ccu.discard()
+                except Exception as cleanup:
+                    raise _PreparationCleanupError(f"{type(exc).__name__}: {exc}; cleanup: {cleanup}") from exc
+                task.ccu = None
+            raise
+
     def activate_staged(task: _PreparedTask) -> None:
         assert task.staged_run is not None
         try:
-            require_staged_native(task).activate()
+            native = require_staged_native(task)
+            if task.ccu is not None:
+                task.ccu.begin()
+            native.activate()
         except RunPreparationRefused:
             # Native preparation rolled back, but the published handle still owns its Worker references.
             with contextlib.suppress(RunPreparationRefused):
@@ -1582,7 +1628,39 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         successor.release_front = release_front
         return None
 
-    def retire_staged(task: _PreparedTask) -> None:
+    def retire_chip(task: _PreparedTask, token: int) -> None:
+        assert task.staged_run is not None
+        run, request_cancel = task.staged_run
+        native = require_staged_native(task)
+        try:
+            if not native.launched:
+                native.abandon()
+                run.wait()
+            elif task.phase == _StagePhase.CANCELLING:
+                run.wait()
+            else:
+                # An ordered successor may already be executing independently.
+                # Give it a bounded drain before signalling peer failure. Never
+                # write its output back to the cancelled parent operation.
+                try:
+                    run.wait(timeout=0.05)
+                except TimeoutError:
+                    request_cancel()
+                    run.wait()
+        except Exception as exc:  # noqa: BLE001 -- wait also raises the finalized task's own error
+            # Only a published task failure with proven last use permits a
+            # cancellation receipt. Keep the error on the original handle.
+            if not _confirmed_run_failure(run, native, exc):
+                raise
+            if task.bindings:
+                logging.getLogger(__name__).error("Cancelled CCU run worker=%d token=%d: %s", worker_id, token, exc)
+        if task.ccu is not None:
+            if task.ccu.started:
+                raise RuntimeError("started CCU mission requires coordinated shutdown")
+            task.ccu.discard()
+            task.ccu = None
+
+    def retire_staged(task: _PreparedTask, token: int) -> None:
         if task.nested is not None:
             try:
                 if deferred_cancel is None:
@@ -1610,37 +1688,49 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 task.nested.parent.close()
                 task.nested.owners.close()
         if task.staged_run is not None:
-            run, request_cancel = task.staged_run
-            native = require_staged_native(task)
-            try:
-                if not native.launched:
-                    native.abandon()
-                    run.wait()
-                elif task.phase == _StagePhase.CANCELLING:
-                    run.wait()
-                else:
-                    # An ordered successor may already be executing independently.
-                    # Give it a bounded drain before signalling peer failure. Never
-                    # write its output back to the cancelled parent operation.
-                    try:
-                        run.wait(timeout=0.05)
-                    except TimeoutError:
-                        request_cancel()
-                        run.wait()
-            except Exception as exc:  # noqa: BLE001 -- wait also raises the finalized task's own error
-                # Only a published task failure with proven last use permits a
-                # cancellation receipt. Keep the error on the original handle.
-                if not _confirmed_run_failure(run, native, exc):
-                    raise
+            retire_chip(task, token)
         if error := _close_inline_backings(task.backings, release_inline_buffer):
             raise error
 
-    def drain_staged() -> bool:
+    # A failed front can fence native abandonment until all peers stop. Keep
+    # ownership separate from the ordered tokens, which CANCEL/ACTIVATE consume.
+    # None identifies the failed front, whose result has already been delivered.
+    retained: dict[int | None, _PreparedTask] = {}
+
+    def reclaim_retained() -> None:
+        # Operation 13 has discarded the tracked run sets and closed the native
+        # lane, including unlaunched runs. Never replay discard or launch here.
+        for token, task in tuple(retained.items()):
+            if task.staged_run is not None:
+                # begin() may fail before activate()/wait(). The Python handle
+                # still owns its callable and Buffer uses after native shutdown.
+                run = task.staged_run[0]
+                if not run.finalized:
+                    native = require_staged_native(task)
+                    try:
+                        run.wait()
+                    except Exception as exc:
+                        if not _confirmed_run_failure(run, native, exc):
+                            raise
+                        logging.getLogger(__name__).error(
+                            "Retained CCU run worker=%d token=%s: %s", worker_id, token, exc
+                        )
+                if run._finalization_abandoned:  # noqa: SLF001
+                    raise RuntimeError("CCU task retirement unconfirmed")
+                task.staged_run = None
+            if error := _close_inline_backings(task.backings, release_inline_buffer):
+                raise error
+            del retained[token]
+
+    def drain_staged(*, ccu_stop: bool = False) -> bool:
         errors = []
         for token in tuple(staged):
             if isinstance(task := take_staged(token), _PreparedTask):
+                if (ccu_stop or (task_admission_closed and task.bindings)) and task.phase != _StagePhase.ACTIVATED:
+                    retained[token] = task
+                    continue
                 try:
-                    retire_staged(task)
+                    retire_staged(task, token)
                 except BaseException as error:  # noqa: BLE001
                     errors.append(error)
         if errors:
@@ -1648,6 +1738,14 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 raise errors[0]
             cleanup_errors.extend(errors)
         return not errors
+
+    def close_admission(*, ccu_stop: bool = True) -> None:
+        nonlocal task_admission_closed, staging_drained
+        if task_admission_closed:
+            return
+        task_admission_closed = True
+        drained_tokens.update(dict.fromkeys(staged))
+        staging_drained = drain_staged(ccu_stop=ccu_stop)
 
     def prepare_successor(task: _PreparedTask, token: int) -> StageAck:
         if nested:
@@ -1663,14 +1761,25 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             # Acknowledge ownership now so cancellation never waits for head promotion.
             task.phase = _StagePhase.QUEUED
             return StageAck.QUEUED
+        if task.bindings and ccu_front is False:
+            # Only a CCU front has a parent stop barrier. A failed successor
+            # rollback must not interrupt an ordinary Run still using Host
+            # storage. ACTIVATE will create the run set after it retires.
+            return StageAck.VALIDATED
         try:
-            task.staged_run = inner_worker._submit_cancellable_l2(  # noqa: SLF001
-                task.target, task.args, task.wire.config, cancel_requested=False, defer_launch=True
-            )
+            submit_deferred(task)
         except RunPreparationRefused as error:
             trace_task("prepare_declined", token, reason=str(error))
             return StageAck.VALIDATED
-        except BaseException:
+        except BaseException as error:
+            if task.bindings and isinstance(error, Exception) and not isinstance(error, _L2EndpointFailure):
+                # Run-set preparation or discard failed before launch. Return
+                # the original error on ACTIVATE without failing the front.
+                retained[token] = task
+                staged[token] = error
+                close_admission()
+                drained_tokens[token] = error
+                return StageAck.VALIDATED
             # The Worker retains the reservation until owner cleanup if native
             # submission failed without a rollback proof. Do not unmap it here.
             take_staged(token)
@@ -1722,7 +1831,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if task_admission_closed and not staging_drained:
             raise RuntimeError("cannot confirm MPI task retirement after a failed staging drain")
 
-    drained_tokens: dict[int, None] = {}
+    drained_tokens: dict[int, Exception | None] = {}
 
     def settle_drained(kind: FrameType, token: int) -> None:
         # The front failed with resources still owned. Pending preparations
@@ -1737,12 +1846,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             raise _L2EndpointFailure("unknown MPI staging token after failure")
         if kind == FrameType.TASK_CANCEL:
             require_staging_drain()
-            del drained_tokens[token]
-        if kind != FrameType.TASK_LAUNCH:
-            reply_stage(
-                token,
-                StageAck.CANCELLED if kind == FrameType.TASK_CANCEL else StageAck.VALIDATED,
-            )
+            if error := drained_tokens.pop(token):
+                logging.getLogger(__name__).error(
+                    "Cancelled CCU preparation worker=%d token=%d: %s", worker_id, token, error
+                )
+            reply_stage(token, StageAck.RETAINED if token in retained else StageAck.CANCELLED)
+        elif kind != FrameType.TASK_LAUNCH:
+            reply_stage(token, StageAck.VALIDATED)
 
     def launch_staged(task: _PreparedTask, token: int, draining: bool) -> None:
         nonlocal graph_executor
@@ -1762,12 +1872,32 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             task.phase = _StagePhase.ACTIVATED
             return
         native = require_staged_native(task)
-        if defer_early_launch is not None and defer_early_launch(token):
+        # A successor can prepare a distinct workspace, but must not start
+        # while either task still owns the communicator's CCU missions.
+        if ccu_front or task.ccu is not None or (defer_early_launch is not None and defer_early_launch(token)):
             task.phase = _StagePhase.LAUNCH_DEFERRED
             return
         native.activate()
         trace_task("early_activate", token, submitted=int(native.launched))
         task.phase = _StagePhase.ACTIVATED
+
+    def cancel_staged(token: int) -> None:
+        if isinstance(task := take_staged(token), _PreparedTask):
+            try:
+                retire_staged(task, token)
+            except Exception:
+                if not task.bindings or task.phase == _StagePhase.ACTIVATED:
+                    raise
+                # A crossing cancellation can be the first operation to
+                # observe a failed discard or Host unmap.
+                logging.getLogger(__name__).exception(
+                    "CCU cancellation cleanup failed worker=%d token=%d", worker_id, token
+                )
+                retained[token] = task
+                close_admission()
+                reply_stage(token, StageAck.RETAINED)
+                return
+        reply_stage(token, StageAck.CANCELLED)
 
     def stage_command(frame: Frame, *, draining: bool = False) -> None:
         nonlocal deferred_cancel
@@ -1797,9 +1927,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 waiting.phase = _StagePhase.CANCELLING
                 deferred_cancel = frame
                 return
-            if isinstance(task := take_staged(token), _PreparedTask):
-                retire_staged(task)
-            reply_stage(token, StageAck.CANCELLED)
+            cancel_staged(token)
             return
         if frame.header.frame_type == FrameType.TASK_LAUNCH:
             task = staged.get(token)
@@ -1833,6 +1961,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         if task.phase != _StagePhase.QUEUED:
             trace_task("prepare_returned", token, native=int(disposition == StageAck.PREPARED))
         reply_stage(token, disposition)
+
+    def progress_staging(frame: Frame) -> None:
+        stage_command(frame, draining=True)
+        # A fenced CCU front needs the parent to coordinate a stop.
+        if retained and chip is not None and not chip.communication_cleanup_confirmed():
+            raise _CcuLaneFenced(f"CCU cleanup unconfirmed after staging token={frame.header.sequence}")
 
     def run_nested(task: _PreparedTask, parent: ParentCancellation, sequence: int) -> None:
         # The ordered command owns result delivery. A staging token can
@@ -1901,7 +2035,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             context += f" hashid={prepared.wire.callable_digest.hex()}"
         elif header.frame_type == FrameType.TASK and len(frame.payload) >= 32:
             context += f" hashid={frame.payload[:32].hex()}"
-        if code in (L2_DRAINING, L3_CHILD_DRAINING):
+        if isinstance(exc, _PreparationCleanupError):
+            context += f" {exc}"
+        elif code in (L2_DRAINING, L3_CHILD_DRAINING):
             # Preserve the native Region diagnostic ahead of a potentially long traceback.
             context += f" {exc}"
         return encode_completion(header.sequence, code, _format_remote_error(context, exc))
@@ -1958,6 +2094,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
                         ControlName.RELEASE_CHIP_DOMAIN,
+                        ControlName.CHIP_CCU,
                         ControlName.DELEGATED_REGION,
                         ControlName.LEASE_L2_DEVICE_BUFFER,
                         ControlName.RETIRE_L3_DEVICE_EXPORT,
@@ -2426,6 +2563,22 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             control.control_version,
                             encode_comm_init_result(result),
                         )
+                    elif control.control_name == ControlName.CHIP_CCU:
+                        if control.control_version != 1 or header.flags:
+                            raise ValueError("CCU requires a single-target v1 control")
+                        if not manifest.get("local_mpi_chip") or inner_worker.level != 2:
+                            raise ValueError("CCU requires a co-located MPI L2")
+                        result = inner_worker._mpi_ccu_control(  # noqa: SLF001
+                            control.command_bytes,
+                            partial(_resolve_chip_handle, inner_handles),
+                            task_admission_closed,
+                            before_stop=close_admission,
+                        )
+                        if _CCU_DOMAIN_REQUEST.unpack_from(control.command_bytes)[2] == _CCU_RECLAIM:
+                            reclaim_retained()
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
+                        )
                     elif control.control_name in (
                         ControlName.INIT_CHIP_COMM,
                         ControlName.ALLOC_CHIP_DOMAIN,
@@ -2588,6 +2741,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 continue
 
             task_token = None
+            stage_failure = None
             if header.frame_type == FrameType.TASK_ACTIVATE:
                 check_staging(frame)
                 require_staging_drain()
@@ -2596,7 +2750,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 if not task_token or next(iter(queue), None) != task_token:
                     raise _L2EndpointFailure("MPI activation is out of preparation order")
                 if task_admission_closed:
-                    del drained_tokens[task_token]
+                    stage_failure = drained_tokens.pop(task_token)
                 else:
                     pending = staged[task_token]
                     if isinstance(pending, _PreparedTask) and pending.phase == _StagePhase.QUEUED:
@@ -2609,6 +2763,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             parent_task = None
             try:
                 if task_admission_closed:
+                    if stage_failure is not None:
+                        raise stage_failure
                     raise RuntimeError("remote L2 task admission is closed after a task failure")
                 if task_token is not None:
                     prepared = take_staged(task_token)
@@ -2634,13 +2790,17 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             assert parent_task is not None
                             run_nested(prepared, parent_task, header.sequence)
                         elif run_task is not None and isinstance(orch_fn, CallableHandle):
+                            ccu_front = bool(prepared.bindings)
+                            if ccu_front and prepared.staged_run is None:
+                                submit_deferred(prepared)
                             run_task(
                                 inner_worker,
                                 orch_fn,
                                 task_args,
                                 task.config,
                                 header.sequence,
-                                **({"stage_command": partial(stage_command, draining=True)} if poll_staging else {}),
+                                **({"ccu": prepared.ccu} if prepared.ccu is not None else {}),
+                                **({"stage_command": progress_staging} if poll_staging else {}),
                                 **({"report_progress": report_progress} if staging_grant > 1 else {}),
                                 **({"staged_run": prepared.staged_run} if prepared.staged_run is not None else {}),
                                 **(
@@ -2649,6 +2809,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                     else {}
                                 ),
                             )
+                            if prepared.ccu is not None:
+                                prepared.ccu.finish()
+                            ccu_front = None
                         else:
                             refs = () if terminate_endpoint else task.args.callable_refs
                             installed = (
@@ -2669,22 +2832,41 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     terminate_endpoint = True
                     raise
                 except BaseException as exc:
+                    ccu_front = None
                     # run_l2_task promotes unconfirmed retirement to _L2EndpointFailure.
                     # A rolled-back preparation or retired pre-launch cancellation
                     # leaves the endpoint available for subsequent commands.
+                    cleanup_failure = None
                     if (
                         terminate_endpoint
                         and not task_returned
                         and isinstance(exc, (RunPreparationRefused, _ChipRunCancelledBeforeLaunch))
+                        and (prepared.ccu is None or not prepared.ccu.started)
                     ):
-                        terminate_endpoint = False
+                        try:
+                            if prepared.ccu is not None:
+                                prepared.ccu.discard()
+                                prepared.ccu = None
+                            if error := _close_inline_backings(inline_backings, release_inline_buffer):
+                                raise error
+                        except Exception as cleanup:
+                            cleanup_failure = _PreparationCleanupError(
+                                f"{type(exc).__name__}: {exc}; cleanup: {cleanup}"
+                            )
+                        else:
+                            terminate_endpoint = False
+                            raise
                     if terminate_endpoint:
                         # Retire successors before either close or domain cleanup:
                         # an unactivated native run holds a fence indefinitely.
-                        drained_tokens.update(dict.fromkeys(staged))
-                        staging_drained = drain_staged()
+                        if isinstance(exc, _CcuLaneFenced):
+                            prepared.staged_run = exc.front
+                        if prepared.bindings or isinstance(exc, _CcuLaneFenced):
+                            retained[None] = prepared
+                        close_admission(ccu_stop=bool(prepared.bindings))
                         if (
-                            inner_worker._global_node_domains  # noqa: SLF001
+                            retained
+                            or inner_worker._global_node_domains  # noqa: SLF001
                             or inner_worker._mpi_native_contexts  # noqa: SLF001
                             or inner_worker._buffer_exports  # noqa: SLF001
                             or regions.holds_resources
@@ -2693,17 +2875,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             # Keep the release path open until the caller drops its mappings.
                             # A failed runtime may still reference the staged tensors.
                             stage.retained = bool(stage.views)
-                            task_admission_closed = True
                             terminate_endpoint = False
+                            if cleanup_failure is not None:
+                                raise cleanup_failure from exc
                         else:
                             if before_fatal_close is not None:
                                 before_fatal_close(exc)
                             inner_worker._close_framework()  # noqa: SLF001
                     elif inline_backings or stage.views:
                         release = partial(_close_inline_backings, inline_backings, release_inline_buffer)
-                        if inner_worker.level == 2:
-                            release()
-                        elif not inner_worker._defer_abandoned_input_release(task_args, release):
+                        if not inner_worker._defer_abandoned_input_release(task_args, release):
                             close_parent_args(header.sequence, release)
                         elif stage.views:
                             # Worker.close owns registered buffers until the abandoned tree has exited.

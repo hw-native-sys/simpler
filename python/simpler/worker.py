@@ -926,6 +926,57 @@ _CTRL_CCU_DOMAIN = 28
 _CCU_DOMAIN_REQUEST = struct.Struct("<QQI32si")
 _CCU_CONFIRM_PRODUCERS_STOPPED = 11
 _CCU_STOP_MISSIONS = 12
+_CCU_RECLAIM = 13
+_CCU_TERMINAL = (_CCU_CONFIRM_PRODUCERS_STOPPED, _CCU_STOP_MISSIONS, _CCU_RECLAIM)
+
+
+def _domain_ccu_id(payload):
+    ccu_id = struct.unpack_from("<I", payload, _CCU_DOMAIN_REQUEST.size + 16)[0]
+    if ccu_id == 2**32 - 1:
+        raise ValueError("UINT32_MAX is reserved for communicator-wide CCU registration")
+    return ccu_id
+
+
+def _register_chip_ccu(cw, comm, payload, cid):
+    from .ccu import runtime_build_identity  # noqa: PLC0415
+
+    allocation, _, operation, _, _ = _CCU_DOMAIN_REQUEST.unpack_from(payload)
+    tail = _CCU_DOMAIN_REQUEST.size
+    collective_id, count, rank = struct.unpack_from("<QII", payload, tail)
+    tail += 16
+    params: tuple[int, ...] = (allocation,)
+    if operation == 9:
+        ccu_id = _domain_ccu_id(payload)
+        params = (8, allocation, ccu_id)
+        tail += 4
+    if len(payload) != tail + count * 4 or count < (1 if operation == 9 else 2) or rank >= count:
+        raise ValueError("invalid CCU registration topology")
+    rank_ids = list(struct.unpack_from(f"<{count}I", payload, tail))
+    if cid is None:
+        raise RuntimeError("CCU callable is not registered on this chip")
+    sdk_id, isa_id = runtime_build_identity()
+    return cw.register_ccu_callable(comm, collective_id, int(cid), rank_ids, rank, sdk_id, isa_id, *params)
+
+
+def _ccu_workers(owner):
+    if getattr(owner, "_mpi_direct_worker_ids", ()):
+        return tuple(owner._native_comm_workers())
+    return tuple(range(len(owner._config.get("device_ids", ()))))
+
+
+def _ccu_control(owner, chip, payload):
+    if chip in getattr(owner, "_mpi_direct_worker_ids", ()):
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        reply = owner._global_domain_control(chip, ControlName.CHIP_CCU, payload)
+        if len(reply) != _CCU_DOMAIN_REQUEST.size or reply[:-4] != payload[: _CCU_DOMAIN_REQUEST.size - 4]:
+            raise RuntimeError("invalid MPI CCU reply identity")
+        return reply
+    return owner._worker.control_payload(
+        WorkerType.NEXT_LEVEL, chip, _CTRL_CCU_DOMAIN, payload, owner._py_control_timeout_s
+    )
+
+
 _CTRL_BUFFER_EXPORT = 30
 _CTRL_FIXED_MEMORY_WINDOW = 31
 # Chip-child command 32 belongs to Global CommDomain unmapping.
@@ -3775,29 +3826,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         cw.control_ccu_terminal(operation)
                     elif operation == 9:
                         try:
-                            tail = _CCU_DOMAIN_REQUEST.size
-                            collective_id, rank_count, domain_rank, ccu_id = struct.unpack_from("<QIII", payload, tail)
-                            if size != tail + 20 + rank_count * 4 or rank_count < 1 or domain_rank >= rank_count:
-                                raise ValueError("invalid domain CCU registration topology")
-                            rank_ids = list(struct.unpack_from(f"<{rank_count}I", payload, tail + 20))
-                            cid = identity_table.get(digest)
-                            if cid is None:
-                                raise RuntimeError("CCU callable is not registered on this chip")
-                            from .ccu import runtime_build_identity  # noqa: PLC0415
-
-                            sdk_id, isa_id = runtime_build_identity()
-                            result = cw.register_ccu_callable(
-                                comm,
-                                collective_id,
-                                int(cid),
-                                rank_ids,
-                                domain_rank,
-                                sdk_id,
-                                isa_id,
-                                8,
-                                allocation,
-                                ccu_id,
-                            )
+                            ccu_id = struct.unpack_from("<QIII", payload, _CCU_DOMAIN_REQUEST.size)[3]
+                            result = _register_chip_ccu(cw, comm, payload, identity_table.get(digest))
                         except Exception:
                             if not cw.communication_cleanup_confirmed():
                                 raise
@@ -3814,20 +3844,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             ccu_binding_acquisitions.pop(allocation, None)
                             ccu_bindings.pop(allocation, None)
                     elif operation == 5:
-                        tail = _CCU_DOMAIN_REQUEST.size
-                        collective_id, rank_count, domain_rank = struct.unpack_from("<QII", payload, tail)
-                        if size != tail + 16 + rank_count * 4 or rank_count < 2 or domain_rank >= rank_count:
-                            raise ValueError("invalid CCU registration topology")
-                        rank_ids = list(struct.unpack_from(f"<{rank_count}I", payload, tail + 16))
-                        cid = identity_table.get(digest)
-                        if cid is None:
-                            raise RuntimeError("CCU callable is not registered on this chip")
-                        from .ccu import ChipCcuBinding, runtime_build_identity  # noqa: PLC0415 -- A5-only control
+                        from .ccu import ChipCcuBinding  # noqa: PLC0415
 
-                        sdk_id, isa_id = runtime_build_identity()
-                        result = cw.register_ccu_callable(
-                            comm, collective_id, int(cid), rank_ids, domain_rank, sdk_id, isa_id, allocation
-                        )
+                        result = _register_chip_ccu(cw, comm, payload, identity_table.get(digest))
                         binding = ccu_bindings.setdefault(result, ChipCcuBinding(cw, comm, result, 120.0))
                         ccu_callables[digest] = binding
                     elif operation == 6:
@@ -10765,8 +10784,13 @@ class Worker:
         local = self._native_comm_workers()
         if platform not in ("a2a3", "a5") or not set(config.members).issubset(local):
             raise ValueError("Native Direct MPI domains require onboard A3 or A5 L2 ranks on the L3 host")
-        if "ccu" in config.workspace_engines:
-            raise ValueError("CCU workspaces require local mailbox L2 workers")
+        if "ccu" in config.workspace_engines and (
+            platform != "a5"
+            or config.workspace_engines != ("ccu",)
+            or config.memory_source != AddressSpace.DEVICE
+            or self._config.get("runtime") not in ("tensormap_and_ringbuffer", "host_build_graph")
+        ):
+            raise ValueError("MPI CCU requires an A5 Device domain with only the CCU workspace")
         # Each L2 returns all its slice references in a single control reply.
         if len(config.buffers) > GLOBAL_DOMAIN_MAX_BUFFER_REFS:
             raise ValueError(f"Native MPI domains support at most {GLOBAL_DOMAIN_MAX_BUFFER_REFS} buffers per rank")
@@ -11217,9 +11241,7 @@ class Worker:
             raise ValueError("CCU registration requires an L3 A5 Worker")
         if not getattr(state.target, "ccu_module_count", 0):
             raise ValueError("callable has no native CCU kernels")
-        if state.eligible_worker_ids and not set(range(len(self._config.get("device_ids", ())))) <= set(
-            state.eligible_worker_ids
-        ):
+        if state.eligible_worker_ids and not set(_ccu_workers(self)) <= set(state.eligible_worker_ids):
             raise ValueError("CCU callable must be registered on every L3 chip worker")
         with self._control_admission("register_ccu_callable"):
             self._ensure_ccu_registration(callable_handle.digest)
@@ -11285,13 +11307,15 @@ class Worker:
             registration_context_id = self._next_alloc_id
             self._next_alloc_id += 1
         workers = domain._worker_slots
+        ranks = workers
+        if getattr(self, "_mpi_direct_worker_ids", ()):
+            comm = _ccu_workers(self)
+            ranks = tuple(comm.index(slot) for slot in workers)
         payload = _CCU_DOMAIN_REQUEST.pack(domain.allocation_id, domain.generation, 9, digest, 0)
         payload += struct.pack("<QIII", registration_context_id, len(workers), workers.index(worker), ccu_id)
-        payload += struct.pack(f"<{len(workers)}I", *workers)
+        payload += struct.pack(f"<{len(workers)}I", *ranks)
         try:
-            reply = native.control_payload(
-                WorkerType.NEXT_LEVEL, worker, _CTRL_CCU_DOMAIN, payload, self._py_control_timeout_s
-            )
+            reply = _ccu_control(self, worker, payload)
             result = _CCU_DOMAIN_REQUEST.unpack_from(reply)[-1]
             if result != -1 and result <= 0:
                 raise RuntimeError("CCU registration returned an invalid handle")
@@ -11305,6 +11329,7 @@ class Worker:
 
     def _prepare_ccu_submission(self, worker_ids, args_list, *, ccu_bindings):
         from .ccu import CcuRegistrationHandle  # noqa: PLC0415
+        from .remote_l3_protocol import MAX_CALLABLE_REFERENCES  # noqa: PLC0415
 
         if self.level != 3 or self._config.get("platform") != "a5":
             raise ValueError("CCU submissions require an L3 A5 Worker")
@@ -11334,6 +11359,8 @@ class Worker:
                     raise ValueError("conflicting CCU definitions for one domain and ccu_id")
                 encoded[key] = value
                 used_domains[binding.allocation_id] = binding.domain
+            if chip in getattr(self, "_mpi_direct_worker_ids", ()) and len(encoded) > MAX_CALLABLE_REFERENCES:
+                raise ValueError("too many CCU bindings for one MPI task")
             encoded_plans.append(list(encoded.values()))
         return [args.with_ccu_bindings(plan) for args, plan in zip(args_list, encoded_plans)], used_domains
 
@@ -11342,7 +11369,7 @@ class Worker:
         native = self._worker
         if native is None:
             raise RuntimeError("CCU registration requires an initialized Worker")
-        workers = tuple(range(len(self._config.get("device_ids", ()))))
+        workers = _ccu_workers(self)
         if len(workers) < 2:
             raise ValueError("CCU registration requires at least two L3 chip workers")
         key = (digest, workers)
@@ -11358,10 +11385,8 @@ class Worker:
             try:
                 payload = _CCU_DOMAIN_REQUEST.pack(8, 0, 5, digest, 0)
                 payload += struct.pack("<QII", collective_id, len(workers), index)
-                payload += struct.pack(f"<{len(workers)}I", *workers)
-                reply = native.control_payload(
-                    WorkerType.NEXT_LEVEL, chip, _CTRL_CCU_DOMAIN, payload, self._py_control_timeout_s
-                )
+                payload += struct.pack(f"<{len(workers)}I", *range(len(workers)))
+                reply = _ccu_control(self, chip, payload)
                 results[index] = _CCU_DOMAIN_REQUEST.unpack_from(reply)[-1]
             except BaseException as error:
                 errors[index] = error
@@ -11378,7 +11403,8 @@ class Worker:
             return
         with self._ccu_terminal_lock:
             if self._ccu_terminal_error is None:
-                workers = tuple(range(len(self._config.get("device_ids", ()))))
+                workers = _ccu_workers(self)
+                pending_reclaim = set(workers)
                 pending_producer_confirmations = set(workers)
                 pending_mission_stops = set(workers)
 
@@ -11387,6 +11413,9 @@ class Worker:
                         raise RuntimeError("CCU terminal cleanup has no participating chip workers")
                     self._confirm_ccu_terminal(_CCU_CONFIRM_PRODUCERS_STOPPED, pending_producer_confirmations)
                     self._confirm_ccu_terminal(_CCU_STOP_MISSIONS, pending_mission_stops)
+                    if getattr(self, "_mpi_direct_worker_ids", ()):
+                        self._confirm_ccu_terminal(_CCU_RECLAIM, pending_reclaim)
+                        return
                     for chip in workers:
                         buf = self._chip_shms[chip].buf
                         if buf is None:
@@ -11419,9 +11448,7 @@ class Worker:
         def send(chip):
             try:
                 payload = _CCU_DOMAIN_REQUEST.pack(0, 0, operation, bytes(32), 0)
-                reply = native.control_payload(
-                    WorkerType.NEXT_LEVEL, chip, _CTRL_CCU_DOMAIN, payload, self._py_control_timeout_s
-                )
+                reply = _ccu_control(self, chip, payload)
                 if _CCU_DOMAIN_REQUEST.unpack_from(reply)[-1] != 0:
                     raise RuntimeError(f"CCU terminal phase {operation} remains unconfirmed on chip {chip}")
             except BaseException as error:
@@ -13888,6 +13915,9 @@ class Worker:
         self._mpi_native_contexts: dict[CommDomainRef, tuple[int, int]] = {}
         self._mpi_domain_imports: dict[int, contextlib.ExitStack] = {}
         self._mpi_base_comm = 0
+        self._mpi_ccu_bindings: dict[int, tuple[int, int]] = {}
+        self._mpi_ccu_dispatch = 0
+        self._mpi_ccu_phase = 0
         self._pending_device_frees: dict[CanonicalIdentity, Buffer] = {}
         self._unpublished_mpi_allocations: dict[int, set[tuple[int, int]]] = {}
         # Each L2 issues increasing buffer IDs within its session. None fences
@@ -14227,6 +14257,74 @@ class Worker:
         """
         return args.has_device_backed_tensor() or args._has_device_reference()
 
+    def _stop_mpi_ccu(self, chip, operation, before_stop):
+        phase = _CCU_TERMINAL.index(operation) + 1
+        if phase > self._mpi_ccu_phase + 1:
+            raise RuntimeError("missing previous CCU stop confirmation")
+        if phase > self._mpi_ccu_phase:
+            if before_stop is not None:
+                before_stop()
+            if operation == _CCU_RECLAIM:
+                chip.reclaim_stopped_ccu_owners()
+            else:
+                chip.control_ccu_terminal(operation)
+            self._mpi_ccu_phase = phase
+
+    def _mpi_ccu_control(self, payload, lookup, draining, *, before_stop=None):
+        chip = self._chip_worker
+        if chip is None or self._config.get("platform") != "a5":
+            raise ValueError("CCU requires an A5 chip worker")
+        allocation, generation, operation, digest, status = _CCU_DOMAIN_REQUEST.unpack_from(payload)
+        if status:
+            raise ValueError("invalid CCU control status")
+        result = 0
+        if operation in _CCU_TERMINAL:
+            if len(payload) != _CCU_DOMAIN_REQUEST.size or allocation or generation or any(digest):
+                raise ValueError("invalid CCU stop request")
+            self._stop_mpi_ccu(chip, operation, before_stop)
+        else:
+            if draining or self._mpi_ccu_phase or operation not in (5, 9):
+                raise RuntimeError("CCU registration admission is closed")
+            comm = _require_base_communicator(self._mpi_base_comm)
+            handle = lookup(digest)
+            if handle is None:
+                raise ValueError("unknown MPI CCU callable")
+            cid = self._resolve_handle(handle, expected_namespace="LOCAL_CHIP").slot_id
+            if operation == 9:
+                _, _, rank = struct.unpack_from("<QII", payload, _CCU_DOMAIN_REQUEST.size)
+                ccu_id = _domain_ccu_id(payload)
+                if not any(
+                    ref.domain_id == allocation and ref.generation == generation and rank == ctx[0]
+                    for ref, ctx in self._mpi_native_contexts.items()
+                ):
+                    raise ValueError("invalid MPI CCU domain or generation")
+                try:
+                    result = _register_chip_ccu(chip, comm, payload, cid)
+                except Exception:
+                    if not chip.communication_cleanup_confirmed():
+                        raise
+                    result = -1
+                else:
+                    self._mpi_ccu_bindings[result] = (allocation, ccu_id)
+            else:
+                result = _register_chip_ccu(chip, comm, payload, cid)
+        return _CCU_DOMAIN_REQUEST.pack(allocation, generation, operation, digest, result)
+
+    def _prepare_mpi_ccu(self, bindings):
+        from .ccu import ChipCcuRunSet  # noqa: PLC0415
+
+        registrations = []
+        keys = set()
+        for allocation, registration, ccu_id in bindings:
+            key = (allocation, ccu_id)
+            if key in keys or self._mpi_ccu_bindings.get(registration) != key:
+                raise ValueError("invalid or expired domain CCU binding")
+            registrations.append(registration)
+            keys.add(key)
+        self._mpi_ccu_dispatch += 1
+        dispatch = self._mpi_ccu_dispatch
+        return dispatch, ChipCcuRunSet(self._chip_worker, self._mpi_base_comm, registrations, dispatch, dispatch)
+
     def _mpi_native_domain_control(self, command, payload, register, revoke, imports) -> bytes:
         """Serve a co-located L3's native collective. Only the L3 owns control mappings."""
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
@@ -14262,6 +14360,9 @@ class Worker:
             # release retries only the backend operation, never the previous grant.
             revoke(allocation, 1)
             self._drop_domain_allocs(allocation)
+            for registration, key in tuple(self._mpi_ccu_bindings.items()):
+                if key[0] == allocation:
+                    del self._mpi_ccu_bindings[registration]
             for ref in tuple(self._mpi_native_contexts):
                 if ref.domain_id == allocation:
                     del self._mpi_native_contexts[ref]
@@ -17412,7 +17513,7 @@ class Worker:
         handle.wait()
 
     def _submit_cancellable_l2(
-        self, callable, args, config, *, cancel_requested: bool, defer_launch: bool = False
+        self, callable, args, config, *, cancel_requested: bool, defer_launch: bool = False, dispatch_id: int = 0
     ) -> tuple[RunHandle, Callable[[], None]]:
         """Attach the cancellation flag before direct L2 submission can launch."""
         from _task_interface import _ChipRunCancelFlag  # noqa: PLC0415
@@ -17424,6 +17525,8 @@ class Worker:
             cancel.request()
         with self._operation_lease("submit"):
             options: dict[str, Any] = {"defer_launch": True} if defer_launch else {}
+            if dispatch_id:
+                options["dispatch_id"] = dispatch_id
             run = self._submit_locked(callable, args, config, peer_cancel=cancel, **options)
         return run, cancel.request
 
@@ -17442,6 +17545,7 @@ class Worker:
         caller_stream: int | None = None,
         peer_cancel=None,
         defer_launch: bool = False,
+        dispatch_id: int = 0,
         before_l2_launch: _L2LaunchHook | None = None,
         success_predecessor: RunHandle | None = None,
         completion_callback: Callable[[BaseException | None], None] | None = None,
@@ -17462,6 +17566,7 @@ class Worker:
                 original_handle=callable,
                 peer_cancel=peer_cancel,
                 defer_launch=defer_launch,
+                dispatch_id=dispatch_id,
                 before_l2_launch=before_l2_launch,
             )
 
@@ -18023,6 +18128,7 @@ class Worker:
         original_handle: CallableHandle | None = None,
         peer_cancel=None,
         defer_launch: bool = False,
+        dispatch_id: int = 0,
         before_l2_launch: _L2LaunchHook | None = None,
     ) -> RunHandle:
         """Submit through the existing lane admission and completion authority."""
@@ -18033,6 +18139,8 @@ class Worker:
         submit_options = {} if caller_stream is None else {"caller_stream": caller_stream}
         if peer_cancel is not None:
             submit_options["peer_cancel"] = peer_cancel
+        if dispatch_id:
+            submit_options["dispatch_id"] = dispatch_id
         if defer_launch:
             submit_options["defer_launch"] = True
         launching = False

@@ -283,6 +283,16 @@ Each preparation retains its own generation and resource references.
 arrive dynamically in P and authorize actual data windows. They have separate
 lifetimes and are not interchangeable.
 
+For Direct MPI, a binding identifies the domain allocation, registration and
+definition on a particular L2. The owning L3 submits the binding to a member
+on its host. Each L2 uses a fresh dispatch ID for both the prepared CCU
+workspace and its native run, including the first task. Behind an ordinary
+run, a CCU successor may validate its arguments but creates its native run
+set only on activation. This keeps a failed CCU rollback from interrupting
+an ordinary run that still uses Host storage and has no CCU stop barrier.
+Other pairs may overlap preparation. When either task uses CCU, the L2
+defers launch until the predecessor has retired.
+
 L2 starts a CCU run set only after the predecessor's ordinary work, asynchronous
 completion records and CCU streams have retired and the local chip run has
 reached `NATIVE_PREPARED`. Activation permission alone can arrive before Host
@@ -372,9 +382,15 @@ sends `_CCU_CONFIRM_PRODUCERS_STOPPED` to every chip. Each chip closes
 admission and confirms its native trigger producers have stopped while
 retaining prepared carriers and their borrows. The parent then sends
 `_CCU_STOP_MISSIONS` to abort the missions and confirm their streams have
-stopped. After all chips acknowledge, the parent sets a release flag in each
-mailbox. Each L2 reclaims its prepared storage on the next owner-cleanup
-control or on shutdown.
+stopped. After all chips acknowledge, the parent grants reclamation.
+Mailbox workers observe a release flag on the next owner-cleanup control
+or shutdown. Direct MPI workers acknowledge a third control after reclaiming
+their prepared storage. A cancelled, unlaunched MPI successor can report
+`RETAINED` while reclamation is fenced. This fails the task without
+writeback so the parent can start the stop protocol. The chip keeps the
+preparation and Host mappings until the third control. Only `CANCELLED`
+confirms ordinary retirement. A retry visits only unconfirmed participants in the
+current phase. A duplicate request returns its previous success.
 If an acknowledged stream abort still reports RUNNING, a
 later close resumes the outstanding phase and queries the remaining streams.
 A failed SDK call retains the affected owner and its original error.
