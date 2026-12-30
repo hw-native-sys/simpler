@@ -17,8 +17,6 @@ inline const char *sync_role_name(WseSyncRole role) {
     switch (role) {
     case WseSyncRole::COMPLETION:
         return "completion";
-    case WseSyncRole::RELEASE:
-        return "release";
     case WseSyncRole::PREDECESSOR:
         return "predecessor";
     }

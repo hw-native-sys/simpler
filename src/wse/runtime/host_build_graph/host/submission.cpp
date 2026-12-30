@@ -228,7 +228,6 @@ TaskOutputTensors submit_impl(
             if (input->tensor_count() != first->tensor_count() || input->scalar_count() != first->scalar_count())
                 throw std::invalid_argument("WSE Blocks must use the same Kernel argument signature");
             auto &block = captured.blocks[b];
-            static_assert(WSE_GROUP_COUNT <= UINT16_MAX);
             block.plan.group_count = captured.groups.size();
             const auto &where = launch.placement[b];
             if (where.core_id >= static_cast<uint32_t>(orch.total_cluster_count) ||

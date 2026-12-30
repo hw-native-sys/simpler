@@ -101,10 +101,8 @@ private:
     std::vector<OrderCheck> order_checks_;
     std::vector<Access> untracked_;
     void bind_counters(WseLaunchRecords &records, uint32_t tasks);
-    void handoff(uint64_t old, const Root &next, WseLaunchRecords &records) const;
     void
     plan_output_ring(const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak);
-    void plan_releases(const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak);
     SramView resolve(const simpler::hbg::Tensor &tensor) const;
     bool external_input(uint64_t start, uint64_t bytes, bool write) const;
     void track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records);

@@ -25,7 +25,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     produce.add_output(a);
     produce.add_scalar(0, 0);
     const auto produced = rt_submit_wse_task(0, produce, {.placement = {{2}}}).task_id();
-    // Two shared Blocks, each with two views of A, contribute twice in total.
+    // Two shared Blocks read two views of the same landing slot.
     const uint32_t half[]{256}, zero[]{0};
     const auto part = a.view(half, zero);
     read.add_input(part, a);

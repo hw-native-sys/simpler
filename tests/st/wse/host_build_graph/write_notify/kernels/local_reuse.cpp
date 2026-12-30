@@ -30,7 +30,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     produce.add_output(a);
     rt_submit_wse_task(0, produce, {.placement = {{6}}});
 
-    // Only this Block can open the DMA gate. It first needs A's release.
+    // This Block reuses A's local slot and opens the unrelated DMA gate.
     replace.add_input(source, source);
     replace.add_output(c);
     replace.add_scalar(args.scalar<int32_t>(0), 0);

@@ -47,7 +47,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         // Order the two sends in the gate case. Computing the second
         // output is independent of the first send's completion.
         if (mode > 1 && i == 1) forward.set_dependencies(&first_send, 1);
-        const auto sent = rt_submit_wse_comm_task(forward).task_id();
+        // The next writer on PE 0 also needs to reclaim a send issued on PE 3.
+        const auto sent = rt_submit_wse_comm_task(forward, {.pe = i == 1 ? 3u : 0u}).task_id();
         if (!i) first_send = sent;
     }
 }

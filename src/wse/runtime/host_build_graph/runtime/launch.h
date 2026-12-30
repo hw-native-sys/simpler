@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "wse/barrier_trace.h"
+#include "wse/group_types.h"
 #include "wse/sa_types.h"
 
 #include <algorithm>
@@ -29,8 +30,7 @@ struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
     uint32_t tensor_count, scalar_count;
-    uint16_t group_count;
-    uint16_t guard_dma;  // Old slot user, even when its release signal is redundant.
+    uint32_t group_count;
     uint32_t output_mask;
     uint64_t tensors_offset, scalars_offset;
 };
@@ -72,7 +72,9 @@ static_assert(std::is_trivially_copyable_v<WseNodePlan> && std::is_standard_layo
 
 namespace wse {
 inline bool valid_block_placement(const WseBlockPlan &block, WseKernelMode mode) {
-    if (block.guard_dma > 1) return false;
+    // The PE stores this count in the compact calendar row.
+    static_assert(WSE_GROUP_COUNT <= UINT16_MAX);
+    if (block.group_count > WSE_GROUP_COUNT) return false;
     if (mode == WseKernelMode::SINGLE_THREAD) {
         if (block.thread_num || block.group_count) return false;
         for (uint32_t pe : block.thread_pes)
@@ -153,26 +155,11 @@ struct WseTensorWait {
 };
 static_assert(std::is_trivially_copyable_v<WseTensorWait> && std::is_standard_layout_v<WseTensorWait>);
 
-// Each storage handoff lists unique retiring Blocks followed by the writers
-// that must wait before overwriting the same physical slot.
-struct WseReleaseUse {
-    uint32_t storage_id, task, block;
-    uint32_t wait;
-};
-static_assert(std::is_trivially_copyable_v<WseReleaseUse> && std::is_standard_layout_v<WseReleaseUse>);
-
-// Contributors are ordered, unique (Task, Block) pairs. Substituting a
-// completion word for a subset could block a sibling on its own successor.
-inline bool wse_release_covers_task(const WseReleaseUse *contributors, uint64_t count, const WseNodePlan &source) {
-    return count && source.entry && count == source.blocks && contributors[0].task == contributors[count - 1].task;
-}
-
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
     uint64_t storage_offset, storage_count, pool_offset, pool_count;
     uint64_t comm_offset, comm_count;
     uint64_t notify_offset, notify_count, tensor_waits_offset, tensor_wait_count;
-    uint64_t releases_offset, release_count;
     uint64_t collective_peers_offset, collective_peer_count;
     uint64_t nodes_address;
     uint64_t expected_tasks;

@@ -423,7 +423,7 @@ an ordinary input still gates the entire task.
 
 For a launch with explicit Groups, the Host orders the required writer rows
 before the first Block of the launch. A Group round can span several Tasks.
-When the graph has Tensor waits or storage releases, the Host matches the
+When the graph has Tensor waits or local reuse ordering, the Host matches the
 nth placement of each local member and schedules external prerequisites
 ahead of the participants.
 A Task waiting for a member's completion is scheduled after all local
@@ -473,78 +473,44 @@ member wait for a send that depends on its peer leaving the barrier.
 When a ring is needed to fit the pool, its handoffs participate in Group
 ordering even if the graph has no Tensor waits.
 
-The source PE issues the transfer and can run the next computation in
-a different slot. Before the next writer wraps to a busy slot it waits
-for delivery and the Core reclaims that send's outstanding source tickets.
-The receiver can consume its own landing slot independently. Kernels
-that issue their own DMA still consume their tickets. In `wse_sram.json`,
-`output_ring_slot` identifies an output position on its Core.
+The Host places each send before the next writer of the same ring slot
+on the same Core. Other slots can still overlap with the DMA. Before
+wrapping, the Core consumes any outstanding source tickets for that
+slot, including those issued on other PEs. The receiver consumes its
+own landing slot independently. An explicit dependency on the send
+still waits for destination arrival. A successor on the receiving Core
+uses its local threshold (`arrival_waits` in `calendar.json`). A successor
+on another Core waits on a chip completion word (`sync_waits`) published
+by the receiver. The word represents completion of that send and never
+releases a storage slot.
 
-In a graph with Tensor input waits, a Core that still exceeds its pool
-budget gets a second plan. The Host visits
-allocations in order of first use and reuses the smallest available
-whole slot that fits. The previous allocation's last Task must precede the
-new allocation's first Task in submission order. Both plans preserve landing
-slots. If neither fits, preparation fails before kernel execution.
+If a Core still exceeds its pool in a graph with Tensor waits, the Host
+tries placing equal-sized ordinary buffers in first-use order without
+adding dependencies. If this fails and no Group is shared by multiple
+Tasks, the Host can order local kernels by submission for both packing
+and calendar construction. With this ordering it tries declaration order
+first, then first-use order if the buffers still exceed the pool.
+Only compute Tasks whose Blocks all run on
+that Core participate. Row order alone cannot retire an asynchronous
+send. A source with multiple managed sends needs enough space or
+dependencies that protect every send.
 
-Ready counts incoming bytes for one or more output views. Release protects a working
-slot until every Block using its old allocation has finished its accesses.
-For example, a Block can publish B before it finishes reading A. Waiting
-for B permits reading B. Overwriting A also requires A's Release.
-
-The Host removes requirements covered by existing dependencies. Task
-completion covers every Block of the predecessor. Once the calendar is
-fixed, each Core retires its rows in sequence. A Ready wait carries the
-completed prefix before its exact producer Block, including through
-multiple relays. It never proves that the producer itself has exited.
-Ticks on different Cores do not establish execution order. An asynchronous
-push can outlive its issuing row.
-
-For a replacement writer with no outstanding users the executor adds no
-wait. Remaining writers share the union of the outstanding requirements.
-
-1. If only one managed push remains, the receiver publishes a shared
-   completion word after both Block exit and delivery. Kernel
-   `dma_with_notify` can publish earlier and cannot supply that credit.
-2. If the remaining Blocks cover exactly one compute Task, use its
-   completion word when present. For a distributed Task or a Task with
-   a completion successor, the handoff can allocate that word even if
-   row order covers all existing waits. A subset cannot use this path.
-3. Otherwise allocate one 32-bit word in chip calendar sync SRAM. Each
-   remaining Block contributes once across all its views. Shared arguments
-   still represent distinct executing Blocks.
-
-DMA retirement checks remain active even when all extra signals are
-eliminated. A kernel must consume its DMA tickets before returning. A
-compute-only Block can retire with an unrelated managed transfer pending on
-its PE. Outside the output ring a managed transfer using an old slot
-waits for its own DMA before retirement. Kernel DMA submission and
-collective preflight still require
-exclusive ownership of the PE's tickets.
-
-The Host orders the contributing rows before the writers through a join
-that occupies no Core row. Group and synchronized launches retain their
-admission constraints. A cycle prevents launch. No extra Task completion
-edge or operator-side release call is required. Release waits can reduce
-overlap under memory pressure. A kernel must not hold a reused buffer while
-waiting privately for the next writer of the same slot.
+All layouts keep landing slots disjoint. If no safe layout fits, or the
+calendar contains a cycle, preparation fails. A kernel must consume its
+own DMA tickets before returning. A compute-only row may run while an
+unrelated managed send is pending.
 
 The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sram_lifetime.py)
-cover shared views, gated readers, repeated reuse, DMA completion and a
-fitting Task layout. For each remaining handoff, `calendar.json` reports
-the old `storage_id`, `contributors`, `waiters` and the word in `releases`.
-Match `completion` and `release` word offsets against `calendar_sync`
-operations in the swimlane. Fully covered handoffs have no entry.
-In `wse_sram.json`, each intermediate reports `landing` and `reused_from`.
-A landing slot always has an empty reuse list.
+cover multi-destination sends, pressure, Group ordering and ring wrap.
+Inspect `landing`, `reused_from` and `output_ring_slot` in `wse_sram.json`.
+In `wse_events.jsonl`, `COMM_RELEASED` records source ticket reclamation.
 
 The descriptor stores consecutive output indices as ranges. Blocks of a
 Task with identical ordered input lists share one list. In `calendar.json`,
 `tensor_wait_bytes` reports the packed table size. Each row's `tensor_waits`
 retains the original order, per-view `bytes` and physical counter `target`.
 Only the first use of each counter per Core checks its arrival. The
-`ready_checks` field counts these conditions, excluding retries, completion
-and storage waits. The
+`ready_checks` field counts these conditions, excluding retries and Task completion waits. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and
 a producer with both ordinary and data-driven outputs.
@@ -866,12 +832,9 @@ and Core and shared read-only by its Blocks. Explicit per-Block descriptors
 remain independent. Task records reference predecessor completion signals.
 
 The 72-byte Block row references its data-driven conditions in the Core's
-`dependencies` section. Within one Task and Core, Blocks with the same
-set of notifications, release waits and release contributions share a
-read-only condition array even when their input order or output views differ. Only the lookup key is sorted. The
-first Block determines the runtime check order, and each calendar row retains
-its original input order. Each distinct set costs 16 bytes per condition in
-64-bit WSEsim. These arrays count against the Runtime reserve.
+`dependencies` section. Only the first row using a counter on each Core
+needs a condition. Each condition costs 16 bytes in 64-bit WSEsim.
+These arrays count against the Runtime reserve.
 
 Core executors publish one contribution per retired Block to the task's
 completion word in the chip-shared runtime sync range when one is allocated.
