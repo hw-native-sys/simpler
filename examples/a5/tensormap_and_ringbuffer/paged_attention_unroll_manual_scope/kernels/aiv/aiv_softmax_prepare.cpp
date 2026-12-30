@@ -52,6 +52,10 @@ static __aicore__ void softmax_prepare_n_impl(
     __gm__ float *sij_base, float scale_value, __gm__ bfloat16_t *pij_base, __gm__ float *mij_addr,
     __gm__ float *lij_addr, uint64_t n_blocks, uint64_t valid_len_last
 ) {
+    if (n_blocks == 0) {
+        return;
+    }
+
     constexpr int kAlignedRows = ((M * sizeof(float) + 31) / 32) * (32 / sizeof(float));
     constexpr int kScalarCols = 32 / sizeof(float);
     constexpr int kScalarRows = M / kScalarCols;
@@ -133,6 +137,9 @@ static __aicore__ void softmax_prepare_n_impl(
 
         TMULS(sijTile_A, sijTile_A, scale_value);
         TROWMAX(localMaxDN, sijTile_A, tmpTile);
+        // Release sijTile_A before the next iteration's TLOAD overwrites it (WAR sync).
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
 
         // TRESHAPE: ColMajor(M,1) → RowMajor(1,M) for element-wise TMAX
         TRESHAPE(localMaxRow, localMaxDN);
@@ -157,16 +164,22 @@ static __aicore__ void softmax_prepare_n_impl(
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
 
+    // Seed PIPE_V -> PIPE_MTE2 reverse-dependency flags for both ping-pong buffers.
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
+
     // Pre-load first sij tile into buffer A
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
     GlobalDataMxN sijGlobal_0(sij_base);
     TLOAD(sijTile_A, sijGlobal_0);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
     for (uint64_t i = 0; i < n_blocks; i++) {
+        const ::event_t cur_ev = (i % 2 == 0) ? EVENT_ID0 : EVENT_ID1;
         GlobalDataMxN_bf16 pijGlobal(pij_base + i * M * N);
 
         // Wait for current tile's TLOAD to complete
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, cur_ev);
 
         // TFILLPAD on current buffer if last block with partial valid length
         if (i == n_blocks - 1 && valid_len_last < static_cast<uint64_t>(N)) {
@@ -188,6 +201,8 @@ static __aicore__ void softmax_prepare_n_impl(
             TMULS(sijTile_B, sijTile_B, scale_value);
             TROWEXPANDSUB(pijTile, sijTile_B, globalMaxDN);
         }
+        // Release current sij buffer before a subsequent TLOAD overwrites it (WAR sync).
+        set_flag(PIPE_V, PIPE_MTE2, cur_ev);
         TEXP(pijTile, pijTile);
         TCVT(pijBf16Tile, pijTile, RoundMode::CAST_ROUND);
         TCVT(pijTile, pijBf16Tile, RoundMode::CAST_ROUND);
@@ -205,16 +220,23 @@ static __aicore__ void softmax_prepare_n_impl(
 
         // Prefetch next sij into alternate buffer (after TSTORE to avoid UB race)
         if (i + 1 < n_blocks) {
+            const ::event_t next_ev = ((i + 1) % 2 == 0) ? EVENT_ID0 : EVENT_ID1;
             set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
             wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE2, next_ev);
             GlobalDataMxN sijGlobal_next(sij_base + (i + 1) * M * N);
             if (i % 2 == 0) {
                 TLOAD(sijTile_B, sijGlobal_next);
             } else {
                 TLOAD(sijTile_A, sijGlobal_next);
             }
+            set_flag(PIPE_MTE2, PIPE_V, next_ev);
         }
     }
+
+    // Drain outstanding PIPE_V -> PIPE_MTE2 reverse-dependency flags from Pass 2
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
 
     // Compute final row sum from accumulated pij values
     TROWSUM(sumDN, sumAccTile, tmpTile);

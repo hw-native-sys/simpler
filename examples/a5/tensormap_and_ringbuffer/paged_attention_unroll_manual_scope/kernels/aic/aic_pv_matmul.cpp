@@ -57,6 +57,10 @@ static __aicore__ void pv_matmul_n_impl(
     __gm__ bfloat16_t *pij_base, __gm__ bfloat16_t *val_base, __gm__ float *oi_base, uint64_t n_blocks,
     __gm__ int32_t *bt, uint64_t bt_offset
 ) {
+    if (n_blocks == 0) {
+        return;
+    }
+
     using GlobalA = GlobalTensor<bfloat16_t, Shape<1, 1, 1, M, K>, pto::Stride<M * K, M * K, M * K, K, 1>>;
     using GlobalB = GlobalTensor<bfloat16_t, Shape<1, 1, 1, K, N>, pto::Stride<K * N, K * N, K * N, N, 1>>;
     using GlobalOut = GlobalTensor<float, Shape<1, 1, 1, M, N>, pto::Stride<M * N, M * N, M * N, N, 1>>;
@@ -101,23 +105,27 @@ static __aicore__ void pv_matmul_n_impl(
 
     for (uint64_t i = 0; i < n_blocks; i++) {
         int cur = static_cast<int>(i % 2);
-        GlobalA pijGlobal(pij_base + i * M * K);
-        GlobalB vjGlobal(val_base + bt[bt_offset + i] * K * N);
+        const ::event_t ev_a = static_cast<::event_t>(cur * 2);
+        const ::event_t ev_b = static_cast<::event_t>(cur * 2 + 1);
+        GlobalA pijGlobal(pij_base + i * static_cast<uint64_t>(M) * static_cast<uint64_t>(K));
+        GlobalB vjGlobal(
+            val_base + static_cast<uint64_t>(bt[bt_offset + i]) * static_cast<uint64_t>(K) * static_cast<uint64_t>(N)
+        );
 
         // Stage 1: TLOAD (MTE2: GM → L1[cur])
         // Wait for MTE1 to release L1[cur] (reverse dep from previous iteration)
         wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<::event_t>(cur));
         TLOAD(aMatTile[cur], pijGlobal);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);  // forward: A in L1 ready
+        set_flag(PIPE_MTE2, PIPE_MTE1, ev_a);  // forward: A in L1[cur] ready
         TLOAD(bMatTile[cur], vjGlobal);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);  // forward: B in L1 ready
+        set_flag(PIPE_MTE2, PIPE_MTE1, ev_b);  // forward: B in L1[cur] ready
 
         // Stage 2: TMOV (MTE1: L1[cur] → L0[cur])
         // Wait for M-pipe to release L0[cur] (reverse dep from previous iteration)
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<::event_t>(cur));
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);  // forward: wait A loaded
+        wait_flag(PIPE_MTE2, PIPE_MTE1, ev_a);  // forward: wait A[cur] loaded
         TMOV(aTile[cur], aMatTile[cur]);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);  // forward: wait B loaded
+        wait_flag(PIPE_MTE2, PIPE_MTE1, ev_b);  // forward: wait B[cur] loaded
         TMOV(bTile[cur], bMatTile[cur]);
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<::event_t>(cur));  // reverse: release L1[cur]
 

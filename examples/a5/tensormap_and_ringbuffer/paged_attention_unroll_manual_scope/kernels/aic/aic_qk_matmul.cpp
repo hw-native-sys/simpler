@@ -51,6 +51,10 @@ static __aicore__ void qk_matmul_n_impl(
     __gm__ bfloat16_t *qi_base, __gm__ bfloat16_t *key_base, __gm__ float *sij_base, uint64_t n_blocks,
     __gm__ int32_t *bt, uint64_t bt_offset
 ) {
+    if (n_blocks == 0) {
+        return;
+    }
+
     using GlobalA = GlobalTensor<bfloat16_t, Shape<1, 1, 1, M, K>, pto::Stride<M * K, M * K, M * K, K, 1>>;
     using GlobalB = GlobalTensor<bfloat16_t, Shape<1, 1, 1, K, N>, pto::Stride<K * N, K * N, K * N, 1, K>, Layout::DN>;
     using GlobalOut = GlobalTensor<float, Shape<1, 1, 1, M, N>, pto::Stride<M * N, M * N, M * N, N, 1>>;
@@ -79,8 +83,10 @@ static __aicore__ void qk_matmul_n_impl(
     TLOAD(aMatTile, qiGlobal);
 
     for (uint64_t i = 0; i < n_blocks; i++) {
-        GlobalB kjGlobal(key_base + bt[bt_offset + i] * N * K);
-        GlobalOut sijGlobal(sij_base + i * M * N);
+        GlobalB kjGlobal(
+            key_base + static_cast<uint64_t>(bt[bt_offset + i]) * static_cast<uint64_t>(N) * static_cast<uint64_t>(K)
+        );
+        GlobalOut sijGlobal(sij_base + i * static_cast<uint64_t>(M) * static_cast<uint64_t>(N));
 
         // Load only B each iteration (qi already in L1 from hoist)
         TLOAD(bMatTile, kjGlobal);
