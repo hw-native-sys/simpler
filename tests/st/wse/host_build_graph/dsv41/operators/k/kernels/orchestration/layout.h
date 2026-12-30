@@ -11,6 +11,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
@@ -22,12 +23,14 @@ struct Table {
     std::array<wse::CollectiveBuffer, N> buffers;
 };
 struct Layout {
-    uint32_t wk, partial, lanes, comm;
-    uint32_t gamma, sine, cosine, ht;
+    uint32_t delay, partial, lanes, comm;
+    uint32_t standalone, sine, cosine, reserved;
     uint32_t rope, output, records;
     uint32_t split[2], combined[2], first_row;
 };
 static_assert(sizeof(Layout) == 64);
+
+static_assert(offsetof(Layout, delay) == 0);
 
 struct CollectiveTables {
     uint8_t ready[64];

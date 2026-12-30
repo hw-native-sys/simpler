@@ -10,29 +10,31 @@
 """C2 host contracts. Production execution is covered by the separate A5 replay."""
 
 import os
+import runpy
 import sys
 import tempfile
 import unittest
+from io import StringIO
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
 from simpler_setup.kernel_compiler import KernelCompiler
-from tests.st.wse.host_build_graph.dsv41.cases.c1_retrieval import recipes as c1_recipes
-from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback import golden
-from tests.st.wse.host_build_graph.dsv41.cases.c2_compressor import recipes as compressor
-from tests.st.wse.host_build_graph.dsv41.cases.c2_retrieval import recipes
-from tests.st.wse.host_build_graph.dsv41.cases.common import layer_outputs
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import (
-    query_and_weight,
-)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import recipes as c2_recipes
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import RMS_NORM_EPS
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import query_and_weight
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
-from tests.st.wse.host_build_graph.dsv41.cases.engram import golden as engram_golden
-from tests.st.wse.host_build_graph.dsv41.cases.indexer_qw import recipes as qw
-from tests.st.wse.host_build_graph.dsv41.cases.layers import c2_recipes
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import recipes as layer_replay
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import layer_outputs
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c2_cache_writeback import golden
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import golden as layer_replay
+from tests.st.wse.host_build_graph.dsv41.cases.operators.c2_compressor import golden as compressor
+from tests.st.wse.host_build_graph.dsv41.cases.operators.engram import golden as engram_golden
+from tests.st.wse.host_build_graph.dsv41.cases.operators.engram import inputs as engram_inputs
+from tests.st.wse.host_build_graph.dsv41.cases.operators.indexer_qw import golden as qw
+from tests.st.wse.host_build_graph.dsv41.cases.operators.retrieval import golden as c1_recipes
+from tests.st.wse.host_build_graph.dsv41.cases.operators.retrieval import golden as recipes
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program as full
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as compressor_program
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_program
@@ -58,25 +60,42 @@ class C2Recipes(unittest.TestCase):
             np.testing.assert_array_equal(positions, np.arange(len(scores)))
 
     def test_full_build_enables_flash_norm(self):
+        import inspect  # noqa: PLC0415
+        from unittest.mock import Mock  # noqa: PLC0415
+
+        from tests.st.wse.host_build_graph.dsv41.operators.k import program as key  # noqa: PLC0415
+
+        front_impl = full.mla_program.mla_children
         with (
-            patch.object(full.mla_program, "children") as front,
-            patch.object(full.compressor, "children") as build_compressor,
-            patch.object(full, "qw_children") as qw_build,
-            patch.object(full.index_key, "children") as key,
-            patch.object(full.retrieval, "children"),
-            patch.object(full.attention, "children"),
-            patch.object(full, "compile_children"),
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(full.mla_program, "mla_children", return_value=[]) as front,
+            patch.object(full.compressor, "flash_norm_compiler") as norm,
+            patch.object(full.compressor, "CoreCallable"),
+            patch.object(full.compressor, "k_children", return_value=[(132, Mock())]) as key_build,
+            patch.object(full.index.q, "build_core") as q_build,
+            patch.object(full.index.weights, "build_core"),
+            patch.object(full.retrieval, "scan_children", return_value=[]),
+            patch.object(full.attention, "fa_children", return_value=[]),
+            patch.object(full.ffn, "local_tail_children", return_value=[]),
+            patch.object(full, "checked_children"),
+            patch.object(KernelCompiler, "compile_orchestration"),
         ):
-            built = full.build(build_dir="build")
-        self.assertNotIn("recipes_bf16", built["_layer"].options)
-        self.assertIs(front.call_args.kwargs["flash_norm"], True)
-        self.assertIs(qw_build.call_args.kwargs["fused_q"], True)
-        self.assertIs(key.call_args.kwargs["fused_k"], True)
-        self.assertIs(build_compressor.call_args.kwargs["flash_norm"], True)
+            full.build_full(build_dir=tmp)
+        self.assertNotIn("recipes_bf16", front.call_args.kwargs)
+        self.assertIs(
+            front.call_args.kwargs.get("flash_norm", inspect.signature(front_impl).parameters["flash_norm"].default),
+            True,
+        )
+        self.assertIs(q_build.call_args.kwargs["fused_q"], True)
+        self.assertIs(
+            key_build.call_args.kwargs.get("fused_k", inspect.signature(key.k_children).parameters["fused_k"].default),
+            True,
+        )
+        self.assertIs(norm.call_args.kwargs["flash_norm"], True)
 
     def test_qw_prepare_uses_fused_query_and_enforces_exact_rules(self):
         _, expected, rules = qw.prepare("fixed_batch")
-        old, _ = query_and_weight(qw.golden.make_inputs("fixed_batch"))
+        old, _ = query_and_weight(qw.make_inputs("fixed_batch"))
         old = old.reshape(8, 32, 68)
         for name, value in (("index_q", old[..., :64]), ("index_scale", old[..., 64:])):
             result = qw.tolerances.measure(value, expected[name], rules[name])
@@ -142,12 +161,24 @@ class C2Recipes(unittest.TestCase):
             ids = np.arange(512, dtype="i4")[None]
             ids[0, -2:] = last
             actual = dict(selected_ids=ids, index_q=np.ones(1, "u1"))
-            results = layer_replay.measure(None, actual, expected)
+            results = layer_replay.measure_replay(None, actual, expected)
             self.assertEqual(results["selected_positions"]["passed"], passed)
             self.assertFalse(results["index_q"]["passed"])
 
+    def test_retrieval_replay_cli(self):
+        for mode in ("c1", "c2"):
+            with (
+                patch.object(sys, "argv", ["golden", mode, "--help"]),
+                patch.object(sys, "stdout", StringIO()) as output,
+            ):
+                with self.assertRaises(SystemExit) as exit_status:
+                    runpy.run_path(recipes.__file__, run_name="__main__")
+            self.assertEqual(exit_status.exception.code, 0)
+            self.assertIn("--out", output.getvalue())
+            self.assertEqual("--compat-unused-indexer-imports" in output.getvalue(), mode == "c2")
+
     def test_retrieval_mla_reference_is_independent_of_device_ids(self):
-        inputs, expected = recipes.prepare("fixed_batch")
+        inputs, expected = recipes.prepare_c2("fixed_batch")
         fixed_ids = np.asarray(inputs["fixed_ids"])
         selected = [row[row >= 0] for row in fixed_ids]
         wse = recipes.attend(
@@ -162,12 +193,12 @@ class C2Recipes(unittest.TestCase):
         )
         self.assertTrue(np.any(wse != expected["attention"]))
         actual = dict(expected, selected_ids=np.full_like(fixed_ids, -1))
-        results = recipes.measure(inputs, actual, expected)
+        results = recipes.measure_c2(inputs, actual, expected)
         self.assertFalse(results["selected_positions"]["passed"])
         self.assertTrue(results["attention"]["passed"])
 
     def test_masked_engram_low_token_uses_flash_rms_and_separate_clamp(self):
-        inputs = engram_golden.make_inputs("masked")
+        inputs = engram_inputs.make_inputs("masked")
         expected = engram_golden.low_amplitude_reference(inputs)
         np.testing.assert_array_equal(expected, np.ones((80, 1, 256), "f4"))
         output = engram_golden.reference(inputs)["y"]
@@ -212,7 +243,7 @@ class C2Recipes(unittest.TestCase):
         ):
             compressor.compress(engine, inputs, hidden, angles)
             self.assertEqual(captured["eps"], 1e-6)
-            compressor.compress(engine, inputs, hidden, angles, rms_norm_eps=c2_recipes.RMS_NORM_EPS)
+            compressor.compress(engine, inputs, hidden, angles, rms_norm_eps=RMS_NORM_EPS)
             self.assertEqual(captured["eps"], 1e-20)
         self.assertEqual(captured["ops"].func, compressor._decomposed_pool)
 

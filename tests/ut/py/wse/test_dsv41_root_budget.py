@@ -14,7 +14,10 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.wse.chip_arg_limits import MAX_SCALAR_ARGS, MAX_SIGNATURE_ARGS, MAX_TENSOR_ARGS
 
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import physical_core_words, validate_root_budget
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import physical_core_words
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (
+    validate_root_budget,
+)
 
 
 @pytest.fixture(scope="module")

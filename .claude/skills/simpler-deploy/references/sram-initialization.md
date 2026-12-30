@@ -2,7 +2,7 @@
 
 Use this path for local L3 `wsesim` with `host_build_graph`, fixed memory
 and native SRAM visibility. Verify the selected integration tree provides
-`SramBinding` and, when used, `prepare_sram_peers` before using these examples.
+`SramBinding` and the selected communication entry before using these examples.
 If missing, record the dependency gap and resolve it before implementation.
 Keep supported mixed-domain paths distinct.
 Reject inaccessible sources before H2D. Never silently switch to GM staging,
@@ -11,7 +11,7 @@ split the submission or extend runtime limits to make a case fit.
 ## One owner per invocation
 
 Read the [binding contract](../../../../src/wse/docs/sram.md#initialize-local-sram-before-submission)
-and [peer table contract](../../../../src/wse/docs/sram-domain.md#prepare-a-peer-table-in-each-consumers-sram).
+and [ordered SRAM source contract](../../../../src/wse/docs/sram-domain.md#bind-ordered-sram-sources).
 A standalone program opens one batch and calls its operator's preparation.
 A layer opens one batch around the whole graph. Pass it to every child on the
 planning thread. The child registers views and writes only. Never nest
@@ -125,24 +125,29 @@ first_write,last_read_drain,reuse_or_release,retention_reason
 
 ## Prepare communication without publishing addresses at runtime
 
-For DSv4.1 use the [shared helper](../../../../tests/st/wse/host_build_graph/dsv41/common/peer_binding.py)
-inside the active batch. Supply nonempty contiguous operands from this batch.
-Source order defines logical rank, including repeats. Resolve each source
-from its own allocation and effective offset. Targets are writable, 8-byte
-aligned UINT8 views, one per consumer, disjoint from the sources.
+For the standalone DSv4.1 Indexer, prepare each existing exchange inside
+the active batch. Supply ordered pairs of exact source and destination
+[Endpoints](../../../../tests/st/wse/host_build_graph/dsv41/common/communication/tensor_transfer.py).
+For multicast, append a second destination on the same receiving Core.
+Include every synchronization participant, even a Core with no payload.
 
 ```python
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_sram_peers
+from tests.st.wse.host_build_graph.dsv41.common.communication import indexer_exchange
 
-tables = prepare_sram_peers(batch, name="partials", sources=partials, targets=targets)
-directory_inputs = tables.endpoints
+exchange = indexer_exchange.prepare(
+    batch, moves, device_ids=(device,), kernel=kernel_id, group=group_id, members=participants
+)
 ```
 
-Only the first `40 * len(partials)` bytes per target are written and returned
-as Tensors in target order. Pass the corresponding table to each consuming
-Block. The helper retains indirect operands. Use `batch.indirect_input(view)` for
-other indirect references. Preserve existing compact address formats where
-required. Neither retention nor a ready address establishes payload readiness.
+Each participant is a `(child, core)` pair with child zero. Empty moves
+return `None`. For a nonempty exchange, pass the stage in `exchange.arguments`
+through the owning entry, keeping its Tensor directions and Scalar order.
+When a stage shares a root with another stage, give `prepare` the existing
+`sources` or `destinations` column in binding order. Pass the corresponding
+typed views in that order to `indexer_exchange::submit`. This keeps each
+allocation bound once. Orchestration validates the actual byte ranges.
+Use `batch.indirect_input(view)` for any indirect reads outside the submitted
+Tensor fields. Order payload readiness and final consumption explicitly.
 
 Remove obsolete registrations, arguments, dependencies and generated bindings.
 Update stale tests and layout docs. Replace assertions on preparation kernel IDs

@@ -16,13 +16,13 @@
 
 namespace dsv41::c2_compressor {
 inline constexpr uint32_t Missing = UINT32_MAX;
-inline constexpr unsigned Wk = 64, Wg = Wk + 65536, Partial = Wg + 65536;
+inline constexpr unsigned Partial = 64;
 struct Layout {
     uint32_t reducer, pool, state, latent;
     uint32_t exchange, gamma, carry, next_carry, rotation, rotated, normalized, reserved[2];
     uint32_t slots[2], flags;
 };
-static_assert(sizeof(Layout) == Wk);
+static_assert(sizeof(Layout) == Partial);
 
 template <size_t N>
 struct Table {

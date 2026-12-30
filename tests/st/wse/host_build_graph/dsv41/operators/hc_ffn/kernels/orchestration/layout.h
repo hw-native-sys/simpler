@@ -49,4 +49,5 @@ static_assert(ALIGNMENT % REQ.alignment == 0 && SCRATCH % ALIGNMENT == 0 && PAYL
 constexpr wse::CollectiveBuffer buffer(uint32_t base) {
     return {base + PARTIAL, PAYLOAD, base + TOTAL, PAYLOAD, base + SCRATCH, SCRATCH_STRIDE, base + NOTIFY, COUNTERS};
 }
+static_assert(Z == 33088 && FFN_COEFF == 37184 && NORM == 37952 && IO_BYTES == 38976);
 }  // namespace layout

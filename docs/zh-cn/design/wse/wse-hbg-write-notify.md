@@ -10,7 +10,7 @@
 
 阶段一的开发和验收使用[标准 wsesim 配置](../../../../src/wse/platform/config/default_simulation.json)。一个 `Worker(WorkerSpec(2, device_id=0))` 绑定一个 `device_id`，管理 144 个 Core 和一个 GM 窗口。按每 36 个连续 Core 对应一个 Reticle 放置算子。四个[同步区域](../../../../src/wse/docs/groups-and-peer-dma.md#logical-ids-and-physical-synchronization-resources)共用一套 Calendar，跨 Reticle 的 SRAM 搬运仍是 Device 内跨核 DMA。区域划分决定 Group 资源范围，仿真结果不能据此推算跨 Reticle 的硬件时延。
 
-沿用 [`prepare`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 和 [`build_program`](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py) 的部署方式（详见 [`cases/c1_retrieval/test_c1_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 36 * (owner // 30) + owner % 30`。
+沿用 [Retrieval 的部署方式](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py)（详见 [`cases/operators/retrieval/test_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval/test_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 36 * (owner // 30) + owner % 30`。
 
 默认使用的物理 Core 为 0–29、36–65、72–101 和 108–137。迁移其他算子时，保留逻辑 rank、分片和归约顺序，让 Block、Group、Tensor、DMA 和接收端等待使用同一份物理映射。
 
@@ -21,7 +21,7 @@ Host 在[构图与绑定](../../../../src/wse/runtime/host_build_graph/host/runt
 - **图内中间 Tensor** 的所有读写都在本图内。Simpler 从首次写到最后一次使用管理存储，图内临时地址不能直接传给下一张图。
 - **跨图 Tensor** 由外部编排层持有底层存储，分别以外部输出和外部输入绑定到生产图与消费图。各图跟踪图内读写依赖，并从可分配空间中排除该存储。外部编排层须保证消费图读取前生产结果已可见，并在所有图中访问该存储的计算和 DMA 都结束后，才能释放或覆盖该存储。
 
-[L0 主路径](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/program.py) 使用[四 Device 测试配置](../../../../tests/st/wse/configs/l25_c1_reuse_30core.json)，一次分组提交生成四张设备图。每张图都包含完整的 [Gate → FFN](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/kernels/orchestration/output_chain.h) 依赖，两者之间无需 Host 等待。该配置可保留作数值对照。[DMA 引擎](../../../../src/wse/platform/sim/host/dma_engine.cpp)允许访问同一 GM 域内已映射的远端 SRAM。阶段一迁移的任务链须在一个 L2 Worker 上一次提交，所有 Reticle 的生产、搬运和消费节点都在同一张 HBG 内。
+[L0 主路径](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/program.py) 在单个 Device 上一次提交，图内包含完整的 [Gate → FFN](../../../../tests/st/wse/host_build_graph/dsv41/operators/ffn/kernels/orchestration/orchestration.h) 依赖，两者之间无需 Host 等待。[DMA 引擎](../../../../src/wse/platform/sim/host/dma_engine.cpp)允许访问同一 GM 域内已映射的远端 SRAM。阶段一迁移的任务链须在一个 L2 Worker 上一次提交，所有 Reticle 的生产、搬运和消费节点都在同一张 HBG 内。
 
 ### 显式通信 Task 是图中的读者和写者
 
@@ -145,7 +145,7 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 
 ### K216 Query 分发
 
-网络用例使用 MLA Prolog 的 [Query 搬运 K216](../../../../tests/st/wse/host_build_graph/dsv41/operators/mla_prolog/kernels/incore/query.cpp) 验证迁移。每个接收核按 head 顺序拼接 32 片各 1024 B 的数据。复用[已有的源分片和目标布局](../../../../tests/st/wse/host_build_graph/dsv41/operators/mla_prolog/kernels/orchestration/deploy.py)，将端点映射到同一 Device，再按片声明通信 Task。已迁移片段只发送一次，保留其他读者需要的同步。核对接收端 32 KiB 的内容和次序，防止将源核编号误作 head 顺序。
+网络用例使用 MLA Prolog 的 [Query 搬运 K216](../../../../tests/st/wse/host_build_graph/dsv41/operators/mla_prolog/kernels/incore/t216_query_gather.cpp) 验证迁移。每个接收核按 head 顺序拼接 32 片各 1024 B 的数据。复用[已有的源分片和目标布局](../../../../tests/st/wse/host_build_graph/dsv41/operators/mla_prolog/program.py)，将端点映射到同一 Device，再按片声明通信 Task。已迁移片段只发送一次，保留其他读者需要的同步。核对接收端 32 KiB 的内容和次序，防止将源核编号误作 head 顺序。
 
 [完整 K216 分发用例](../../../../tests/st/wse/host_build_graph/write_notify/query/test_query_delivery.py)以已完成投影的 BF16 Query 为输入。在默认映射下，64 个分片源向 8 个 token、每个 token 两组各 5 个接收核投递数据。一张 HBG 包含 2540 条跨核 WriteWithNotify、20 条同核复制和 80 个四 PE 消费 Task。检查每个接收核的 QK 输入排列与补齐行。该用例独立验证 K216 的数据交付，未运行上游投影、后续 QK 乘法与归约。
 
@@ -208,7 +208,7 @@ Host 将存储根按 Core 分组，用[公共 Heap Planner](../../../../src/comm
 
 ### 当前算子怎样使用本核 SRAM
 
-以 DSv4.1 [Sparse Attention](../../../../tests/st/wse/host_build_graph/dsv41/common/sparse_attn/sparse_attn_multi.hpp) 为例，算子已在本核 SRAM 中分片填充 `kv_block`，通过内部 `block.sync()` 交给 QK 和 PV 共用。迁移时，算子可在本核 workspace 中安排这类内部临时数据。供其他 Task 读取的输出由 Simpler 单独绑定。多个计算参与者共同生成一个输出时，后继通信行按声明的区域发送一次。L1 中已有可读的同版本视图可直接绑定，重用其物理空间必须等最后一个计算或 DMA 读者结束。
+以 DSv4.1 [Sparse Attention](../../../../tests/st/wse/host_build_graph/dsv41/operators/sparse_attn/kernels/incore/t134_sparse_attention.cpp) 为例，算子已在本核 SRAM 中分片填充 `kv_block`，通过内部 `block.sync()` 交给 QK 和 PV 共用。迁移时，算子可在本核 workspace 中安排这类内部临时数据。供其他 Task 读取的输出由 Simpler 单独绑定。多个计算参与者共同生成一个输出时，后继通信行按声明的区域发送一次。L1 中已有可读的同版本视图可直接绑定，重用其物理空间必须等最后一个计算或 DMA 读者结束。
 
 ### 两核 AllGather → GEMM 的并发目标
 
@@ -321,11 +321,11 @@ Host 按物理区间检查别名，覆盖源之前对仍在读取该区间的所
 
 ### 现有功能基线
 
-先运行[单 Device C1 Retrieval 用例](../../../../tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py)（默认 CI `--manual exclude` 覆盖 `history_513-remapped`；`--manual include` 覆盖含 `history_128k` 在内的完整矩阵），再核对底层 DMA、SRAM 绑定和手写通信场景。Retrieval 当前用一个计算 Task 的 120 个 Block 验证放置和数值。独立通信行和 WriteWithNotify 由下表的多 Task 用例另行验收。
+先运行[单 Device C1 Retrieval 用例](../../../../tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval/test_retrieval.py)（默认 CI `--manual exclude` 覆盖 `history_513-remapped`；`--manual include` 覆盖含 `history_128k` 在内的完整矩阵），再核对底层 DMA、SRAM 绑定和手写通信场景。Retrieval 当前用一个计算 Task 的 120 个 Block 验证放置和数值。独立通信行和 WriteWithNotify 由下表的多 Task 用例另行验收。
 
 ```sh
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual exclude
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/c1_retrieval/test_c1_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual include
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval/test_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual exclude
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval/test_retrieval.py --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --manual include
 python -m pytest tests/ut/py/wse --ut-arches wse
 python -m pytest tests/st/wse/host_build_graph/write_notify --platform wsesim --runtime host_build_graph --device 0 --require-pto-isa --enable-chip-swimlane 2
 python -m pytest tests/st/wse/host_build_graph/dma/test_dma_exchange.py --platform wsesim --device 0 --require-pto-isa

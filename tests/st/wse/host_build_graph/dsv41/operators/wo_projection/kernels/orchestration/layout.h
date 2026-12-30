@@ -11,9 +11,12 @@
 #pragma once
 namespace layout {
 constexpr unsigned ACTIVATION = 8 * (4096 + 128);
+constexpr unsigned PartialBytes = 8 * 5120 * sizeof(float);
 constexpr unsigned PARTIAL = 1024;
 constexpr unsigned SCRATCH = PARTIAL + 8 * 5120 * sizeof(float);
 constexpr unsigned InputPlan = 0, OutputPlan = 2048, Rows = OutputPlan + 16384;
 constexpr unsigned Workspace = Rows + 64 * 8 * 64 * sizeof(float);
 constexpr unsigned WEIGHT_BYTES = 4096 * 128 + 128 * 128 + 128 * 5120 + 5120 * 4;
+static_assert(Workspace == 149504 && WEIGHT_BYTES == 1216512);
+static_assert(SCRATCH == 164864 && ACTIVATION == 33792);
 }  // namespace layout

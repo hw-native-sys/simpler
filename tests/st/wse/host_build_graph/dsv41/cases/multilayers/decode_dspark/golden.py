@@ -15,15 +15,17 @@ import numpy as np
 from ....multilayers.l0_l39.program import schedule
 from ...common.golden.numerics import bf16
 from ...common.golden.vocabulary import reference_head
-from ...embedding.golden import embedding
-from ...layers.dspark_swa.moe import dspark_weights
-from ..dspark_drafter.golden import fixture
-from ..l0_l39.golden import Reference, make_inputs
+from ...layers.dspark_swa.inputs import dspark_weights
+from ...operators.embedding.golden import embedding
+from ..dspark_drafter.inputs import fixture
+from ..l0_l39.golden import Reference
+from ..l0_l39.inputs import make_inputs
 from .inputs import classifier, target
 
 
-def prepare(root):
+def prepare(root, *, first_mismatch=False):
     ids, table, gamma = target()
+    np.testing.assert_array_equal(ids, [76, 17, 42, 8, 29, 6, 33, 90])
     seq = Reference()
     seq.boundary = embedding(ids, table, 8)
     samples = []
@@ -38,11 +40,13 @@ def prepare(root):
             features.append(bf16(seq.boundary[0].mean(axis=1)))
     x, pre = seq.boundary
     f = np.concatenate(features, axis=1)
-    head = gamma, classifier(x, pre, gamma)
+    head = gamma, classifier(x, pre, gamma, first_mismatch=first_mismatch)
     predictions, h, z = reference_head(x, pre, *head, target=True)
+    fixed = (129279, 42, 8, 29, 6, 33, 90, 17) if first_mismatch else (17, 42, 8, 29, 6, 33, 90, 129279)
+    np.testing.assert_array_equal(predictions, fixed)
     mismatch = np.flatnonzero(predictions[:-1] != ids[1:])
     length = int(mismatch[0]) + 1 if mismatch.size else 8
-    assert length == 8
+    assert length == (1 if first_mismatch else 8)
     emitted = predictions[:length]
     weights, expected = fixture(int(emitted[-1]), f, length, wo_exponent=118)
     return (

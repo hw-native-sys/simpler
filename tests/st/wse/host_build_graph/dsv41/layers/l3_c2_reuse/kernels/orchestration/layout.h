@@ -1,0 +1,89 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#pragma once
+
+#include "orchestration_api.h"
+
+#include <array>
+#include <stdexcept>
+
+namespace dsv41::c2_reuse {
+inline constexpr unsigned Cores = 120;
+inline constexpr unsigned Workspace = 80;
+inline constexpr unsigned Pool = 360;
+inline constexpr unsigned OutputChain = 801;
+inline constexpr unsigned Models = 1521;
+inline constexpr unsigned Experts = 1641;
+inline constexpr unsigned Attention = 1771;
+
+struct Signature {
+    bool resident;
+    unsigned segments;
+    bool cross = false;
+
+    unsigned lanes() const { return segments / 8; }
+    unsigned pages() const {
+        // Only the CPU source reserves two record buffers per K134 reader.
+        return Attention + 192 + (cross ? 0 : resident ? 4 : 2 * segments);
+    }
+
+    unsigned tensors() const {
+        // The resident reader borrows four page replicas and consumes the producer's headers.
+        return pages() + 2 * segments;
+    }
+};
+
+inline Signature signature(const ChipTaskArgs &root) {
+    if (root.has_error() || root.scalar_count() || root.tensor_count() <= Pool)
+        throw std::invalid_argument("invalid C2 Reuse entry");
+    const auto &home = root.tensor(Pool).ref();
+    if (home.dtype != DataType::UINT8 || home.ndims != 2 || home.shapes[1] != 320 ||
+        (home.shapes[0] != 256 && home.shapes[0] != 65536) || home.strides[0] != 320 || home.strides[1] != 1)
+        throw std::invalid_argument("invalid C2 Reuse pool");
+    const unsigned segments = home.shapes[0] == 256 ? 8 : 32;
+    const Signature cpu{false, segments}, resident{true, segments};
+    const Signature roots{false, segments, true};
+    if (segments == 8 && root.tensor_count() == roots.tensors()) return roots;
+    if (root.tensor_count() == cpu.tensors()) return cpu;
+    if (root.tensor_count() == resident.tensors()) return resident;
+    throw std::invalid_argument("unexpected C2 Reuse root count");
+}
+
+class CoreSegments {
+public:
+    CoreSegments(const Tensor &root, unsigned core) :
+        root_(root) {
+        const auto window = rt_wse_local_sram(core);
+        const auto address = root.buffer.addr + root.start_offset;
+        if (root.dtype != DataType::UINT8 || root.ndims != 1 || root.strides[0] != 1 || address < window.base ||
+            address - window.base > window.bytes || root.nbytes() > window.bytes - (address - window.base) ||
+            (address - window.base) % 128 != 0)
+            throw std::invalid_argument("invalid C2 Reuse local column");
+    }
+
+    void take(Tensor &view, uint64_t length) {
+        if (!length) return;
+        const uint64_t start = (end_ + 127) & ~uint64_t{127};
+        if (start > root_.nbytes() || length > root_.nbytes() - start)
+            throw std::invalid_argument("C2 Reuse segment exceeds its local allocation");
+        end_ = start + length;
+        view = root_.slice(0, start, end_);
+    }
+
+    void finish() const {
+        if (end_ != root_.nbytes()) throw std::invalid_argument("unused bytes in C2 Reuse local column");
+    }
+
+private:
+    const Tensor &root_;
+    uint64_t end_ = 0;
+};
+}  // namespace dsv41::c2_reuse

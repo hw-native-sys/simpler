@@ -140,89 +140,46 @@ second run reuses the same binding with consecutive epochs. The test rejects
 foreign-domain addresses, invalid widths and misalignment. Sync-only DFX retains
 the target Device of remote words separately from the executing PE.
 
-DSv4.1 common peer bindings query native source visibility rather than treating
-all different Devices as GM traffic. Endpoint metadata retains physical source
-Device/Core and an explicit SRAM-visibility flag. The endpoint size is shared by
-all producers and parsers. Direct reads reserve no GM payload. Account separately
-for metadata, alignment and the bounded transport ABI placeholder.
+## Bind ordered SRAM sources
 
-Tensor transfers and native exchange plans require disjoint source and
-destination byte ranges across all groups and receivers. Row, segment and
-region gathers check the actual spans, including logical region offsets.
-Preparation rejects swaps and partial overlaps before any writes.
-Use separate storage for a snapshot if an exchange would overwrite an unread
-source. Disjoint same-domain transfers require no GM payload.
+The [DSv4.1 transfer program](../../../tests/st/wse/host_build_graph/dsv41/common/communication/tensor_transfer.py)
+checks each source against the selected Device's native mappings. Each
+`Endpoint` names an allocation, byte extent, child, physical Core and Device.
+A direct reader uses the source Tensor and reserves no GM payload. Specify
+separate contiguous spans for a discontiguous record. Keep the ordered
+Tensors for every candidate when the Kernel selects a source at run time.
 
-Native `Plan.launch()` binds every group before submitting any phase.
-When using a cached peer or region table directly, call `binding.bind(orch)`
-in each run before submitting the consumer. Binding checks every original
-candidate view, including indirect sources absent from the consumer arguments,
-and retains it through the run fence.
-Reallocating at the same address does not revive a freed identity. Explicit
-dependencies still order the producers, readers and next overwrite.
-
-For a mixed-domain plan, pass an explicit grant allocator to the common binding
-helper. It deduplicates exact source intervals and grants only invisible readers
-access to the corresponding source-owned GM pages. Rebind a cached plan's
-domain on each run and retain uploaded metadata through completion. Without
-authorization the binding fails before launch. See the peer-table, discontiguous
-region and whole-record checks in
-[test_dynamic_sources.py](../../../tests/st/wse/host_build_graph/shared_sync/test_dynamic_sources.py).
-
-## Prepare a peer table in each consumer's SRAM
-
-Use [prepare_sram_peers](../../../tests/st/wse/host_build_graph/dsv41/common/peer_binding.py)
-inside the program's [SRAM initialization batch](sram.md#initialize-local-sram-before-submission).
-Pass nonempty, ordered collections of contiguous views from that binding.
-Source order defines logical rank, including repeated sources. Each consumer
-gets a complete table. The helper checks physical Device, Core, window identity
-and byte extent through each consumer Device's native mapping. An unreachable
-source fails preparation before any transfer. This path reserves no GM table,
-transport or publication slots and submits no device tasks.
-
-This example places a borrowed input, a future output and a consumer arena
-on three Cores of one Device. The consumer reads two entries at byte offset
-128. For cross-Device reads, all participating Devices must share a memory
-domain. The [peer table tests](../../../tests/st/wse/host_build_graph/shared_sync/test_sram_peers.py)
-select `shared_domain_profile` for those cases.
+The following example prepares an existing standalone transfer on one Device.
+Both addresses belong to live local allocations. The owner registers the
+required batch widths, passes the handles to `plan.launch` in its L3 graph
+and holds both allocations until every consumer has finished.
 
 ```python
-from simpler.task_interface import DataType
-from simpler.wse import SramBinding
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import prepare_sram_peers
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Edge, Endpoint, prepare
 
-with SramBinding(worker) as binding:
-    live = binding.input(input_tensor, child=0, core=2)
-    partial = binding.output(
-        result.tensor((32,), DataType.FLOAT32), child=0, core=6, address=result
-    )
-    slot = arena + 128
-    target = binding.view(slot.tensor((96,), DataType.UINT8), child=0, core=3, address=slot)
-    peers = prepare_sram_peers(binding, name="partials", sources=(live, partial), targets=(target,))
-    (table,) = peers.endpoints
+source = Endpoint(result, 128, 0, 6, device)
+destination = Endpoint(arena + 128, 128, 0, 3, device)
+plan = prepare(worker, [Edge(source, destination)], [memory], device_ids=(device,), global_offset=0)
 ```
 
-Pass each target as a neutral, writable, 8-byte-aligned UINT8 view from
-`binding.view`. The helper registers the table prefix as an initialized
-input. Only the first `40 * len(sources)` bytes are initialized and
-returned as a flat Tensor in target order. This prefix must be disjoint
-from every source in the table. The example leaves the last 16 bytes available.
-The little-endian [Endpoint](../../../tests/st/wse/host_build_graph/dsv41/common/peer_binding.h)
-holds the actual SRAM address, zero publication address, logical byte count,
-physical Device, Core, visibility flag 1 and reserved word 0. It has no stride
-field. Split a gapped input into contiguous spans before encoding it.
+Transfer and exchange preparation reject source and destination overlap
+across all receivers, including swaps and partial overlaps. Adjacent spans
+are valid. The [Indexer exchange](../../../tests/st/wse/host_build_graph/dsv41/common/communication/indexer_exchange.py)
+uses an active [SRAM batch](sram.md#initialize-local-sram-before-submission).
+It binds contiguous input and output ranges inside their original allocations.
+The caller can supply ordered `sources` or `destinations` when those fields
+already belong to the entry. Pass the same ordered Tensor views to the C++
+exchange. Their dtype determines the byte offset of each view. Declare the
+original writable arguments as INOUT. Each receiver supplies the lengths and
+relative slices for its rows.
+Orchestration validates each range on the declared Core before building
+broadcast or pair operations. A producer must finish before its readers.
+The next overwrite waits for all readers, including communication completion.
 
-Preparation reads only source metadata. Declare a static source with
-`binding.input(source, data=payload)` in the same batch. The helper uses
-`binding.indirect_input` to keep allocations alive. Callers declare the
-roles of the source ranges and pass the returned table to the native
-consumer. On every `binding.launch(root)`, the binding revalidates
-the original allocations and retains the indirect sources and tables through
-Run cleanup. The application must order producer completion, every reader
-and the next overwrite. Express dependencies on Kernel invocations and use
-same-domain Group synchronization for cross-Device readiness and acknowledgement.
-
-Keep the table intact across replays. Before changing membership, layout or
-allocations, wait for every reader, close the old binding and prepare fresh
-tables. Reallocating at the same address changes the allocation identity.
-If initialization fails, discard the binding and repeat the entire batch.
+For mixed domains, provide a grant allocator for source-owned GM pages.
+Only readers outside the source domain need grants. Each run binds the
+cached domain before submitting the publication and consumption phases.
+A revoked grant or a replacement allocation at the same address invalidates
+the corresponding inputs. Wait for the last reader before release or rebind.
+See the [mixed source tests](../../../tests/st/wse/host_build_graph/shared_sync/test_dynamic_sources.py)
+and [SRAM replay tests](../../../tests/st/wse/host_build_graph/shared_sync/test_sram_peers.py).

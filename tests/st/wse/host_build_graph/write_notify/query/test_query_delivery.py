@@ -17,8 +17,13 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import bf16_bytes
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES_PER_DEVICE, DEFAULT_CORE_IDS, FA_GROUPS, RETICLES
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16_bytes
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
+    CORES_PER_DEVICE,
+    DEFAULT_CORE_IDS,
+    FA_GROUPS,
+    RETICLES,
+)
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]

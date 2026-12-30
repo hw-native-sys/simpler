@@ -13,49 +13,24 @@ from dataclasses import replace
 
 import numpy as np
 
-from ...common.golden import engram, generated_inputs, layer_math
-from ...common.golden.backbone import sample
-from ...common.golden.index_history import with_index_history
-from ...layers.l0_swa.golden import make_inputs as swa_inputs
-from ...layers.l2_c2_full.golden import input_options as c2_options
-from ...layers.l20_c1_full.golden import input_options as c1_options
+from ...common.golden import layer_math
 from ...layers.l25_c1_reuse.golden import evaluate as evaluate_reuse
+from ...operators.engram import golden as engram
 from ..l20_l24_l25.golden import remote_expert_outputs, with_boundary, x_shards
 
 
-def make_inputs(step, root, *, wo_exponent=123):
-    """Keep the source visibility convention and generate distinct per-layer matrices."""
-    i = step.layer
-    if step.family == "swa":
-        options = swa_inputs("l0_swa").options.copy()
-    elif i < 20:
-        options = c2_options("l2_c2_full")
-        options.update(source_layer=step.cache, compressed_pool_offset=(2048 + step.cache) << 20)
-    else:
-        options = c1_options("l20_c1_full")
-    options.update(layer=i, seed=41080 + i, expert_seed=41112 + i, index_seed=41083 + i)
-    if step.family.endswith("_reuse"):
-        options["connected_index"] = False
-    inp = sample(options)
-    if inp.index is not None:
-        inp = with_index_history(inp)
-    if step.cache is not None and step.cache != i:
-        # Give readers a different private mapping so a stale page table is observable.
-        inp.attention["table"] = inp.attention["table"][::-1].copy()
-    # The visible positions are 1..8 in C2 and 8..15 in SWA and C1.
-    rng = np.random.default_rng([41080, i])
-    start = options.get("index_start", 8)
-    generated_inputs._binary(
-        root / "window", initial=generated_inputs._window(rng), slots=np.arange(start, start + 8, dtype="<u4")
-    )
-    for name, n, k in (("projection", 32768, 1280), ("kv_projection", 512, 5120)):
-        generated_inputs._weights(rng, root / name, (n // 32, k, 32), (k // 64, n, 2), 123)
-        inp.options[name] = str(root / name)
-    generated_inputs._rope(root / "wo/D96", inverse=True)
-    generated_inputs._weights(rng, root / "wo/D99", (8, 32, 4096, 32), (8, 64, 1024, 2), wo_exponent)
-    generated_inputs._weights(rng, root / "wo/D102", (160, 8192, 32), (128, 5120, 2), wo_exponent)
-    inp.options.update(cache_capture=str(root / "window"), capture_root=str(root / "wo"))
-    return inp
+def layer_sources(layer):
+    """Independent EP128 source generations in model execution order."""
+    if not 0 <= layer < 40:
+        raise ValueError("invalid backbone layer")
+    if layer < 2:
+        return "swa", None, None
+    if layer < 20:
+        producer = max(n for n in (2, 8, 14) if n <= layer)
+        return ("c2_full" if layer == producer else "c2_reuse"), producer, producer
+    selection = max(n for n in (20, 24, 28, 32, 36) if n <= layer)
+    family = "c1_full" if layer == 20 else "c1_reindex" if layer == selection else "c1_reuse"
+    return family, 20, selection
 
 
 def _evaluate(step, inp):
@@ -73,6 +48,8 @@ class Reference:
         self.cache = {}
 
     def advance(self, step, inp, remote=None):
+        if tuple(step[1:]) != layer_sources(step.layer):
+            raise ValueError(f"L{step.layer} generation mismatch")
         logical = with_boundary(inp, *self.boundary, self.cache) if self.boundary is not None else inp
         if step.cache is not None and step.cache != step.layer:
             # Pool and page table belong to the same generation, including on a rescan.

@@ -14,8 +14,8 @@ from typing import TypedDict
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.c2_cache_writeback.verification import assert_cache_graph
-from tests.st.wse.host_build_graph.dsv41.common.c1_cache import initial_segments
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c2_cache_writeback.verification import assert_cache_graph
+from tests.st.wse.host_build_graph.dsv41.operators.k.program import initial_segments
 
 
 class _Graph(TypedDict):
@@ -40,15 +40,15 @@ def _chain(kernels, blocks) -> _Graph:
 @pytest.mark.parametrize("compressor", (60, 61))
 def test_cross_page_probe_acknowledges_both_batches(child, compressor):
     parameters = dict(child=child, compression=compressor, batches=2, scan=False)
-    graph = (
-        _chain([compressor, 62, 62], [20, 30, 30])
-        if child
-        else _chain([compressor, 132, 62, 132, 62], [20, 8, 30, 8, 30])
-    )
+    graph = _chain([compressor, 132, 62, 132, 62], [80, 8, 120, 8, 120])
+    if child:
+        with pytest.raises(AssertionError):
+            assert_cache_graph(graph, **parameters)
+        return
     result = assert_cache_graph(graph, **parameters)
-    assert result[str(2**60)] == (compressor, 20)
-    assert result[str(2**60 + (2 if child else 4))] == (62, 30)
-    edge = graph["edges"][1 if child else 2]
+    assert result[str(2**60)] == (compressor, 80)
+    assert result[str(2**60 + 4)] == (62, 120)
+    edge = graph["edges"][2]
     edge["source"] = "automatic"
     with pytest.raises(AssertionError, match="missing explicit"):
         assert_cache_graph(graph, **parameters)
@@ -56,7 +56,7 @@ def test_cross_page_probe_acknowledges_both_batches(child, compressor):
 
 @pytest.mark.parametrize("fault", ["extra_writer", "duplicate", "cycle", "missing_owner"])
 def test_reject_wrong_midpoint_graph(fault):
-    graph = _chain([132, 62], [8, 30])
+    graph = _chain([132, 62], [8, 120])
     parameters = dict(child=0, compression=None, batches=1, scan=False)
     assert_cache_graph(graph, **parameters)
     if fault == "extra_writer":
@@ -69,14 +69,14 @@ def test_reject_wrong_midpoint_graph(fault):
         graph["edges"].append(dict(pred=str(2**60 + 1), succ=str(2**60), source="explicit"))
         error = "cycle"
     else:
-        graph["tasks"][0]["block_num"] = 29
+        graph["tasks"][0]["block_num"] = 119
         error = "incorrect cache roles"
     with pytest.raises(AssertionError, match=error):
         assert_cache_graph(graph, **parameters)
 
 
 def test_scan_requires_both_projection_and_cache_completion():
-    graph = _chain([61, 132, 62, 131, 130, 130, 138], [20, 8, 30, 20, 16, 30, 30])
+    graph = _chain([61, 132, 62, 131, 130, 130, 138], [80, 8, 120, 80, 64, 120, 120])
     graph["edges"].append(dict(pred=str(2**60 + 2), succ=str(2**60 + 6), source="explicit"))
     parameters = dict(child=0, compression=61, batches=1, scan=True)
     assert_cache_graph(graph, **parameters)

@@ -15,25 +15,45 @@ from typing import NamedTuple
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.common.deployment import EXPERT_UP
-from tests.st.wse.host_build_graph.dsv41.layers.sources import layer_sources
-
-from ...ffn import golden as ffn_golden
-from ...gate.golden import gate
-from ...hc_ffn.golden import HC_EPS, hc_ffn
-from ...layers.production_moe import moe_outputs
-from . import engram, remote_experts
-from .attention import attend, c1_reuse_attention, read_bf16, rotate, update_window, window_projection, wo
-from .cann_hc import RMS_NORM_EPS, hc_post, hc_pre, hc_pre_rms, recipes_rms_norm
-from .experts import route_capacity
-from .gate import gate_reference, select_from_logits
-from .index_encoding import fp4_pack
-from .index_projection import fused_query_packet, latent, norm
-from .index_search import dequant, main_cache_encoding, position_scores
-from .mix import attention_coefficients, hc_results, owner_norm
-from .numerics import bf16, mx_decode, mx_quantize, rms_norm
-from .projection import qa_projection, recipes_mx_dot
-from .quant import quantize
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import experts as remote_experts
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import (
+    attend,
+    c1_reuse_attention,
+    qa_projection,
+    read_bf16,
+    recipes_mx_dot,
+    rotate,
+    update_window,
+    window_projection,
+    wo,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import (
+    RMS_NORM_EPS,
+    hc_post,
+    hc_pre,
+    hc_pre_rms,
+    recipes_rms_norm,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.experts import moe_outputs, route_capacity
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import (
+    fp4_pack,
+    fused_query_packet,
+    latent,
+    norm,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import (
+    dequant,
+    main_cache_encoding,
+    position_scores,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import (
+    bf16,
+    mx_decode,
+    mx_quantize,
+    quantize,
+    rms_norm,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import EXPERT_UP
 
 
 class LayerTolerance(NamedTuple):
@@ -136,6 +156,12 @@ def swa_ffn_inputs(cfg):
 
 def evaluate_swa(inputs, *, observations=None):
     """Project the logical SWA inputs once for both WSE checks and Recipes replay."""
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.gate.golden import gate  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.hc_ffn.golden import (  # noqa: PLC0415
+        HC_EPS,
+        hc_ffn,
+    )
+
     cfg = inputs.options
     x, pre, fn, gamma, scale, bias, w, ws = inputs.front[0]
     mixing = hc_pre_rms(x, pre, fn, gamma, scale, bias, norm_eps=RMS_NORM_EPS, hc_eps=HC_EPS)
@@ -182,6 +208,8 @@ def evaluate_swa(inputs, *, observations=None):
 
 
 def _evaluate_c1_reuse(inputs):
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.gate.golden import gate_reference  # noqa: PLC0415
+
     cfg = inputs.options
     layer = cfg["layer"]
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
@@ -309,7 +337,10 @@ def _recipes_update_window(kv, gamma, cos, sin, initial, slots):
 
 def _recipes_source_cache(cfg, hidden, attention, sample, observations=None):
     """Compute the source cache with the layer-specific compressor and K prologue."""
-    from .k_reference import decode, sylvester  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import decode  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import (  # noqa: PLC0415
+        k_sylvester as sylvester,
+    )
 
     ratio, start = cfg["index_ratio"], cfg["index_start"]
     _, _, _, wk, wg, gamma, state, _ = sample["operands"]
@@ -375,7 +406,10 @@ def fused_index_cache(latent, start, ratio, attention, history):
 
 def recipes_query_packet(qr_val, qweights, cs_q, options=None):
     """Build the per-token (tokens, 32, 68) Indexer Q handoff packet aligned with Q/indexer_qw."""
-    from .k_reference import decode, sylvester  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import decode  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import (  # noqa: PLC0415
+        k_sylvester as sylvester,
+    )
 
     cfg = options or {}
     qr_f64 = np.asarray(qr_val, dtype=np.float64)
@@ -415,7 +449,7 @@ def _recipes_select_ids(cfg, qr, hidden, sample, split_k, split_s, split_pages, 
     if observations is not None:
         observations.update(index_q=packet[..., :64], index_scale=packet[..., 64:], index_weights=head_w)
     if split_pages is not None:
-        from .retrieval import ordered_ids  # noqa: PLC0415
+        from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import ordered_ids  # noqa: PLC0415
 
         if observations is not None:
             counts = (start + np.arange(1, len(qr) + 1)) // ratio
@@ -464,6 +498,9 @@ def _recipes_select_ids(cfg, qr, hidden, sample, split_k, split_s, split_pages, 
 
 def evaluate_recipes(inputs, *, a5_mla=False, a5_mhc=False, wse_mhc=False, owner_front=False, observations=None):
     """End-to-end Recipes evaluation for C2 Full and Reuse, C1 Full and C1 Reindex."""
+    from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import layer_sources  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.gate.golden import select_from_logits  # noqa: PLC0415
+
     cfg = inputs.options
     layer = cfg["layer"]
     cache_dir = Path(cfg.get("rotated_cache_by_layer", {}).get(str(layer), cfg["cache_capture"]))
@@ -745,6 +782,8 @@ def measure_layer_fp4(name, actual, expected, inputs):
 
 def _measure_expert_rows(actual, reference, count):
     """Keep one archive observation per slot with independent budgets per valid row."""
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.ffn import golden as ffn_golden  # noqa: PLC0415
+
     if actual.shape != reference.shape or actual.dtype != reference.dtype:
         return _measure_layer_tensor(actual, reference)
     rows = int(count[0, 0].view("<u8")[0])
@@ -809,6 +848,9 @@ def check_layer_precision(
 
 
 def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, owner_front=False, observations=None):
+    from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import layer_sources  # noqa: PLC0415
+    from tests.st.wse.host_build_graph.dsv41.cases.operators.engram import golden as engram  # noqa: PLC0415
+
     layer = inp.options["layer"]
     inp, engram_y = engram.apply_to_layer(inp)
     family = layer_sources(layer)[0]
@@ -832,6 +874,8 @@ def layer_reference(inp, *, a5_mla=False, a5_mhc=False, wse_mhc=False, owner_fro
 
 
 def layer_outputs(inp, result):
+    from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import layer_sources  # noqa: PLC0415
+
     layer = inp.options["layer"]
     expected = tail_outputs(inp, result)
     (family, _, _) = layer_sources(layer)
@@ -851,3 +895,94 @@ def layer_outputs(inp, result):
                 candidates = [np.arange((len(row) + 7) // 8) for row in result["ids"]]
             expected["candidate_blocks"] = headers(candidates, 2048)
     return expected
+
+
+def owner_norm(y, gamma):
+    """HC Norm sums two 32-lane halves per owner, then the 80 owners in rank order."""
+    halves = (y * y).reshape(8, 80, 2, 32)
+    sums = np.add.accumulate(halves, axis=-1)[..., -1]
+    total = np.add.accumulate(sums[:, :, 0] + sums[:, :, 1], axis=1)[:, -1:]
+    inverse = np.float32(1) / np.sqrt(total * np.float32(1 / 5120) + np.float32(1e-20))
+    return bf16((y * inverse) * gamma)
+
+
+def hc_results(x, pre, fn, gamma, scale, bias, hf32=True, *, attention_cube=None):
+    y = bf16((x * pre[:, :, None]).sum(1))
+    norm = bf16((y / np.sqrt((y * y).mean(1, keepdims=True) + np.float32(1e-20))) * gamma)
+    if attention_cube is not None:
+        coeff = attention_coefficients(x, fn, scale, bias, attention_cube)
+        return dict(y=y, norm=norm, coefficients=coeff)
+    # Scalar reference with a power-of-two step, independent of the bit-mask
+    # used by the application when packing the arch35 matrix input.
+    exponent = np.frexp(fn)[1]
+    step = np.exp2(np.maximum(exponent - 1, -126) - 10, dtype=np.float64)
+    if hf32:
+        fn = np.copysign(np.floor(np.abs(fn) / step + 0.5) * step, fn).astype(np.float32)
+    # Downstream mixed coefficients use the original four streams, while the
+    # attention input uses the previous sublayer's pre_mix.
+    flat = x.reshape(8, 20480)
+    rsqrt = 1 / np.sqrt((flat * flat).mean(axis=-1, keepdims=True) + np.float32(1e-20))
+    v = (flat @ fn.reshape(24, -1).T) * rsqrt
+    next_pre = 1 / (1 + np.exp(-(v[:, :4] * scale[0] + bias[:4]))) + 1e-6
+    post = 2 / (1 + np.exp(-(v[:, 4:8] * scale[1] + bias[4:8])))
+    mat = (v[:, 8:] * scale[2] + bias[8:]).reshape(8, 4, 4)
+    mat = np.exp(mat - mat.max(2, keepdims=True))
+    mat = mat / mat.sum(2, keepdims=True) + 1e-6
+    mat /= mat.sum(1, keepdims=True) + 1e-6
+    for _ in range(19):
+        mat /= mat.sum(2, keepdims=True) + 1e-6
+        mat /= mat.sum(1, keepdims=True) + 1e-6
+    coeff = np.concatenate((next_pre, post, mat.reshape(8, 16)), axis=1)
+    return dict(y=y, norm=norm, coefficients=coeff)
+
+
+def attention_coefficients(x, fn, scales, bias, cube):
+    """Evaluate the 80 contiguous K64 owners in FP32 reduction order."""
+    # The projection consumes HF32 weights; a Cube owner uses a high BF16 and a residual BF16.
+    step = np.exp2(np.maximum(np.frexp(fn)[1] - 1, -126).astype("f8") - 10)
+    weights = np.copysign(np.floor(np.abs(fn) / step + 0.5) * step, fn).astype("f4")
+    high = (weights.view("<u4") & np.uint32(0xFFFF0000)).view("<f4")
+    low = weights - high
+
+    def sum_lanes(values):
+        return np.add.accumulate(values, axis=-1)[..., -1]
+
+    total = np.zeros((8, 24), "f4")
+    sum_square = np.zeros((8, 1), "f4")
+    for first in range(0, 5120, 64):
+        k = slice(first, first + 64)
+        subtotal = np.zeros_like(total)
+        for stream in range(4):
+            values = x[:, stream, None, k]
+            if cube:
+                hi = sum_lanes(values * high[None, :, stream, k])
+                lo = sum_lanes(values * low[None, :, stream, k])
+                subtotal += hi + lo
+            else:
+                terms = values * weights[None, :, stream, k]
+                subtotal += sum_lanes(terms[:, :, :32])
+                subtotal += sum_lanes(terms[:, :, 32:])
+        total += subtotal
+        sq = x[:, :, k] ** 2
+        terms = (sq[:, 0] + sq[:, 1]) + (sq[:, 2] + sq[:, 3])
+        sum_square[:, 0] += sum_lanes(terms[:, :32]) + sum_lanes(terms[:, 32:])
+
+    inv = np.float32(1) / np.sqrt(sum_square * np.float32(1 / 20480) + np.float32(1e-20))
+    scale = scales[[0] * 4 + [1] * 4 + [2] * 16]
+    # The scalar coefficient epilogue fuses the final multiply and bias add.
+    logits = ((total * inv).astype("f8") * scale.astype("f8") + bias.astype("f8")).astype("f4")
+
+    def exp(values):
+        return np.exp(values.astype("f8")).astype("f4")
+
+    result = logits.copy()
+    result[:, :8] = np.array([1] * 4 + [2] * 4, "f4") / (np.float32(1) + exp(-logits[:, :8]))
+    result[:, :4] += np.float32(1e-6)
+    matrix = result[:, 8:].reshape(8, 4, 4)
+    matrix[:] = exp(matrix - matrix.max(axis=2, keepdims=True))
+    matrix[:] = matrix / sum_lanes(matrix)[:, :, None] + np.float32(1e-6)
+    for iteration in range(20):
+        if iteration:
+            matrix[:] = matrix / (sum_lanes(matrix)[:, :, None] + np.float32(1e-6))
+        matrix[:] = matrix / (sum_lanes(matrix.transpose(0, 2, 1))[:, None, :] + np.float32(1e-6))
+    return result

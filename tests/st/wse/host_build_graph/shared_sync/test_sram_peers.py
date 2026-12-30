@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Direct per-Core SRAM peer directories, including indirect reads and reuse."""
+"""Bounded SRAM views, indirect reads and reuse."""
 
 import json
 import os
@@ -23,11 +23,11 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TaskCompletion, TensorArgType
 from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.common import peer_binding
+from tests.st.wse.host_build_graph.dsv41.common.communication import tensor_transfer
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
 from tests.st.wse.host_build_graph.shared_sram.program import upload
-from tests.st.wse.host_build_graph.shared_sync.test_dynamic_sources import register
+from tests.st.wse.host_build_graph.shared_sync.test_dynamic_sources import read_args, register
 
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
@@ -54,31 +54,40 @@ def test_all_64_sources_on_80_cores(st_device_ids, st_platform, arena):
         runtime="host_build_graph",
     ) as worker:
         worker.init()
-        sources, targets, expected, frames = [], [], [], []
-        with SramBinding(worker) as binding:
-            for rank in range(80):
-                child, core = rank % 4, (7 * (rank // 4) + 5) % 30
-                offset = 8 * (rank + 1)
-                if rank < 64:
-                    source = allocate(worker, child, core, offset + 128) + offset
-                    size = rank + 1
-                    sources.append(binding.input(source.tensor((size,), DataType.UINT8), child=child, core=core))
-                    expected.append((source.base, 0, size, devices[child], core, 1, 0))
-                prefix, suffix = (offset, 16) if arena else (0, 0)
-                frame = allocate(worker, child, core, prefix + 2560 + suffix)
-                if arena:
-                    upload(worker, frame, np.full(prefix + 2560 + suffix, 0xA5, dtype=np.uint8))
-                targets.append(view(binding, child, core, frame + prefix, 2560 + suffix))
-                frames.append((frame, prefix, suffix))
-            peers = peer_binding.prepare_sram_peers(binding, name="parts", sources=sources[::-1], targets=targets)
+        memories = [worker.device_memory(worker_id=i) for i in range(4)]
+        sources, targets, frames = [], [], []
+        total = sum(range(1, 65))
+        for rank in range(80):
+            child, core = rank % 4, (7 * (rank // 4) + 5) % 30
+            offset = 8 * (rank + 1)
+            if rank < 64:
+                source = allocate(worker, child, core, offset + 128) + offset
+                sources.append(tensor_transfer.Endpoint(source, rank + 1, child, core, devices[child]))
+            prefix, suffix = (offset, 16) if arena else (0, 0)
+            frame = allocate(worker, child, core, prefix + total + suffix)
+            upload(worker, frame, np.full(prefix + total + suffix, 0xA5, dtype=np.uint8))
+            targets.append(tensor_transfer.Endpoint(frame + prefix, total, child, core, devices[child]))
+            frames.append((frame, prefix + total + suffix))
 
-        for tensor, (frame, prefix, suffix) in zip(peers.endpoints, frames, strict=True):
-            assert tensor.buffer.identity == frame.identity and tensor.byte_offset == prefix
-            assert tuple(tensor.shapes) == (2560,) and DataType(tensor.dtype) == DataType.UINT8
-            data = read(worker, frame, prefix + 2560 + suffix)
-            assert data[:prefix] == b"\xa5" * prefix and data[prefix + 2560 :] == b"\xa5" * suffix
-            assert list(struct.iter_unpack("<QQQIIII", data[prefix : prefix + 2560])) == expected[::-1]
-        binding.close()
+        edges = []
+        for target in targets:
+            cursor = 0
+            for source in reversed(sources):
+                edges.append(tensor_transfer.Edge(source, target.slice(cursor, source.nbytes)))
+                cursor += source.nbytes
+        plan = tensor_transfer.prepare(worker, edges, memories, global_offset=0, device_ids=devices)
+        assert not plan.publications and plan.domain is None
+        for child in range(4):
+            actual = (row for group in plan.consumptions for row in group[child])
+            expected = (edge for edge in edges if edge.target.child == child)
+            for (src, dst, core), edge in zip(actual, expected, strict=True):
+                assert core == edge.target.core
+                for tensor, endpoint in ((src, edge.source), (dst, edge.target)):
+                    assert tensor.buffer.identity == endpoint.address.identity
+                    assert tensor.byte_offset == endpoint.tensor().byte_offset
+                    assert tuple(tensor.shapes) == (endpoint.nbytes,)
+        for frame, size in frames:
+            assert read(worker, frame, size) == b"\xa5" * size
 
 
 @pytest.fixture
@@ -95,29 +104,37 @@ def worker(st_device_ids, st_platform):
 @pytest.mark.usefixtures("shared_domain_profile")
 def test_rank_lists_use_only_the_valid_prefix_of_each_slot(worker, st_device_ids):
     counts = (91, 120, 80, 80, 84, 44, 80, 80, 80, 40)
-    arena = allocate(worker, 1, 6, len(counts) * 4800)
-    upload(worker, arena, np.full(len(counts) * 4800, 0xA5, dtype=np.uint8))
+    stride = 120 * 64
+    arena = allocate(worker, 1, 6, len(counts) * stride)
+    upload(worker, arena, np.full(len(counts) * stride, 0xA5, dtype=np.uint8))
     addresses = [allocate(worker, 0, 3, 64) for _ in range(119)]
-    addresses.insert(7, addresses[-1])
     with SramBinding(worker) as binding:
-        sources = [binding.input(a.tensor((64,), DataType.UINT8), child=0, core=3) for a in addresses]
-        for slot, count in enumerate(counts):
-            target = view(binding, 1, 6, arena + slot * 4800, 4800)
-            peers = peer_binding.prepare_sram_peers(
-                binding, name=f"slot{slot}", sources=sources[:count], targets=[target]
-            )
-            assert tuple(peers.endpoints[0].shapes) == (40 * count,)
-    binding.launch(lambda *_: None).wait(timeout=30)
+        for i, address in enumerate(addresses):
+            source = binding.input(view(binding, 0, 3, address, 64), data=bytes([i]) * 64)
+            binding.indirect_input(source)
+    addresses.insert(7, addresses[-1])
+    sources = [tensor_transfer.Endpoint(a, 64, 0, 3, st_device_ids[0]) for a in addresses]
+    edges = []
     for slot, count in enumerate(counts):
-        data = read(worker, arena + slot * 4800, 4800)
-        assert list(struct.iter_unpack("<QQQIIII", data[: 40 * count])) == [
-            (a.base, 0, 64, st_device_ids[0], 3, 1, 0) for a in addresses[:count]
-        ]
-        assert data[40 * count :] == b"\xa5" * (4800 - 40 * count)
+        target = tensor_transfer.Endpoint(arena + slot * stride, count * 64, 1, 6, st_device_ids[1])
+        for i, source in enumerate(sources[:count]):
+            edges.append(tensor_transfer.Edge(source, target.slice(i * 64, 64)))
+    memories = [worker.device_memory(worker_id=i) for i in range(4)]
+    plan = tensor_transfer.prepare(worker, edges, memories, global_offset=0, device_ids=st_device_ids)
+    assert not plan.publications and plan.domain is None
+    # Each prefix has exactly the requested number of writes. Duplicate sources keep both positions.
+    actual = (row for group in plan.consumptions for row in group[1])
+    for (source, target, core), edge in zip(actual, edges, strict=True):
+        assert source.buffer.identity == edge.source.address.identity
+        assert target.buffer.identity == arena.identity and core == 6
+        assert target.byte_offset == edge.target.tensor().byte_offset and tuple(target.shapes) == (64,)
+    binding.launch(lambda *_: None).wait(timeout=30)
+    assert read(worker, addresses[7], 64) == bytes([118]) * 64
     binding.close()
+    assert read(worker, arena, len(counts) * stride) == b"\xa5" * (len(counts) * stride)
 
 
-def test_directory_shares_preflight_and_failure_with_inputs(worker, st_device_ids):
+def test_preflight_and_failure_with_adjacent_inputs(worker, st_device_ids):
     frame = allocate(worker, 0, 2, 64)
     upload(worker, frame, np.full(64, 0xA5, dtype=np.uint8))
 
@@ -125,15 +142,14 @@ def test_directory_shares_preflight_and_failure_with_inputs(worker, st_device_id
         with binding:
             source = view(binding, 0, 2, frame, 8)
             binding.input(source, data=b"abcdefgh")
-            target = view(binding, 0, 2, frame + 8, 56)
-            peer_binding.prepare_sram_peers(binding, name="parts", sources=[source], targets=[target])
+            binding.input(view(binding, 0, 2, frame + 8, 40), data=bytes(range(40)))
             binding.input(view(binding, 0, 2, frame + (47 if overlap else 48), 16), data=0)
 
     copy_to = worker.copy_to
 
-    def fail_table(dst, src, **kwargs):
+    def fail_upload(dst, src, **kwargs):
         if dst.base == frame.base + 8:
-            raise OSError("table H2D failure")
+            raise OSError("input H2D failure")
         copy_to(dst, src, **kwargs)
 
     with patch.object(worker, "submit", wraps=worker.submit) as submits:
@@ -141,7 +157,7 @@ def test_directory_shares_preflight_and_failure_with_inputs(worker, st_device_id
             prepare(SramBinding(worker), overlap=True)
         assert read(worker, frame, 64) == b"\xa5" * 64
         failed = SramBinding(worker)
-        with patch.object(worker, "copy_to", fail_table), pytest.raises(OSError, match="table H2D failure"):
+        with patch.object(worker, "copy_to", fail_upload), pytest.raises(OSError, match="input H2D failure"):
             prepare(failed)
         with pytest.raises(RuntimeError):
             failed.launch(lambda *_: None)
@@ -149,7 +165,7 @@ def test_directory_shares_preflight_and_failure_with_inputs(worker, st_device_id
     assert read(worker, frame, 64) == b"abcdefgh" + b"\xa5" * 56
     retry = SramBinding(worker)
     prepare(retry)
-    expected = struct.pack("<QQQIIII", frame.base, 0, 8, st_device_ids[0], 2, 1, 0)
+    expected = bytes(range(40))
     assert read(worker, frame, 64) == b"abcdefgh" + expected + bytes(16)
     retry.close()
 
@@ -157,7 +173,7 @@ def test_directory_shares_preflight_and_failure_with_inputs(worker, st_device_id
 @pytest.mark.device_count(8, aligned=True)
 @pytest.mark.usefixtures("shared_domain_profile")
 def test_invisible_source_rejects_batch_before_upload(st_device_ids, st_platform):
-    devices = [st_device_ids[i] for i in (3, 0, 4)]
+    devices = [st_device_ids[i] for i in (3, 0, 4, 5)]
     with Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
         platform=st_platform,
@@ -168,39 +184,35 @@ def test_invisible_source_rejects_batch_before_upload(st_device_ids, st_platform
         upload(worker, target, np.full(80, 0xA5, dtype=np.uint8))
         first = allocate(worker, 0, 2, 64)
         upload(worker, first, np.full(64, 0x5A, dtype=np.uint8))
-        with pytest.raises(ValueError) as exc, SramBinding(worker) as binding:
-            sources = [view(binding, 0, 2, first, 64), view(binding, 2, 2, allocate(worker, 2, 2, 64), 64)]
-            binding.input(sources[0], data=0)
-            peer_binding.prepare_sram_peers(
-                binding, name="parts", sources=sources, targets=[view(binding, 1, 6, target, 80)]
-            )
-        assert "parts" in str(exc.value)
-        assert f"source[1] Device {devices[2]} Core 2" in str(exc.value)
-        assert f"target[0] Device {devices[1]} Core 6" in str(exc.value)
+        memories = [worker.device_memory(worker_id=i) for i in range(4)]
+        with pytest.raises(ValueError, match="grant"), SramBinding(worker) as binding:
+            second = allocate(worker, 2, 2, 64)
+            binding.input(view(binding, 0, 2, first, 64), data=0)
+            edges = [
+                tensor_transfer.Edge(
+                    tensor_transfer.Endpoint(address, 40, child, 2, devices[child]),
+                    tensor_transfer.Endpoint(target + offset, 40, 1, 6, devices[1]),
+                )
+                for child, address, offset in ((0, first, 0), (2, second, 40))
+            ]
+            tensor_transfer.prepare(worker, edges, memories, global_offset=0, device_ids=devices)
         assert read(worker, first, 64) == b"\x5a" * 64
         assert read(worker, target, 80) == b"\xa5" * 80
 
 
-def test_invalid_directory_members_and_targets(worker):
+def test_invalid_source_core_and_target_extent(worker, st_device_ids):
     address = allocate(worker, 0, 2, 64)
     target = allocate(worker, 1, 6, 64)
     with pytest.raises(ValueError, match="Core"), SramBinding(worker) as binding:
         view(binding, 0, 3, address, 64)
-    with SramBinding(worker) as binding:
-        source = view(binding, 0, 2, address, 64)
-        table = view(binding, 1, 6, target, 64)
-
-        def reject(error, sources, dst=table):
-            with pytest.raises(ValueError, match=error):
-                peer_binding.prepare_sram_peers(binding, name="parts", sources=sources, targets=[dst])
-
-        reject("ordered", {source})
-        reject("contiguous", [binding.input(address.tensor((2, 3), DataType.UINT8, strides=(8, 1)), child=0, core=2)])
-        reject("writable", [source], binding.input(table.tensor, child=1, core=6))
-        reject("alignment", [source], view(binding, 1, 6, target + 1, 40))
-        reject("40 bytes", [source], view(binding, 1, 6, target, 39))
-        reject("overlap", [view(binding, 1, 6, target + 39, 8)])
-    binding.close()
+    source = tensor_transfer.Endpoint(address, 64, 0, 2, st_device_ids[0])
+    destination = tensor_transfer.Endpoint(target, 64, 1, 6, st_device_ids[1])
+    with pytest.raises(ValueError):
+        destination.slice(1, 64)
+    with pytest.raises(ValueError):
+        tensor_transfer.Edge(source, destination.slice(0, 63))
+    with pytest.raises(ValueError):
+        tensor_transfer.reject_source_destination_overlaps([(source, 0, 40)], [(source, 39, 8)])
 
 
 def test_source_from_another_worker(st_device_ids, st_platform):
@@ -214,24 +226,10 @@ def test_source_from_another_worker(st_device_ids, st_platform):
         other.init()
         with SramBinding(other) as foreign, SramBinding(worker) as binding:
             source = view(foreign, 0, 2, allocate(other, 0, 2, 64), 64)
-            target = view(binding, 0, 6, allocate(worker, 0, 6, 40), 40)
             with pytest.raises(ValueError, match="different binding"):
-                peer_binding.prepare_sram_peers(binding, name="parts", sources=[source], targets=[target])
+                binding.indirect_input(source)
         binding.close()
         foreign.close()
-
-
-def read_args(table, selector, output, child, *, gated):
-    args = TaskArgs()
-    args.add_tensor(table, TensorArgType.INPUT)
-    args.add_tensor(selector, TensorArgType.INPUT)
-    args.add_tensor(output, TensorArgType.INOUT)
-    # The fixed reader signature has eight unused inputs. No source appears in TaskArgs.
-    for _ in range(8):
-        args.add_tensor(selector, TensorArgType.INPUT)
-    for scalar in (2 if gated else 0, child, 512):
-        args.add_scalar(scalar)
-    return args
 
 
 def copy_args(source, target, report, gate):
@@ -286,7 +284,6 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
         )
         worker.init()
         sources = [allocate(worker, child, 2, 512) for child in range(4)]
-        targets = [allocate(worker, child, 6, 160) for child in (1, 2)]
         selectors_by_child, outputs = {}, {}
         values = [np.arange(128, dtype=np.float32) + i * 500 for i in (1, 2, 3)]
         inputs = [allocate(worker, 0, 2, 512) for _ in values]
@@ -306,8 +303,8 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
                 selectors_by_child[child] = sel.tensor((3,), DataType.UINT32)
                 outputs[child] = view(binding, child, 6, allocate(worker, child, 6, 512), 512)
                 binding.output(outputs[child])
-            tables = [view(binding, child, 6, address, 160) for child, address in enumerate(targets, 1)]
-            peers = peer_binding.prepare_sram_peers(binding, name="parts", sources=members, targets=tables)
+            for member in members:
+                binding.indirect_input(member)
 
         for batch in range(2):
             done = [TaskCompletion() for _ in gates]
@@ -322,8 +319,10 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
 
                 produced = submit(0, copy, copy_args(inputs[batch], sources[0], report[1], gates[0][0]), 0)
                 readers = []
-                for child, table in enumerate(peers.endpoints, 1):
-                    args = read_args(table, selectors_by_child[child], outputs[child].tensor, child, gated=True)
+                for child in (1, 2):
+                    args = read_args(
+                        [m.tensor for m in members], selectors_by_child[child], outputs[child].tensor, False, gated=True
+                    )
                     args.add_dep(produced)
                     readers.append(submit(child, consume, args, child))
                 reuse = copy_args(inputs[2], sources[0], report[1], gates[3][0])
@@ -344,7 +343,7 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
                 assert done[0].wait(timeout=30)
                 with pytest.raises(RuntimeError, match="busy"), SramBinding(worker):
                     pytest.fail("rebind accepted with readers in flight")
-                # This fourth candidate appears only in the table, even in the producer graph.
+                # The unselected fourth source is still a live candidate.
                 with pytest.raises(RuntimeError, match="in-flight"):
                     worker.device_memory(worker_id=3).free_local([sources[3]])
                 first, last = (1, 2) if batch else (2, 1)
@@ -365,7 +364,7 @@ def test_indirect_readers_fence_reuse_and_replay(tmp_path, st_device_ids, st_pla
 
 
 @pytest.mark.usefixtures("shared_domain_profile")
-def test_directory_invalidated_on_source_or_target_reallocation(st_device_ids, st_platform):
+def test_binding_invalidated_on_source_or_target_reallocation(st_device_ids, st_platform):
     with Worker(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in st_device_ids]),
         platform=st_platform,
@@ -374,7 +373,6 @@ def test_directory_invalidated_on_source_or_target_reallocation(st_device_ids, s
         _, consume = register(worker, st_platform)
         worker.init()
         sources = [allocate(worker, child, 2, 512) for child in range(4)]
-        table = allocate(worker, 0, 6, 160)
         selector = allocate(worker, 0, 6, 4)
         output = allocate(worker, 0, 6, 512)
 
@@ -392,13 +390,12 @@ def test_directory_invalidated_on_source_or_target_reallocation(st_device_ids, s
                 binding.input(view(binding, 0, 6, selector, 4), data=struct.pack("<I", choice))
                 result = view(binding, 0, 6, output, 512)
                 binding.output(result)
-                peers = peer_binding.prepare_sram_peers(
-                    binding, name="parts", sources=members, targets=[view(binding, 0, 6, table, 160)]
-                )
+                for member in members:
+                    binding.indirect_input(member)
 
             def root(orch, _args, _config):
                 args = read_args(
-                    peers.endpoints[0], selector.tensor((1,), DataType.UINT32), result.tensor, 0, gated=False
+                    [m.tensor for m in members], selector.tensor((1,), DataType.UINT32), result.tensor, False
                 )
                 orch.submit_next_level(consume, args, worker=0)
 
@@ -411,7 +408,7 @@ def test_directory_invalidated_on_source_or_target_reallocation(st_device_ids, s
         with pytest.raises(ValueError, match="live|released|closed|revoked"):
             original.launch(lambda *_: None)
         updated = run([0, 2, 1, 3], 2, 79)
-        table = replace(0, 6, table, 160)
+        output = replace(0, 6, output, 512)
         with pytest.raises(ValueError, match="live|released|closed|revoked"):
             updated.launch(lambda *_: None)
         run([0, 2, 1, 3], 2, 113).close()

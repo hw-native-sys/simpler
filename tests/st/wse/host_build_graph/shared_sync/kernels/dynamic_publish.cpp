@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "common/peer.h"
+#include "kernels/incore/kernel.h"
 #include "tensor.h"
 extern "C" void kernel_entry(int64_t *args) {
     const auto &source = *reinterpret_cast<const Tensor *>(args[0]);

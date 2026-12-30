@@ -111,3 +111,21 @@ def pack_fp4(codes):
     if codes.shape[-1] % 2:
         raise ValueError("FP4 packing requires an even inner dimension")
     return (codes[..., 0::2] | (codes[..., 1::2] << 4)).tobytes()
+
+
+def quantize(x, mode):
+    if mode != "ocp_e4m3":
+        return mx_quantize(x)
+    x = bf16(x)
+    if x.shape[-1] % 32 or not np.isfinite(x).all():
+        raise ValueError("the standard MX reference requires finite BF16 groups of 32")
+    grouped = x.reshape(*x.shape[:-1], -1, 32)
+    peak = np.max(np.abs(grouped), axis=-1)
+    fields = (peak.view("<u4") >> 23).astype("i4")
+    scale = np.maximum(fields - 8, 0).astype("u1")
+    reciprocal = np.where(scale > 0, np.exp2(127 - scale.astype("i4")), 0).astype("f4")
+    return encode_fp8(grouped * reciprocal[..., None]).reshape(x.shape), scale
+
+
+def mode(scene, key="mx_mode"):
+    return scene.get("application_meta", {}).get(key, scene["config"].get(key))

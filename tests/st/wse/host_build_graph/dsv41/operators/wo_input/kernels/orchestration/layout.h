@@ -71,4 +71,5 @@ constexpr wse::CollectiveBuffer buffer(uint32_t base) {
     return {base + PACKET, PAYLOAD,       base + GATHERED, RANKS * PAYLOAD, SCRATCH_BYTES ? base + SCRATCH : 0,
             SCRATCH_BYTES, base + NOTIFY, COUNTERS};
 }
+static_assert(CODES == 8192 && SCALES == 40960 && IO_BYTES == 41984);
 }  // namespace layout

@@ -14,6 +14,7 @@ import pytest
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import ChipCallable, CoreCallable
 from simpler.wse import chip_arg_limits as limits
+from simpler.wse._arena import build_hbg_callable
 
 
 def _build(signature, **kwargs):
@@ -40,8 +41,8 @@ def test_wse_signature_round_trip():
 
 
 def test_wse_limits_do_not_change_default_capacity():
-    assert (limits.MAX_TENSOR_ARGS, limits.MAX_SCALAR_ARGS, limits.MAX_SIGNATURE_ARGS) == (1024, 512, 1536)
-    assert _build([D.IN] * 1024, platform="wsesim").sig_count == 1024
+    assert (limits.MAX_TENSOR_ARGS, limits.MAX_SCALAR_ARGS, limits.MAX_SIGNATURE_ARGS) == (4096, 512, 4608)
+    assert _build([D.IN] * 4096, platform="wsesim").sig_count == 4096
     assert _build([D.SCALAR] * 512, platform="wsesim").scalar_count == 512
     assert _build([D.IN] * 513 + [D.SCALAR] * 512, platform="wsesim").sig_count == 1025
     assert _build([D.IN] * 256 + [D.SCALAR] * 128).sig_count == 384
@@ -49,7 +50,7 @@ def test_wse_limits_do_not_change_default_capacity():
 
 @pytest.mark.parametrize(
     ("tensors", "scalars", "error"),
-    [(1025, 0, "tensor"), (0, 513, "scalar"), (1025, 511, "tensor"), (1023, 513, "scalar")],
+    [(4097, 0, "tensor"), (0, 513, "scalar"), (4097, 511, "tensor"), (4095, 513, "scalar")],
 )
 def test_wse_signature_rejects_excess_arguments_by_kind(tensors, scalars, error):
     with pytest.raises(ValueError, match=f"{error} capacity"):
@@ -93,3 +94,24 @@ def test_other_platforms_keep_the_default_callable_image(platform):
         _build([D.IN] * 257, platform=platform)
     with pytest.raises(ValueError, match="scalar capacity 128"):
         _build([D.SCALAR] * 129, platform=platform)
+
+
+@pytest.mark.parametrize("pool_count", [1, 120])
+def test_wse_pool_slots_count_toward_tensor_capacity(pool_count):
+    external = limits.MAX_TENSOR_ARGS - pool_count
+    program = dict(
+        pools=[(core, 4) for core in range(pool_count)],
+        func_name="entry",
+        binary=b"orch",
+        children=[],
+    )
+    signature = [D.IN] * external + [D.SCALAR] * limits.MAX_SCALAR_ARGS
+    chip = build_hbg_callable(signature=signature, **program).chip
+    assert chip.sig_count == limits.MAX_SIGNATURE_ARGS
+    assert chip.sig(external - 1) == D.IN
+    assert all(chip.sig(i) == D.INOUT for i in range(external, limits.MAX_TENSOR_ARGS))
+    assert chip.sig(limits.MAX_TENSOR_ARGS) == D.SCALAR
+    with pytest.raises(ValueError, match="tensor capacity"):
+        build_hbg_callable(signature=[D.IN] * (external + 1), **program)
+    with pytest.raises(ValueError, match="scalar capacity"):
+        build_hbg_callable(signature=signature[1:] + [D.SCALAR], **program)

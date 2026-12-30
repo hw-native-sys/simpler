@@ -8,31 +8,27 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "deploy.h"
-#include "../../../qa_norm/kernels/orchestration/deploy.h"
-#include "../../../../common/orchestration/native_arguments.h"
-#include "bindings.h"
-#include "../../../../common/indexer_exchange.h"
-
+#include "orchestration.h"
+#include "../../../qa_norm/kernels/orchestration/orchestration.h"
+// ── Entry Contracts ───────────────────
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
     return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
+// ── Program Entries ───────────────────
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    using namespace dsv41;
-    orchestration::Composition graph;
-    auto qa = native_bindings::qa(root);
-    orchestration::Tasks ready;
-    if (qa->value.tensor_count()) ready = graph.call(qa->value, qa_norm::deploy);
-    auto exchange = [&](const ChipTaskArgs &args) {
-        ready = indexer_exchange::deploy(graph, args, ready);
-    };
-    exchange(native_bindings::producer(root)->value);
-    exchange(native_bindings::qr(root)->value);
-    auto qblock = native_bindings::qblock(root);
-    ready = graph.call(qblock->value, q::deploy, ready);
-    exchange(native_bindings::rope(root)->value);
-    auto postblock = native_bindings::postblock(root);
-    ready = graph.call(postblock->value, q::deploy, ready);
-    exchange(native_bindings::latent(root)->value);
-    exchange(native_bindings::weight(root)->value);
+    unsigned tensor = 0, scalar = 0;
+    if (!root.scalar_count()) throw std::invalid_argument("missing Q source");
+    dsv41::q::Tasks ready;
+    std::vector<Tensor> packets;
+    if (root.scalar<unsigned>(scalar++)) {
+        dsv41::qa_norm::Fields f;
+        dsv41::qa_norm::Inputs qa, gamma;
+        dsv41::qa_norm::decode_fields(root, f, qa, gamma, tensor, scalar);
+        ready = dsv41::qa_norm::normalize(f, qa, gamma, {});
+        for (unsigned r = 0; r < f.count; ++r)
+            packets.push_back(f.quantized(r));
+    }
+    dsv41::q::orchestrate({}, root, tensor, scalar, ready, packets);
+    if (tensor != root.tensor_count() || scalar != root.scalar_count())
+        throw std::invalid_argument("unexpected Q arguments");
 }

@@ -4,9 +4,9 @@ Use the standard 144-Core wsesim profile with four PEs per Core and the
 [placement and run instructions](README.md). Record the inputs, reference,
 placement, tolerance policy and actual observations for each revision.
 
-Use the WSE capacity API introduced by the #4027 mainline merge
-(`c268d0e10`). Its limits are 1024 Tensor arguments, 512 Scalar arguments
-and 1536 total signature slots.
+The WSE entry accepts up to 4096 Tensor arguments, including injected
+graph pools, and 512 Scalar arguments. Both simulation profiles reserve
+4608 signature slots. Check each argument kind separately before submission.
 
 ## Invocation and dependencies
 
@@ -14,7 +14,10 @@ and 1536 total signature slots.
   independent operator, layer, or resident L20, L24 and L25 chain invocation
   on the same L2 Worker. Record actual Task IDs and Block counts.
 - In Layer 2 C2 Full, verify one K138 Task with 120 Blocks and one K134 Task
-  with 80 Blocks. Verify the K138 to K134 edge and the actual Query and
+  with 80 compute Blocks. In the remapped layer, also verify the sender on
+  Core 0, the original Query and visible Window rows delivered to Core 143,
+  and the relay to the other four head lanes. Verify the K138 to K134
+  edge and the actual Query and
   Window producers for K134. Trace QA and Query independently of KV in
   both directions. Check the explicit edges and the implicit same-Core
   ordering added during composition against the original producer subsets.
@@ -31,7 +34,7 @@ and 1536 total signature slots.
   crossing five-Core reduction Group, each token's active cache-pair members,
   and (in composed layers) the single whole-attention publication Group.
 - In K134, each of the sixteen five-Core attention head Groups (20 PEs) runs
-  19 reduction rounds on its own local Group; standalone attention finishes
+  19 reduction rounds on its own local Group. Standalone attention finishes
   the final round locally, while composed layers publish all 16 roots once on
   the shared attention Group before WO reads them.
 - Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for barrier evidence. Match
@@ -59,9 +62,10 @@ for Query, Attention and Gate in the rebind and the default placement in
 the fresh Worker. The remapped whole-layer case reports its original
 reference checks separately in `original-golden.json`.
 
-The final revision's original-Golden results and manual system regression
-are pending. The earlier 118/118 result used a reference aligned to the
-device's accumulation order.
+Run all six standalone layers at both short and 128K context, the
+resident three-layer graph and the full 40-layer graph. Report failures
+with their first differing operation. Keep the original reference and
+thresholds even when the baseline fails.
 
 | Layer | Cases |
 | ----- | ----- |
@@ -118,26 +122,34 @@ python -m pytest tests/ut/py/wse --ut-arches wse -m 'not requires_hardware and n
 The default DSv4.1 ST selection keeps the short standalone Retrieval case.
 Use `--manual include` for the full layer, long-context, remap and replay cases.
 
-| Former four-Device ST | Current single-Device entry |
-| --------------------- | --------------------------- |
-| Layer 2 whole-layer default and Engram | `cases/layers/l2_c2_full/test_l2_c2_full.py::test_whole_layer` |
-| Layer 2 replay and changed-input rebind | `test_scan_attention_replay_and_rebind` and `test_scan_attention_replay_changed_input_fresh` in `cases/layers/l2_c2_full/test_l2_c2_full.py` |
-| Layer 2 resident selection handoff to Layer 3 | `cases/layers/l2_c2_full/test_l2_c2_full.py::test_l2_selection_resident_l3` |
-| Layer 3 file-backed selection reuse | `cases/layers/l3_c2_reuse/test_l3_c2_reuse.py::test_whole_layer` |
-| C1 candidate rescan and Attention | `cases/c1_reindex_fa/test_c1_reindex_fa.py::test_c1_reindex_fa` |
-| C1 candidate delivery, explicit placement and bound cache | `cases/c1_retrieval/test_c1_retrieval.py::test_c1_retrieval` (`delivery` and `bound-cache`) |
-| C2 `swap` and `scatter` writeback, remapped physical probe | `cases/c2_cache_writeback/test_c2_cache_writeback.py::test_whole_case` (`scan_top512-swap`, `scan_top512-scatter`, `single_page-remapped_probe`) |
-| C2 Compressor regular and resident remaps | `cases/c2_compressor/test_c2_compressor.py` (`fixed_batch-remapped`, `norm_following-True`) |
-| Engram masked and remapped BF16 exact checks, one registration for both output modes | `cases/engram/test_engram.py::test_whole_operator` |
-| L0 WO Input and HC FFN independent stage placements | `cases/layers/l0_swa/test_l0_swa.py::test_whole_layer[remapped_output_stages]` |
-| Independent HC FFN → Gate and Gate → FFN | `cases/gate/test_gate.py::test_resident_hc_ffn` and `cases/ffn/test_ffn.py::test_resident_gate_dispatch` |
-| Window QKV → Window Cache after the producing Run completes | `cases/window_qkv/test_window_qkv.py::test_window_qkv[synthetic]` |
-| Other operator and layer cases | Corresponding `cases/<operator-or-layer>/test_*.py` |
-| Resident L20, L24 and L25 chain | `cases/multilayers/l20_l24_l25/test_l20_l24_l25.py` |
+Use `cases/operators`, `cases/layers` and `cases/multilayers` for the
+primary entries. Run `cases/extra_tests` for remaps, replay, file chains
+and fault injection. Separate an auxiliary control graph from the
+business submission. Count the two independent calls in the resident
+L2 → L3 test separately.
 
-The remapped Layer 2 case matches the planned SRAM initialization against
-completed H2D calls, including byte contents and physical destinations. Its
-`stage-uploads.json` records calls and bytes by preparation stage. The Layer 2
-to Layer 3 resident case verifies that a released selection allocation is
-rejected. Instruction-level Local and Remote traffic requires a memory capture
-from the workload run.
+## Graph and Decode checks
+
+Compare each run to its matching baseline. Record the actual L2 submission
+and terminal wait, bound Kernel and arithmetic order, Task partition,
+per-Task reads and writes, physical PE order, data layout and lifetime,
+ordered transfers, and synchronization. Keep the first mismatching
+producer, consumer and observed values. A matching aggregate count
+alone cannot establish equivalence.
+
+- For K136, verify slots 0, 1 and 2 each send 1,024 bytes, in order,
+  with the original source, destination, notification and wait.
+- In the ordinary backbone, check all 40 layers and distinguish CPU
+  supplementation of one EP rank from independent recursive comparison.
+  For feature capture, K230 follows the matching Combine at layers
+  36, 37 and 38. The next layer can start independently of capture.
+  Check 240 feature shards and their concatenation order.
+- Exercise the independent embedding, projection, sampling and head
+  entries and the nested Draft graph. Check n = 1, 4 and 8, PAD,
+  history and the three private windows. Record capacity failures
+  separately from numerical comparisons.
+- For Decode, verify Target embedding, backbone and head in order.
+  A stop completes three Runs. Continuing completes four with Draft.
+  Check the last successful stage on every exception. A failure preparing
+  Draft after three Runs cannot publish a successful stop. Record the
+  copied Host results, generation and accumulated notifications on replay.

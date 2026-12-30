@@ -23,12 +23,12 @@ from unittest.mock import patch
 import numpy as np
 
 from simpler_setup.kernel_compiler import KernelCompiler
-from tests.st.wse.host_build_graph.dsv41.cases.c2_reuse_fa import golden as c2_fa_golden
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import recipes as c2_recipes
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.attention import attend, recipes_attention_rows
-from tests.st.wse.host_build_graph.dsv41.cases.hc_qa import recipes as hc
-from tests.st.wse.host_build_graph.dsv41.cases.layers import c2_recipes, context
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import recipes as l3_recipes
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c2_reuse_fa import golden as c2_fa_golden
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import golden as l3_recipes
 from tests.st.wse.host_build_graph.dsv41.layers.l3_c2_reuse import program as reuse_program
 from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn import program
 
@@ -44,10 +44,17 @@ class C2ReuseRecipesTest(unittest.TestCase):
         cls.addClassCleanup(cls._env_patch.stop)
 
     def test_reuse_build_enables_mla(self):
-        descriptor = reuse_program.build(build_dir="build")["_layer"]
-        self.assertIs(descriptor.options["flash_norm"], True)
-        self.assertNotIn("recipes_bf16", descriptor.options)
-        self.assertIs(descriptor.options["c2_reuse_mla"], True)
+        with (
+            tempfile.TemporaryDirectory() as build_dir,
+            patch.object(reuse_program.mla, "mla_children", return_value=[]) as front,
+            patch.object(reuse_program.attention, "fa_children", return_value=[]) as attention,
+            patch.object(reuse_program.ffn, "local_tail_children", return_value=[]),
+            patch.object(KernelCompiler, "compile_orchestration"),
+        ):
+            reuse_program.build_reuse(build_dir=build_dir)
+        self.assertTrue(front.call_args.kwargs["c2_reuse"])
+        self.assertNotIn("recipes_bf16", front.call_args.kwargs)
+        self.assertTrue(attention.call_args.kwargs["c2_reuse"])
 
     def test_a5_full_tile_and_empty_pool_do_not_clamp_peak_to_zero(self):
         query = np.zeros((1, 16), dtype=np.float32)
@@ -105,10 +112,10 @@ class C2ReuseRecipesTest(unittest.TestCase):
                     redirect_stdout(io.StringIO()),
                     patch.object(sys, "argv", ["recipes", "--out", str(out_dir)]),
                     patch.object(Path, "cwd", return_value=root),
-                    patch.object(hc, "revision", return_value=hc.RECIPES_REVISION),
-                    patch.object(c2_recipes, "Recipes", lambda: FakeRecipes(source)),
+                    patch.object(c2_recipes, "revision", return_value=c2_recipes.RECIPES_REVISION),
+                    patch.object(c2_recipes, "layer_engine", lambda: FakeRecipes(source)),
                 ):
-                    rc = c2_recipes.main(
+                    rc = c2_recipes.c2_main(
                         "l3_c2_reuse",
                         ("l3_c2_reuse",),
                         lambda case: (inp, {"slot0_result": arr}),
@@ -140,7 +147,7 @@ class C2ReuseRecipesTest(unittest.TestCase):
         incoming = inputs.incoming
         provenance = [{"layer": 2, "tensor": "compressed_pool"}]
         incoming["provenance"] = provenance
-        with patch.object(l3_recipes.golden, "make_inputs", return_value=inputs):
+        with patch.object(l3_recipes, "make_inputs", return_value=inputs):
             _, expected = l3_recipes.prepare("l3_c2_reuse")
             incoming["pool"].fill(0)
             for row in incoming["ids"]:
@@ -165,11 +172,11 @@ class C2ReuseRecipesTest(unittest.TestCase):
         }
         actual = {k: v.copy() for k, v in expected.items()}
         actual["slot0_result"][0, 0, 0] += 0.5
-        results = l3_recipes.measure(inputs, actual, expected)
+        results = l3_recipes.measure_replay(inputs, actual, expected)
         self.assertFalse(results["slot0_result"]["passed"])
         self.assertTrue(results["window"]["passed"])
         actual["window"] = actual["window"].astype(np.int32)
-        self.assertFalse(l3_recipes.measure(inputs, actual, expected)["window"]["passed"])
+        self.assertFalse(l3_recipes.measure_replay(inputs, actual, expected)["window"]["passed"])
         self.assertTrue(results["weights"]["passed"])
 
     def test_layer_reference_routes_all_c2_reuse_layers_to_evaluate_recipes(self):
@@ -196,6 +203,6 @@ class C2ReuseRecipesTest(unittest.TestCase):
                 ) as compile_core,
                 self.assertRaises(StopIteration),
             ):
-                program.children(build_dir=tmp, c2_reuse_mla=reuse)
+                program.fa_children(build_dir=tmp, c2_reuse=reuse)
             flags = compile_core.call_args.args[0]._sim_incore_compile_flags("")
             self.assertEqual("-DDSV41_C2_REUSE_MLA" in flags, reuse)

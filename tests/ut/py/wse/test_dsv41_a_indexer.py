@@ -20,20 +20,19 @@ from simpler.callable_identity import CallableHandle
 from simpler.task_interface import TaskArgs
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.indexer_checks import (
-    ENDPOINT,
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
     Stage,
     check_directory,
     check_graph,
     decode,
 )
-from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as storage
-from tests.st.wse.host_build_graph.dsv41.common import indexer_exchange, indexer_runtime
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.k.kernels.orchestration import deploy as key
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.li_chain import program as indexer_runtime
+from tests.st.wse.host_build_graph.dsv41.common.communication import indexer_exchange
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.q import program as qa_norm_input
 from tests.st.wse.host_build_graph.dsv41.operators.q import program as query
-from tests.st.wse.host_build_graph.dsv41.operators.q.kernels.orchestration import qa_norm_input
-from tests.st.wse.host_build_graph.dsv41.operators.weights.kernels.orchestration import deploy as weights
+from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights
 
 DEVICES = (3,)
 
@@ -57,7 +56,7 @@ def test_external_qr_completion_precedes_sram_acquisition():
     source = dict(ready_after_task=ready, shape=[1, 1280], scale_shape=[1, 40], shards=[])
     ready.wait.side_effect = RuntimeError("producer failed")
     with pytest.raises(RuntimeError, match="producer failed"):
-        query.prepare(None, dict(qr_source=source))
+        query.prepare(SimpleNamespace(_config={}), dict(qr_source=source))
     ready.wait.assert_called_once_with()
 
     ready.wait.reset_mock(side_effect=True)
@@ -103,27 +102,35 @@ def test_indexer_shared_core_orders_reuse():
 
 @pytest.mark.parametrize("wrong", [13, 37])
 def test_q_same_offset_wrong_core(wrong):
-    tensors = [dict(window=7, tag=t, offset=512) for t in (2, 0, 0)]
-    record = dict(scalars=[1, 1, 130, 7, 0, 0], tensors=tensors)
+    tensors = [dict(window=7, tag=t, offset=512) for t in (2, 0, 0, 0, 0)]
+    record = dict(scalars=[1, 130, 7], tensors=tensors)
     assert decode(record, "idx_qb", 0, DEVICES) == Stage("idx_qb", 130, (7,))
     tensors[1]["window"] = wrong
     with pytest.raises(AssertionError, match="nonlocal operand"):
         decode(record, "idx_qb", 0, DEVICES)
 
 
-def test_indexer_exchange_decode_matches_three_word_mask_layout():
-    from tests.st.wse.host_build_graph.dsv41.common.host_binding import physical_core_words  # noqa: PLC0415
+def test_indexer_exchange_decode_checks_active_receivers():
+    from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (  # noqa: PLC0415
+        physical_core_words,
+    )
 
     cores = (5, 36, 143)
-    mask = (1 << 0) | (1 << 2)
-    mask_words = ((mask >> 0) & ((1 << 64) - 1), (mask >> 64) & ((1 << 64) - 1), (mask >> 128) & ((1 << 64) - 1))
-    scalars = [1, 3, 2, len(cores), *mask_words, *physical_core_words(cores)]
+    sources = (36,)
+    destinations = (5, 143)
+    placement = (*cores, *sources, *destinations, *destinations)
+    scalars = [1, 3, 2, len(cores), 1, 2, 2, *physical_core_words(placement, distinct=False)]
     tensors = [
-        *(dict(window=core, tag=2, offset=128, shapes=[32768]) for core in cores),
-        dict(window=5, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
-        dict(window=143, tag=0, offset=0, shapes=[2 * ENDPOINT.size]),
+        *(dict(window=core, tag=2, shapes=[32768]) for core in cores),
+        dict(window=36, tag=0, shapes=[128]),
+        *(dict(window=core, tag=2, shapes=[128]) for core in destinations),
+        *(dict(window=core, tag=0, shapes=[1, 5]) for core in destinations),
     ]
-    assert decode(dict(scalars=scalars, tensors=tensors), "qr", 0, DEVICES) == Stage("qr", 1, cores, 3, 2)
+    record = dict(scalars=scalars, tensors=tensors)
+    assert decode(record, "qr", 0, DEVICES) == Stage("qr", 1, cores, 3, 2)
+    tensors[-1]["window"] = 5
+    with pytest.raises(AssertionError, match="nonlocal operand"):
+        decode(record, "qr", 0, DEVICES)
 
 
 def _endpoint(child, core, base):
@@ -132,10 +139,14 @@ def _endpoint(child, core, base):
 
 def test_indexer_directory_rejects_swapped_local_shards():
     items = (_endpoint(0, 17, 1024), _endpoint(0, 17, 2048))
-    records = [ENDPOINT.pack(e.address.base, 0, e.nbytes, e.device_id, e.core, 1, 0) for e in items]
-    check_directory(b"".join(records), items)
+    import struct  # noqa: PLC0415
+
+    destinations = (_endpoint(0, 18, 4096), _endpoint(0, 18, 8192))
+    records = list(zip(items, destinations, strict=True))
+    directory = [struct.pack("<5I", 128, i, 0, i, 0) for i in (0, 1)]
+    check_directory(b"".join(directory), records, items, destinations)
     with pytest.raises(AssertionError, match="shard order"):
-        check_directory(b"".join(reversed(records)), items)
+        check_directory(b"".join(reversed(directory)), records, items, destinations)
 
 
 def test_indexer_transfer_requires_exact_receivers_and_members():
@@ -205,21 +216,18 @@ def test_hc_strided_prefixes_exclude_each_gap():
 @pytest.mark.parametrize("changed", ("source", "directory"))
 @pytest.mark.parametrize("error", ("retry", "failure"))
 def test_indexer_guards_lifetime_and_replay(changed, error):
-    worker = Mock()
+    worker = Mock(_dsv41_pending=None, _dsv41_lost_registration=[])
     batch = Mock(worker=worker)
     batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
         batch.callback = cleanup.callback
         source, table = _external(1024), _external(80, start=65536)
-        plan = SimpleNamespace(tables=(table,))
-        image = indexer_runtime.read_image(batch, operands=(source,), exchanges=(plan,))
-        readers = ExitStack()
-        cleanup.callback(readers.close)
-        root = SimpleNamespace(
-            batch=batch, reader_cleanup=readers, images=(image,), validate=Mock(), tasks=(TaskArgs(),)
+        image = key.CacheGeneration(
+            worker,
+            [key.region("source", source.address, source.nbytes), key.region("indices", table.address, table.nbytes)],
+            batch=batch,
         )
-        root.abi = Mock()
-        binding = SimpleNamespace(root=root, validate=lambda: image.require(worker, 0))
+        binding = SimpleNamespace(batch=batch, image=image, args=TaskArgs(), validate=lambda: image.require(worker, 0))
         token = CallableHandle("sha256:" + "1" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
         entry = indexer_runtime.Registration(binding, object(), token)
         run = Mock(spec=RunHandle)
@@ -227,24 +235,24 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
         batch.launch.return_value = run
         live = source if changed == "source" else table
         address = live.address + (live.nbytes - 1)
-        hit = storage.region("last byte", address, 1)
-        outside = storage.Region("outside", (address.base + 1,), 1)
+        hit = key.region("last byte", address, 1)
+        outside = key.Region("outside", (address.base + 1,), 1)
         assert entry.launch(binding) is run
-        storage.begin_writes(worker, [outside])
+        key.require_disjoint((*image.regions, outside))
         with pytest.raises(ValueError, match="reader"):
-            storage.begin_writes(worker, [hit])
+            image.begin(worker, 0, [hit])
         if error == "retry":
             run.finalized = True  # RunHandle.wait() completed without confirming the batch.
             with pytest.raises(RuntimeError, match="previous Indexer invocation"):
                 entry.launch(binding)
             with pytest.raises(ValueError, match="reader"):
-                storage.begin_writes(worker, [hit])
+                image.begin(worker, 0, [hit])
             run.finalized = False
             run.wait.side_effect = TimeoutError("transient")
             with pytest.raises(TimeoutError):
                 entry.wait(run)
             with pytest.raises(ValueError, match="reader"):
-                storage.begin_writes(worker, [hit])
+                image.begin(worker, 0, [hit])
             run.finalized = True
             run.wait.side_effect = None
             entry.wait(run)
@@ -254,7 +262,7 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
             with pytest.raises(RuntimeError, match="confirmed"):
                 entry.wait(run)
         assert image.readers == 0
-        storage.begin_writes(worker, [hit])
+        image.begin(worker, 0, [hit])
         with pytest.raises(ValueError, match="generation"):
             entry.launch(binding)
         batch.launch.assert_called_once()
@@ -262,19 +270,13 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
 
 @pytest.mark.parametrize("failure", ("wait", "submit"))
 def test_unconfirmed_indexer_reclamation_keeps_input(failure):
-    worker = Mock()
+    worker = Mock(_dsv41_pending=None, _dsv41_lost_registration=[])
     batch = Mock(worker=worker)
     batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
         batch.callback = cleanup.callback
-        image = indexer_runtime.read_image(batch, operands=(_external(),))
-        readers = ExitStack()
-        cleanup.callback(readers.close)
-        root = SimpleNamespace(
-            batch=batch, reader_cleanup=readers, images=(image,), validate=Mock(), tasks=(TaskArgs(),)
-        )
-        root.abi = Mock()
-        binding = SimpleNamespace(root=root, validate=lambda: image.require(worker, 0))
+        image = key.CacheGeneration(worker, [key.region("source", _external().address, 1)], batch=batch)
+        binding = SimpleNamespace(batch=batch, image=image, args=TaskArgs(), validate=lambda: image.require(worker, 0))
         token = CallableHandle("sha256:" + "2" * 64, "CHIP_CALLABLE", "LOCAL_CHIP")
         entry = indexer_runtime.Registration(binding, object(), token)
         run = Mock(spec=RunHandle)
@@ -294,6 +296,32 @@ def test_unconfirmed_indexer_reclamation_keeps_input(failure):
             entry.launch(binding)
             with pytest.raises(RunReclamationUnconfirmed):
                 entry.wait(run)
-        assert image.readers == 1 and storage.quarantined(worker)
+        assert image.readers == 1
         with pytest.raises(RuntimeError, match="Worker teardown"):
-            storage.begin_writes(worker, [storage.region("source", _external().address, 1)])
+            entry.launch(binding)
+        with pytest.raises(ValueError, match="reader"):
+            image.begin(worker, 0, image.regions)
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_cross_module_reclamation_blocks_li_reuse(pending):
+    worker = SimpleNamespace(
+        _dsv41_pending=object() if pending else None,
+        _dsv41_lost_registration=[] if pending else [(object(), "ValueError", "unknown")],
+    )
+    with pytest.raises(RuntimeError, match="Worker teardown"):
+        indexer_runtime.require_available(worker)
+
+
+def test_unconfirmed_unregister_retains_the_issued_token():
+    worker = Mock(_dsv41_pending=None, _dsv41_lost_registration=[])
+    token = object()
+    failure = RuntimeError("unconfirmed")
+    worker.unregister.side_effect = failure
+    with pytest.raises(RuntimeError) as caught:
+        indexer_runtime.unregister(worker, token)
+    assert caught.value is failure
+    assert worker._dsv41_lost_registration == [(token, "RuntimeError", "unconfirmed")]
+    with pytest.raises(RuntimeError, match="Worker teardown"):
+        indexer_runtime.require_available(worker)
+    worker.unregister.assert_called_once_with(token)

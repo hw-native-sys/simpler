@@ -1,0 +1,89 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Test producer using actual HC norm outputs and the original HC precision rule.
+
+No source-common function has this fixture role. Downstream cases supply their
+existing Host readback function; produced device Endpoints remain the inputs.
+"""
+
+import numpy as np
+
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import fixture
+from tests.st.wse.host_build_graph.dsv41.cases.operators.hc_qa import golden as hc_golden
+from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc_program
+
+__all__ = ["produce", "launch_source"]
+
+
+def launch_source(worker, work, batch, config, *, device_ids=None):
+    """Publish an actual HC norm source without waiting in its caller."""
+    operands = fixture(41080 + batch)
+    binding = hc_program.prepare(
+        worker,
+        (operands, "fixed_batch"),
+        device_ids=device_ids,
+    )
+    handle = worker.register(hc_program.build(binding, build_dir=work / f"hc-{batch}"))
+    try:
+        completion = hc_program.launch(worker, handle, binding, config)
+        binding["batch"].wait(completion, timeout=600)
+    finally:
+        worker.unregister(handle)
+    source = hc_program.resident_norm(binding, completion)
+    return source, binding, operands
+
+
+def produce(worker, work, count, config, *, read, device_ids=None):
+    sources, logical, observed, records = [], [], [], []
+    previous = None
+    for batch in range(count):
+        source, binding, operands = launch_source(worker, work, batch, config, device_ids=device_ids)
+        if previous is not None:
+            binding["cleanup"].callback(previous.close)
+        if batch + 1 < count:
+            previous = binding["cleanup"].pop_all()
+        endpoints = binding.output_endpoints["norm"]
+        # Device readback is checked independently; downstream references use the original CPU inputs.
+        values = np.concatenate(
+            [
+                (np.frombuffer(read(worker, endpoints[rank].address, 1024), "<u2").astype("<u4") << 16)
+                .view("<f4")
+                .reshape(8, 64)
+                for rank in range(80)
+            ],
+            axis=1,
+        )
+        expected = hc_golden.compute(*operands)["norm"]
+        verdict = hc_golden.measure(values, expected, hc_golden.RMS_BF16)
+        assert verdict["passed"], verdict
+        sources.append(source)
+        logical.append(expected)
+        observed.append(values)
+        records.append(
+            dict(
+                batch=batch,
+                producer="hc_qa.norm",
+                precision=verdict,
+                arena_bytes=binding["locations"]["frame"][0].nbytes,
+                endpoints=[
+                    dict(
+                        rank=rank,
+                        device=endpoint.device_id,
+                        core=endpoint.core,
+                        address=endpoint.address.base,
+                        bytes=endpoint.nbytes,
+                    )
+                    for rank, endpoint in sorted(endpoints.items())
+                ],
+            )
+        )
+    if count == 2:
+        assert not np.array_equal(logical[0], logical[1])
+    return sources, logical, observed, records, binding

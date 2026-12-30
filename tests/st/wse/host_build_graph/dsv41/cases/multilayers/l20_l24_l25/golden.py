@@ -14,16 +14,18 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden import indexer, layer_math
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden.generated_inputs import generated
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import backbone as indexer
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import generated
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import decode_fp8
-from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.golden import make_inputs as source_inputs
+from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.inputs import make_inputs as source_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l25_c1_reuse.golden import evaluate as evaluate_l25
 
-from ...common.golden import remote_experts
+from ...common.golden import experts as remote_experts
+from ...common.test_support.context import c1_full
 
 
-def make_inputs(case):
+def make_short_inputs(case):
     l20 = source_inputs(case)
     l24 = replace(l20, options=dict(l20.options, layer=24, cache_capture=str(generated("window-24"))))
     l25 = replace(l20, options=dict(l20.options, layer=25, cache_capture=str(generated("window-25"))))
@@ -136,7 +138,7 @@ def decode_window(rows):
 
 
 def check_precision(case, tensors):
-    inputs = make_inputs(case)
+    inputs = make_short_inputs(case)
     return compare_precision(tensors, inputs, reference(inputs))
 
 
@@ -187,3 +189,40 @@ def compare_precision(tensors, inputs, independent):  # noqa: PLR0912 -- whole-c
             if not (np.allclose(value, expected, atol=atol, rtol=rtol) and nrms(value, expected) <= 0.008):
                 errors.append(f"{name}: output disagrees with the sequential CPU reference")
     return errors, sum(value.size for value in actual.values())
+
+
+def evaluate_1k(inputs):
+    """Carry the CPU activation and full L20 block list through the original layer functions."""
+    expected, remote = {}, {}
+    x = pre_mix = incoming = None
+    for layer in (20, 24, 25):
+        sample = inputs[layer]
+        if layer == 20:
+            result = c1_full(sample, wse_mhc=True)
+            records = layer_math.headers(result["candidates"], 2048).view("<i4")[:, 0]
+            incoming = dict(
+                pool=result["pool"],
+                candidates=records[:, 1:],
+                lengths=records[:, 0],
+                combined=[result["combined_k"]],
+                combined_pages=sample.index["history"][1],
+            )
+        else:
+            sample = with_boundary(sample, x, pre_mix, incoming)
+            if layer == 24:
+                result = layer_math.evaluate_recipes(sample, wse_mhc=True)
+                incoming = dict(pool=incoming["pool"], table=sample.attention["table"], ids=result["ids"])
+            else:
+                result = evaluate_l25(sample)
+        outputs = layer_math.layer_outputs(sample, result)
+        for slot, width in enumerate((64, 64, 64, 128)):
+            name = f"slot{slot}_result"
+            rows = outputs[name][0]
+            outputs[name] = rows.reshape(len(rows), -1, width).transpose(1, 0, 2)
+        remote[layer] = remote_expert_outputs(sample, result)
+        tail = layer_math.recipes_moe_tail(sample, result, remote_outputs=remote[layer])
+        x, pre_mix = tail["layer_output"], result["ffn_coeff"][:, :4]
+        outputs["x"] = x_shards(x)
+        outputs["pre_mix"] = np.broadcast_to(pre_mix, (80, 8, 4))
+        expected.update({f"l{layer}_{name}": value for name, value in outputs.items()})
+    return expected, remote

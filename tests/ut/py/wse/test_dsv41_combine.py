@@ -9,79 +9,72 @@
 
 """Check Combine physical records, SRAM frames and FFN publication ordering."""
 
-import struct
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.combine import check_directory, check_reservation
-from tests.st.wse.host_build_graph.dsv41.cases.common.resource_audit import Frame
-from tests.st.wse.host_build_graph.dsv41.cases.common.task_barrier import (
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
     _check_packed_down,
     _ffn_group_round_count,
 )
-from tests.st.wse.host_build_graph.dsv41.common.topology import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.test_l20_l24_l25 import (
+    check_combine_reservation,
+    check_combine_row,
+)
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 
 
-def _directory():
-    lengths = [1024, 1024, 1024, 2048, *([48] * 8), 4096, 768, 3072]
-    names = [f"packed{i}" for i in range(4)] + [f"selection{i}" for i in range(8)] + ["post_z", "ffn_coeff", "remote"]
-    fields = [
-        (name, 0x40000 + 4096 * i, length, (3, 11) if i != 3 else (0, 26))
-        for i, (name, length) in enumerate(zip(names, lengths, strict=True))
-    ]
-    rows = [[base, 0, length, *owner, 1, 0] for _, base, length, owner in fields]
-    return fields, rows
-
-
-def _encode(rows):
-    return b"".join(struct.pack("<QQQIIII", *row) for row in rows)
+def _row(base, size, core=11, device=3):
+    return Endpoint(SimpleNamespace(base=base, nbytes=size), size, 0, core, device)
 
 
 @pytest.mark.parametrize(
-    ("index", "column", "change", "diagnostic"),
+    "name, size, change, diagnostic",
     [
-        (0, 4, 1, "packed0 wrong physical source"),
-        (1, 0, 4096, "packed1 wrong shard or offset"),
-        (3, 2, -1024, "packed3 wrong extent"),
-        (13, 3, -1, "ffn_coeff wrong physical source"),
-        (14, 1, 256, "remote invalid SRAM endpoint"),
-        (14, 5, -1, "remote invalid SRAM endpoint"),
+        ("packed", 3072, {"core": 12}, "physical source"),
+        ("packed", 3072, {"offset": 1024}, "shard or offset"),
+        ("shared", 2048, {"nbytes": 1024}, "extent"),
+        ("ffn_coeff", 768, {"device_id": 2}, "physical source"),
+        ("remote", 3072, {"offset": 256}, "shard or offset"),
+        ("remote", 3072, {"child": 1}, "physical source"),
     ],
 )
-def test_combine_requires_exact_physical_sources(index, column, change, diagnostic):
-    fields, rows = _directory()
-    check_directory(44, _encode(rows), fields)
-    rows[index][column] += change
+def test_combine_requires_exact_physical_sources(name, size, change, diagnostic):
+    base = 0x40000
+    current = _row(base + size, size)
+    check_combine_row(current, base, 1, 11, 3, size)
+    if "offset" in change:
+        wrong = _row(base + size + change["offset"], size)
+    else:
+        wrong = replace(current, **change)
     with pytest.raises(AssertionError, match=diagnostic):
-        check_directory(44, _encode(rows), fields)
+        check_combine_row(wrong, base, 1, 11, 3, size)
 
 
 def test_combine_rejects_reordered_selections():
-    fields, rows = _directory()
-    check_directory(44, _encode(rows), fields)
-    rows[4], rows[5] = rows[5], rows[4]
-    with pytest.raises(AssertionError, match="selection0 wrong shard or offset"):
-        check_directory(44, _encode(rows), fields)
+    bases = [0x40000 + 4096 * i for i in range(8)]
+    selection = [_row(address, 48, i) for i, address in enumerate(bases)]
+    for rank, ep in enumerate(selection):
+        check_combine_row(ep, bases[rank], 0, rank, 3, 48)
+    with pytest.raises(AssertionError, match="physical source"):
+        check_combine_row(selection[1], bases[0], 0, 0, 3, 48)
+    with pytest.raises(AssertionError, match="shard or offset"):
+        check_combine_row(selection[0], bases[0], 1, 0, 3, 48)
 
 
-@pytest.mark.parametrize(
-    ("host", "scratch", "output", "table", "reserved"),
-    [
-        (True, False, 5248, 8320, 8960),
-        (True, True, 5632, 8704, 9344),
-        (False, False, 5248, 5248, 5888),
-        (False, True, 5632, 5632, 6272),
-    ],
-)
-def test_combine_only_reserves_required_fields(host, scratch, output, table, reserved):
-    frame = Frame(3, 11, "Combine 44", 256, table + 600, reserved, 16384, 32768)
-    check_reservation(frame, output, (table, 600), host=host, scratch=scratch)
-    excess = replace(frame, nbytes=frame.nbytes + 128, reserved=reserved + 128)
-    with pytest.raises(ValueError, match="fields end"):
-        check_reservation(excess, output, (table, 600), host=host, scratch=scratch)
-    with pytest.raises(AssertionError, match="coefficient scratch"):
-        check_reservation(frame, output, (table, 600), host=host, scratch=not scratch)
+@pytest.mark.parametrize("layers", [1, 3])
+@pytest.mark.parametrize("scratch", [0, 384])
+def test_combine_only_reserves_required_fields(layers, scratch):
+    first = layers * 32768
+    segments = [(20, "wo", 11, False, first, 5248 + scratch)]
+    end = first + 5248 + scratch
+    check_combine_reservation(11, layers, segments, end)
+    with pytest.raises(AssertionError, match="fields end"):
+        check_combine_reservation(11, layers, segments, end + 128)
+    with pytest.raises(AssertionError, match="workspace gap"):
+        check_combine_reservation(11, layers, [(20, "wo", 11, False, first - 128, 5248)], end)
 
 
 def test_combine_rejects_missing_packed_down_sync():

@@ -12,7 +12,7 @@
 import numpy as np
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.ffn import golden as ffn
+from tests.st.wse.host_build_graph.dsv41.cases.operators.ffn import golden as ffn
 
 
 @pytest.mark.parametrize("bad", [4, 5])

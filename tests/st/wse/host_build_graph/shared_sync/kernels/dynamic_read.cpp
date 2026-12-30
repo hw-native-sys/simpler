@@ -8,7 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "common/peer.h"
+#include "kernels/incore/kernel.h"
 #include "tensor.h"
 #include <unistd.h>
 namespace {
@@ -18,26 +18,22 @@ uint8_t *bytes(int64_t arg) {
 }
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
-    const auto *selector = reinterpret_cast<const uint32_t *>(bytes(args[1]));
+    const auto *selector = reinterpret_cast<const uint32_t *>(bytes(args[0]));
     const auto choice = selector[0];
-    if (args[11] & 2) {
+    if (choice >= 4) __builtin_trap();
+    auto *output = bytes(args[1]);
+    const auto &target = *reinterpret_cast<const Tensor *>(args[1]);
+    const bool regions = target.shapes[0] == 68;
+    const auto flags = args[regions ? 10 : 6];
+    if (flags & 2) {
         char token = 1;
         if (write(selector[1], &token, 1) != 1 || read(selector[2], &token, 1) != 1) __builtin_trap();
     }
-    const auto rank = static_cast<unsigned>(args[12]), device = static_cast<unsigned>(args[14]);
-    auto *output = bytes(args[2]);
-    if (args[11] & 1) {
-        const auto *regions = reinterpret_cast<const peer_regions::Region *>(bytes(args[0]));
-        const peer_regions::Group group{nullptr, rank, 4, 8, device, regions, nullptr};
-        peer::copy_bytes(output, reinterpret_cast<const uint8_t *>(group.segment_source(choice, 0, 64)), 64);
-        peer::copy_bytes(output + 64, reinterpret_cast<const uint8_t *>(group.segment_source(choice, 192, 4)), 4);
+    // The selector chooses a member at execution time. A split record omits the gap.
+    if (regions) {
+        peer::copy_bytes(output, bytes(args[2 + 2 * choice]), 64);
+        peer::copy_bytes(output + 64, bytes(args[3 + 2 * choice]), 4);
     } else {
-        const auto *endpoints = reinterpret_cast<const peer::Endpoint *>(bytes(args[0]));
-        const auto size = static_cast<uint64_t>(args[13]);
-        const auto group =
-            peer::mixed_group(reinterpret_cast<uint8_t *>(endpoints[rank].sram), size, rank, 4, endpoints, device);
-        peer::copy_bytes(
-            output, reinterpret_cast<const uint8_t *>(group.peer_address(choice, endpoints[rank].sram, size)), size
-        );
+        peer::copy_bytes(output, bytes(args[2 + choice]), target.shapes[0]);
     }
 }

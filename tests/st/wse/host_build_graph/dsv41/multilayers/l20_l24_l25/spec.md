@@ -1,0 +1,66 @@
+# L20 → L24 → L25
+
+The caller supplies an initialized L2 Worker and owns its lifetime. Call
+`build` and `deploy` in [program.py](program.py). The returned binding owns
+all observations through `close()`. Each invocation uses one graph and a
+single final fence. A timed out wait retries the same Run. Unconfirmed
+reclamation isolates the Worker and retains the registration and storage.
+No output is published after a failed invocation.
+
+Read-only model images and mutable workspaces occupy separate physical
+columns per Core. Each stage starts at a 128-byte boundary. The Entry
+checks column bounds and gives kernels only their own slices. Window,
+selection, page and expert records belong to the request.
+
+## Shared history and layer boundaries
+
+The graph consumes eight tokens after 1,016 history positions. The caller
+supplies each layer's own remote expert results, window and weights.
+L20 writes the only GM pool in slot 0. Slot 360 is HC QA work on every
+deployment. The default layout has 3,415 tensors. Physical remapping
+changes column participation and can change the count. The direct path has no scalars or injected SRAM pool arguments.
+
+| Layer | Tasks | Blocks | Producer and consumer |
+| ----- | ----: | -----: | --------------------- |
+| L20 | 23 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1360 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 4728 | One Host submission, one Device dispatch and one final wait |
+
+| Producer and data | Producer device layout | Consumer and access method |
+| ----------------- | ---------------------- | -------------------------- |
+| L20 `compressed_pool` | Home GM, [1024, 320] U8, one compressed KV per row | L20, L24 and L25 K134 kernels use the same shared home-GM payload |
+| `compressed_pages` | 8 U32 values at each of 32 primary readers | L24 and L25 retain the L20 reader tables |
+| `split_pages` | 8 U32 values initialized on each of the 120 L24 scan cores at startup | L24 scans read local SRAM directly |
+| L20 split K and scales | Cores 0–7 each store [1024, 64] U8 codes and [1024, 4] U8 scales | L24 scan tasks read according to the page table and candidate block positions |
+| L20 `combined_k` and `combined_pages` | Cores 0–7 each hold [128, 544] U8 and 8 U32 page IDs | Each record packs eight 64-byte keys followed by eight 4-byte scales. The CPU reindexes this layout independently of the native split cache |
+| L20 `candidate_blocks` → `cand_pool` | Eight roots supply I32[2049] headers containing count, logical block IDs and -1 padding | L24 scan reads its local L20 header on all 120 Cores |
+| L24 `selected_positions` | One I32[513] record per token, containing count, logical positions, and -1 padding | Scan 138 publishes to 80 FA Cores. L24 and L25 attention kernels share each local replica |
+
+The two K138 producers have distinct selection rows. K134 in L25 consumes
+the L24 row on every receiver, including the root. The index basis and page
+order must match L20. The main table on Core 6 and the split page tables
+are U8 views of little-endian four-byte words. The same allocations support
+K and the last Scan or FA read. Candidate headers preserve the host-owned
+-1 tail beyond the 128 block IDs. Each layer has a separate K136 receiver
+workspace. The three outgoing 1024-byte transfers to a common destination
+retain slot order and their shared notification. Each next HC reads both
+x and pre-mix only after the preceding Combine barrier.
+
+The single L20 activation case uses the same call sequence through its
+first Combine, with 8 history positions and 2,927 tensors. The three-layer
+remap test replaces Core 0 by 143 in the WO projection and Gate mapping.
+It has 3,609 tensors. WO attention uses 1,024 bytes per layer and rank
+on that path. The default placement keeps BF16[8,64].
+
+## Optional index transform
+
+L24 inherits omitted L20 transform options, then verifies the original
+basis. For a transformed graph the only scalar contains L20's mode in
+bits 0–1 and L24's mode in bits 2–3 when present. The compiled placement
+and the submitted modes must agree. Fixed panels belong to model weights
+and add no entry tensors. Each request-mode search in the 1K graph adds
+120 native BF16[128,128] columns, ordered by physical Core with L20 first.
+K132 borrows the same L20 Core 0 allocation as Post. The single short
+L20 graph has one native matrix for K132 and 16 byte-encoded Post inputs,
+as in [L20](../../layers/l20_c1_full/spec.md).

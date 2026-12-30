@@ -3686,7 +3686,7 @@ class TestChipCallable:
         clone = ChipCallable.from_bytes(raw)
         assert clone.scalar_count == 7
 
-    @pytest.mark.parametrize(("platform", "tensors", "scalars"), [("", 256, 128), ("wsesim", 1024, 512)])
+    @pytest.mark.parametrize(("platform", "tensors", "scalars"), [("", 256, 128), ("wsesim", 4096, 512)])
     def test_fixed_contiguous_signature(self, platform, tensors, scalars):
         capacity = tensors + scalars
         for signature in ([ArgDirection.OUT], [ArgDirection.IN] * tensors + [ArgDirection.SCALAR] * scalars):
@@ -3699,7 +3699,7 @@ class TestChipCallable:
             assert struct.unpack_from(f"<{count}i", raw, self.HEADER_SIZE) == tuple(d.value for d in signature)
             assert raw[self.HEADER_SIZE + capacity * struct.calcsize("<i") :] == b"code"
 
-    @pytest.mark.parametrize("capacity", [256, 512])
+    @pytest.mark.parametrize("capacity", [256, 512, 1536])
     def test_from_bytes_rejects_unknown_signature_capacity(self, capacity):
         chip = ChipCallable.build(signature=[], func_name="orch", binary=b"", children=[])
         raw = bytearray(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))

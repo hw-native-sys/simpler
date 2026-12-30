@@ -22,9 +22,10 @@ def test_collective_plan(tmp_path):
         [
             compiler.gxx15.cxx_path,
             "-std=c++17",
-            "-I" + str(compiler.project_root / "src/wse/platform/include"),
+            *["-I" + path for path in compiler.get_orchestration_include_dirs("host_build_graph")],
             "-I" + str(compiler.project_root / "tests/st/wse/host_build_graph/dsv41"),
             str(Path(__file__).with_name("collective_plan_check.cpp")),
+            str(compiler.project_root / "src/common/host_build_graph/host/orchestration/orch_binding.cpp"),
             "-o",
             str(binary),
         ],

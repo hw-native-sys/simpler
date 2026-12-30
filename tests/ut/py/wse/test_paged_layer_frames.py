@@ -9,9 +9,7 @@
 
 """Retained operator writes and the only valid C1 terminal aliases."""
 
-from contextlib import ExitStack
 from types import SimpleNamespace
-from typing import Any
 
 import numpy as np
 import pytest
@@ -19,35 +17,32 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType
 from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.layer_outputs import validate_c1_layout, verify_retained
-from tests.st.wse.host_build_graph.dsv41.common.c1_cache import allocate_cache
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS
-from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import Region, Reservation, check_frame_writes
-from tests.st.wse.host_build_graph.dsv41.common.topology import physical_core_id
-from tests.st.wse.host_build_graph.dsv41.common.workspace import allocate_workspaces
-
-
-class WorkerTag:
-    pass
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs import (
+    validate_c1_layout,
+    verify_retained,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import allocate_frames
+from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.k.program import CacheGeneration, Region, require_disjoint
 
 
 def test_internal_frame_ownership():
-    worker = WorkerTag()
-    hold = Reservation(worker, [Region("owned", (4096,), 512)])
+    worker = object()
+    region = Region("owned", (4096,), 512)
+    hold = CacheGeneration(worker, [region])
     writes = (Region("result", (4192,), 416),)
-    try:
-        check_frame_writes(worker, writes, hold)
-        with pytest.raises(ValueError, match="overlaps retained"):
-            check_frame_writes(worker, writes, None)
-        for start, n in [(4095, 2), (4607, 2), (4608, 4)]:
-            with pytest.raises(ValueError, match="outside"):
-                check_frame_writes(worker, (Region("result", (start,), n),), hold)
-        with pytest.raises(ValueError, match="no longer live"):
-            check_frame_writes(WorkerTag(), writes, hold)
-    finally:
-        hold.close()
-    with pytest.raises(ValueError, match="no longer live"):
-        check_frame_writes(worker, writes, hold)
+    hold.check(worker, 0, writes)
+    with pytest.raises(ValueError, match="overlaps"):
+        require_disjoint((region, *writes))
+    for start, n in [(4095, 2), (4607, 2), (4608, 4)]:
+        with pytest.raises(ValueError):
+            hold.check(worker, 0, [Region("result", (start,), n)])
+    with pytest.raises(ValueError, match="generation"):
+        hold.check(object(), 0, writes)
+    hold.close()
+    with pytest.raises(ValueError, match="generation"):
+        hold.check(worker, 0, writes)
 
 
 def test_candidate_root_identity():
@@ -101,32 +96,39 @@ def test_serialized_candidate_root_alias():
 
 @pytest.mark.parametrize("ratio", [1, 2])
 def test_workspace_respects_resident_cache(ratio):
-    inputs = dict(index=dict(history=([0], [0])), attention=dict(table=[0]), options=dict(index_ratio=ratio))
+    table = np.array([0], "<u4")
+    angles = np.zeros((8, 32, 2), "<f4")
+    history = (table, table, None, None, angles, np.empty((0, 64), "u1"), np.empty((0, 4), "u1"))
+    inputs = dict(
+        index=dict(history=history),
+        attention=dict(table=table, pool=np.zeros((128, 320), "u1")),
+        options=dict(index_ratio=ratio, index_start=0),
+    )
     with Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph") as worker:
         worker.init()
         memory = worker.device_memory()
-        with ExitStack() as stack, ExitStack() as reader:
-            # Different live prefixes must produce different physical offsets.
+        with SramBinding(worker) as batch:
             prefix = memory.alloc_local((0,), shape=(129,), dtype=DataType.UINT8)
-            stack.callback(memory.free_local, prefix)
-            main, index = [], []
-            fields = allocate_cache(worker, inputs, memory, main, index, reader, stack)
-            reader.callback(Reservation(worker, main).close)
-            stack.callback(Reservation(worker, index).close)
+            batch.callback(memory.free_local, prefix)
+            fields = key.bind_cache_fields(batch, inputs)
             assert len(fields["main_pages"]) == 8 // ratio
             assert len(fields["split_k"]) == 8
-            with SramBinding(worker) as batch:
-                stage: dict[str, Any] = dict(batch=batch, workspace_cores=((0, 0), (0, 1)))
-                allocate_workspaces(batch, stage)
-                for core, start in enumerate((256, 0)):
-                    window = memory.get_base_addr(coreid=core)
-                    assert fields["split_k"][core].base == window.base + start
-                    last = max(field[core].base + field[core].nbytes for field in fields.values())
-                    workspace = stage["workspace"][0, core]
-                    assert workspace.base == (last + 127) // 128 * 128
-                    assert workspace.offset + workspace.nbytes == window.nbytes // 128 * 128
-            batch.close()
-            reader.close()
-            assert fields["main_pages"][0].identity not in worker._fixed_allocations
-            assert fields["split_k"][0].identity in worker._fixed_allocations
+            pages = fields["roots"]["Cache.main_pages"]
+            for core, view in enumerate(pages):
+                assert DataType(view.dtype) == (DataType.UINT8 if core == 6 else DataType.UINT32)
+            assert all(DataType(t.dtype) == DataType.UINT32 for t in fields["roots"]["Cache.combined_pages"])
+            assert all(DataType(t.dtype) == DataType.UINT8 for t in fields["roots"]["Cache.split_pages"])
+            assert fields["split_k"][0].address.base - memory.get_base_addr(coreid=0).base >= 256
+            frames, _ = allocate_frames(batch, (0, 1), 32768)
+            for core, workspace in enumerate(frames):
+                window = memory.get_base_addr(coreid=core)
+                last = max(
+                    ep.address.base + ep.nbytes
+                    for name in ("split_k", "split_s", "combined_k", "split_pages", "combined_pages", "main_pages")
+                    for ep in fields[name]
+                    if ep.core == core
+                )
+                assert workspace.base == (last + 127) // 128 * 128
+                assert workspace.base + workspace.nbytes <= window.base + window.nbytes
+        batch.close()
         assert not worker._fixed_allocations

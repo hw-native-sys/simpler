@@ -13,7 +13,8 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import context_1k, golden
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import golden
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import inputs as context_1k
 
 
 def test_resident_precision_boundaries(monkeypatch, tmp_path):
@@ -31,15 +32,16 @@ def test_resident_precision_boundaries(monkeypatch, tmp_path):
             window[:, :, 512:].view("<u2")[:] = 0x3F80
             reference[f"l{layer}_window"] = window
 
-    monkeypatch.setattr(golden, "make_inputs", lambda case: inputs)
+    monkeypatch.setattr(golden, "make_short_inputs", lambda case: inputs)
     monkeypatch.setattr(golden, "reference", lambda sample: reference)
     monkeypatch.setattr(context_1k, "make_inputs", lambda case: inputs)
-    monkeypatch.setattr(context_1k, "evaluate_chain", lambda sample: (reference, {}))
+    monkeypatch.setattr(golden, "evaluate_1k", lambda sample: (reference, {}))
 
     def compare(name, value):
         shards = {name: dict(enumerate(value))}
         short = golden.check_precision("l20_l24_l25", shards)
-        assert context_1k.check_precision("l20_l24_l25", shards) == short
+        long_inputs = context_1k.make_inputs("l20_l24_l25")
+        assert golden.compare_precision(shards, long_inputs, golden.evaluate_1k(long_inputs)[0]) == short
         assert short[1] == value.size
         return short[0]
 

@@ -11,7 +11,7 @@
 
 import numpy as np
 
-from .cann_hc import RMS_NORM_EPS
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden.cann_hc import RMS_NORM_EPS
 
 
 def _bits(x):

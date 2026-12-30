@@ -10,7 +10,7 @@ The standard model has 100 MiB of SRAM per Core with 256 KiB reserved for
 the runtime. Tests that require four 30-Core Devices in one GM domain
 share `l25_c1_reuse_30core.json`. It provides 160 MiB per Core, including
 a 2 MiB runtime reserve for the descriptors needed by the
-[DSv4.1 40-layer case](../host_build_graph/dsv41/cases/multilayers/l0_l39/tensor-shapes.md).
+[DSv4.1 40-layer case](../host_build_graph/dsv41/multilayers/l0_l39/spec.md).
 
 The configuration is a CMake input selected explicitly through
 `SIMPLER_WSE_CONFIG_FILE`, not a setting modified while Workers are running.
@@ -63,6 +63,6 @@ stripes. The default physical Core for owner `o` is
 [DSv4.1 placement rules](../host_build_graph/dsv41/README.md).
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/q/test_q.py \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/q/test_q.py \
   -k routes_default --platform wsesim --manual include --runtime host_build_graph --device 0
 ```

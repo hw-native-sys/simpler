@@ -61,6 +61,8 @@ constexpr uint64_t GATHERED_O = PARTIAL_O + 64 * 512 * 4;
 constexpr uint64_t OUTPUT = GATHERED_O + 20 * 512 * 4;
 constexpr uint64_t WORKSPACE_BYTES = OUTPUT + 32 * 512 * 2;
 constexpr unsigned FIELDS = 11;
+constexpr unsigned SINK = 4, DATA = 5, ROW_IDS = 6, PAGES_OR_RESULT = 7;
+constexpr unsigned REDUCTION_ID = 9, PAIR_IDS = 10, BLOCK_FLAGS = 11;
 constexpr unsigned PAGED_FIELDS = 4;
 constexpr unsigned SINK_BYTES = 128;
 constexpr unsigned MASK_BYTES = 512;

@@ -14,9 +14,9 @@ from itertools import combinations
 import numpy as np
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.common.topology import region_owner
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.deploy import compact_rows
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import region_owner
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as layout
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import compact_rows
 
 
 def _sites():

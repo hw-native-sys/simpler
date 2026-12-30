@@ -7,34 +7,71 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""One resident four-reticle DSv4.1 backbone, from L0 through L39."""
+"""One resident forty-layer graph with an optional three-layer Target readout."""
 
-from contextlib import ExitStack, contextmanager
-from dataclasses import replace
+from collections import defaultdict
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from math import prod
 from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
-from simpler.task_interface import DataType
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig, TaskArgs, get_element_size
+from simpler.task_interface import DataType as T
+from simpler.task_interface import TensorArgType as Tag
 from simpler.wse import SramBinding
+from simpler.wse._arena import build_hbg_callable
 
-from ...common import indexer_qw
-from ...common.fixed_global_regions import allocated, reclamation_pending
-from ...common.host_binding import decode_bf16, read_bytes
-from ...common.tensor_transfer import Endpoint
-from ...common.topology import CORES, device_id, physical_core_id, region_owner
+from simpler_setup.kernel_compiler import KernelCompiler
+
+from ...common.communication.tensor_transfer import Endpoint
 from ...layers.l0_swa import program as swa
+from ...layers.l0_swa.program import checked_children
 from ...layers.l2_c2_full import program as c2_full
-from ...layers.l2_c2_full.kernels.orchestration import deploy as edge
 from ...layers.l3_c2_reuse import program as c2_reuse
-from ...layers.l3_c2_reuse.kernels.orchestration import deploy as reuse
 from ...layers.l20_c1_full import program as c1_full
-from ...layers.l20_c1_full.kernels.orchestration import deploy as c1
 from ...layers.l24_c1_reindex import program as c1_reindex
 from ...layers.l25_c1_reuse import program as c1_reuse
-from ...layers.sources import layer_sources
-from ...operators.dspark_target_hidden.program import FEATURE_LAYERS, SHARDS
-from .launch import execute
+from ...operators.c1_compressor import program as c1
+from ...operators.c2_compressor import program as c2
+from ...operators.dspark_target_hidden import program as hidden
+from ...operators.engram import program as engram
+from ...operators.ffn import program as ffn
+from ...operators.indexer_qw import program as index
+from ...operators.mla_prolog import program as mla
+from ...operators.retrieval import program as scan
+from ...operators.sparse_attn import program as fa
+
+CORES = tuple(36 * q + i for q in range(4) for i in range(30))
+DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
+FA = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+POOL_BYTES = 43392
+
+# ── Program Build ─────────────────────
+
+
+def build(model):
+    """Compile the layout for this placement. No parameter data or predecessor lists enter the binary."""
+    root = model.root
+    root.mkdir(parents=True, exist_ok=True)
+    _write_layout(root / "backbone_layout.h", model)
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    binary = KernelCompiler("wsesim").compile_orchestration(
+        "host_build_graph", str(source), build_dir=str(root), extra_include_dirs=[str(root)]
+    )
+    return build_hbg_callable(
+        pools=[(core, POOL_BYTES) for core in CORES],
+        signature=model.signature,
+        func_name="aicpu_orchestration_entry",
+        config_name="aicpu_orchestration_config",
+        binary=binary,
+        children=_children(root, model.steps, model.capture, model.engram),
+    )
+
+
+# ── Resource Planning ─────────────────
 
 
 class Step(NamedTuple):
@@ -45,215 +82,628 @@ class Step(NamedTuple):
 
 
 def schedule():
-    """Resolve the cache and selection producers independently of the residual edge."""
-    return tuple(Step(i, *layer_sources(i)) for i in range(40))
+    steps = [Step(n, "swa", None, None) for n in range(2)]
+    for n in range(2, 20):
+        full = 2 + (n - 2) // 6 * 6
+        steps.append(Step(n, "c2_full" if n == full else "c2_reuse", full, full))
+    for n in range(20, 40):
+        scan = n // 4 * 4
+        family = "c1_full" if n == 20 else "c1_reindex" if n == scan else "c1_reuse"
+        steps.append(Step(n, family, 20, scan))
+    return tuple(steps)
 
 
-def _placements(i):
-    # A cross-region group has immutable membership throughout a submission.
-    # Keep WO projection on 10..29 and pack on its first 16 members. Rotate
-    # six of those weight shards over 10..19, which also hold Query weights.
-    row = (*range(20, 30), *(10 + (j + 3 * i) % 10 for j in range(10)), *range(10))
-    full = tuple(physical_core_id(region_owner(panel, core)) for panel in range(4) for core in row)
-    return dict(wo_input=full, wo_projection=full)
+def _pack(layer):
+    # WO rotates the last six pack ranks in each reticle. Query and KV follow the scan placement.
+    row = (*range(20, 30), *(10 + (j + 3 * layer) % 10 for j in range(6)))
+    return tuple(36 * q + c for q in range(4) for c in row)
 
 
-def _swa(layer, inputs):
-    front = swa.prepare_input_window(layer, inputs, group_ids=(3, 4, 7))
-    visible, sink = inputs["sliding"]
-    attended = swa.attention.prepare(
-        layer.worker,
-        dict(query=front["outputs"]["query"], window=front["outputs"]["window"], visible=visible, sink=sink),
-        device_ids=layer.device_ids,
-        batch=layer.batch,
-        group_id=2,
+@dataclass
+class Column:
+    name: str
+    core: int
+    tag: object
+    dtype: object
+    shape: tuple
+    stride: int
+    layers: tuple
+    payload: bytes | None
+    tensor: object = None
+
+    @property
+    def size(self):
+        return (len(self.layers) - 1) * self.stride + prod(self.shape) * get_element_size(self.dtype)
+
+
+def _specs(long_history):
+    """Entry order, single-row geometry and non-contiguous row pitches in bytes."""
+    i, m, o = Tag.INPUT, Tag.INOUT, Tag.OUTPUT_EXISTING
+    u, b, f, w = T.UINT8, T.BFLOAT16, T.FLOAT32, T.UINT32
+    yield "Window", m, u, (256, 544)
+    yield "layer_workspace", m, u, ()
+    yield "K221.gather_mask", m, w, ()
+    yield "HCQA.work", m, u, (215040,)
+    yield "QANorm.packet", o, u, (132,), 256
+    yield "QKV.query", o, b, (8, 512)
+    yield "QKV.kv", m, u, (70720,), 70784
+    yield "Window.shard", o, u, (136,), 256
+    yield "WO.pack", o, u, (41984,)
+    yield "WO.local", m, u, (313344,)
+    yield "WO.reduce", m, u, (149504,)
+    for name, size in (
+        ("WO.attention", 1024),
+        ("HCFFN.post_z", 4096),
+        ("HCFFN.xffn", 1024),
+        ("HCFFN.ffn_coeff", 768),
+        ("Combine.landing", 1024),
+        ("Combine.x", 4096),
+        ("Combine.pre_mix", 128),
+        ("Capture.F", 1024),
+    ):
+        yield name, o, u, (size,)
+    yield "first.x", i, u, (4096,)
+    yield "first.pre_mix", i, u, (128,)
+    yield "Combine.remote", i, u, (3072,)
+    yield "rotation", i, u, (2048,)
+    yield "ModelWeights", i, u, ()
+    for j in range(3):
+        yield f"Gate.requests[{j}]", i, u, (2 if j < 2 else 1, 8)
+        if j < 2:
+            yield f"Gate.external_q[{j}]", i, u, (j + 1, 5120)
+            yield f"Gate.external_s[{j}]", i, u, (j + 1, 160)
+    yield "Gate.selection", o, u, (48,)
+    yield "Gate.pair", o, u, (128,)
+    yield "Gate.selected", o, u, (384,)
+    yield "Gate.dispatch.routed", o, u, (84616,)
+    yield "Gate.dispatch.shared", m, u, (84616,)
+    yield "FFN.output.routed", o, u, (163840,)
+    yield "FFN.output.shared", m, u, (163840,)
+    yield "FFN.local.routed", o, u, (3, 2048)
+    yield "FFN.local.shared", o, u, (4096,)
+    yield "FFN.packed.routed", o, u, (3, 1024)
+    yield "FFN.packed.shared", o, u, (2048,)
+    yield "Engram.image_mask", i, u, (8,), 64
+    for name, size in (
+        ("windows", 32),
+        ("multipliers", 32),
+        ("buckets", 96),
+        ("offsets", 96),
+        ("count", 4),
+        ("table_ids", 192),
+    ):
+        yield "Engram." + name, i, u, (size,)
+    yield "Indexer.QB.sine", i, u, (4096,)
+    yield "Indexer.QB.cosine", i, u, (4096,)
+    yield "Indexer.Post.angles", i, u, (512,)
+    yield "Indexer.Post.record", o, u, (2176,)
+    yield "Indexer.W.result", o, u, (512,)
+    yield "Indexer.Post.wrow", o, u, (64,)
+    yield "C2.rotation", i, f, (64,)
+    yield "C2.carry", i, f, (2, 512)
+    yield "C2.kg", m, f, (2, 8, 512)
+    yield "C2.sin", i, f, (4, 64)
+    yield "C2.cos", i, f, (4, 64)
+    yield "C2.records", o, u, (4, 68), 384
+    yield "C1.rotation", i, f, (64,)
+    yield "C1.sin", i, f, (8, 64)
+    yield "C1.cos", i, f, (8, 64)
+    yield "K.X", m, b, (128, 64)
+    for pages in (1, 6) if long_history else (1,):
+        suffix = ".long" if pages == 6 else ""
+        yield "Cache.split_k" + suffix, m, u, (128 * pages, 64)
+        yield "Cache.split_s" + suffix, m, u, (128 * pages, 4)
+        yield "Cache.combined_k" + suffix, m, u, (16 * pages, 544)
+        yield "Cache.split_pages" + suffix, i, u, (4 * pages,), 128
+        yield "Cache.combined_pages" + suffix, i, w, (pages,), 128
+    yield "Cache.main_pages", i, w, (2,), 128
+    if long_history:
+        yield "Cache.main_pages.long", i, w, (6,), 128
+    yield "fa_result", o, u, (32768,)
+    yield "fa_records", o, u, ()
+    yield "fa_length", o, u, (4,)
+    yield "fa_meta", i, T.UINT64, (8,)
+    yield "fa_mask", i, u, (512,)
+    yield "swa_pos", i, T.INT32, ()
+    yield "page_pos", i, u, (512,)
+    yield "FA.pages", i, u, (4,)
+    if long_history:
+        yield "FA.pages.long", i, u, (24,)
+    yield "Scan.pages.C2", i, u, (4,)
+    yield "Scan.pages.C1", i, u, (4,)
+    if long_history:
+        yield "Scan.pages.C1.long", i, u, (24,)
+    yield "C2.root", m, u, (2052,)
+    yield "C2.fa", m, u, (2052,)
+    yield "C1.candidate", m, u, (8196,)
+    yield "C1.fa", o if long_history else m, u, (2052,)
+    yield "slots", i, w, (8,)
+
+
+def _order(name):
+    if name in (
+        "HCQA.work",
+        "QANorm.packet",
+        "Gate.selection",
+        "Engram.image_mask",
+        "first.x",
+        "first.pre_mix",
+        "Capture.F",
+    ) or name.startswith(("HCFFN.", "Combine.")):
+        return DENSE
+    if name == "QKV.kv":
+        return tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
+    if name.startswith(("fa_", "FA.pages")) or name in ("swa_pos", "page_pos"):
+        return FA
+    if name.startswith(("Gate.", "FFN.")):
+        owners = ffn.expert_owners()
+        if name.startswith("Gate.dispatch"):
+            return tuple(owners[j] for group in ffn.EXPERT_UP for j in group)
+        return owners
+    return CORES
+
+
+def _column(name, core, tag, dtype, shape, rows, long_history, pitch=None):
+    if name == "fa_records":
+        shape = (128 if long_history else 9 + FA.index(core) // 10, 320)
+        pitch = (prod(shape) + 127) // 128 * 128
+    if name == "swa_pos":
+        shape = (26 if FA.index(core) % 5 <= 2 else 25,)
+    if name == "Scan.pages.C1" and long_history and core % 36 in (26, 29):
+        shape = (8,)
+    if name.startswith("Cache.main_pages") and core == 6:
+        dtype, shape = T.UINT8, (4 * shape[0],)
+    size = prod(shape) * get_element_size(dtype)
+    pitch = pitch or size
+    if pitch < size or pitch % get_element_size(dtype):
+        raise ValueError(f"invalid row pitch for {name}")
+    data = None
+    if tag == Tag.INPUT or any(value is not None for value in rows.values()):
+        data = bytearray((len(rows) - 1) * pitch + size)
+        for j, (n, value) in enumerate(rows.items()):
+            if value is None or len(value) != size:
+                raise ValueError(f"L{n} {name} core {core} requires {size} bytes")
+            data[j * pitch : j * pitch + size] = value
+        data = bytes(data)
+    return Column(name.removesuffix(".long"), core, tag, dtype, shape, pitch, tuple(rows), data)
+
+
+# ── Request Preparation ───────────────
+
+
+def _layer(batch, step, sample, remote, table, capture):
+    n = step.layer
+    if sample.options["layer"] != n or remote.shape != (8, 3, 5120):
+        raise ValueError(f"invalid L{n} sample or remote expert returns")
+    inputs = dict(
+        vars(sample),
+        graph_inputs=True,
+        rotated_wo=True,
+        publish_layer_output=True,
+        pack_cores=_pack(n),
+        compensated_wq_b=n >= 2,
     )
-    layer.stages["swa"] = attended
-    layer.bindings.add("front", front["bindings"])
-    layer.bindings.add("swa", attended["bindings"])
-    swa.prepare_output_ffn(layer, inputs, front, attended.output_endpoints)
-    packed = layer.stages["wo_input"]
-    wo_cores = set(packed["cores"])
-    local_packets = (
-        len(packed["attention"]) == 16
-        and not packed["remote"]
-        and all(view.core in wo_cores for view in packed["attention"])
-    )
-    swa.binding_api.bind_output_ffn(layer, projection_group=6, hc_group=5, score_group=5, local_packets=local_packets)
-    layer.bindings.seal(layer.batch, dependencies=front["dependencies"])
+    if table is not None:
+        inputs["attention"] = dict(sample.attention, table=table)
+    if n < 2:
+        fields, plans, query, kv = swa.graph_fields(inputs)
+    elif step.family == "c2_full":
+        fields, plans, query, kv = c2_full.graph_fields(inputs)
+    elif n < 20:
+        fields, plans, query, kv = c2_reuse.graph_fields(inputs)
+    elif n == 20:
+        fields, plans, query, kv = c1_full.prepare_in_graph(batch, inputs)
+    elif step.family == "c1_reindex":
+        fields, plans, query, kv = c1_reindex.prepare_in_graph(batch, inputs)
+    else:
+        fields, plans, query, kv = c1_reuse.prepare_in_graph(batch, inputs)
+
+    # K26 consumes the same rotation bytes on every additional pack owner.
+    rotation = fields["rotation"]
+    for core in inputs["pack_cores"]:
+        rotation.setdefault(core, next(iter(rotation.values())))
+
+    # Only L0 needs external activations. Every other layer takes the previous Combine, including L24.
+    if not n:
+        x, mix = sample.front[0][:2]
+        fields["first.x"] = {c: _bf16(x[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
+        fields["first.pre_mix"] = dict.fromkeys(DENSE, np.asarray(mix, dtype="<f4").tobytes())
+    fields["Combine.remote"] = {c: _bf16(remote[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
+    for name in ("Combine.landing", "Combine.x", "Combine.pre_mix"):
+        fields[name] = dict.fromkeys(DENSE)
+    if capture and n in hidden.FEATURE_LAYERS:
+        fields["Capture.F"] = dict.fromkeys(DENSE)
+
+    def physical(rows, count):
+        if len(rows) != 4 or any(len(row) != count for row in rows):
+            raise ValueError(f"invalid L{n} projection")
+        return tuple(36 * q + rows[q][r] for r in range(count) for q in range(4))
+
+    return fields, plans, (physical(query, 16), physical(kv, 10), inputs["pack_cores"])
 
 
-class Backbone:
-    """Plan a single forward pass with independent weights and private windows."""
+def _segments(model, plans, core, weights):
+    # Place all Combine notification targets before any other workspace on these cores.
+    data = bytearray()
+    if not weights and core in DENSE:
+        data.extend(bytes(32768 * len(plans)))
+    for n, stages in plans.items():
+        for stage, (images, sizes) in stages.items():
+            value = (images if weights else sizes).get(core)
+            if not value:
+                continue
+            if weights and not isinstance(value, bytes):
+                raise TypeError(f"{stage} requires a read-only weight image")
+            offset = (len(data) + 127) // 128 * 128
+            data.extend(bytes(offset - len(data)))
+            size = len(value) if weights else value
+            data.extend(value if weights else bytes(size))
+            model.segments.append((n, stage, core, weights, offset, size))
+    if not data:
+        raise ValueError(f"empty model or workspace on core {core}")
+    return bytes(data)
 
-    def __init__(self, worker, device_ids, build_dir):
-        self.worker = worker
-        self.devices = (device_id(worker, device_ids),)
-        self.root = Path(build_dir)
-        self.programs = dict(
-            swa=swa, c2_full=c2_full, c2_reuse=c2_reuse, c1_full=c1_full, c1_reindex=c1_reindex, c1_reuse=c1_reuse
+
+def _columns(model, fields, plans):
+    columns = []
+    for name, tag, dtype, shape, *pitch in _specs(model.long_history):
+        if name in ("ModelWeights", "layer_workspace"):
+            for core in CORES:
+                data = _segments(model, plans, core, name == "ModelWeights")
+                columns.append(Column(name, core, tag, dtype, (len(data),), len(data), (-1,), data))
+            continue
+        by_core = fields.pop(name, {})
+        for core in _order(name):
+            if core in by_core:
+                columns.append(_column(name, core, tag, dtype, shape, by_core.pop(core), model.long_history, *pitch))
+        if by_core:
+            raise ValueError(f"unexpected {name} owners {tuple(by_core)}")
+    if fields:
+        raise ValueError(f"unbound graph fields {tuple(fields)}")
+    count = len(model.caches) + len(columns)
+    expected = {40: 3193 + 80 * model.capture, 7: 3163, 6: 3658}[len(model.steps)]
+    if len(model.steps) == 40 and not model.engram:
+        expected -= 104
+    if count != expected:
+        raise ValueError(f"backbone expected {expected} fields, got {count}")
+    if columns[360 - len(model.caches)].name != "QANorm.packet":
+        raise ValueError("unexpected backbone QA Norm column")
+    return columns
+
+
+def _prepare(batch, model, samples, boundary):
+    fields = defaultdict(lambda: defaultdict(dict))
+    plans = {}
+    tables = {}
+    memory = batch.worker.device_memory()
+    for step, (sample, remote) in zip(model.steps, samples, strict=True):
+        n = step.layer
+        if not n and boundary is not None:
+            x, mix = boundary
+            if x.shape != (8, 4, 5120) or mix.shape != (8, 4):
+                raise ValueError("invalid embedded L0 input")
+            operands, gamma = sample.front
+            sample = replace(sample, front=((x, mix, *operands[2:]), gamma))
+        # The physical history and its logical page map have one producer, even on a rescan.
+        if step.cache == n:
+            values = sample.attention
+            pool = np.ascontiguousarray(values["pool"])
+            table = np.array(values["table"], copy=True)
+            pages = 6 if model.long_history and n == 20 else 2
+            if (
+                pool.dtype != np.uint8
+                or pool.shape != (128 * pages, 320)
+                or table.shape != (pages,)
+                or sorted(table) != list(range(pages))
+            ):
+                raise ValueError(f"invalid L{n} compressed pool or page permutation")
+            address = memory.get_base_addr(memory="global") + ((2048 + n) << 20)
+            if address.nbytes < pool.nbytes:
+                raise MemoryError("compressed pool exceeds GM")
+            model.caches[n] = Endpoint(address, pool.nbytes, 0, 0, model.device)
+            model.pool_data[n] = pool
+            tables[n] = table
+            if n == 20:
+                basis = index.index_cache_basis(sample.options)
+        if step.family == "c1_reindex":
+            index.require_index_cache_basis(basis, sample.options)
+        if n >= 2 and sample.options["index_start"] != (1 if n < 20 else 640 if model.long_history else 8):
+            raise ValueError(f"invalid L{n} index start")
+        data, plans[n], model.projections[n] = _layer(
+            batch, step, sample, remote, tables.get(step.cache), model.capture
         )
-        self.built = {}
-        self.steps = schedule()
-        self.layers = []
-        self.scans = {}
-        self.features = {}
-        self.caches = {}
-        self.owners = ExitStack()
-        self.run = None
-        memory = worker.device_memory()
-        self.cores = tuple(physical_core_id(owner) for owner in range(CORES))
-        self.core_index = {core: index for index, core in enumerate(self.cores)}
-        self.windows = tuple(memory.get_base_addr(coreid=core) for core in self.cores)
-        # Each Core can hold Query plus either the QR packet or Hidden.
-        self.receiver_bytes = 32768 + ((10560 + 127) // 128) * 128
-        self.application_bytes = min(window.nbytes for window in self.windows) - self.receiver_bytes
-        self.peak_bytes = {}
+        if "Engram.image_mask" in data:
+            if n not in (1, 14):
+                raise ValueError("Engram rows require L1 or L14")
+            model.engram.add(n)
+        if step.selection == n:
+            model.scans.add(n)
+        for field, rows in data.items():
+            name = "FA.pages" if field in ("FA.pages.C1", "FA.pages.C2") else field
+            if model.long_history and (
+                (n == 20 and name.startswith("Cache."))
+                or (n >= 20 and name == "FA.pages")
+                or (n > 20 and name == "Scan.pages.C1")
+            ):
+                name += ".long"
+            for core, value in rows.items():
+                fields[name][core][n] = value
+    c2_full.preflight(model.worker, ((ep.address, ep.nbytes) for ep in model.caches.values()))
+    model.columns = _columns(model, fields, plans)
+    del fields, plans
+    _allocate(batch, model)
 
-    def save_hidden(self, batch, index, layer):
-        """Place each mean alongside the Combine shard that produces its four streams."""
-        source = layer.outputs["x"]
-        cores = tuple(ep.core for ep in source)
-        if len(cores) != SHARDS or any(ep.nbytes != 4096 for ep in source):
-            raise ValueError("expected 80 four-stream residual shards")
-        memory = self.worker.device_memory()
-        addresses = memory.alloc_local(cores, shape=(1024,), dtype=DataType.UINT8)
+
+def _allocate(batch, model):
+    memory = model.worker.device_memory()
+    windows = {c: memory.get_base_addr(coreid=c) for c in CORES}
+    spans = defaultdict(list)
+    priority = ("layer_workspace", "ModelWeights", "Combine.x", "Combine.pre_mix", "Capture.F")
+    # Physical allocation order is independent of the external signature.
+    for col in sorted(model.columns, key=lambda x: priority.index(x.name) if x.name in priority else len(priority)):
+        core = col.core
+        addresses = memory.alloc_local((core,), shape=(col.size,), dtype=T.UINT8)
         batch.callback(memory.free_local, addresses)
-        allocated(self.worker, addresses)
-        outputs = tuple(
-            Endpoint(addr, 1024, 0, core, self.devices[0]) for core, addr in zip(cores, addresses, strict=True)
-        )
-        for feature in outputs:
-            batch.output(feature.tensor(), address=feature.address, child=0, core=feature.core)
-        self.features[index] = outputs
-        self._check_sram()
+        (address,) = addresses
+        offset = address.base - windows[core].base
+        if offset < 0 or offset % 128 or address.nbytes != col.size:
+            raise ValueError("invalid SRAM column allocation")
+        if col.name == "layer_workspace" and core in DENSE and offset + 32768 * len(model.steps) > 1 << 27:
+            raise MemoryError("Combine notification offsets exceed 27 bits")
+        spans[core].append((offset, offset + (col.size + 127) // 128 * 128))
+        register = {Tag.INPUT: batch.input, Tag.OUTPUT_EXISTING: batch.output, Tag.INOUT: batch.workspace}[col.tag]
+        register(address.tensor((col.size,), T.UINT8), address=address, core=core, child=0, data=col.payload)
+        col.payload = None
+        shape, strides = _geometry(col)
+        col.tensor = address.tensor(shape, col.dtype, strides)
+        size = prod(col.shape) * get_element_size(col.dtype)
+        for j, n in enumerate(col.layers):
+            if n != -1:
+                model.rows[n, col.name, core] = Endpoint(address + j * col.stride, size, 0, core, model.device)
+    for core, intervals in spans.items():
+        high = 0
+        for start, end in sorted(intervals):
+            if start < high or end + POOL_BYTES > windows[core].nbytes:
+                raise MemoryError(f"Core {core} application columns overlap or exceed SRAM")
+            high = end
+        model.peak_bytes[core] = high + POOL_BYTES + (160 << 20) - windows[core].nbytes
+    for n, ep in model.caches.items():
+        model.args.add_tensor(ep.address.tensor(model.pool_data[n].shape, T.UINT8), Tag.INOUT)
+        model.signature.append(D.INOUT)
+    for col in model.columns:
+        model.args.add_tensor(col.tensor, col.tag)
+        model.signature.append({Tag.INPUT: D.IN, Tag.OUTPUT_EXISTING: D.OUT, Tag.INOUT: D.INOUT}[col.tag])
 
-    def target_outputs(self):
-        """Copy the final HC boundary and all feature slices before releasing the batch."""
-        if not self.run.finalized or tuple(self.features) != FEATURE_LAYERS or self.steps[-1].layer != 39:
-            raise ValueError("missing completed DSpark Target outputs")
 
-        def collect(endpoints):
-            return np.concatenate(
-                [decode_bf16(read_bytes(self.worker, ep.address, ep.nbytes)).reshape(8, -1, 64) for ep in endpoints],
-                axis=2,
-            )
-
-        last = self.layers[-1].outputs
-        x = collect(last["x"])
-        pre_mix = np.frombuffer(read_bytes(self.worker, last["pre_mix"][0].address, 128), "<f4").reshape(8, 4).copy()
-        f = np.concatenate([collect(self.features[i])[:, 0] for i in FEATURE_LAYERS], axis=1)
-        return x, pre_mix, f
-
-    def _check_sram(self):
-        # Cache replicas and Scan outputs are included in the allocator high-water mark.
-        high = {}
-        for _, origin, start, size in self.worker._fixed_allocations.values():
-            high[origin] = max(high.get(origin, 0), start + size)
-        for core, window in zip(self.cores, self.windows, strict=True):
-            end = high.get(window.identity, 0)
-            if end > self.application_bytes:
-                raise MemoryError(f"Core {core} exceeds application SRAM")
-            self.peak_bytes[core] = end + (160 << 20) - self.application_bytes
-
-    def plan(self, batch, step, sample, remote):
-        if (
-            len(self.layers) >= len(self.steps)
-            or step != self.steps[len(self.layers)]
-            or sample.options["layer"] != step.layer
-        ):
-            raise ValueError("backbone requires consecutive layers and their own inputs")
-        root = self.root / step.family
-        if step.family not in self.built:
-            self.built[step.family] = self.programs[step.family].build(build_dir=root, publish_layer_output=True)
-        inputs = dict(vars(sample), graph_inputs=True, publish_layer_output=True, remote_expert_outputs=remote)
-        if self.layers:
-            previous = self.layers[-1]
-            inputs["previous_layer"] = previous
-            inputs["resident"] = {
-                name: dict(endpoints=tuple(previous.outputs[name]), completion=previous) for name in ("x", "pre_mix")
-            }
-        layer = swa.create_binding(
-            self.worker,
-            built=self.built[step.family],
-            build_dir=root,
-            device_ids=self.devices,
-            global_offset=160 << 20,
-            stage_placements=_placements(step.layer),
-        )
-        layer.batch = batch
-        # A layer cannot claim all remaining SRAM while later layers still need their I/O.
-        # Give each collective a private budget. The native layout checks the required size.
-        layer.workspace_bytes_per_stage = 64 << 10
-        # A failed submit can retire the SRAM batch synchronously. Cache owners
-        # must outlive it until every writer permit has been settled.
-        self.owners.callback(layer.calls.resources.close)
-        layer.layer_contract = dict(dsv41_layer=step.layer)
-        if step.family == "swa":
-            _swa(layer, inputs)
-        elif step.family == "c2_full":
-            layer.layer_contract.update(index_cache_basis=indexer_qw.index_cache_basis(sample.options))
-            placement = edge.plan_layout(sample.options, {})
-            sources = edge.reserve_sources(layer, inputs, (self.worker.device_memory(),))
-            prepared = c2_full._prepare(layer, inputs, sources, placement)
-            self.caches[step.layer] = prepared.producer.cache
-            self.scans[step.layer] = prepared.scan
-        elif step.family == "c2_reuse":
-            reuse.prepare_c2(layer, inputs, self.scans[step.selection], self.caches[step.cache].main_cache)
-        elif step.family == "c1_full":
-            pool_offset = (2048 + step.layer) << 20
-            prepared = c1.prepare(layer, inputs, pool_offset=pool_offset)
-            self.caches[step.layer] = prepared.cache
-            self.scans[step.layer] = prepared.scan
-        else:
-            cache = self.caches[step.cache]
-            main = cache.main_cache
-            sparse = dict(main_cache=main, table=main["table"])
-            if step.family == "c1_reindex":
-                indexer_qw.require_index_cache_basis(cache.basis, sample.options)
-                scan = self.scans[step.cache]
-                fields = dict(index_cache=cache.index_cache, cand_pool=scan.outputs["cand_pool"], candidate_scan=scan)
-                prepared = c1.prepare_rescan(layer, inputs, fields, sparse)
-                self.scans[step.layer] = prepared.scan
-            else:
-                scan = self.scans[step.selection]
-                sparse.update(selection_scan=scan, selection_fa=scan.outputs["selection_fa"])
-                reuse.prepare(layer, dict(inputs, compensated_wq_b=True), sparse)
-        swa.binding_api.output_bindings(layer)
-        if step.layer in self.scans:
-            scan = self.scans[step.layer]
-            layer.outputs["selected_positions"] = scan.output_addresses["selected_positions"]
-        self.layers.append(layer)
-        self._check_sram()
-        return layer
+# ── Execution ─────────────────────────
 
 
 @contextmanager
 def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundary=None, capture_hidden=False):
-    """Use one transaction for static writes and retain all owners through the readback."""
-    model = Backbone(worker, device_ids, build_dir)
-    batch = None
+    """Hold the registration, all cache generations and each local column through terminal readback."""
+    model = Backbone(worker, device_ids, build_dir, capture_hidden)
+    config = CallConfig()
+    if dispatch_dir is not None:
+        config.output_prefix = str(dispatch_dir)
+    c2_full.preflight(worker, ())
+    with SramBinding(worker) as batch:
+        _prepare(batch, model, samples, boundary)
+        program = build(model)
+        model.handle = worker.register(program)
+        batch.callback(model.retire)
+    failed = True
     try:
-        with SramBinding(worker) as batch:
-            for step, (inputs, remote) in zip(model.steps, samples, strict=True):
-                if step.layer == 0 and boundary is not None:
-                    x, pre_mix = boundary
-                    if x.shape != (8, 4, 5120) or pre_mix.shape != (8, 4):
-                        raise ValueError("invalid embedded L0 input")
-                    operands, qr_gamma = inputs.front
-                    inputs = replace(inputs, front=((x, pre_mix, *operands[2:]), qr_gamma))
-                layer = model.plan(batch, step, inputs, remote)
-                if capture_hidden and step.layer in FEATURE_LAYERS:
-                    model.save_hidden(batch, step.layer, layer)
-        if dispatch_dir is not None:
-            model.layers[0].config.output_prefix = str(dispatch_dir)
-        model.run = execute(model, batch)
+        _publish_pools(model)
+        run = batch.launch(model.handle, model.args, config)
+        try:
+            batch.wait(run, timeout=1200)
+        except TimeoutError:
+            if run.finalized:
+                raise
+            batch.wait(run, timeout=1200)
+        if not run.finalized:
+            raise RuntimeError("backbone wait did not finalize its Run")
+        model.run = run
         yield model
+        failed = False
     finally:
-        if batch is not None and not reclamation_pending(worker):
-            try:
-                batch.close()
-            finally:
-                # A cleanup callback can fail after the run has already retired.
-                if not reclamation_pending(worker):
-                    model.owners.close()
+        # Preserve the submit, wait or readback error if retirement also fails.
+        model.closed = True
+        try:
+            batch.close()
+        except BaseException:
+            if model.handle is not None:
+                worker._dsv41_pending = (batch, model.handle)
+            if not failed:
+                raise
+        if not failed and model.retirement_error is not None:
+            raise model.retirement_error
+
+
+# ── Results ───────────────────────────
+
+
+class Backbone:
+    def __init__(self, worker, device_ids, root, capture):
+        self.worker = worker
+        self.device = worker._config.get("device_id", 0)
+        if isinstance(device_ids, int):
+            device_ids = (device_ids,)
+        if worker.level != 2 or (device_ids is not None and tuple(device_ids) != (self.device,)):
+            raise ValueError("expected one L2 Worker and its executing device")
+        self.root = Path(root)
+        self.steps = schedule()
+        layers = tuple(s.layer for s in self.steps)
+        self.long_history = layers == (0, 2, 20, 24, 36, 37)
+        if layers != tuple(range(40)) and not (
+            self.long_history and not capture or layers == (0, 2, 20, 36, 37, 38, 39) and capture
+        ):
+            raise ValueError("invalid backbone layer sequence")
+        self.capture = capture
+        self.engram = set()
+        self.caches = {}
+        self.pool_data = {}
+        self.scans = set()
+        self.rows = {}
+        self.segments = []
+        self.projections = {}
+        self.peak_bytes = {}
+        self.signature = []
+        self.args = TaskArgs()
+        self.run = None
+        self.handle = None
+        self.retirement_error = None
+        self.closed = False
+
+    def retire(self):
+        self.closed = True
+        handle, self.handle = self.handle, None
+        if handle is None:
+            return
+        try:
+            self.worker.unregister(handle)
+        except BaseException as error:
+            lost = getattr(self.worker, "_dsv41_lost_registration", [])
+            lost.append((handle, type(error).__name__, str(error)))
+            self.worker._dsv41_lost_registration = lost
+            self.retirement_error = error
+
+    def endpoints(self, n, name, cores=DENSE):
+        if self.closed or self.run is None or not self.run.finalized:
+            raise ValueError("backbone rows require a live completed Run")
+        return tuple(self.rows[n, name, c] for c in cores)
+
+    def target_outputs(self):
+        if not self.capture or self.steps[-1].layer != 39 or hidden.FEATURE_LAYERS != (36, 37, 38):
+            raise ValueError("missing completed DSpark Target outputs")
+
+        def collect(n, name):
+            shards = []
+            for ep in self.endpoints(n, name):
+                bits = np.frombuffer(_read(self.worker, ep), "<u2").astype("<u4")
+                shards.append((bits << 16).view("<f4").reshape(8, -1, 64))
+            return np.concatenate(shards, axis=2)
+
+        x = collect(39, "Combine.x")
+        pre = np.frombuffer(_read(self.worker, self.endpoints(39, "Combine.pre_mix")[0]), "<f4").reshape(8, 4).copy()
+        features = np.concatenate([collect(n, "Capture.F")[:, 0] for n in hidden.FEATURE_LAYERS], axis=1)
+        return x, pre, features
+
+
+# ── Private Implementation ────────────
+
+
+def _bf16(values):
+    if values.dtype == np.uint16:
+        return values.astype("<u2", copy=False).tobytes()
+    bits = np.asarray(values, dtype="<f4").view("<u4")
+    rounded = (bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)) >> 16
+    return np.where(bits & 0x7F800000 == 0x7F800000, bits >> 16, rounded).astype("<u2").tobytes()
+
+
+def _read(worker, ep):
+    host = worker.create_buffer(ep.nbytes)
+    try:
+        worker.copy_from(host, ep.address, nbytes=ep.nbytes)
+        return bytes(host.host_view()[: ep.nbytes])
+    finally:
+        worker.release_buffer(host)
+
+
+def _publish_pools(model):
+    spans = sorted((ep.address.base, ep.address.base + ep.nbytes) for ep in model.caches.values())
+    if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
+        raise ValueError("compressed cache generations overlap")
+    worker = model.worker
+    for n, ep in model.caches.items():
+        host = worker.create_buffer(ep.nbytes)
+        try:
+            host.host_view()[: ep.nbytes] = model.pool_data.pop(n).tobytes()
+            worker.copy_to(ep.address, host, nbytes=ep.nbytes)
+        finally:
+            worker.release_buffer(host)
+
+
+def _geometry(col):
+    if col.name == "fa_length":
+        return (col.size,), (1,)
+    shape = col.shape
+    strides = tuple(prod(shape[k + 1 :]) for k in range(len(shape)))
+    if (
+        len(col.layers) > 1
+        or not shape
+        or col.name in ("QKV.query", "Window.shard", "WO.pack", "WO.local", "WO.reduce", "rotation")
+        or col.name.startswith("Indexer.")
+    ):
+        return (len(col.layers), *shape), (col.stride // get_element_size(col.dtype), *strides)
+    return shape, strides
+
+
+def _children(root, steps, capture, lookup):
+    children = [
+        *mla.mla_children(build_dir=root / "mla", managed=True, flash_norm=True),
+        *c2.c2_children(build_dir=root / "c2", graph=True),
+        *c1.c1_children(build_dir=root / "c1"),
+        *index.index_children(build_dir=root / "index", mixed=True),
+        *scan.scan_children(build_dir=root / "scan"),
+        *fa.fa_children(build_dir=root / "fa"),
+    ]
+    if any(step.family == "c2_reuse" for step in steps):
+        children.extend(fa.fa_children(build_dir=root / "reuse", c2_reuse=True, kernel=251))
+    if lookup:
+        children.extend(engram.engram_children(build_dir=root / "engram"))
+    # The two WO and expert variants share their other leaf implementations.
+    for compensated in (False, True):
+        mapping = {101: 247 if compensated else 101, 244: 245 if compensated else 248, 238: 252 if compensated else 238}
+        for kid, child in ffn.local_tail_children(
+            build_dir=root / ("compensated" if compensated else "plain"),
+            compensated_wo_a=compensated,
+            compensated_projection=compensated,
+            keep=True,
+        ):
+            children.append((mapping.get(kid, kid), child))
+    if capture:
+        children.append(hidden.child(root / "target_hidden"))
+    return checked_children(children)
+
+
+def _write_layout(path, model):
+    """Describe typed parent allocations, participating layers and per-stage byte extents."""
+
+    def array(numbers):
+        return "{" + ",".join(map(str, numbers)) + "}"
+
+    with path.open("w") as out:
+        print("#pragma once\nnamespace dsv41::backbone {", file=out)
+        print("constexpr bool Capture =", str(model.capture).lower(), ";", file=out)
+        print("constexpr unsigned External =", len(model.signature), ";", file=out)
+        print("constexpr Deployment Layers[] = {", file=out)
+        for n, (query, kv, pack) in model.projections.items():
+            start = 8 if n < 2 else 1 if n < 20 else 640 if model.long_history else 8
+            print(array((n, start, array(query), array(kv), array(pack))) + ",", file=out)
+        print("};\nconstexpr unsigned Pools[] =", array(model.caches), ";", file=out)
+        print("constexpr Column Columns[] = {", file=out)
+        for col in model.columns:
+            shape, strides = _geometry(col)
+            mask = sum(1 << n for n in col.layers if n >= 0)
+            print(
+                array(
+                    (
+                        f'"{col.name}"',
+                        col.core,
+                        f"TensorArgType::{col.tag.name}",
+                        f"DataType::{col.dtype.name}",
+                        f"{mask}ull",
+                        len(shape),
+                        array(shape),
+                        array(strides),
+                        col.size,
+                    )
+                )
+                + ",",
+                file=out,
+            )
+        print("};\nconstexpr Segment Segments[] = {", file=out)
+        for n, stage, core, weight, offset, size in model.segments:
+            print(array((n, f'"{stage}"', core, int(weight), offset, size)) + ",", file=out)
+        print("};\n}", file=out)

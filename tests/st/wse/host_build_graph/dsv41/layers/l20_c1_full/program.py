@@ -9,217 +9,469 @@
 
 """One native C1 cache writer, index projection, selection, attention and expert chain."""
 
-from contextlib import nullcontext
+from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 
+import numpy as np
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs, TensorArgType
+from simpler.worker import RunHandle
 from simpler.wse import SramBinding
 
-from ...common import fixed_global_regions as storage
-from ...common.candidate_pool import Publication, Selection
-from ...common.deployment import LI_GROUPS
-from ...common.indexer_build import qw_children
-from ...common.indexer_qw import index_cache_basis, require_index_cache_basis
+from simpler_setup.kernel_compiler import KernelCompiler
+
+from ...common.communication.tensor_transfer import Endpoint
 from ...operators.c1_compressor import program as compressor
-from ...operators.k import program as key
+from ...operators.ffn import program as ffn
+from ...operators.indexer_qw import program as index
+from ...operators.mla_prolog import program as mla
 from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention
-from ..l0_swa.kernels.orchestration.deploy import output_bindings
-from ..l0_swa.program import build_backbone, compile_children, create_binding
-from ..l2_c2_full.kernels.orchestration import cache_producers
-from ..l2_c2_full.program import _abort_updates
-from ..l3_c2_reuse.program import register_layer
-from ..retirement import deployment
-from .kernels.orchestration import deploy as planner
-from .kernels.orchestration.deploy import MIB
+from ..l0_swa.program import checked_children
 
-ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
-__all__ = ["build", "deploy", "resident_outputs"]
+# ── Program Build ─────────────────────
 
 
-def indexed_children(built, root):
-    descriptor = built["_layer"]
-    options = dict(platform=descriptor.platform, pto_isa_root=descriptor.pto_isa_root)
+def children(root, *, keep=False):
     return [
-        *compile_children(descriptor, include_front=True),
-        *qw_children(build_dir=root / "index", **options),
-        *retrieval.children(descriptor.platform, build_dir=root / "scan", pto_isa_root=descriptor.pto_isa_root),
+        *mla.mla_children(build_dir=root / "front", compensated=True),
+        *compressor.c1_children(build_dir=root / "cache"),
+        *index.index_children(build_dir=root / "index"),
+        *retrieval.scan_children(build_dir=root / "scan", c1=True),
+        *attention.fa_children(build_dir=root / "fa", c2_reuse=False, c1=True),
+        *ffn.local_tail_children(build_dir=root, compensated_wo_a=True, compensated_projection=True, keep=keep),
     ]
 
 
-def build(
-    platform="wsesim", *, build_dir, pto_isa_root=None, publish_layer_output=False, k_postprocess="single_pe_sram"
-):
+def build(*, build_dir):
     root = Path(build_dir)
-    programs = build_backbone(
-        platform,
-        build_dir=root / "output_ffn",
-        pto_isa_root=pto_isa_root,
-        publish_layer_output=publish_layer_output,
-        flash_norm=True,
-        compensated_wo_a=True,
-        compensated_projection=True,
+    root.mkdir(parents=True, exist_ok=True)
+    leaves = checked_children(children(root))
+    source = Path(__file__).parent / "kernels/orchestration/orchestration.cpp"
+    binary = KernelCompiler("wsesim").compile_orchestration("host_build_graph", str(source), build_dir=str(root))
+    return binary, leaves
+
+
+# ── Resource Planning ─────────────────
+
+CORES = tuple(36 * r + c for r in range(4) for c in range(30))
+
+
+@dataclass(frozen=True)
+class Layout:
+    start: int
+    sites: tuple
+    rows: tuple
+    merges: tuple
+    cache_sites: frozenset
+    rescan: bool
+
+    @property
+    def slots(self):
+        return self.sites
+
+
+def positions(inputs, *, rescan=False):
+    opts = inputs["options"]
+    start = opts["index_start"]
+    if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131064:
+        raise ValueError("invalid C1 history position")
+    sites = tuple(
+        tuple((0, 36 * (t // 2) + 3 * (t % 2) + col + 6 * lane) for col in range(3) for lane in range(5))
+        for t in range(8)
     )
-    options = dict(platform=platform, pto_isa_root=pto_isa_root)
-    programs["children"] = [
-        *indexed_children(programs, root),
-        *compressor.children(build_dir=root / "compressor", **options),
-        *key.children(build_dir=root / "key", k_postprocess=k_postprocess, **options),
-    ]
-    return programs
+    rows = tuple(tuple(f.rows for f in retrieval.partition(start + t + 1, rescan=rescan)) for t in range(8))
+    return Layout(start, sites, rows, tuple(group[0] for group in sites), frozenset((0, i) for i in range(8)), rescan)
 
 
-def prepare_publication(binding, prepared, inputs, *, shared=False, source=None):
-    cache, scan = prepared.cache, prepared.scan
-    if cache is not None:
-        cache_producers.publish_static(cache)
-    attention.publish_pool(prepared.attention)
-    if cache is not None:
-        publication = Publication(binding, scan, cache.main_cache, cache.index_cache, inputs["options"]["index_start"])
-        if not shared:
-            publication.stack.callback(cache.sources.stack.pop_all().close)
-            publication.stack.callback(prepared.destinations.pop_all().close)
-        return publication
-    for image, _ in scan.images:
-        image.retire_with(binding.batch)
-    if source is not None:
-        return Selection(binding, scan, source=source)
-    if scan.candidate_publication is not None:
-        selection = Selection(binding, scan)
-        selection.stack.callback(prepared.destinations.pop_all().close)
-        return selection
-    return None
+def projection(placement, inputs):
+    """Keep the fourteen fixed FA matches, then minimize remote QB and pack reads."""
+    active = set()
+    if placement is not None:
+        active = {
+            core
+            for sites, rows in zip(placement.sites, placement.rows, strict=True)
+            for (_, core), count in zip(sites, rows, strict=True)
+            if count
+        }
+    heads = set(inputs.get("pack_cores", ()))
+
+    def region(r):
+        local = {c - 36 * r for c in active if c // 36 == r}
+        target = {c - 36 * r for c in heads if c // 36 == r}
+
+        def candidates():
+            for a, b in combinations(range(2, 20, 3), 2):
+                q = (*range(0, 20, 3), a, *range(1, 20, 3), b)
+                for pair in combinations(range(20, 30, 3), 2):
+                    cache = (21, 22, 24, 25, 27, 28, *pair)
+                    cost = (
+                        len(local.difference(q)),
+                        len(target.difference(q, cache)),
+                        len({8, 17, 26, 29}.difference(q, cache)),
+                    )
+                    yield cost, q, (*cache, *(c for c in range(20, 30, 3) if c not in pair))
+
+        return min(candidates())[1:]
+
+    return tuple(zip(*(region(r) for r in range(4)), strict=True))
 
 
-def _submit(binding, prepared, handle, permit):
-    worker, batch = binding.worker, binding.batch
-    scan, cache, tasks = prepared.scan, prepared.cache, prepared.tasks
-    binding.bindings.require_live(batch, tasks)
-    binding.bindings.require_callable(handle)
-    prepared.index.validate()
-    prepared.attention.validate()
-    scan.validate(permit=permit)
-    config = binding.config_for("layer")
+@dataclass
+class Binding:
+    worker: object
+    batch: object
+    args: object
+    stages: dict
+    layout: dict | list[tuple[int, str, int, bool, int, int]]
+    built: tuple
+    layers: dict[int, "Binding"] = field(default_factory=dict, init=False)
+    completion: RunHandle | None = None
+    outputs: dict = field(default_factory=dict)
+    handle: object = None
+    program: object = None
 
-    if cache is not None:
-        cache_producers.begin_updates(cache)
+    resident_inputs: dict = field(default_factory=dict)
+    layer_contract: dict = field(default_factory=dict)
+    capture_prefix: str = ""
+    next_global_offset: int = 0
+
+    @property
+    def headers(self):
+        return self.stages["scan"]["headers"]
+
+    @property
+    def device_ids(self):
+        return (self.worker._config.get("device_id", 0),)
+
+    @property
+    def runs(self):
+        return (self.completion,) if self.completion is not None else ()
+
+    def close(self):
+        try:
+            self.batch.close()
+        except BaseException:
+            self.worker._dsv41_pending = (self, self.handle)
+            raise
+
+
+def require_available(worker):
+    if vars(worker).get("_dsv41_pending") is not None:
+        raise RuntimeError("unconfirmed C1 reclamation requires Worker teardown")
+    if vars(worker).get("_dsv41_lost_registration"):
+        raise RuntimeError("unconfirmed C1 registration requires Worker teardown")
+
+
+def validate_request(worker, device_ids, inputs, number, offset):
+    require_available(worker)
+    actual = worker._config.get("device_id", 0)
+    if worker.level != 2 or device_ids is not None and tuple(device_ids) != (actual,):
+        raise ValueError("C1 requires one selected L2 Device")
+    options = inputs["options"]
+    if options["layer"] != number or options["index_ratio"] != 1 or options["index_start"] not in (8, 131064):
+        raise ValueError("invalid standalone C1 layer or context")
+    if type(offset) is not int or offset < 0 or offset % 64:
+        raise ValueError("C1 pool requires a nonnegative 64-byte-aligned offset")
+    capacity = 256 if options["index_start"] == 8 else 131072
+    source = inputs["attention"] if number == 20 else inputs["incoming"]
+    pool = source["pool"]
+    if pool.dtype != np.uint8 or pool.shape != (capacity, 320):
+        raise ValueError("invalid C1 compressed pool extent")
+    if not np.array_equal(source["table"], inputs["attention"]["table"]):
+        raise ValueError("C1 main page order differs from the producer")
+    home = worker.device_memory().get_base_addr(memory="global")
+    if offset + pool.nbytes > home.nbytes:
+        raise ValueError("C1 pool exceeds GM")
+    return home + offset
+
+
+def input_pool(batch, home, pool):
+    buffer = batch.worker.create_buffer(pool.nbytes)
+    try:
+        buffer.host_view()[:] = pool.tobytes()
+        batch.worker.copy_to(home, buffer)
+    finally:
+        batch.worker.release_buffer(buffer)
+    return home.tensor(pool.shape, DataType.UINT8)
+
+
+def plan_fields(inputs, placement, query, kv, pack):
+    return dict(
+        mla=mla.mla_plan(inputs, query, kv),
+        cache=compressor.c1_plan(inputs),
+        index=index.index_plan(inputs, placement, query),
+        scan=retrieval.scan_plan(inputs, placement),
+        fa=attention.fa_plan(inputs),
+        **ffn.tail_plan(inputs, pack),
+    )
+
+
+# ── Request Preparation ───────────────
+
+
+def bind_columns(batch, plans, stages, kind):
+    """Allocate each requested physical Core once and keep stage slices 128-byte aligned."""
+    tensors = []
+    layout = {}
+    owners = sorted(set().union(*(plan[kind] for plan in plans.values())))
+    for core in owners:
+        parts = []
+        length = 0
+        for stage, plan in plans.items():
+            value = plan[kind].get(core)
+            if value is None:
+                continue
+            size = len(value) if kind == 0 else value
+            if type(size) is not int or size < 0:
+                raise ValueError(f"invalid {stage} size for core {core}")
+            if not size:
+                continue
+            offset = (length + 127) & ~127
+            parts.append((stage, offset, size))
+            length = offset + size
+        if not length:
+            continue
+        payload = bytearray(length)
+        for stage, offset, size in parts:
+            data = plans[stage][0][core] if kind == 0 else stages[stage].get("init", {}).get(core)
+            if data is not None:
+                if len(data) != size:
+                    raise ValueError(f"{stage} initializer length differs")
+                payload[offset : offset + size] = data
+        memory = batch.worker.device_memory()
+        addresses = memory.alloc_local((core,), shape=(length,), dtype=DataType.UINT8)
+        batch.callback(memory.free_local, addresses)
+        address = addresses[0]
+        tensor = address.tensor((length,), DataType.UINT8)
+        register = batch.input if kind == 0 else batch.workspace
+        register(tensor, child=0, core=core, address=address, data=bytes(payload))
+        tensors.append(tensor)
+        layout[core] = tuple(parts)
+    return tuple(tensors), layout
+
+
+def bind_layer(batch, stages, plans, pool, *, writer, count):
+    """The GM home at 360 separates slots and gather masks for each standalone layer."""
+    weights, model_layout = bind_columns(batch, plans, stages, 0)
+    workspace, ws_layout = bind_columns(batch, plans, stages, 1)
+    if tuple(model_layout) != CORES or tuple(ws_layout) != CORES:
+        raise ValueError("invalid C1 storage owners")
+    args = TaskArgs()
+
+    def append(part, first=0, end=None):
+        if part.scalar_count():
+            raise ValueError("unexpected scalar in C1 layer")
+        for j in range(first, part.tensor_count() if end is None else end):
+            args.add_tensor(part.tensor(j), part.tag(j))
+
+    front = stages["mla"]["args"]
+    if front.tensor_count() != 936:
+        raise ValueError("invalid C1 MLA signature")
+    append(front, 0, 80)
+    for t in workspace:
+        args.add_tensor(t, TensorArgType.INOUT)
+    append(front, 80, 240)
+    args.add_tensor(pool, TensorArgType.INOUT if writer else TensorArgType.INPUT)
+    append(front, 240, 680)
+    append(stages["wo"]["args"])
+    append(front, 680)
+    for t in weights:
+        args.add_tensor(t, TensorArgType.INPUT)
+    append(stages["experts"]["args"])
+    if args.tensor_count() != 1771:
+        raise ValueError("invalid C1 tail signature")
+    for name in ("index", "cache", "host_split", "fa", "scan"):
+        if name in stages:
+            append(stages[name]["args"])
+    if args.tensor_count() != count:
+        raise ValueError(f"expected {count} C1 fields, got {args.tensor_count()}")
+    # A fixed transform lives in each reader's model. An explicit transform has a typed request column.
+    if "index" in stages:
+        mode = stages["index"].get("transform", 0)
+        matrices = stages["index"].get("matrices", ())
+        if mode not in (0, 1, 2) or bool(matrices) != (mode == 2):
+            raise ValueError("invalid C1 transform signature")
+        short = pool.shapes[0] == 256
+        if mode == 2 and len(matrices) != (16 + int(writer) if short else 120):
+            raise ValueError("C1 transform reader count differs")
+        for rank, matrix in enumerate(matrices):
+            # In a short Post, the sender-only blocks have byte rows in this slot. K reads BF16.
+            byte_row = short and (rank != 0 or not writer)
+            dtype, shape = (DataType.UINT8, (32768,)) if byte_row else (DataType.BFLOAT16, (128, 128))
+            if DataType(matrix.dtype) != dtype or tuple(matrix.shapes) != shape:
+                raise ValueError("invalid C1 transform encoding")
+            args.add_tensor(matrix, TensorArgType.INPUT)
+        if mode:
+            args.add_scalar(mode)
+    return args, dict(ModelWeights=model_layout, layer_workspace=ws_layout)
+
+
+def prepare_in_graph(batch, inputs, placement=None):
+    """The graph owner allocates shared columns after all layer roles are known."""
+    values = dict(inputs, compensated_wq_b=True, publish_layer_output=True)
+    placement = placement or positions(values, rescan=False)
+    query, kv = projection(placement, values)
+    pack = values.get("pack_cores", mla.mla_pack_cores(query))
+    fields = mla.graph_fields(values, query, kv)
+    fields.update(compressor.graph_fields(values))
+    fields.update(index.graph_fields(values, placement, query))
+    fields.update(retrieval.graph_fields(values, placement))
+    fields.update(attention.graph_fields(values, placement))
+    fields.update(ffn.tail_graph_fields(values, pack))
+    return fields, plan_fields(values, placement, query, kv, pack), query, kv
+
+
+def prepare(worker, inputs, *, built, device_ids=None, global_offset=160 << 20):
+    require_available(worker)
+    values = dict(inputs if isinstance(inputs, dict) else vars(inputs), compensated_wq_b=True)
+    opts = values["options"]
+    if len(values["index"]["history"][-2]) or opts.get("index_history_basis") is not None:
+        index.require_index_cache_basis(opts.get("index_history_basis"), opts)
+    offset = values["attention"].get("pool_offset")
+    if offset is None:
+        offset = global_offset
+    values["attention"] = dict(values["attention"], pool_offset=offset)
+    home = validate_request(worker, device_ids, values, 20, offset)
+    placement = positions(values, rescan=False)
+    query, kv = projection(placement, values)
+    with SramBinding(worker) as batch:
+        stages = dict(mla=mla.bind_mla_fields(batch, values, query, kv))
+        stages["cache"] = compressor.bind_c1_fields(batch, values)
+        pool = stages["cache"]["pool"]
+        table = values["attention"]["table"]
+        stages["index"] = index.bind_index_fields(batch, values, placement, query)
+        stages["scan"] = retrieval.bind_scan_fields(batch, values, placement)
+        stages["fa"] = attention.bind_fa_fields(
+            batch, values, c1=True, scan=stages["scan"]["headers"], main=dict(table=table, slots=pool.shapes[0])
+        )
+        pack = stages["mla"]["pack_cores"]
+        stages.update(ffn.prepare_tail(batch, values, pack))
+        plans = plan_fields(values, placement, query, kv, pack)
+        count = 2364 if opts["index_start"] == 8 else 2740
+        args, layout = bind_layer(batch, stages, plans, pool, writer=True, count=count)
+    binding = Binding(worker, batch, args, stages, layout, built)
+    binding.layer_contract = dict(index_cache_basis=index.index_cache_basis(opts))
+    size = values["attention"]["pool"].nbytes
+    binding.pool = Endpoint(home, size, 0, 0, binding.device_ids[0])
+    binding.next_global_offset = offset + size
+    return binding
+
+
+# ── Execution ─────────────────────────
+
+
+def _retire(binding, *, failed=False):
+    worker = binding.worker
+    handle = binding.handle
+    if handle is None:
+        return
+    binding.handle = None
+    try:
+        worker.unregister(handle)
+    except BaseException as error:
+        lost = vars(worker).setdefault("_dsv41_lost_registration", [])
+        lost.append((handle, type(error).__name__, str(error)))
+        if not failed:
+            raise
+
+
+def execute(binding, config):
+    """Retain the exact callable and its columns until the submitting batch confirms retirement."""
+    require_available(binding.worker)
+    binary, children = binding.built
+    args = binding.args
+    tags = {TensorArgType.INPUT: D.IN, TensorArgType.OUTPUT_EXISTING: D.OUT, TensorArgType.INOUT: D.INOUT}
+    batch, worker = binding.batch, binding.worker
+    config = config or CallConfig()
+    binding.capture_prefix = config.output_prefix
+    if binding.capture_prefix and "mla" in binding.stages:
+        config.output_prefix = binding.capture_prefix + "-layer"
+    cache = binding.stages.get("cache")
+    try:
+        binding.program = ChipCallable.build(
+            platform="wsesim",
+            signature=[tags[args.tag(i)] for i in range(args.tensor_count())] + [D.SCALAR] * args.scalar_count(),
+            func_name="aicpu_orchestration_entry",
+            config_name="aicpu_orchestration_config",
+            binary=binary,
+            children=children,
+        )
+        binding.handle = worker.register(binding.program)
+        if cache:
+            cache["publish"]()
+            cache["begin_updates"]()
+    except BaseException as error:
+        try:
+            binding.close()
+        except BaseException as cleanup:
+            raise error from cleanup
+        _retire(binding, failed=True)
+        raise
     run = None
     try:
-        spans = ()
-
-        def before_submit():
-            nonlocal spans
-            spans = storage.begin_writes(worker, scan.fixed_writes, permit=permit)
-
-        run = batch.launch(handle, tasks[0], config, before_submit=before_submit)
-        if permit is not None:
-            storage.written(permit, spans)
-        if cache is not None:
-            cache_producers.submitted(cache, run)
-        binding.complete(run, retry_timeout=True)
-        if binding.calls.completed[-1] is not run:
-            raise ValueError("C1 requires the completed layer submission")
+        run = batch.launch(binding.handle, args, config)
+        if cache:
+            cache["submitted"](run)
+        try:
+            batch.wait(run, timeout=1200)
+        except TimeoutError:
+            if run.finalized:
+                raise
+            batch.wait(run, timeout=1200)
     except BaseException as error:
-        if cache is not None:
-            _abort_updates(binding, cache, run, error)
+        # A lost launch acknowledgement can leave the worker quarantined even without a Run.
+        try:
+            binding.close()
+        except BaseException as cleanup:
+            if cache:
+                cache["finish_updates"](run, error, confirmed=False)
+            raise error from cleanup
+        if cache:
+            cache["finish_updates"](run, error, confirmed=True)
+        _retire(binding, failed=True)
         raise
-    if cache is not None:
-        binding.outputs.update(cache_producers.finish_updates(cache, run))
-    binding.calls.retire(handle)
+    try:
+        if cache:
+            cache["finish_updates"](run)
+        _retire(binding)
+    except BaseException as error:
+        try:
+            binding.close()
+        except BaseException as cleanup:
+            raise error from cleanup
+        _retire(binding, failed=True)
+        raise
+    binding.completion = run
 
 
-def run_indexed(binding, inputs, source, prepare, **kwargs):
-    """Hold the candidate and cache writers until the entire device chain has retired."""
-    with SramBinding(binding.worker) as batch:
-        binding.batch = batch
-        prepared = binding.indexed = prepare(binding, inputs, **kwargs)
-        handle = register_layer(binding, prepared.tasks, source, children=binding.built["children"])
-    publication = prepare_publication(binding, prepared, inputs)
-    scan = prepared.scan
-    with publication.held.writer(scan.fixed_writes) if publication else nullcontext() as permit:
-        _submit(binding, prepared, handle, permit)
-    if publication is not None:
-        publication.seal()
-    indexed_outputs(binding, inputs)
-
-
-def indexed_outputs(binding, inputs):
-    scan = binding.indexed.scan
-    output_bindings(binding)
-    binding.outputs.update(scan.outputs)
-    binding.outputs["selected_records"] = tuple(scan.output_addresses["selected_positions"][g[0]] for g in LI_GROUPS)
-    binding.outputs["provenance"] = inputs.get("incoming", {}).get("provenance", [])
-
-
-def deploy(  # noqa: PLR0913
-    worker,
-    inputs,
-    *,
-    built,
-    build_dir,
-    device_ids=None,
-    global_offset=160 * MIB,
-    config=None,
-    stage_placements=None,
-    pto_isa_root=None,
-):
-    inputs = vars(inputs) if not isinstance(inputs, dict) else inputs
-    binding = create_binding(
-        worker,
-        stage_placements=stage_placements,
-        built=built,
-        build_dir=build_dir,
-        device_ids=device_ids,
-        global_offset=global_offset,
-        config=config,
-        pto_isa_root=pto_isa_root,
-    )
-    offset = prepare_contract(binding, inputs)
-    with deployment(binding):
-        run_indexed(
-            binding,
-            inputs,
-            ORCHESTRATION,
-            planner.prepare,
-            pool_offset=offset,
-        )
+def deploy(worker, inputs, *, built, device_ids=None, config=None, global_offset=160 << 20):
+    binding = prepare(worker, inputs, built=built, device_ids=device_ids, global_offset=global_offset)
+    execute(binding, config)
+    try:
+        binding.stages.update(placements={}, projection_group=6)
+        binding.outputs = resident_outputs(binding)
         return binding
+    except BaseException:
+        binding.close()
+        raise
 
 
-def prepare_contract(binding, inputs):
-    opts = inputs["options"]
-    history_basis = opts.get("index_history_basis")
-    if len(inputs["index"]["history"][-2]) or history_basis is not None:
-        require_index_cache_basis(history_basis, opts)
-    binding.layer_contract = dict(
-        index_cache_basis=index_cache_basis(opts),
-        dsv41_layer=inputs["options"]["layer"],
-        predecessor_outputs=inputs.get("incoming", {}).get("provenance", []),
-        task_traffic_peer_bytes=True,
-        max_steps=inputs["options"].get("step_budget", 2_000_000_000),
-    )
-    offset = inputs["attention"].get("pool_offset")
-    if offset is None:
-        offset = binding.next_global_offset
-    if type(offset) is not int or offset < 0 or offset % 64:
-        raise ValueError("L20 pool_offset must be a nonnegative GM byte offset aligned to 64")
-    return offset
+# ── Results ───────────────────────────
 
 
 def resident_outputs(binding):
-    """Expose the same live L20 cache and candidate records without Host round trips."""
-    main, index = binding.outputs["main_cache"], binding.outputs["index_cache"]
-    pool = main["pool"]
-    pool_end = pool["global_offset"] + pool["nbytes"]
-    high_watermark = (max(binding.next_global_offset, pool_end) + 63) // 64 * 64
-    return dict(
-        pool=main["pool"],
-        table=main["table"],
-        pool_binding=main["pool"]["home_tensors"],
-        pool_slots=main["pool"]["shape"][0],
-        index_cache=index,
-        index_cache_basis=binding.layer_contract["index_cache_basis"],
-        cand_pool=binding.outputs["cand_pool"],
-        completion=binding.completion,
-        global_high_watermark=high_watermark,
-        provenance=binding.outputs["provenance"],
-    )
+    if binding.completion is None or not binding.completion.finalized:
+        raise ValueError("C1 requires a completed layer Run")
+    stages = binding.stages
+    result = ffn.expert_outputs(stages["experts"])
+    result["window"] = tuple(sorted(stages["mla"]["window"], key=lambda ep: ep.core))
+    result["selected_records"] = binding.headers[::10]
+    result["selection_fa"] = {(b // 10, (b % 10) // 5, b % 5): ep for b, ep in enumerate(binding.headers)}
+    result["cand_pool"] = stages["scan"]["candidate"]
+    result["candidate_blocks"] = tuple(result["cand_pool"][30 * (t // 2) + 3 * (t % 2)] for t in range(8))
+    result["compressed_pool"] = (binding.pool,)
+    for name in ("split_k", "split_s", "combined_k", "combined_pages", "main_pages"):
+        result[name] = stages["cache"][name]
+    return result

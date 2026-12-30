@@ -8,17 +8,17 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "common/orchestration/collective_plan.h"
+#include "common/communication/indexer_exchange.h"
+#include "operators/hc_ffn/kernels/orchestration/orchestration.h"
+#include "operators/indexer_qw/kernels/orchestration/orchestration.h"
 #include <cassert>
 #include <vector>
-namespace hc {
-#include "operators/hc_ffn/kernels/orchestration/layout.h"
-}
-namespace wo {
-#include "operators/wo_input/kernels/orchestration/layout.h"
-}
 
-using namespace dsv41::orchestration;
+namespace hc = dsv41::hc_ffn;
+namespace wo = dsv41::wo_input;
+using wo::frame_offset;
+using wo::Placement;
+using wo::prepare_tables;
 
 template <class F>
 void rejects(F call) {
@@ -101,6 +101,59 @@ void check_wo() {
     }
 }
 
+void check_query_owners() {
+    using namespace dsv41::indexer_qw;
+    // L2 and L24 assign the two spare projection columns to local owners 8 and 17.
+    constexpr unsigned columns[] = {0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17};
+    ChipTaskArgs root;
+    IndexInputs index{};
+    for (unsigned r = 0; r < 64; ++r)
+        index.query_cores[r] = 36 * (r % 4) + columns[r / 4];
+    for (bool rescan : {false, true}) {
+        const unsigned start = rescan ? 8 : 1;
+        configure(index, root, rescan, start, rescan);
+        assert(index.count == (rescan ? 16u : 8u));
+        // Two same-size rows remain in the same Reticle after the swap.
+        std::swap(index.query_cores[0], index.query_cores[4]);
+        rejects([&] {
+            configure(index, root, rescan, start, rescan);
+        });
+        std::swap(index.query_cores[0], index.query_cores[4]);
+    }
+}
+
+void check_notifications() {
+    using namespace dsv41::indexer_exchange;
+    // Cores 143 and 0 share a receiver. The two sends from 143 use one 509-byte threshold.
+    const std::vector<unsigned> cores{143, 0, 36};
+    std::array<std::array<uint8_t, 576>, 3> storage{};
+    std::vector<uint8_t *> plans;
+    for (auto &frame : storage)
+        plans.push_back(frame.data() + sizeof(PlanHeader));
+    const std::vector<std::array<uint32_t, 5>> edges{{0, 7, 2, 1, 1}, {0, 3, 2, 5, 508}, {1, 5, 2, 519, 512}};
+    const auto prepare = [&](unsigned capacity) {
+        write_pair_plans(cores, 3, plans, {64, 128, 256}, {512, 512, 512}, edges, {0, 0, capacity});
+    };
+    rejects([&] {
+        prepare(15);
+    });
+    prepare(16);
+    std::array<PairRecv, 2> receives;
+    std::memcpy(receives.data(), plans[2], sizeof(receives));
+    assert(receives[0].pair.member(0).core_id == 143 && receives[0].pair.member(1).core_id == 36);
+    assert(receives[1].pair.member(0).core_id == 0 && receives[1].pair.member(1).core_id == 36);
+    assert(receives[0].notify_offset == 256 && receives[0].bytes == 509);
+    assert(receives[1].notify_offset == 264 && receives[1].bytes == 512);
+    std::array<wse::AllToAllVSend, 2> sends;
+    std::memcpy(sends.data(), plans[0] + sizeof(PairSend), sizeof(sends));
+    assert(
+        sends[0].notify_offset == 256 && sends[0].src_offset == 7 && sends[0].dst_offset == 1 && sends[0].bytes == 1
+    );
+    assert(
+        sends[1].notify_offset == 256 && sends[1].src_offset == 3 && sends[1].dst_offset == 5 && sends[1].bytes == 508
+    );
+}
+
 int main() {
     constexpr uint32_t budget = 1024 * 1024;
     assert(frame_offset(0, budget, 0, budget, budget, 64) == 0);
@@ -120,6 +173,8 @@ int main() {
     rejects([] {
         frame_offset(1024, 512, 1025, 384, 384, 64);
     });
+    check_query_owners();
+    check_notifications();
     check_hc();
     check_wo();
 }

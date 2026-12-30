@@ -9,51 +9,45 @@
 
 """Checks for the DSV4.1 Scan and attention ABI, placement constraints and consumer lifetimes."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType, TaskArgs
+from simpler.worker import RunHandle, RunReclamationUnconfirmed
 from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.edge_placement import validate
-from tests.st.wse.host_build_graph.dsv41.cases.common.graph_dependencies import assert_scan_attention_graph
-from tests.st.wse.host_build_graph.dsv41.cases.common.scan_attention import _placement_cost, unpack
-from tests.st.wse.host_build_graph.dsv41.common.c1_cache import ReplicaImage
-from tests.st.wse.host_build_graph.dsv41.common.deployment import LI_GROUPS, physical_core_words
-from tests.st.wse.host_build_graph.dsv41.common.fixed_global_regions import (
-    Image,
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import assert_scan_attention_graph
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_words
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.scan_attention.edge_placement import validate
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.scan_attention.scan_attention import _placement_cost, unpack
+from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import plan_layout
+from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
+from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.k.program import (
+    CacheGeneration,
+    CacheUpdates,
     Region,
-    Reservation,
-    activate_batch,
-    begin_writes,
-    preflight,
-    reservation,
-    stable_parts,
-    written,
+    ReplicaImage,
+    require_disjoint,
 )
-from tests.st.wse.host_build_graph.dsv41.common.peer_binding import Uploads, initialize_all
-from tests.st.wse.host_build_graph.dsv41.common.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
-from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor.kernels.orchestration import deploy as c2
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration import layout
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.cache import PoolUpload
-from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.kernels.orchestration.paged import (
-    _attention_layout,
-    _window,
-)
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as layout
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import PoolUpload
+from tests.st.wse.host_build_graph.dsv41.operators.sparse_attn.program import _attention_layout, _window
 
 
 @pytest.mark.parametrize("stage", ["q", "scan", "attention"])
 def test_explicit_stage_requires_rows(stage):
     options = {"index_ratio": 2, "index_start": 1}
-    assert not plan_layout(options, {}).remapped
+    assert not plan_layout(dict(options=options, index=dict(history=((), ()))), {})[0].remapped
     with pytest.raises(ValueError, match=f"{stage} requires explicit placement rows"):
-        plan_layout(options, {stage: None})
+        plan_layout(dict(options=options, index=dict(history=((), ()))), {stage: None})
 
 
 @pytest.fixture
@@ -193,7 +187,7 @@ def test_cache_generation_and_page_bytes():
     devices = (2, 0, 3, 1)
     ep = Replica(0, 7, 2, 8, SimpleNamespace(identity="g1", base=1024))
     table = np.array([1, 0], "<u4")
-    generation = Image(worker, [Region("pages", (1024,), 8)])
+    generation = CacheGeneration(worker, [Region("pages", (1024,), 8)])
     image = ReplicaImage(worker, devices, ((0, ep),), (2,), "u32", table.tobytes(), None, generation)
     binding = dict(
         shape=(2,),
@@ -226,86 +220,74 @@ def test_cache_generation_and_page_bytes():
 
 def test_resident_pool_overlap_and_release():
     worker = Owner()
-    current = [Region("pool", (8192, 16384, 24576, 32768), 320)]
-    with reservation(worker, current):
-        for start in (8000, 8192, 8511):
-            with (
-                pytest.raises(ValueError, match="overlaps retained"),
-                reservation(worker, [Region("replacement", (start,), 320)]),
-            ):
-                pytest.fail("overlapping payload was admitted")
-        with reservation(worker, [Region("next", (8512,), 320)]), reservation(Owner(), current):
-            pass
-    with reservation(worker, current):
-        pass
+    pool = Region("pool", (8192, 16384, 24576, 32768), 320)
+    owner = CacheGeneration(worker, [pool])
+    for start in (8000, 8192, 8511):
+        with pytest.raises(ValueError, match="overlaps"):
+            require_disjoint((*owner.regions, Region("replacement", (start,), 320)))
+    require_disjoint((*owner.regions, Region("adjacent", (8512,), 320)))
+    owner.close()
+    with pytest.raises(ValueError, match="generation"):
+        owner.require(worker, 0)
+    CacheGeneration(worker, [pool]).require(worker, 0)
 
 
 def test_fixed_home_alias_ownership_and_limited_publication():
     worker = Owner()
     homes = (8192, 16384, 24576, 32768)
+    pool = Region("pool", homes, 320)
     row = Region("row", tuple(a + 64 for a in homes), 64)
-    with reservation(worker, [Region("pool", homes, 320)], publications=1) as owner:
-        for a in homes:
-            with pytest.raises(ValueError, match="overlaps retained"):
-                preflight(worker, [Region("alias", (a + 1,), 1)])
-            preflight(worker, [Region("adjacent", (a + 320,), 64)])
-        with owner.writer([row]) as permit:
-            preflight(worker, [row], permit=permit)
-            with pytest.raises(ValueError, match="authorized"):
-                preflight(worker, [Region("larger", (8192,), 128)], permit=permit)
-            written(permit, begin_writes(worker, [row], permit=permit))
-        owner.require_published(worker)
-        with pytest.raises(ValueError, match="no further publication"), owner.writer([row]):
-            pytest.fail("published content reopened for writes")
-        with pytest.raises(ValueError, match="no longer"):
-            preflight(worker, [row], permit=permit)
-    with pytest.raises(ValueError, match="no longer live"):
-        owner.require_live(worker)
-    preflight(worker, [row])
+    owner = CacheGeneration(worker, [pool])
+    for a in homes:
+        with pytest.raises(ValueError):
+            owner.check(worker, 0, [Region("partial alias", (a + 1,), 1)])
+        require_disjoint((pool, Region("adjacent", (a + 320,), 64)))
+    owner.begin(worker, 0, [row])
+    owner.complete(worker, revision=0)
+    with pytest.raises(ValueError):
+        owner.begin(worker, 1, [Region("larger", row.starts, 128)])
+    owner.require(worker, 1)
 
 
 def test_publication_rejects_lost_repeated_or_reordered_writes():
     worker = Owner()
-    left, right = Region("left", (256,), 4), Region("right", (260,), 4)
-    for targets, reason in (([left], "every authorized"), ([left, left], "order"), ([right, left], "order")):
-        with reservation(worker, [left, right], publications=1) as current:
-            with pytest.raises(ValueError, match=reason), current.writer([left, right]) as permit:
-                for target in targets:
-                    written(permit, begin_writes(worker, [target], permit=permit))
-            with pytest.raises(ValueError, match="incomplete"):
-                current.require_published(worker)
+    pages = tuple(Region("page", (128 * i,), 8) for i in range(8))
+    owner = CacheGeneration(worker, pages)
+    owner.begin(worker, 0, pages)
+    owner.complete(worker, revision=0)
+    for changed in (pages[:-1], (*pages, pages[-1]), pages[::-1]):
+        with pytest.raises(ValueError):
+            owner.begin(worker, 1, changed)
+        assert not owner.pending
+    owner.require(worker, 1)
 
 
-def test_image_is_current_until_first_real_overlapping_write():
+@pytest.mark.parametrize("offset", [0, 127])
+def test_image_is_current_until_first_real_overlapping_write(offset):
     worker = Owner()
-    row = Region("row", (64, 128), 16)
-    image = Image(worker, [row])
-    target = Region("other home", (143,), 1)
-    preflight(worker, [target])
-    begin_writes(worker, [Region("adjacent", (144,), 4)])
-    image.require(worker, 0)
-    begin_writes(worker, [target])
-    with pytest.raises(ValueError, match="generation"):
-        image.require(worker, 0)
+    generation = CacheGeneration(worker, [Region("WK", (64,), 128)])
+    write = Region("replace", (64 + offset,), 1)
+    generation.check(worker, 0, [write])
+    generation.require(worker, 0)
+    generation.begin(worker, 0, [write])
+    with pytest.raises(ValueError):
+        generation.require(worker, 0)
+    generation.complete(worker, revision=0)
+    with pytest.raises(ValueError):
+        generation.require(worker, 0)
+    generation.require(worker, 1)
 
 
 def test_pending_cache_update_prevents_other_writers():
     worker = Owner()
-    whole = Region("cache", (64, 128), 16)
-    row = Region("row", (128,), 8)
-    image = Image(worker, [whole])
-    with ExitStack() as readers:
-        image.retain(worker, readers)
-        with pytest.raises(ValueError, match="reader"):
-            begin_writes(worker, [row], update=(image, 0))
-    begin_writes(worker, [row], update=(image, 0))
-    with pytest.raises(ValueError, match="in-flight"):
-        preflight(worker, [Region("other home", (64,), 1)])
-    with pytest.raises(ValueError, match="incomplete"):
-        image.require(worker, 0)
-    image.complete(worker)
-    with pytest.raises(ValueError, match="generation"):
-        image.require(worker, 0)
+    field = Region("pages", (128,), 16)
+    image = CacheGeneration(worker, [field])
+    image.begin(worker, 0, [field])
+    with pytest.raises(ValueError):
+        image.begin(worker, 0, [field])
+    with pytest.raises(ValueError), ExitStack() as stack:
+        image.retain(worker, stack)
+    image.complete(worker, revision=0)
     image.require(worker, 1)
 
 
@@ -315,299 +297,203 @@ def test_two_ordered_updates_retain_every_home_until_completion(authorized):
     homes = (128, 512, 1024, 2048)
     pool = Region("pool", homes, 320)
     page = Region("page", (4096,), 8)
-    cache = Image(worker, (pool, page))
-    other = Image(worker, [Region("alias", (homes[2] + 7,), 1)])
-    untouched = Image(worker, [Region("other", (homes[1] + 320,), 1)])
-    reservation_or_none = reservation(worker, [pool, page], publications=2) if authorized else nullcontext()
-    with reservation_or_none as held:
-        for revision in range(2):
-            target = Region("codes", homes, 64)
-            with held.writer([target]) if held else nullcontext() as permit:
-                issued = begin_writes(worker, [target], permit=permit, update=(cache, revision))
-                with pytest.raises(ValueError, match="generation"):
-                    other.require(worker, 0)
-                for base in homes:
-                    alias = Region("last", (base + 319,), 1)
-                    with pytest.raises(ValueError, match="retained|in-flight"):
-                        preflight(worker, [alias], replacing=True)
-                    with pytest.raises(ValueError, match="retained|in-flight"):
-                        Reservation(worker, [alias], replacing=True)
-                    with pytest.raises(ValueError, match="in-flight"):
-                        Image(worker, [alias])
-                with pytest.raises(ValueError, match="retained|in-flight"):
-                    begin_writes(worker, [page])
-                with pytest.raises(ValueError, match="in-flight"):
-                    cache.close()
-                with pytest.raises(ValueError, match="current cache update"):
-                    cache.complete(worker, revision=revision - 1)
-                written(permit, issued)
-                cache.complete(worker, revision=revision)
-                with pytest.raises(ValueError, match="current cache update"):
-                    cache.complete(worker, revision=revision)
-                cache.require(worker, revision + 1)
-                untouched.require(worker, 0)
-        if held:
-            held.require_published(worker)
-    begin_writes(worker, [Region("last", (homes[0] + 319,), 1)])
-    with pytest.raises(ValueError, match="generation"):
+    cache = CacheGeneration(worker, [pool, page])
+    target = Region("codes", homes, 64)
+    for revision in range(2):
+        if not authorized:
+            with pytest.raises(ValueError):
+                cache.begin(worker, revision, [Region("alias", homes[:1], 64)])
+        cache.begin(worker, revision, [target])
+        for base in homes:
+            with pytest.raises(ValueError):
+                cache.check(worker, revision, [Region("last", (base + 319,), 1)])
+            require_disjoint((pool, Region("adjacent", (base + 320,), 1)))
+        with pytest.raises(ValueError):
+            cache.begin(worker, revision, [page])
+        with pytest.raises(ValueError):
+            cache.complete(worker, revision=revision - 1)
+        cache.complete(worker, revision=revision)
+        with pytest.raises(ValueError):
+            cache.complete(worker, revision=revision)
+        cache.require(worker, revision + 1)
+    cache.close()
+    with pytest.raises(ValueError):
         cache.require(worker, 2)
 
 
 def test_update_checks_readers_duplicates_and_all_targets_before_mutation():
     worker = Owner()
-    whole = Region("pool", (64, 256), 32)
-    first, alias = Region("first", (64,), 8), Region("alias", (256,), 8)
-    cache = Image(worker, [whole])
-    same = Image(worker, [alias])
+    page = Region("pages", (128,), 16)
+    image = CacheGeneration(worker, [page])
     with ExitStack() as stack:
-        same.retain(worker, stack)
+        image.retain(worker, stack)
         with pytest.raises(ValueError, match="reader"):
-            begin_writes(worker, [first], update=(cache, 0))
-    for writes in ((), (first, alias), (Region("mixed", (64, 257), 8),), (first, Region("outside", (95,), 2))):
+            image.begin(worker, 0, [page])
+    for writes in ((page, page), (page, Region("unknown", (160,), 1))):
         with pytest.raises(ValueError):
-            begin_writes(worker, writes, update=(cache, 0))
-        cache.require(worker, 0)
-        same.require(worker, 0)
-    begin_writes(worker, [first], update=(cache, 0))
-    cache.complete(worker, revision=0, error=ValueError("partial submission"))
-    for old in (same, cache):
-        with pytest.raises(ValueError, match="generation"):
-            old.require(worker, 0)
-    preflight(worker, [whole])
+            image.begin(worker, 0, writes)
+        image.require(worker, 0)
+    image.begin(worker, 0, [page])
+    image.complete(worker, revision=0, error=ValueError("cancelled"))
+    assert image.closed
 
 
-def test_ordered_permit_needs_issued_and_completed_writes():
-    worker = Owner()
-    target = Region("halves", (64,), 16)
-    cache = Image(worker, [target])
-    with reservation(worker, [target], publications=1) as held:
-        with pytest.raises(ValueError, match="incomplete ordered"), held.writer([target]) as permit:
-            with pytest.raises(ValueError, match="without the original"):
-                written(permit, [target])
-            begin_writes(worker, [target], permit=permit, update=(cache, 0))
-            cache.complete(worker, revision=0)
-        with pytest.raises(ValueError, match="incomplete"):
-            held.require_published(worker)
-        with pytest.raises(ValueError, match="generation"):
-            cache.require(worker, 0)
+def _updates(monkeypatch, batch):
+    worker = batch.worker
+    main = Region("pool", (128, 512), 320)
+    row = Region("update", main.starts, 64)
+    replicas = tuple(Region("page", (2048 + 128 * i,), 8) for i in range(80))
+    address = SimpleNamespace(base=128, nbytes=320)
+    owner = CacheUpdates(batch, main, address, bytes(320), (row,), replicas, replicas)
+    copy = Mock()
+    monkeypatch.setattr(key, "upload", copy)
+    owner.publish()
+    copy.assert_called_once_with(worker, address, bytes(320))
+    return owner
 
 
-def test_issued_payload_cannot_publish_without_an_update_fence():
-    worker = Owner()
-    target = Region("pool", (32, 128), 16)
-    image = Image(worker, [target])
-    with reservation(worker, [target], publications=1) as held:
-        with pytest.raises(ValueError, match="update fence"), held.writer([target]) as permit:
-            issued = begin_writes(worker, [target], permit=permit, update=(image, 0))
-            written(permit, issued)
-        with pytest.raises(ValueError, match="incomplete"):
-            held.require_published(worker)
-        with pytest.raises(ValueError, match="incomplete"):
-            image.require(worker, 0)
-        image.complete(worker, revision=0, error=ValueError("cancelled"))
-    preflight(worker, [target])
+@pytest.mark.parametrize("failure", ["missing", "other", "pending", "repeated", "unconfirmed", "cancelled"])
+def test_issued_payload_cannot_publish_without_an_update_fence(monkeypatch, failure):
+    with ExitStack() as batch:
+        batch.worker = Owner()
+        owner = _updates(monkeypatch, batch)
+        run = Mock(spec=RunHandle, finalized=False)
+        owner.begin_updates()
+        if failure == "missing":
+            with pytest.raises(ValueError):
+                owner.finish_updates(run)
+        owner.submitted(run)
+        if failure == "pending":
+            with pytest.raises(ValueError):
+                owner.finish_updates(run)
+        run.finalized = True
+        if failure == "other":
+            with pytest.raises(ValueError):
+                owner.finish_updates(Mock(spec=RunHandle, finalized=True))
+        for image in owner.images:
+            assert image.pending and image.revision == 0
+        if failure == "unconfirmed":
+            owner.finish_updates(run, error=RunReclamationUnconfirmed(RuntimeError("lost")))
+            owner.close()
+            assert owner.phase == "quarantined" and all(i.pending for i in owner.images)
+        elif failure == "cancelled":
+            owner.finish_updates(run, error=ValueError("cancelled"))
+            assert all(i.closed and i.revision == 0 for i in owner.images)
+        else:
+            owner.finish_updates(run)
+            if failure == "repeated":
+                with pytest.raises(ValueError):
+                    owner.finish_updates(run)
+            assert all(i.revision == 1 and not i.pending for i in owner.images)
 
 
-def test_last_external_page_conflict_precedes_first_writer():
-    worker = Owner()
-    pages = tuple(Region("page", (128 * i,), 8) for i in range(80))
-    cache = Image(worker, [Region("last byte", (128 * 79 + 7,), 1)])
-    with reservation(worker, pages, publications=1) as held:
+def test_last_external_page_conflict_precedes_first_writer(monkeypatch):
+    with ExitStack() as batch:
+        batch.worker = Owner()
+        owner = _updates(monkeypatch, batch)
         with ExitStack() as readers:
-            cache.retain(worker, readers)
-            with pytest.raises(ValueError, match="reader"), held.writer(pages):
-                pytest.fail("writer granted before checking the last page")
-        with held.writer(pages) as permit:
-            for page in pages:
-                written(permit, begin_writes(worker, [page], permit=permit))
-        held.require_published(worker)
-    with pytest.raises(ValueError, match="generation"):
-        cache.require(worker, 0)
-
-
-class Batch(ExitStack):
-    def __init__(self, worker):
-        super().__init__()
-        self.worker = worker
+            owner.images[-1].retain(batch.worker, readers)
+            with pytest.raises(ValueError, match="reader"):
+                owner.begin_updates()
+            assert all(not i.pending for i in owner.images)
+        owner.begin_updates()
+        assert all(i.pending for i in owner.images)
+        owner.finish_updates(None, error=RuntimeError("cancelled"))
 
 
 def test_main_pool_reader_handoff_and_batch_retirement():
     worker = Owner()
-    page = Region("page", (32,), 8)
-    pool = Region("pool", (128, 512, 1024, 2048), 320)
-    previous = Image(worker, [page])
-    with Batch(worker) as batch:
-        cache = Image(worker, [page], batch=batch, deferred=pool)
-        previous.require(worker, 0)
-        cache.require(worker, 0, batch=batch)
-        held = batch.enter_context(reservation(worker, [pool], publications=1))
-        activate_batch(batch, [cache])
-        with pytest.raises(ValueError, match="generation"):
-            previous.require(worker, 0)
-        with pytest.raises(ValueError, match="incomplete"):
-            cache.require(worker, 0)
-        with pytest.raises(ValueError, match="publication"):
-            cache.publish_pool(worker, batch, held)
-        with held.writer([pool]) as permit:
-            actual = Region("DMA", (pool.starts[1],), pool.size)
-            written(permit, begin_writes(worker, [actual], permit=permit))
-        cache.publish_pool(worker, batch, held)
-        held.close()
-        cache.require(worker, 0)
-        cache.retire_with(batch)
-        assert cache.readers == 1
-        with ExitStack() as extra:
-            cache.retain(worker, extra)
-            assert cache.readers == 2
-            with pytest.raises(ValueError, match="reader"):
-                preflight(worker, [page], replacing=True)
-        for base in pool.starts:
-            with pytest.raises(ValueError, match="reader"):
-                preflight(worker, [Region("last", (base + 319,), 1)])
-            preflight(worker, [Region("adjacent", (base + 320,), 1)])
-        preflight(worker, [page], replacing=True)
-    with pytest.raises(ValueError, match="generation"):
-        cache.require(worker, 0)
-    assert cache.readers == 0
-    preflight(worker, [pool, page])
+    pool = Region("pool", (128,), 320)
+    image = CacheGeneration(worker, [pool])
+    with ExitStack() as producer:
+        image.retain(worker, producer)
+        reader = producer.pop_all()
+    with reader:
+        with pytest.raises(ValueError, match="reader"):
+            image.begin(worker, 0, [pool])
+    image.begin(worker, 0, [pool])
+    image.complete(worker, revision=0)
+    image.require(worker, 1)
 
 
 @pytest.mark.parametrize("failure", ["SRAM", "before DMA", "after DMA"])
 def test_failed_batch_never_returns_a_partial_pool(failure):
     worker = Owner()
-    page = Region("page", (32,), 8)
-    pool = Region("pool", (128, 512, 1024, 2048), 320)
-    old = Image(worker, [pool])
+    address = SimpleNamespace(base=128)
+    batch = SimpleNamespace(worker=worker)
+    owner = SimpleNamespace(published=False)
     calls = []
 
-    def copy(owner, address, data, *, permit):
-        assert owner is worker and len(data) == 320
+    def copy(actual, addr, data):
+        assert actual is worker and addr is address and len(data) == 320
         if failure == "before DMA":
             raise OSError(failure)
-        begin_writes(worker, [Region("DMA", (address.base,), len(data))], permit=permit)
-        calls.append(address.base)
+        calls.append(addr.base)
         raise OSError(failure)
 
-    with pytest.raises(OSError, match=failure), Batch(worker) as batch:
-        current = Image(worker, [page], batch=batch, deferred=pool)
-        cleanup = ExitStack()
-        batch.callback(cleanup.close)
-        hold = Reservation(worker, [pool], publications=1)
-        cleanup.callback(hold.close)
-        pending = PoolUpload(SimpleNamespace(base=128), bytes(320), current, hold, batch, cleanup)
-        activate_batch(batch, [current])
+    with pytest.raises(OSError, match=failure):
+        pending = PoolUpload(address, bytes(320), batch, owner)
         if failure == "SRAM":
             raise OSError(failure)
         pending.publish(worker, copy)
-    with pytest.raises(ValueError, match="generation"):
-        current.require(worker, 0)
-    if failure == "after DMA":
-        assert calls == [128]
-        with pytest.raises(ValueError, match="generation"):
-            old.require(worker, 0)
-    else:
-        assert not calls
-        old.require(worker, 0)
-    preflight(worker, [page, pool])
+    assert not owner.published
+    assert calls == ([128] if failure == "after DMA" else [])
 
 
 def test_stable_packed_inputs_keep_padding_and_exclude_written_slices():
-    packed = Region("packed", (128,), 96)
+    worker = Owner()
+    packed = (Region("packed", (160,), 16), Region("packed", (192,), 32))
     writes = (Region("payload", (128,), 32), Region("projection", (176,), 16))
-    assert stable_parts([packed], writes) == (Region("packed", (160,), 16), Region("packed", (192,), 32))
-    worker = Owner()
-    current = Image(worker, stable_parts([packed], writes))
-    begin_writes(worker, writes)
+    current = CacheGeneration(worker, packed)
+    require_disjoint((*current.regions, *writes))
     current.require(worker, 0)
-    begin_writes(worker, [Region("tail", (223,), 1)])
-    with pytest.raises(ValueError, match="generation"):
-        current.require(worker, 0)
+    with pytest.raises(ValueError):
+        require_disjoint((*current.regions, Region("tail", (223,), 1)))
 
 
-def test_outer_upload_group_checks_the_final_byte_before_issuing_any_copy():
+def test_outer_upload_group_checks_the_final_byte_before_issuing_any_copy(monkeypatch):
     worker = Owner()
-    copies = []
-    homes = [SimpleNamespace(identity=i, base=4096 * (i + 1), nbytes=4096) for i in range(4)]
-    memories = [SimpleNamespace(get_base_addr=lambda *, memory, home=h: home) for h in homes]
-    local = SimpleNamespace(identity=99, base=16, nbytes=1024)
-    remote = Region("last home", (homes[-1].base + 319,), 1)
-
-    def record(owner, address, data):
-        assert owner is worker
-        begin_writes(owner, [Region("copy", (address.base,), len(data))])
-        copies.append((address.base, len(data)))
-
-    initial = Image(worker, [Region("WK", (16,), 1024)])
-    first = Uploads(worker, memories, (0, 1, 2, 3))
-    first.add(record, local, bytes(1024))
-    last = Uploads(worker, memories, (0, 1, 2, 3))
-    last.add(record, homes[0], bytes(320))
-    with reservation(worker, [remote]), pytest.raises(ValueError, match="retained"):
-        initialize_all([first, last])
-    assert not copies
-    initial.require(worker, 0)
-    initialize_all([first, last])
-    assert copies == [(16, 1024), (4096, 320)]
-    with pytest.raises(ValueError, match="generation"):
-        initial.require(worker, 0)
-    first.verify()
-    last.verify()
-    begin_writes(worker, [remote])
-    with pytest.raises(ValueError, match="generation"):
-        last.verify()
-    first.verify()
+    homes = (4096, 8192, 12288, 16384)
+    pool = Region("pool", homes, 320)
+    remote = SimpleNamespace(base=homes[-1] + 319, nbytes=1)
+    local = SimpleNamespace(base=16, nbytes=1024)
+    copy = Mock()
+    monkeypatch.setattr(key, "upload", copy)
+    with pytest.raises(ValueError, match="overlaps"):
+        key._initialize(
+            worker,
+            [(local, bytes(1024), None), (remote, b"x", None)],
+            batch=None,
+            permit=None,
+            pool=(pool, SimpleNamespace(base=4096, nbytes=320), bytes(320)),
+        )
+    copy.assert_not_called()
 
 
 def test_completed_source_is_distinct_from_a_live_destination_prefix():
-    worker = Owner()
-    source = SimpleNamespace(identity=0, base=0, nbytes=64)
-    data = SimpleNamespace(identity=1, base=256, nbytes=64)
-    plan = Uploads(worker, (), ())
-    ep = SimpleNamespace(address=source, nbytes=64)
-    plan.borrow((ep, ep))
-    plan.add(lambda *_: None, data, bytes(64))
-    plan.overwrite((Region("delivery", (256,), 16),))
-    plan.initialize()
-    begin_writes(worker, [Region("live rows", (256,), 16)])
-    plan.verify()
-    with ExitStack() as readers:
-        plan.image.retain(worker, readers)
-        for offset in (0, 63, 272, 319):
-            with pytest.raises(ValueError, match="reader"):
-                preflight(worker, [Region("byte", (offset,), 1)])
-        preflight(worker, [Region("adjacent", (64,), 1)])
-    begin_writes(worker, [Region("new source", (63,), 1)])
-    with pytest.raises(ValueError, match="generation"):
-        plan.verify()
+    src = Region("source", (0,), 64)
+    require_disjoint((src, Region("data", (64,), 64)))
+    for start in (0, 63):
+        with pytest.raises(ValueError, match="overlaps"):
+            require_disjoint((src, Region("data", (start,), 64)))
 
 
-def test_partial_copy_discards_only_the_possibly_touched_prefix():
+@pytest.mark.parametrize("failure", [0, 1, 2])
+def test_partial_copy_discards_only_the_possibly_touched_prefix(monkeypatch, failure):
     worker = Owner()
-    targets = [Region("field", (i * 256,), 128) for i in range(4)]
-    original = [Image(worker, [part]) for part in targets]
+    addresses = [SimpleNamespace(base=i * 256, nbytes=64) for i in range(4)]
+    copies = [(address, bytes(64), None) for address in addresses]
     seen = []
 
-    def copy(owner, location, payload):
-        assert owner is worker
-        begin_writes(owner, [Region("issued", (location.base,), len(payload))])
-        seen.append(location.base)
-        if len(seen) == 3:
-            raise OSError("third upload")
+    def copy(owner, address, data, *, permit):
+        seen.append(address.base)
+        if len(seen) == failure + 1:
+            raise OSError("copy failed")
 
-    stages = [Uploads(worker, (), ()) for _ in range(2)]
-    for i, target in enumerate(targets):
-        address = SimpleNamespace(identity=i, base=target.starts[0], nbytes=128)
-        stages[i // 2].add(copy, address, bytes(128))
-    with pytest.raises(OSError, match="third upload"):
-        initialize_all(stages)
-    assert seen == [0, 256, 512]
-    for stage in stages:
-        with pytest.raises(ValueError, match="not initialized"):
-            stage.verify()
-    for before in original[:3]:
-        with pytest.raises(ValueError, match="generation"):
-            before.require(worker, 0)
-    original[3].require(worker, 0)
+    monkeypatch.setattr(key, "upload", copy)
+    with pytest.raises(OSError, match="copy failed"):
+        key._initialize(worker, copies, batch=None, permit=None)
+    assert seen == [address.base for address in addresses[: failure + 1]]
 
 
 def test_excluded_slots_need_a_matching_request_and_reason():
@@ -663,42 +549,22 @@ def test_full_assignment_rejects_cheaper_unselected_slot_and_cycles():
 
 @pytest.mark.parametrize("mutation", ["reader", "old", "already", "targets"])
 def test_replay_update_authority(mutation):
-    from tests.st.wse.host_build_graph.dsv41.common import fixed_global_regions as regions  # noqa: PLC0415
-
     worker = Owner()
-    fields = (regions.Region("main", (4096, 8192), 128), regions.Region("index", (12288,), 128))
-    pairs = []
-    for field in fields:
-        holder = regions.Reservation(worker, (field,), publications=1)
-        image = regions.Image(worker, (field,))
-        with holder.writer((field,)) as permit:
-            issued = regions.begin_writes(worker, (field,), permit=permit, update=(image, 0))
-            regions.written(permit, issued)
-            image.complete(worker, revision=0)
-        pairs.append((holder, image, 1))
-    owner, last, _ = pairs[-1]
+    main = Region("main", (4096, 8192), 128)
+    index = Region("index", (12288,), 128)
+    image = CacheGeneration(worker, (main, index))
+    image.begin(worker, 0, [main, index])
+    image.complete(worker, revision=0)
     with ExitStack() as cleanup:
         if mutation == "reader":
-            last.retain(worker, cleanup)
-        if mutation == "old":
-            pairs[-1] = (owner, last, 0)
-        if mutation in ("old", "reader"):
-            with pytest.raises(ValueError, match="latest unborrowed"):
-                regions.renew_updates(worker, pairs)
-            assert all(h.remaining == 0 for h, _, _ in pairs)
-        else:
-            regions.renew_updates(worker, pairs)
-            assert all(h.remaining == 1 for h, _, _ in pairs)
-            if mutation == "already":
-                with pytest.raises(ValueError, match="latest unborrowed"):
-                    regions.renew_updates(worker, pairs)
-            else:
-                partial = regions.Region("wrong", (12288,), 64)
-                with pytest.raises(ValueError, match="same ordered"), owner.writer((partial,)):
-                    pytest.fail("unauthorized replay reached the writer")
-    for holder, image, _ in pairs:
-        holder.close()
-        image.close()
+            image.retain(worker, cleanup)
+        if mutation == "already":
+            image.begin(worker, 1, [main, index])
+        targets = [main, Region("wrong", (12288,), 64)] if mutation == "targets" else [main, index]
+        with pytest.raises(ValueError):
+            image.begin(worker, 0 if mutation == "old" else 1, targets)
+        assert image.pending == (mutation == "already")
+        assert image.revision == 1
 
 
 def test_c2_rank_mask():
@@ -706,30 +572,30 @@ def test_c2_rank_mask():
         worker.init()
         placement = tuple((0, rank) for rank in range(c2.BLOCKS))
         memory = worker.device_memory()
-        frames = tuple(Endpoint(memory.get_base_addr(coreid=rank), 64, 0, rank, 0) for _, rank in placement)
+        frames = tuple(Endpoint(memory.get_base_addr(coreid=rank), 132096, 0, rank, 0) for _, rank in placement)
         targets = tuple(
             SimpleNamespace(child=0, core=rank, tensor=frames[rank].tensor()) for rank in (7, 6, 63, 64, 79, 0, 3, 2)
         )
-        roles = c2.L.roles(placement, targets, odd=True, batches=1)
+        roles = c2._roles(placement, targets, odd=True, batches=1)
         binding = c2.Binding(
             batch=cast(SramBinding, SimpleNamespace(worker=worker)),
             device_ids=(0,),
             placement=placement,
             roles=roles,
             frames=frames,
-            fields={},
+            fields={(r, "wk"): frame.slice(1024, 131072) for r, frame in enumerate(frames)},
             options=dict(batches=1, start=1, main=True),
             arguments=None,
             writer_masks=(),
             indirect=(),
-            source_bindings=(),
+            source_bindings=((),),
             cache=None,
             pool_updates=(),
             writes=(),
         )
         operands = {(0, rank): frame.tensor() for rank, frame in enumerate(frames)}
-        root = c2.arguments(binding, operands, targets, 0, standalone=False)
-        assert {rank for rank, role in enumerate(roles) if role.pool != c2.L.MISSING} == {0, 63, 64, 79}
+        root = c2.arguments(binding, operands, targets, 0)
+        assert {rank for rank, role in enumerate(roles) if role.pool != c2.MISSING} == {0, 63, 64, 79}
         assert root.scalar(5) == (1 << 63) | 1
         assert root.scalar(6) == (1 << 15) | 1
 

@@ -11,11 +11,15 @@
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.measurement import Segment, match_uploads, reconcile
-from tests.st.wse.host_build_graph.dsv41.common.topology import FA_GROUPS, LI_GROUPS, physical_core_id
-from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.kernels.orchestration.deploy import plan_layout
-from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import deploy
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.kernels.orchestration.deploy import check_scan_groups
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import FA_GROUPS, LI_GROUPS, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.resource_audit import (
+    Segment,
+    match_uploads,
+    reconcile,
+)
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import deploy_full as deploy
+from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import plan_layout
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import check_scan_groups
 
 OPTIONS = {"index_ratio": 2, "index_start": 1}
 DEFAULT = tuple(physical_core_id(i) for i in range(120))
@@ -35,7 +39,7 @@ ATTENTION = tuple(DEFAULT[(7 * i + 13) % 120] for i in range(120))
     ],
 )
 def test_only_requested_roles_constrain_the_physical_domain(request_layout, scan, attention):
-    plan = plan_layout(OPTIONS, request_layout)
+    plan, _, _ = plan_layout(dict(options=OPTIONS, index=dict(history=((), ()))), request_layout)
     expected_slots = tuple(tuple((0, (scan or DEFAULT)[owner]) for owner in group) for group in LI_GROUPS)
     expected_receivers = tuple(
         tuple((attention or DEFAULT)[owner] for group in FA_GROUPS[4 * panel : 4 * panel + 4] for owner in group)
@@ -52,12 +56,12 @@ def test_only_requested_roles_constrain_the_physical_domain(request_layout, scan
 
 def test_conflicting_requests_do_not_create_exclusions():
     with pytest.raises(ValueError, match="explicit Scan placement differs"):
-        plan_layout(OPTIONS, {"q": Q, "scan": ATTENTION})
+        plan_layout(dict(options=OPTIONS, index=dict(history=((), ()))), {"q": Q, "scan": ATTENTION})
     for stage in ("q", "scan", "attention"):
         with pytest.raises(ValueError, match=f"{stage} requires explicit placement rows"):
-            plan_layout(OPTIONS, {stage: None})
-    with pytest.raises(ValueError, match="120 distinct physical Core IDs"):
-        plan_layout(OPTIONS, {"q": (1, *DEFAULT[1:])})
+            plan_layout(dict(options=OPTIONS, index=dict(history=((), ()))), {stage: None})
+    with pytest.raises(ValueError, match="invalid C2 placement"):
+        plan_layout(dict(options=OPTIONS, index=dict(history=((), ()))), {"q": (1, *DEFAULT[1:])})
 
 
 @pytest.fixture

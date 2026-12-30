@@ -14,13 +14,11 @@ from types import SimpleNamespace
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.wse import SramBinding
 
-from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.sram import audit_reuse
-from tests.st.wse.host_build_graph.dsv41.common.host_binding import window_tensor
-from tests.st.wse.host_build_graph.dsv41.common.orchestration.native_arguments import NativeBindings
-from tests.st.wse.host_build_graph.dsv41.common.topology import DEFAULT_CORE_IDS
-from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39.bindings import Table
-from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25.kernels.orchestration import graph
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import native_span, tensor_endpoint
+from tests.st.wse.host_build_graph.dsv41.multilayers.l0_l39 import program as backbone
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program as graph
 
 
 @pytest.fixture(scope="module")
@@ -30,26 +28,43 @@ def worker():
         yield instance
 
 
-def test_chain_headers_include_remapped_window(worker, tmp_path):
-    cores = (*DEFAULT_CORE_IDS, 143)
-    binding = NativeBindings(worker, core_ids=cores)
-    root = binding.arguments()[0]
-    root.add_tensor(
-        worker.device_memory().get_base_addr(memory="global").tensor((64,), DataType.UINT8), TensorArgType.INOUT
-    )
-    layer = SimpleNamespace(
-        bindings=binding,
-        chain_tasks=(root,),
-        device_ids=(0,),
-        build_dir=tmp_path,
-        stages={"front": {"bindings": binding}},
-    )
-    header = graph._headers({number: layer for number in graph.LAYERS})
-    table = header.with_name("table.h").read_text()
-    assert "RootTensors = 122," in table
+def test_chain_headers_include_remapped_window(worker):
+    model = graph.Chain(worker, 0, 1016, True)
+    model.columns = [
+        graph.Column(
+            "QANorm.packet", core, TensorArgType.OUTPUT_EXISTING, DataType.UINT8, (132,), 256, (20, 24, 25), None
+        )
+        for core in (0, 143)
+    ]
+    with SramBinding(worker) as batch:
+        graph._allocate(batch, model)
+        assert model.args.tensor_count() == 2
+        packet = model.args.tensor(1)
+        ep = tensor_endpoint(packet, worker.device_memory(), child=0, core=143, device_id=0)
+        assert ep is not None
+        assert ep.nbytes == 2 * 256 + 132
+        assert model.rows[25, "QANorm.packet", 143].address.base == ep.address.base + 512
+        with pytest.raises(ValueError):
+            tensor_endpoint(packet, worker.device_memory(), child=0, core=0, device_id=0)
+    batch.close()
+
+
+def test_l25_uses_l24_selection_and_l20_pool():
+    rows = {(layer, "C1.fa", core): object() for layer in (20, 24) for core in graph.FA}
+    binding = SimpleNamespace(completion=SimpleNamespace(finalized=True), model=SimpleNamespace(rows=rows))
+    expected = tuple(rows[24, "C1.fa", core] for core in graph.FA)
+    assert graph.selection(binding, 25) == expected
+    assert graph.selection(binding, 25) != graph.selection(binding, 20)
+    step = backbone.schedule()[25]
+    assert (step.cache, step.selection) == (20, 24)
+    binding.completion.finalized = False
+    with pytest.raises(ValueError):
+        graph.selection(binding, 25)
 
 
 def test_reuse_requires_completion_of_both_readers():
+    from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.test_l0_l39 import audit_reuse  # noqa: PLC0415
+
     slot = dict(core=0, address=4096, offset=0, reserved=10560)
     values = [dict(slot, first_task=0, last_task=2), dict(slot, first_task=4, last_task=5)]
     # Tasks 1 and 2 read independently. Task 4 reuses their slot through the join at task 3.
@@ -65,22 +80,32 @@ def test_reuse_requires_completion_of_both_readers():
 
 
 def test_nested_carrier_is_limited_to_submitted_bytes(worker):
-    base = worker.device_memory().get_base_addr(coreid=0)
-    root = TaskArgs()
-    root.add_tensor(window_tensor(base, reserve=base.nbytes - 4096), TensorArgType.INOUT)
-    for invalid in (-1, base.nbytes, base.nbytes + 1):
-        with pytest.raises(MemoryError, match="invalid SRAM pool reservation"):
-            window_tensor(base, reserve=invalid)
-    table = Table(1, root)
-    carrier = dict(
-        window=0,
-        offset=0,
-        dtype=DataType.UINT8.value,
-        tag=TensorArgType.INOUT.value,
-        shapes=[base.nbytes],
-        strides=[1],
-        carrier=True,
-    )
-    table.record(dict(tensors=[carrier], scalars=[]), None)
-    assert next(iter(table.layouts))[2] == (4096,)
-    assert carrier["shapes"] == [base.nbytes]
+    memory = worker.device_memory()
+    window = memory.get_base_addr(coreid=0)
+    assert backbone.POOL_BYTES == 32768 + ((10560 + 127) // 128) * 128
+
+    def model(size):
+        column = backbone.Column("layer_workspace", 0, TensorArgType.INOUT, DataType.UINT8, (size,), size, (0,), None)
+        return SimpleNamespace(
+            worker=worker,
+            device=0,
+            steps=(0,),
+            columns=[column],
+            rows={},
+            peak_bytes={},
+            caches={},
+            args=TaskArgs(),
+            signature=[],
+        )
+
+    live = model(4096)
+    with SramBinding(worker) as batch:
+        backbone._allocate(batch, live)
+        tensor = live.args.tensor(0)
+        assert native_span(tensor) == (window.base, 4096)
+        assert tensor.shapes[0] == 4096
+        assert window.nbytes > 4096
+    batch.close()
+    for size in (window.nbytes - backbone.POOL_BYTES + 1, window.nbytes, window.nbytes + 1):
+        with pytest.raises(MemoryError), SramBinding(worker) as batch:
+            backbone._allocate(batch, model(size))

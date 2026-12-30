@@ -211,7 +211,8 @@ a new worker.
 A chip entry can use both argument arrays at full capacity. Each Tensor or
 Scalar occupies one signature slot. A2/A3, A5 and A6 reserve 384 slots for
 up to 256 Tensors and 128 Scalars (`src/common/task_interface/arg_direction.h`).
-WSE reserves 1536 slots for up to 1024 Tensors and 512 Scalars. Each platform
+WSE reserves 4608 slots for up to 4096 Tensors and 512 Scalars. Each
+private graph pool occupies one Tensor slot. Each platform
 checks the two limits independently. For a custom WSE entry use
 `ChipCallable.build(..., platform="wsesim")`. The scene compiler selects
 the platform automatically.
@@ -220,8 +221,11 @@ WSE sizes its fixed arrays at compile time from
 `src/wse/platform/include/wse/chip_arg_limits.h`. Python can read the same
 limits from `simpler.wse.chip_arg_limits`. Materialization, transfer and
 mailbox serialization process the supplied arguments. Rebuild the Python
-bindings, WSE runtime and WSE orchestration libraries together after a
-capacity change. Per-task fanin remains capped at `CHIP_MAX_FANIN=128`.
+bindings, WSE runtimes and WSE orchestration libraries together after a
+capacity change. For manual builds, regenerate every entry and callable image
+from the same headers and register the new images. Never wrap an old entry
+library in a new image. The image check cannot detect the argument layout
+inside the library. Per-task fanin remains capped at `CHIP_MAX_FANIN=128`.
 See [capacity errors](troubleshooting/device-error-codes/capacity.md) for the
 resource-specific limits and diagnostics.
 
