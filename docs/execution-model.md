@@ -169,4 +169,7 @@ or retain the affected resources for cleanup. If a hierarchical
 [`completion_callback`](design/hierarchical-success-dependencies.md) receives
 `RunReclamationUnconfirmed`, the caller must retain the run's resources
 until the entire Worker has been torn down successfully. Use a fresh
-Worker for subsequent submissions.
+Worker for subsequent submissions. A Direct MPI parent can receive a
+failure while a child still holds a mapping. Each affected Run delivers
+its callback once, even if the caller waits repeatedly or closes the
+Worker without waiting. See [Direct MPI recovery](direct-mpi/protocol.md#recovery-by-resource).

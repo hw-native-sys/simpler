@@ -530,6 +530,80 @@ def _enable_mpi_l3(w: Worker) -> None:
 
 
 class TestDirectMPIHostLifetime:
+    def test_last_binding_failure_unwinds_only_new_host_pins_in_reverse(self):
+        worker = _l3()
+        _enable_mpi_l3(worker)
+        previous, first, second = (worker.create_buffer(64) for _ in range(3))
+        foreign = create_host_shared_buffer(64, _OID, buffer_id=7)
+        run = worker._building_run_resources = _RunResources()
+        released = []
+
+        def release(buffer, view):
+            view.release()
+            released.append(buffer.identity)
+
+        try:
+            worker._bind_mpi_host_buffers(_buffer_args(previous))
+            with pytest.raises(ValueError, match="created by this Worker"), worker._prepare_mpi_submission() as pending:
+                worker._bind_mpi_host_buffers(_buffer_args(previous), pending=pending)
+                for buffer in (first, second):
+                    worker._bind_mpi_host_buffers(_buffer_args(buffer), pending=pending)
+                    view = pending[buffer.identity]
+                    pending[buffer.identity] = MagicMock(release=lambda b=buffer, v=view: release(b, v))
+                worker._bind_mpi_host_buffers(_buffer_args(foreign), pending=pending)
+            assert released == [second.identity, first.identity]
+            assert list(run.mpi_host_views) == [previous.identity]
+            assert run.mpi_host_views[previous.identity].nbytes == 64
+        finally:
+            worker._building_run_resources = None
+            run.release_mpi_host_backings()
+            foreign.close()
+            worker.close()
+
+    @pytest.mark.parametrize("order", [(0, 1), (1, 0), (0,)])
+    def test_unconfirmed_queue_keeps_both_runs_until_tree_close(self, monkeypatch, order):
+        from simpler.worker import RunReclamationUnconfirmed  # noqa: PLC0415
+
+        worker = _l3()
+        _enable_mpi_l3(worker)
+        worker._orch = MagicMock()
+        worker._orch._run_cancel_cleanup_failed.return_value = True
+        storage = worker.create_buffer(64)
+        callbacks = [[], []]
+        handles = [RunHandle(worker, index + 1, (storage,), completion=index + 1) for index in range(2)]
+        views = []
+        for handle, results in zip(handles, callbacks):
+            handle._completion_callback = results.append
+            worker._accepted_run_handles.add(handle)
+            views.append(worker._pin_mpi_host_view_locked(storage.to_descriptor(), handle._resources))
+
+        def unconfirmed(run_id, _timeout):
+            raise RuntimeError(f"lost retirement {run_id}")
+
+        monkeypatch.setattr(worker, "_wait_run_handle", unconfirmed)
+        try:
+            for index in order:
+                for _ in range(2):
+                    with pytest.raises(RuntimeError, match=f"lost retirement {index + 1}"):
+                        handles[index].wait()
+                assert len(callbacks[index]) == 1
+                assert isinstance(callbacks[index][0], RunReclamationUnconfirmed)
+                assert [view.nbytes for view in views] == [64, 64]
+                with pytest.raises(BufferError):
+                    storage.close()
+        finally:
+            if len(order) == 1:
+                for _ in range(2):
+                    with pytest.raises(RuntimeError, match="lost retirement 2"):
+                        worker.close()
+            else:
+                worker.close()
+        assert [len(results) for results in callbacks] == [1, 1]
+        assert all(isinstance(results[0], RunReclamationUnconfirmed) for results in callbacks)
+        for view in views:
+            with pytest.raises(ValueError, match="released memoryview"):
+                _ = view.nbytes
+
     @pytest.mark.parametrize("operation", ["copy", "submit", "release"])
     def test_changed_host_generation_is_not_a_live_registration(self, monkeypatch, operation):
         worker = _l3()

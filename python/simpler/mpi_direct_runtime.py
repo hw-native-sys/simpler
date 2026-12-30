@@ -1066,6 +1066,7 @@ def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, fa
         _control_reply,
         _control_result_reply,
         _format_remote_error,
+        _L2EndpointFailure,
         _SubHostStage,
     )
     from .worker import (  # noqa: PLC0415
@@ -1110,6 +1111,8 @@ def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, fa
                     result = b""
                 else:
                     raise ValueError("CPU SubWorker requires a version 1 MPI_SUB_CONTROL command")
+            except _L2EndpointFailure:
+                raise
             except Exception as exc:  # noqa: BLE001
                 code = stage.open_error(control.control_name, prior_token)
                 _control_reply(

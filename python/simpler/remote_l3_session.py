@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from _task_interface import (
     _REMOTE_DEVICE_LEASE_RETRY,
+    CommTeardownDeferred,
     _ChipRunCancelledBeforeLaunch,
     _DeviceLeaseReplyPending,
     _validate_call_direction,
@@ -38,6 +39,7 @@ from _task_interface import (
 from ._callable_args import borrow_arguments
 from ._host_exports import _create_memfd
 from ._parent_cancel import ParentCancellation, ParentTaskCancelled, SessionCancellation
+from ._reclamation import raise_first, release_pending
 from ._registration_scope import require_synchronous_callback, validate_child_orchestration
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
@@ -116,6 +118,8 @@ from .remote_l3_protocol import (
     HOST_STAGED,
     L2_DRAINING,
     L3_CHILD_DRAINING,
+    L3_DRAINING_UNCONFIRMED,
+    L3_RECLAMATION_UNCONFIRMED,
     MAX_ERROR_BYTES,
     MAX_INLINE_PAYLOAD_BYTES,
     MAX_STAGE_BYTES,
@@ -450,7 +454,7 @@ def _resolve_task_scalars(args: RemoteTaskArgsWire, resolve_domain_context: Call
 def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], None] | None = None) -> Exception | None:
     first_error = None
     pending = []
-    for backing in backings:
+    for backing in reversed(backings):
         try:
             if release is None:
                 backing.close()
@@ -591,9 +595,9 @@ class _HostImports:
             new = key not in self.imports
             try:
                 self._import(data, reject=reject)
-            except BaseException:
+            except BaseException as exc:
                 if new and key in self.imports:
-                    self.release(key)
+                    self._rollback([key], exc)
                 raise
         elif command == ControlName.RELEASE_HOST_FD:
             self.release(data)
@@ -660,6 +664,7 @@ class _HostImports:
         # Undo only newly imported keys. Failed rollback fails the endpoint.
         data = bytes(frame.payload)
         imported = []
+        refusal = None
         stride = HOST_FD_KEY.size + _FD_META.size
         for offset in range(0, len(data), stride):
             entry = data[offset : offset + stride]
@@ -670,8 +675,9 @@ class _HostImports:
                 imported.append(key)
             try:
                 self._import(entry, reject=reject)
-            except Exception:  # noqa: BLE001 -- mapping refusal is local to the successor
+            except Exception as exc:  # noqa: BLE001 -- mapping refusal is local to the successor
                 if not reject:
+                    refusal = exc
                     logging.getLogger(__name__).exception(
                         "Staged Host FD import failed for worker=%d token=%d record=%d",
                         frame.header.worker_id,
@@ -680,10 +686,17 @@ class _HostImports:
                     )
                 reject = True
         if reject:
-            for key in imported:
-                self.release(key)
+            self._rollback(imported, refusal)
             return StageAck.IMPORT_REJECTED
         return StageAck.IMPORTED
+
+    def _rollback(self, keys: list[bytes], refusal: BaseException | None) -> None:
+        # The sender will not issue RELEASE for a refused import. A rollback
+        # failure must therefore stop the route instead of acknowledging it.
+        try:
+            raise_first(self.release, reversed(keys))
+        except BaseException as cleanup:
+            raise _L2EndpointFailure(f"{refusal}: Host FD rollback failed: {cleanup}") from cleanup
 
     def resolve(self, descriptor) -> Buffer:
         identity = descriptor.identity
@@ -774,10 +787,9 @@ class _ChunkStage:
         self.single_inout = False
 
     def close(self) -> None:
-        while self.views:
-            index = next(iter(self.views))
-            self._release(self.views[index])
-            del self.views[index]
+        errors = release_pending(self.views, lambda _, view: self._release(view))
+        if errors:
+            raise next(iter(errors.values()))
         self.single_inout = False
 
     def _release(self, view: _StageView) -> None:
@@ -1147,10 +1159,11 @@ def _materialize_task_args(  # noqa: PLR0912, PLR0913 -- inline and resident Hos
             task_args.add_tensor(view, tag, transfer=transfer)
         for scalar in scalars:
             task_args.add_scalar(int(scalar))
-    except BaseException:
+    except BaseException as exc:
         # A rejected arg leaves the caller no list to release, so the backings minted for the args
         # that did decode are released here.
-        _close_inline_backings(inline_backings, release_inline_buffer)
+        if cleanup := _close_inline_backings(inline_backings, release_inline_buffer):
+            raise _L2EndpointFailure(f"{exc}: Host argument rollback failed: {cleanup}") from cleanup
         raise
 
     return task_args, inline_backings
@@ -1835,7 +1848,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
 
     def settle_drained(kind: FrameType, token: int) -> None:
         # The front failed with resources still owned. Pending preparations
-        # were drained before publishing that failure. Settle crossing frames
+        # must retire before a cancel receipt. Settle crossing frames
         # without touching another buffer or launching work. As for a rejected
         # descriptor, ACTIVATE reports the failure on the ordered reply lane.
         if kind == FrameType.TASK_STAGE:
@@ -1899,6 +1912,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 return
         reply_stage(token, StageAck.CANCELLED)
 
+    def bind_successor(frame: Frame) -> _PreparedTask | Exception:
+        # Only descriptor rejection on a decoded task can wait for ACTIVATE.
+        wire = decode_task_payload(bytes(frame.payload))
+        try:
+            return prepare(wire)
+        except _L2EndpointFailure:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return exc
+
     def stage_command(frame: Frame, *, draining: bool = False) -> None:
         nonlocal deferred_cancel
         check_staging(frame)
@@ -1947,16 +1970,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             if token in staged or len(staged) >= staging_grant - 1:
                 raise RuntimeError("MPI L2 staging token is duplicate or the preparation queue is full")
             trace_task("stage_received", token, queued=len(staged) + 1)
-            # Invalid wire lengths cannot establish a staging identity. Only
-            # descriptor errors on a decoded task can wait for ACTIVATE.
-            wire = decode_task_payload(bytes(frame.payload))
-            try:
-                task = prepare(wire)
-            except Exception as exc:  # noqa: BLE001 -- activate reports the task's own descriptor rejection
-                staged[token] = exc
+            task = staged[token] = bind_successor(frame)
+            if isinstance(task, Exception):
                 reply_stage(token, StageAck.VALIDATED)
                 return
-            staged[token] = task
         disposition = prepare_successor(task, token)
         if task.phase != _StagePhase.QUEUED:
             trace_task("prepare_returned", token, native=int(disposition == StageAck.PREPARED))
@@ -2019,11 +2036,15 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         prepared: _PreparedTask | Exception | None,
         exc: BaseException,
         parent_task: ParentCancellation | None,
+        retained: bool,
     ) -> bytes:
         header = frame.header
         code = 1
         if inner_worker.level == 2 and task_admission_closed and regions.holds_resources:
             code = L2_DRAINING
+        elif retained:
+            draining = parent_task is not None and parent_task.l2_draining
+            code = L3_DRAINING_UNCONFIRMED if draining else L3_RECLAMATION_UNCONFIRMED
         elif inner_worker.level == 3 and parent_task is not None and parent_task.l2_draining:
             code = L3_CHILD_DRAINING
         elif isinstance(exc, ParentTaskCancelled):
@@ -2035,12 +2056,35 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             context += f" hashid={prepared.wire.callable_digest.hex()}"
         elif header.frame_type == FrameType.TASK and len(frame.payload) >= 32:
             context += f" hashid={frame.payload[:32].hex()}"
-        if isinstance(exc, _PreparationCleanupError):
-            context += f" {exc}"
-        elif code in (L2_DRAINING, L3_CHILD_DRAINING):
+        if retained:
+            context += " Run reclamation unconfirmed"
+        if isinstance(exc, _PreparationCleanupError) or retained or code in (L2_DRAINING, L3_CHILD_DRAINING):
             # Preserve the native Region diagnostic ahead of a potentially long traceback.
             context += f" {exc}"
         return encode_completion(header.sequence, code, _format_remote_error(context, exc))
+
+    def reply_control_failure(frame: Frame, prior_token: int, exc: BaseException) -> None:
+        if isinstance(exc, _L2EndpointFailure):
+            raise exc
+        header = frame.header
+        try:
+            control = decode_control(frame.payload)
+            control_name = control.control_name
+            control_version = control.control_version
+        except BaseException:  # noqa: BLE001
+            control_name = ControlName.PREPARE_CALLABLE
+            control_version = 1
+        error_code = _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1
+        error_code = stage.open_error(control_name, prior_token, error_code)
+        _control_reply(
+            conn,
+            manifest,
+            header.sequence,
+            control_name,
+            control_version,
+            error_code,
+            _format_remote_error(f"{label} control sequence={header.sequence}", exc),
+        )
 
     if poll_staging:
         feature_flags |= HELLO_FEATURE_TASK_STAGING | (staging_grant << HELLO_PIPELINE_DEPTH_SHIFT)
@@ -2666,17 +2710,15 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     elif control.control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
                         command = decode_release_command(command_bytes)
                         revoke_domain_buffers(command.domain_id, command.generation)
-                        inner_worker._release_global_domain_node(  # noqa: SLF001
-                            command, unmap_only=control.control_name == ControlName.UNMAP_DOMAIN
-                        )
-                        _control_reply(
-                            conn,
-                            manifest,
-                            header.sequence,
-                            control.control_name,
-                            control.control_version,
-                            0,
-                            "",
+                        result = b""
+                        try:
+                            inner_worker._release_global_domain_node(  # noqa: SLF001
+                                command, unmap_only=control.control_name == ControlName.UNMAP_DOMAIN
+                            )
+                        except CommTeardownDeferred:
+                            result = b"\x01"
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
                     elif control.control_name == ControlName.COPY_TO_DOMAIN:
                         command = decode_copy_command(command_bytes, include_data=True)
@@ -2712,24 +2754,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             f"unsupported remote control {control.control_name.name}",
                         )
                 except BaseException as exc:  # noqa: BLE001
-                    try:
-                        control = decode_control(frame.payload)
-                        control_name = control.control_name
-                        control_version = control.control_version
-                    except BaseException:  # noqa: BLE001
-                        control_name = ControlName.PREPARE_CALLABLE
-                        control_version = 1
-                    error_code = _REMOTE_DEVICE_LEASE_RETRY if isinstance(exc, _DeviceLeaseReplyPending) else 1
-                    error_code = stage.open_error(control_name, prior_token, error_code)
-                    _control_reply(
-                        conn,
-                        manifest,
-                        header.sequence,
-                        control_name,
-                        control_version,
-                        error_code,
-                        _format_remote_error(f"{label} control sequence={header.sequence}", exc),
-                    )
+                    reply_control_failure(frame, prior_token, exc)
                 continue
             if header.frame_type not in (FrameType.TASK, FrameType.TASK_ACTIVATE):
                 if poll_staging:
@@ -2761,6 +2786,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             launch_reported = False
             prepared = None
             parent_task = None
+            retained_inputs = False
             try:
                 if task_admission_closed:
                     if stage_failure is not None:
@@ -2882,14 +2908,19 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             if before_fatal_close is not None:
                                 before_fatal_close(exc)
                             inner_worker._close_framework()  # noqa: SLF001
-                    elif inline_backings or stage.views:
+                    else:
                         release = partial(_close_inline_backings, inline_backings, release_inline_buffer)
-                        if not inner_worker._defer_abandoned_input_release(task_args, release):
-                            close_parent_args(header.sequence, release)
-                        elif stage.views:
-                            # Worker.close owns registered buffers until the abandoned tree has exited.
-                            stage.retained = True
-                            task_admission_closed = True
+                        # An FD or a borrowed domain can be the only argument.
+                        retained_inputs = inner_worker.level != 2 and inner_worker._defer_abandoned_input_release(
+                            task_args, release
+                        )
+                        if retained_inputs:
+                            stage.retained = bool(stage.views)
+                        elif inline_backings:
+                            cleanup_error = close_parent_args(header.sequence, release) if nested else release()
+                            if cleanup_error is not None:
+                                terminate_endpoint = True
+                                raise _L2EndpointFailure(f"{exc}: Host cleanup failed: {cleanup_error}") from exc
                     raise
                 if inline_backings:
                     release = partial(_close_inline_backings, inline_backings, retire_inline_buffer)
@@ -2904,10 +2935,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             except BaseException as exc:  # noqa: BLE001
                 # A failure after entering the L2 runtime belongs to the MPI
                 # rank failure drain. A rejected descriptor leaves the L2 live.
-                if terminate_endpoint:
+                if terminate_endpoint or isinstance(exc, _L2EndpointFailure):
                     raise
-                payload = encode_task_failure(frame, task_token, prepared, exc, parent_task)
+                payload = encode_task_failure(frame, task_token, prepared, exc, parent_task, retained_inputs)
             conn.send_frame(FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
+            if retained_inputs:
+                # The parent can start recovery before a successor finishes unwinding.
+                close_admission(ccu_stop=False)
             if deferred_cancel is not None:
                 stage_command(deferred_cancel)
                 deferred_cancel = None

@@ -399,7 +399,7 @@ def test_nested_l3_reports_lost_execution_without_another_parent_command(monkeyp
                 poll_staging=True,
             )
             (failure,) = replies
-            assert struct.unpack_from("<Qi", failure) == (9, 1)
+            assert struct.unpack_from("<Qi", failure) == (9, wire.L3_RECLAMATION_UNCONFIRMED)
             assert b"parent cancellation cleanup failed" in failure
             (abandoned,) = worker._abandoned_run_handles
             assert abandoned.finalized and abandoned._keepalive is not None
@@ -461,6 +461,7 @@ def test_inline_backings_close_independently_after_the_run_releases_its_args(mon
         )
         assert len(replies) == 1
         if abandon:
+            assert struct.unpack_from("<Qi", replies[0]) == (9, wire.L3_RECLAMATION_UNCONFIRMED)
             assert b"original graph error 106" in replies[0]
             assert b"inline close failed" not in replies[0]
             assert len(worker._abandoned_run_handles) == 1
@@ -606,6 +607,50 @@ def test_session_scoped_buffer_entry_closes_its_own_backing():
     assert buffer.shm is None
 
 
+def test_partial_host_binding_rollback_keeps_both_errors_and_releases_in_reverse():
+    owner = mint_owner_instance_id()
+    previous, first, second = [create_host_shared_buffer(8, owner, buffer_id=i) for i in (1, 2, 3)]
+    minted = iter((first, second))
+    released = []
+
+    def release(backing):
+        released.append(backing)
+        if backing is second:
+            raise RuntimeError("unmap failed")
+        backing.close()
+
+    try:
+        tensor = previous.tensor([8], DataType.UINT8)
+        desc = wire.RemoteTensorDesc(
+            wire.RemoteAddressSpace.HOST_INLINE,
+            0,
+            0,
+            0,
+            8,
+            0,
+            0,
+            0,
+            0,
+            8,
+            wire.TENSOR_ARG_PRESENT | (TensorTransfer.H2D.value << 2),
+        )
+        args = wire.RemoteTaskArgsWire(
+            (tensor,) * 3,
+            tuple(wire.RemoteTensorSidecar(True, replace(desc, inline_payload_offset=i)) for i in (0, 8, 16)),
+            (),
+            bytes(16),
+        )
+        with pytest.raises(remote_l3_session._L2EndpointFailure, match="exceeds inline arena.*unmap failed"):
+            remote_l3_session._materialize_task_args(
+                args, {}, 0, mint_inline_buffer=lambda _: next(minted), release_inline_buffer=release
+            )
+        assert released == [second, first]
+        assert first.shm is None and previous.shm is not None and second.shm is not None
+    finally:
+        for buffer in (first, second, previous):
+            buffer.close()
+
+
 @pytest.mark.parametrize("mutation", [None, "identity", "backend", "extent", "generation", "offset"])
 def test_remote_materializer_revalidates_borrowed_backing(mutation):
     borrowed = wrap_vmm_window(0x12340000, 128, mint_owner_instance_id(), 7, owner_worker_id=0)
@@ -674,7 +719,7 @@ def test_remote_materializer_revalidates_borrowed_backing(mutation):
         ordinary.close()
 
 
-@pytest.mark.parametrize("scenario", ["reuse", "conflict", "abort", "release", "missing", "reply"])
+@pytest.mark.parametrize("scenario", ["reuse", "conflict", "abort", "release", "deferred", "missing", "reply"])
 def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
     borrowed = wrap_vmm_window(0x12340000, 128, mint_owner_instance_id(), 7, owner_worker_id=0)
     members = (domain_wire.GlobalDomainMember(0, 0, 0, 0),)
@@ -700,11 +745,12 @@ def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
             raise ValueError("no registered backing")
         return (borrowed,)
 
-    inner = SimpleNamespace(
-        level=3,
-        _commit_global_domain_node=commit,
-        _release_global_domain_node=lambda _command, **_kwargs: releases.append(_command),
-    )
+    def release(request, **_kwargs):
+        releases.append(request)
+        if scenario == "deferred" and len(releases) == 1:
+            raise remote_l3_session.CommTeardownDeferred("active use")
+
+    inner = SimpleNamespace(level=3, _commit_global_domain_node=commit, _release_global_domain_node=release)
     commands = {
         "commit": (wire.ControlName.ALLOC_DOMAIN, domain_wire.encode_domain_command(command)),
         "conflict": (wire.ControlName.ALLOC_DOMAIN, domain_wire.encode_domain_command(replace(command, name="other"))),
@@ -728,6 +774,7 @@ def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
         "conflict": ["commit", "conflict", "copy_from", "commit"],
         "abort": ["commit", "abort", "copy_from"],
         "release": ["commit", "release", "copy_from"],
+        "deferred": ["commit", "release", "release"],
         "missing": ["commit", "copy_from"],
         "reply": ["commit", "copy_from"],
     }[scenario]
@@ -767,7 +814,10 @@ def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
     else:
         refs = domain_wire.decode_domain_buffer_refs(results[0][2])
         assert refs == ((buffer_reference(borrowed).to_descriptor(), 1, 1),)
-        if scenario in ("abort", "release"):
+        if scenario == "deferred":
+            assert results[1:] == [(0, "", b"\x01"), (0, "", b"")]
+            assert releases == [domain_wire.GlobalDomainReleaseCommand(7, 1)] * 2
+        elif scenario in ("abort", "release"):
             assert not results[1][0] and len(releases) == 1
             assert results[2][0] and "unknown buffer" in results[2][1]
         else:

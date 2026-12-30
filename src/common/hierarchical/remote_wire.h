@@ -253,6 +253,8 @@ struct TaskPayloadWire {
 
 inline constexpr int32_t L2_DRAINING = 2;
 inline constexpr int32_t L3_CHILD_DRAINING = 3;
+inline constexpr int32_t L3_RECLAMATION_UNCONFIRMED = 4;
+inline constexpr int32_t L3_DRAINING_UNCONFIRMED = 5;
 
 struct CompletionPayload {
     uint64_t sequence{0};

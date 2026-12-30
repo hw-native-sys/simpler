@@ -799,7 +799,11 @@ bool RemoteL3Endpoint::stage_command(
         }
     }
     if (!p.frame.empty()) {
-        if (!transport_->try_submit_progress_frame(std::move(p.frame))) return false;
+        if (opening) p.stage.ownership = StageOwnership::UNCONFIRMED;
+        if (!transport_->try_submit_progress_frame(std::move(p.frame))) {
+            if (opening) p.stage.ownership = StageOwnership::NONE;
+            return false;
+        }
         p.frame = std::vector<uint8_t>{};
     }
     const bool take = name == Name::TAKE_HOST_CHUNK;
@@ -919,7 +923,6 @@ bool RemoteL3Endpoint::advance_stage() {
     if (!p.sequence) put_u64(bytes, s.token);
     if (s.phase == StagePhase::OPEN) {
         if (s.single_inout) {
-            s.ownership = StageOwnership::UNCONFIRMED;
             if (!stage_command(Name::OPEN_HOST_INOUT, std::move(bytes), result, s.views.front().range.size))
                 return false;
             if (!result.empty()) throw std::runtime_error("unexpected Host open response");
@@ -934,7 +937,6 @@ bool RemoteL3Endpoint::advance_stage() {
                 put_u32(bytes, (v.range.reads ? 1u : 0u) | (v.range.writes ? 2u : 0u));
             }
         }
-        s.ownership = StageOwnership::UNCONFIRMED;
         if (!stage_command(Name::OPEN_HOST_STAGE, std::move(bytes), result)) return false;
         if (result.size() > 1 || (!result.empty() && (result[0] & ~remote_l3::STAGE_CAPS)))
             throw std::runtime_error("unexpected Host stage response");
@@ -1052,8 +1054,15 @@ bool RemoteL3Endpoint::try_post_pending_task() {
         pending_task_.payload = std::vector<uint8_t>{};
     }
     if (pending_task_.frame.empty()) return true;
-    if (!transport_->try_submit_progress_frame(std::move(pending_task_.frame))) return false;
-    pending_task_.remote_owns_task = true;
+    // Only an explicit refusal establishes that the frame stayed local.
+    const auto previous = pending_task_.access;
+    pending_task_.access = PendingTask::Access::SUBMITTED;
+    if (!transport_->supports_deferred_progress()) {
+        transport_->submit_progress_frame(pending_task_.frame);
+    } else if (!transport_->try_submit_progress_frame(std::move(pending_task_.frame))) {
+        pending_task_.access = previous;
+        return false;
+    }
     pending_task_.frame = std::vector<uint8_t>{};
     return true;
 }
@@ -1094,45 +1103,29 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
         );
         return;
     }
-    if (transport_->supports_deferred_progress()) {
-        if (pending_task_.occupied) throw std::runtime_error("RemoteL3Endpoint: task lane is occupied");
-        pending_task_.occupied = true;
-        pending_task_.dispatch = dispatch;
-        pending_task_.run_id = slot->run_id;
-        pending_task_.payload = std::move(payload);
-        pending_task_.host_writebacks = std::move(host_writebacks);
-        if (!stage.imports.empty()) stage.phase = StagePhase::IMPORT;
-        pending_task_.stage = std::move(stage);
-        if (slot->is_group() && slot->remote_sidecar_for(0).prepare_host) {
-            pending_task_.preparation.attach(slot->pending_host_prepares);
-            pending_task_.group_failed = &slot->group_failed;
-        } else if (pending_task_.stage.phase == StagePhase::TASK) {
-            (void)try_post_pending_task();
-        }
-        return;
-    }
-    if (pending_task_.occupied || command_lane_.in_flight()) {
+    const bool deferred = transport_->supports_deferred_progress();
+    if (pending_task_.occupied || (!deferred && command_lane_.in_flight())) {
         throw std::runtime_error("RemoteL3Endpoint::submit_progress: command lane is occupied");
     }
-    uint64_t sequence = command_lane_.begin_command();
-    try {
-        remote_l3::FrameHeader header;
-        header.frame_type = remote_l3::FrameType::TASK;
-        header.session_id = session_id_;
-        header.worker_id = caps_.worker_id;
-        header.sequence = sequence;
-        transport_->submit_progress_frame(remote_l3::encode_frame(header, payload));
-        pending_task_.occupied = true;
-        pending_task_.dispatch = dispatch;
-        pending_task_.sequence = sequence;
-        pending_task_.remote_owns_task = true;
-        pending_task_.host_writebacks = std::move(host_writebacks);
-        pending_task_.run_id = slot->run_id;
-    } catch (...) {
+    pending_task_.occupied = true;
+    pending_task_.dispatch = dispatch;
+    pending_task_.run_id = slot->run_id;
+    pending_task_.payload = std::move(payload);
+    pending_task_.host_writebacks = std::move(host_writebacks);
+    if (!stage.imports.empty()) stage.phase = StagePhase::IMPORT;
+    pending_task_.stage = std::move(stage);
+    if (deferred && slot->is_group() && slot->remote_sidecar_for(0).prepare_host) {
+        pending_task_.preparation.attach(slot->pending_host_prepares);
+        pending_task_.group_failed = &slot->group_failed;
+    } else if (pending_task_.stage.phase == StagePhase::TASK) {
         try {
-            command_lane_.finish_reply(sequence);
-        } catch (...) {}
-        throw;
+            (void)try_post_pending_task();
+        } catch (const std::exception &error) {
+            // Keep the dispatch paired with its completion even on an ambiguous send.
+            progress_stop_requested_ = true;
+            progress_stop_reason_ = error.what();
+            transport_->shutdown();
+        }
     }
 }
 
@@ -1178,7 +1171,7 @@ bool RemoteL3Endpoint::activate_dispatch(RunId run_id, uint64_t dispatch_id) {
     pending_task_.host_writebacks = std::move(staged.host_writebacks);
     if (staged.phase != Phase::LOCAL) {
         // The executor can already own a native run before ACTIVATE is posted.
-        pending_task_.remote_owns_task = true;
+        pending_task_.access = PendingTask::Access::SUBMITTED;
         pending_task_.frame_type = remote_l3::FrameType::TASK_ACTIVATE;
         // The activation has its own ordered command sequence. Its payload
         // identifies the staging frame even if a control ran in between.
@@ -1349,8 +1342,12 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                 const remote_l3::FrameHeader header{
                     remote_l3::FrameType::TASK_STAGE, session_id_, caps_.worker_id, staged.dispatch.dispatch_id
                 };
-                if (!transport_->try_submit_staging_frame(remote_l3::encode_frame(header, staged.payload))) break;
+                auto frame = remote_l3::encode_frame(header, staged.payload);
                 staged.phase = Phase::AWAITING_ACK;
+                if (!transport_->try_submit_staging_frame(std::move(frame))) {
+                    staged.phase = Phase::LOCAL;
+                    break;
+                }
                 staged.payload = {};
             }
         } catch (const std::exception &exc) {
@@ -1396,9 +1393,16 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
             stage.deferred_completion = std::move(progress.completion);
             return false;
         }
+        if (progress.completion.outcome == EndpointOutcome::ENDPOINT_FAILURE && !stage.error.empty())
+            progress.completion.error_message = stage.error + "; " + progress.completion.error_message;
         // Retained views and an unconfirmed CLOSE both keep their reservation.
         if (stage.ownership != StageOwnership::NONE) progress.completion.retained_stage_bytes = stage.reserved_bytes;
         progress.completion.l2_draining = pending_task_.l2_draining;
+        const bool lost_l2_close =
+            caps_.kind == WorkerEndpointKind::REMOTE_L2 && pending_task_.access == PendingTask::Access::RETIRED &&
+            progress.completion.outcome == EndpointOutcome::ENDPOINT_FAILURE && stage.ownership != StageOwnership::NONE;
+        progress.completion.execution_unconfirmed =
+            lost_l2_close || (pending_task_.needs_fence() && (!sub || stage.shares_host));
         finish_progress_command(pending_task_.sequence);
         return true;
     };
@@ -1410,9 +1414,6 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
     }
     if (progress_stop_requested_) {
         progress.completion.outcome = EndpointOutcome::ENDPOINT_FAILURE;
-        progress.completion.execution_unconfirmed =
-            (caps_.kind == WorkerEndpointKind::REMOTE_L2 || (sub && stage.shares_host)) &&
-            pending_task_.remote_owns_task;
         progress.completion.error_message =
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_;
         return finish();
@@ -1422,7 +1423,9 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
         if (stage.preparation.valid()) stage.preparation.get();
         // A successful import does not publish TASK. Even an encoded frame
         // still belongs to this endpoint until the transport accepts it.
-        const bool unpublished = sub && stage.phase == StagePhase::TASK && !pending_task_.remote_owns_task;
+        const bool unpublished =
+            (stage.phase == StagePhase::TASK && pending_task_.access == PendingTask::Access::LOCAL) ||
+            (stage.phase == StagePhase::OPEN && stage.ownership == StageOwnership::NONE);
         if (cancelled && unpublished && pending_task_.sequence) {
             transport_->cancel_credit_wait();
             command_lane_.finish_reply(pending_task_.sequence);
@@ -1528,12 +1531,14 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
         // parent's directory for unrelated children.
         if (caps_.kind == WorkerEndpointKind::REMOTE_L3) capacity = 0;
         // Host staging can delay terminal publication until a later poll.
+        const bool nested = caps_.kind == WorkerEndpointKind::REMOTE_L3;
+        const bool retained = nested && (decoded.error_code == remote_l3::L3_RECLAMATION_UNCONFIRMED ||
+                                         decoded.error_code == remote_l3::L3_DRAINING_UNCONFIRMED);
         pending_task_.l2_draining =
             (caps_.kind == WorkerEndpointKind::REMOTE_L2 && decoded.error_code == remote_l3::L2_DRAINING) ||
-            (caps_.kind == WorkerEndpointKind::REMOTE_L3 && decoded.error_code == remote_l3::L3_CHILD_DRAINING);
-        // A validated terminal reply fences direct accesses, even if readback
-        // of a different (copied) argument subsequently fails.
-        if (sub) pending_task_.remote_owns_task = false;
+            (nested && (decoded.error_code == remote_l3::L3_CHILD_DRAINING ||
+                        decoded.error_code == remote_l3::L3_DRAINING_UNCONFIRMED));
+        pending_task_.access = retained ? PendingTask::Access::UNCONFIRMED : PendingTask::Access::RETIRED;
         // A late success proves retirement but cannot commit cancelled Host output.
         if (stage.token) {
             command_lane_.finish_reply(sequence);
@@ -1570,8 +1575,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
         progress.completion.outcome = EndpointOutcome::ENDPOINT_FAILURE;
         progress.completion.error_message =
             std::string("RemoteL3Endpoint progress(worker_id=") + std::to_string(caps_.worker_id) + "): " + e.what();
-        if (caps_.kind == WorkerEndpointKind::REMOTE_L2 || (sub && stage.shares_host)) {
-            progress.completion.execution_unconfirmed = pending_task_.remote_owns_task;
+        if (!sub || stage.shares_host) {
             progress_stop_requested_ = true;
             progress_stop_reason_ = progress.completion.error_message;
             command_cv_.notify_all();
@@ -1595,7 +1599,8 @@ void RemoteL3Endpoint::request_peer_cancel(RunId run_id) {
     pending_task_.peer_cancel_requested = true;
     // CPU callbacks run synchronously. Drain their reply without sending a second command.
     if (pending_task_.stage.phase != StagePhase::TASK || caps_.kind == WorkerEndpointKind::REMOTE_L2 ||
-        caps_.kind == WorkerEndpointKind::MPI_SUB || pending_task_.sequence == 0)
+        caps_.kind == WorkerEndpointKind::MPI_SUB || pending_task_.sequence == 0 ||
+        pending_task_.access == PendingTask::Access::LOCAL)
         return;
     try {
         transport_->request_task_cancel(

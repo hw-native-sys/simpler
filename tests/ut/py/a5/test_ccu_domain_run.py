@@ -96,18 +96,20 @@ def _domain(allocation_id=9):
     return handle
 
 
-def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch):
+@pytest.mark.parametrize("lost_reply", [False, True])
+def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch, lost_reply):
     seen = []
 
     def control(_kind, rank, _command, payload, _timeout):
-        seen.append(rank)
+        phase = worker_mod._CCU_DOMAIN_REQUEST.unpack(payload)[2]
+        seen.append((rank, phase))
+        if lost_reply and (rank, phase) == (1, 11) and seen.count((1, 11)) == 1:
+            raise TimeoutError("producer confirmation missing")
         return payload
 
-    native = type("Native", (), {"control_payload": staticmethod(control)})()
-    worker: Any = SimpleNamespace(
-        _worker=native,
-        _py_control_timeout_s=1,
-    )
+    worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), platform="a5")
+    worker._worker = SimpleNamespace(control_payload=control)
+    worker._chip_shms = [SimpleNamespace(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE)) for _ in range(2)]
     real_thread = threading.Thread
 
     class StartInterrupt(real_thread):
@@ -121,8 +123,12 @@ def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch):
 
     monkeypatch.setattr(worker_mod.threading, "Thread", StartInterrupt)
     with pytest.raises(KeyboardInterrupt):
-        Worker._confirm_ccu_terminal(worker, worker_mod._CCU_CONFIRM_PRODUCERS_STOPPED, {0, 1})
-    assert sorted(seen) == [0, 1]
+        worker._stop_run_ccu_domains(worker_mod._RunResources(ccu_domains={9: _domain()}), RuntimeError("failed"))
+    assert sorted(seen) == [(0, 11), (1, 11)]
+    worker._finish_ccu_terminal_cleanup()
+    assert seen[2:-2] == ([(1, 11)] if lost_reply else [])
+    assert sorted(seen[-2:]) == [(0, 12), (1, 12)]
+    assert worker._cleanup_journal.empty
 
 
 def test_use_domain_only_records_keepalive_without_launch():

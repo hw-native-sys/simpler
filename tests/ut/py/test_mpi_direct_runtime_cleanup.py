@@ -226,6 +226,10 @@ def test_subworker_fd_rolls_back_failed_import_and_drains_unrelated_exports(monk
                 send(first)
         assert not stage.fd.imports
         send(first)
+        previous = stage.fd.imports[first]
+        with pytest.raises(ValueError, match="duplicate Host FD packet"):
+            send(first)
+        assert stage.fd.imports[first] is previous and not previous.closed
         send(second)
         with stage.fd.imports[second].host_view(), pytest.raises(BufferError, match="live CPU exports"):
             stage.shutdown()
@@ -284,6 +288,32 @@ def test_worker_stage_uses_combined_inout_but_cannot_skip_or_reclaim_loaned_byte
         stage.control(cmd.TAKE_HOST_CHUNK, chunk)
     stage.close()
     assert worker.release_buffer.call_count == 2
+
+
+def test_partial_stage_close_preserves_only_unconfirmed_views():
+    worker = Mock()
+    owners = [Mock(shm=None) for _ in range(3)]
+    worker.create_buffer.side_effect = owners
+    released = []
+
+    def release(buffer):
+        if buffer is owners[1] and len(released) < 2:
+            raise BufferError("device loan outstanding")
+        released.append(owners.index(buffer))
+
+    worker.release_buffer.side_effect = release
+    stage = remote_l3_session._HostStage(worker, local=False)
+    cmd = wire.ControlName
+    token = struct.pack("<Q", 7)
+    request = struct.pack("<QI", 7, 3) + b"".join(struct.pack("<IQI", i, 8, 3) for i in range(3))
+    stage.control(cmd.OPEN_HOST_STAGE, request)
+    with pytest.raises(BufferError, match="device loan"):
+        stage.control(cmd.CLOSE_HOST_STAGE, token)
+    assert sorted(released) == [0, 2]
+    assert list(stage.views) == [1]
+    assert stage.control(cmd.CLOSE_HOST_STAGE, token) == b""
+    assert stage.control(cmd.CLOSE_HOST_STAGE, token) == b""
+    assert sorted(released) == [0, 1, 2]
 
 
 def test_single_chunk_inout_copies_input_and_closes_only_after_success():
@@ -476,6 +506,48 @@ def test_subworker_reuses_frame_without_aliasing_stage():
     sent[-1] = 0
     assert stage.control(name.READ_HOST_STAGE, chunk) == data
     stage.close()
+
+
+@pytest.mark.parametrize("executor", ["sub", "l2", "l3"])
+def test_single_import_rollback_failure_cannot_acknowledge_refusal(monkeypatch, executor):
+    topology = _topology(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    spec = topology.executor_for_rank(1)
+    key = wire.HOST_FD_KEY.pack(b"12345678", 1, 1)
+    data = key + struct.pack("<QB", 8, AccessMode.READWRITE)
+    payload = struct.pack("<III", wire.ControlName.IMPORT_HOST_FD, 1, len(data)) + data
+    channel = Mock()
+    channel.receive_frame.side_effect = [
+        wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 42, spec.worker_id, 1), payload),
+        wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 42, spec.worker_id, 2), b""),
+    ]
+    imports = remote_l3_session._HostImports(None, True)
+    backing = Mock()
+    backing.close.side_effect = [BufferError("unmap failed"), None]
+
+    def publish_then_fail(_data, *, reject):
+        assert not reject
+        imports.imports[key] = backing
+        raise OSError("late close failure")
+
+    monkeypatch.setattr(imports, "_import", publish_then_fail)
+    monkeypatch.setattr(remote_l3_session, "_HostImports", lambda *_: imports)
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", lambda *_args, **_kwargs: channel)
+    with pytest.raises(RuntimeError, match="late close failure.*unmap failed"):
+        if executor == "sub":
+            runtime_mod._run_subworker_executor(None, None, topology, 42, spec, None, None)
+        else:
+            remote_l3_session._run_command_loop(
+                channel,
+                {"session_id": 42, "worker_id": spec.worker_id, "mpi_local_stage": True},
+                Mock(level=2 if executor == "l2" else 3),
+                forward_mapped_host=executor == "l3",
+            )
+    assert all(call.args[0].frame_type != wire.FrameType.CONTROL_REPLY for call in channel.send_frame.call_args_list)
+    assert channel.receive_frame.call_count == 1
+    if executor != "sub":
+        assert imports.imports == {key: backing}
+        imports.release(key)
+    assert not imports.imports and backing.close.call_count == 2
 
 
 def test_subworker_releases_chunk_before_next_receive(monkeypatch):

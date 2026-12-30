@@ -44,6 +44,13 @@ remote references to the Run. Even if native submission raises, the Run
 keeps them through cleanup. If completion is uncertain, they stay live
 until the Worker tree shuts down.
 
+A failed wait can report the task error before cleanup is confirmed.
+If the completion callback receives `RunReclamationUnconfirmed`, keep every
+input and output of that Run alive and untouched until the entire Worker
+tree closes successfully. Waiting on a different Run or cancelling the
+task cannot shorten that interval. This also applies to other affected
+Runs on the same queue. See [recovery by resource](protocol.md#recovery-by-resource).
+
 For NEXT_LEVEL and CPU SubWorkers, Direct MPI chooses the transport
 separately on each hop. The same task can mix shared and copied storage.
 

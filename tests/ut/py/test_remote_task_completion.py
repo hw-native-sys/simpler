@@ -10,6 +10,7 @@
 
 import contextlib
 import ctypes
+import queue
 import socket
 import struct
 import threading
@@ -65,6 +66,7 @@ def _nested_commands(outcome):
         "success",
         "feedback",
         "front_failed",
+        "next_abandoned",
         "next_failed",
         "cancel_before",
         "cancel_after",
@@ -85,7 +87,7 @@ def test_mpi_nested_child_owns_each_run_until_ordered_reply(monkeypatch, outcome
     cleanup_errors = []
     worker = Mock(level=3, _mpi_host_links=())
     worker._can_submit_dispatched.side_effect = [outcome != "serial", outcome != "narrow"]
-    worker._defer_abandoned_input_release.return_value = False
+    worker._defer_abandoned_input_release.return_value = outcome == "next_abandoned"
     command_thread = threading.current_thread()
     entered = threading.Event()
     cancel_seen = threading.Event()
@@ -135,6 +137,9 @@ def test_mpi_nested_child_owns_each_run_until_ordered_reply(monkeypatch, outcome
             events.append(("terminal", run_id))
             if run_id == 16 and outcome == "front_failed":
                 raise RuntimeError("first run failed")
+            if run_id == 17 and outcome == "next_abandoned":
+                run._finalization_abandoned = True
+                raise RuntimeError("last device access unknown")
             if run_id == 17 and cancel_while_building:
                 raise RuntimeError("second run cancelled")
 
@@ -190,6 +195,17 @@ def test_mpi_nested_child_owns_each_run_until_ordered_reply(monkeypatch, outcome
         poll_staging=True,
         forward_mapped_host=True,
     )
+    if outcome == "next_abandoned":
+        completions = [f for f in replies if f.header.frame_type == FrameType.COMPLETION]
+        assert [struct.unpack_from("<Qi", f.payload) for f in completions] == [
+            (16, 0),
+            (17, remote_l3_session.L3_RECLAMATION_UNCONFIRMED),
+        ]
+        assert b"last device access unknown" in completions[1].payload
+        assert ("release", 17) not in events
+        worker._defer_abandoned_input_release.call_args.args[1]()
+        assert events.count(("release", 17)) == 1
+        return
     _check_nested_events(outcome, events, replies, cleanup_errors)
 
 
@@ -413,14 +429,17 @@ def test_l2_prepares_successor_during_execution_and_waits_for_activation(
 
 
 @pytest.mark.skipif(not hasattr(socket, "MSG_CMSG_CLOEXEC"), reason="Linux Direct MPI Host FD transport")
-@pytest.mark.parametrize("late_error", [False, True])
-def test_staging_import_rejection_rolls_back_and_drains_before_retry(monkeypatch, late_error):
+@pytest.mark.parametrize("failure", ["mapping", "descriptor", "rollback"])
+def test_staging_import_rejection_rolls_back_and_drains_before_retry(monkeypatch, failure):
+    late_error = failure != "mapping"
     worker = Mock(level=2, _chip_worker=Mock(_run_slot_grant=2))
     backing = Mock()
     first = Mock()
     second = Mock()
     worker._new_mpi_host_buffer.side_effect = [first, second if late_error else ValueError("mapping refused"), backing]
     imports = remote_l3_session._HostImports(worker, True)
+    if failure == "rollback":
+        worker.release_buffer.side_effect = [RuntimeError("unmap failed"), None]
     if late_error:
         close_fd = remote_l3_session.os.close
         closed = []
@@ -448,15 +467,24 @@ def test_staging_import_rejection_rolls_back_and_drains_before_retry(monkeypatch
             data = b"".join(key + struct.pack("<QB", 8, remote_l3_session.AccessMode.READWRITE) for key in batch)
             commands.append(Frame(FrameHeader(FrameType.TASK_IMPORT_FD, 1, 3, token), data))
         commands.append(Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 3), b""))
-        remote_l3_session._run_command_loop(
-            _channel(commands, replies),
-            {"session_id": 1, "worker_id": 3, "staging_grant": 2, "mpi_local_stage": True},
-            worker,
-            poll_staging=True,
-        )
-    assert [frame.payload for frame in replies[1:]] == [b"\x06", b"\x05"]
+        with (
+            pytest.raises(RuntimeError, match="descriptor close failed.*unmap failed")
+            if failure == "rollback"
+            else contextlib.nullcontext()
+        ):
+            remote_l3_session._run_command_loop(
+                _channel(commands, replies),
+                {"session_id": 1, "worker_id": 3, "staging_grant": 2, "mpi_local_stage": True},
+                worker,
+                poll_staging=True,
+            )
     released = [call.args[0] for call in worker.release_buffer.call_args_list]
-    assert released == ([first, second] if late_error else [first])
+    assert released == ([second, first] if late_error else [first])
+    if failure == "rollback":
+        assert not replies[1:]
+        assert imports.imports == {keys[1]: second, keys[2]: previous}
+        return
+    assert [frame.payload for frame in replies[1:]] == [b"\x06", b"\x05"]
     assert imports.imports == {keys[0]: backing, keys[2]: previous}
     imports.release(keys[0])
     worker.release_buffer.assert_called_with(backing)
@@ -703,17 +731,66 @@ def _mock_ccu_terminal_chip(monkeypatch, worker, fault, successor, events):
     )
 
 
-def test_ccu_rollback_cannot_interrupt_plain_run_host_lifetime(monkeypatch):
+def _cross_run_parent(monkeypatch, spec, completed, replies, controls, confirmations):
     from simpler.worker import RunHandle  # noqa: PLC0415
 
+    parent = Worker(WorkerSpec(3))
+    # Route L3 barrier controls through the L2 command loop. Only the native
+    # fence, transport and device are simulated.
+
+    def wait_for(run, timeout):
+        if not completed[run].wait(timeout):
+            return False
+        if struct.unpack_from("<Qi", replies[run])[1]:
+            raise RuntimeError(replies[run][12:].decode(errors="replace"))
+        return True
+
+    def control(chip, command, payload):
+        assert (chip, command) == (3, ControlName.CHIP_CCU)
+        sequence = 20 + struct.unpack_from("<I", payload, 16)[0]
+        wire = struct.pack("<III", command, 1, len(payload)) + payload
+        controls.put(Frame(FrameHeader(FrameType.CONTROL, 1, chip, sequence), wire))
+        reply = confirmations.get(timeout=5)
+        assert struct.unpack_from("<QIIiII", reply) == (sequence, command, 1, 0, 0, len(payload))
+        return reply[28:]
+
+    parent._orch = Mock()
+    parent._orch._wait_run_for.side_effect = wait_for
+    parent._orch._run_cancel_cleanup_failed.return_value = False
+    parent._orch._run_l2_draining.return_value = True
+    parent._worker = Mock()
+    parent._mpi_direct_worker_ids = [3]
+    parent._mpi_direct_session = Mock()
+    parent._mpi_direct_session.topology.children_of.return_value = (spec,)
+    monkeypatch.setattr(parent, "_global_domain_control", control)
+    storage = parent._create_buffer_locked(8)
+    plain = RunHandle(parent, 16, (), completion=16)
+    successor = RunHandle(parent, 17, (), completion=17)
+    successor._resources.ccu_domains[9] = Mock()
+    callbacks: dict[int, list] = {16: [], 17: []}
+    plain._completion_callback = callbacks[16].append
+    successor._completion_callback = callbacks[17].append
+    views = [parent._pin_mpi_host_view_locked(storage.to_descriptor(), h._resources) for h in (plain, successor)]
+    parent._accepted_run_handles.update((plain, successor))
+    return parent, plain, successor, storage, views, callbacks
+
+
+@pytest.mark.parametrize("order", ["plain_first", "ccu_first", "close"])
+def test_ccu_rollback_cannot_interrupt_plain_run_host_lifetime(monkeypatch, order):
     worker, spec, _ = _l2_executor_setup(monkeypatch, "a5", "tensormap_and_ringbuffer")
-    _mock_ccu_terminal_chip(monkeypatch, worker, "ordinary_front", True, [])
+    events = []
+    _mock_ccu_terminal_chip(monkeypatch, worker, "ordinary_front", True, events)
+    worker._config = {"platform": "a5"}
+    worker._mpi_ccu_phase = 0
+    worker._mpi_ccu_control = Worker._mpi_ccu_control.__get__(worker)
+    worker._stop_mpi_ccu = Worker._stop_mpi_ccu.__get__(worker)
     commands, staging = _nested_commands("serial")
     stage = encode_frame(staging[0].header, bytes(staging[0].payload))
     channel = mpi_direct_runtime._ExecutorChannel(None, None, spec, 1, 1.0)
     incoming = iter((None, stage))
     monkeypatch.setattr(channel, "_poll_command", lambda: next(incoming, None))
-    staged, allow_retirement, completed = threading.Event(), threading.Event(), threading.Event()
+    staged, allow_retirement = threading.Event(), threading.Event()
+    completed = {run: threading.Event() for run in (16, 17)}
     front = Mock(_run_id=16, _terminal=False)
 
     def wait(**kwargs):
@@ -723,6 +800,7 @@ def test_ccu_rollback_cannot_interrupt_plain_run_host_lifetime(monkeypatch):
         front._terminal = True
 
     def rollback_failed(bindings):
+        assert front._terminal
         worker._chip_worker.communication_cleanup_confirmed.return_value = False
         raise RuntimeError("CCU rollback unconfirmed")
 
@@ -730,30 +808,26 @@ def test_ccu_rollback_cannot_interrupt_plain_run_host_lifetime(monkeypatch):
     worker._submit_cancellable_l2.side_effect = None
     worker._submit_cancellable_l2.return_value = (front, Mock())
     worker._prepare_mpi_ccu.side_effect = rollback_failed
-    parent = Worker(WorkerSpec(3))
-    # Bridge the L2 completion to the real L3 RunHandle without a native MPI job.
-    parent._orch = Mock()
-    parent._orch._wait_run_for.side_effect = lambda task, timeout: completed.wait(timeout)
-    parent._mpi_direct_worker_ids = [3]
-    parent._mpi_direct_session = Mock()
-    parent._mpi_direct_session.topology.children_of.return_value = (spec,)
-    storage = parent._create_buffer_locked(8)
-    handle = RunHandle(parent, 16, ())
-    view = parent._pin_mpi_host_view_locked(storage.to_descriptor(), handle._resources)
-    parent._accepted_run_handles.add(handle)
-    replies, receipts = [], []
+    replies, receipts = {}, []
+    controls, confirmations = queue.Queue(), queue.Queue()
+    for command in commands[:-1]:
+        controls.put(command)
+    parent, plain, successor, storage, views, callbacks = _cross_run_parent(
+        monkeypatch, spec, completed, replies, controls, confirmations
+    )
 
     def send(header, payload):
         if header.frame_type == FrameType.TASK_STAGE_ACK:
             receipts.append(payload)
             staged.set()
         elif header.frame_type == FrameType.COMPLETION:
-            replies.append(payload)
-            if header.sequence == 16:
-                completed.set()
+            replies[header.sequence] = payload
+            completed[header.sequence].set()
+        elif header.frame_type == FrameType.CONTROL_REPLY:
+            assert views[1].nbytes == 8
+            confirmations.put(payload)
 
-    conn = _channel(iter(commands), [])
-    conn.send_frame = send
+    conn = Mock(receive_frame=lambda: controls.get(timeout=5), send_frame=send)
     with ThreadPoolExecutor(max_workers=1) as pool:
         result = pool.submit(
             remote_l3_session._run_command_loop,
@@ -767,20 +841,46 @@ def test_ccu_rollback_cannot_interrupt_plain_run_host_lifetime(monkeypatch):
             assert staged.wait(5)
             worker._prepare_mpi_ccu.assert_not_called()
             assert receipts == [bytes([StageAck.VALIDATED])]
-            with pytest.raises(TimeoutError):
-                handle.wait(timeout=0)
-            assert view.nbytes == 8
+            for handle in (plain, successor):
+                with pytest.raises(TimeoutError):
+                    handle.wait(timeout=0)
+            assert [v.nbytes for v in views] == [8, 8]
+            assert worker._mpi_ccu_phase == 0
         finally:
             allow_retirement.set()
-        handle.wait(timeout=5)
-        with pytest.raises(ValueError, match="released memoryview"):
-            _ = view.nbytes
-        storage.close()
+        if order == "ccu_first":
+            with pytest.raises(RuntimeError, match="CCU rollback unconfirmed"):
+                successor.wait(timeout=5)
+            assert views[0].nbytes == 8
+            assert worker._mpi_ccu_phase == 3
+            plain.wait(timeout=5)
+        else:
+            plain.wait(timeout=5)
+            assert views[1].nbytes == 8
+            assert worker._mpi_ccu_phase == 0
+            with pytest.raises(RuntimeError, match="CCU rollback unconfirmed"):
+                if order == "close":
+                    parent.close()
+                else:
+                    successor.wait(timeout=5)
+        controls.put(Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 34), b""))
         result.result(timeout=5)
 
     assert front._terminal
-    assert struct.unpack_from("<Qi", replies[0]) == (16, 0)
-    assert b"CCU rollback unconfirmed" in replies[1]
+    assert struct.unpack_from("<Qi", replies[16]) == (16, 0)
+    assert b"CCU rollback unconfirmed" in replies[17]
+    assert worker._mpi_ccu_phase == 3
+    assert [op for name, op in events if name == "stop"] == [11, 12, 13]
+    assert events.index(("stop", 13)) < events.index(("release", 17))
+    assert not parent._accepted_run_handles
+    assert callbacks[16] == [None]
+    assert len(callbacks[17]) == 1 and "CCU rollback unconfirmed" in str(callbacks[17][0])
+    for view in views:
+        with pytest.raises(ValueError, match="released memoryview"):
+            _ = view.nbytes
+    if order != "close":
+        storage.close()
+        parent.close()
 
 
 def _ccu_drain_commands(fault, successor):
