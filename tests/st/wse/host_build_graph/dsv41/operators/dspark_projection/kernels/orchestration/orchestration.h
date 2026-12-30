@@ -29,7 +29,7 @@ inline void preflight(
     const Cores &cores, unsigned n
 ) {
     if (!n || n > 8) throw std::invalid_argument("invalid valid row count");
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned r = 0; r < 80; ++r) {
         const auto core = cores[r];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid projection placement");
@@ -77,7 +77,7 @@ inline void deploy(
     for (unsigned r = 0; r < 80; ++r) {
         auto address = workspace[r].buffer.addr + workspace[r].start_offset;
         frames[r] = reinterpret_cast<uint8_t *>(address);
-        group.members[r] = {rt_wse_device_id(), cores[r]};
+        group.members[r] = {cores[r]};
         const uint32_t offset = address - rt_wse_local_sram(cores[r]).base;
         buffers[r] = buffer(offset);
         blocks[r].add_input(features[r]);

@@ -52,7 +52,8 @@ def measure_initialization(path, *, pool):
 
 def _physical(worker, tensor, device, core):
     address, extent = native_span(tensor)
-    window = worker._fixed_sram_windows[device, core]
+    assert worker._config.get("device_id", 0) == device, "remote attention operand"
+    window = worker.device_memory().get_base_addr(coreid=core)
     assert window.base <= address and address + extent <= window.base + window.nbytes, "remote attention operand"
     return address, extent
 
@@ -110,12 +111,12 @@ def _check_column(tensor, name, ep, external):
 
 def _check_deliveries(worker, binding, inputs, placement, senders):
     """Read each receiver's actual source, byte count and notification after K134."""
-    (device,) = binding["device_ids"]
     intervals = {core: [] for core in senders}
     for (token, half, lane), fields in binding["endpoints"].items():
         ws = fields["ws"]
         offset = ws.address.base - worker.device_memory().get_base_addr(coreid=ws.core).base
-        table = read(worker, ws.slice(64 + 65536 + 7424, 24), "<u4", (6,))
+        # {count, local_core, {src_core, bytes, notify_offset}}: one Device, no device word.
+        table = read(worker, ws.slice(64 + 65536 + 7424, 20), "<u4", (5,))
         first = 128 * max(0, lane - 1)
         capacity = min(128, max(0, len(inputs["ids"][token]) - first))
         if half or not lane or not capacity:
@@ -128,8 +129,8 @@ def _check_deliveries(worker, binding, inputs, placement, senders):
         skip = int(first == 0)
         begin = 4 * (first + 1 - skip)
         size = 4 * (capacity + skip)
-        assert tuple(table) == (1, device, ws.core, src, size, offset + 64 + 65536 + 7936)
-        intervals[src].append((begin, begin + int(table[4])))
+        assert tuple(table) == (1, ws.core, src, size, offset + 64 + 65536 + 7936)
+        intervals[src].append((begin, begin + int(table[3])))
     for core, ranges in intervals.items():
         # Each active lane has one destination and cannot coalesce with a different destination.
         assert ranges and ranges[0][0] == 0

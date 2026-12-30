@@ -71,7 +71,7 @@ def test_weight_shard_endpoints():
             np.testing.assert_array_equal(rows[:, -1], pairs[first:stop, column])
 
 
-@pytest.mark.parametrize("invalid", [-1, 144, 1])
+@pytest.mark.parametrize("invalid", [-1, 120, 1])
 def test_invalid_core_placement(invalid):
     with pytest.raises(ValueError, match="distinct"):
         program.physical_core_words((invalid, *range(1, 120)))
@@ -79,7 +79,7 @@ def test_invalid_core_placement(invalid):
 
 def test_resident_weight_owners(st_platform, st_device_ids):
     """Equal-width weights cannot move between ranks or outlive the owning batch."""
-    owners = (143, *(36 * (i // 30) + i % 30 for i in range(1, 120)))
+    owners = (119, *range(1, 119), 0)
     x = np.zeros((8, 5120), np.uint16)
     w = np.zeros((129280, 5120), np.uint16)
     w[1071, -1], w[1072, 0] = 0x3F80, 0x4000
@@ -88,7 +88,7 @@ def test_resident_weight_owners(st_platform, st_device_ids):
         binding = program.prepare(worker, {"x": x, "w": w}, placement=owners)
         try:
             weights = {r: binding.fields[r, "w"] for r in range(120)}
-            assert weights[0].core == 143 and weights[1].core == 36
+            assert weights[0].core == 119 and weights[1].core == 30
             swapped = {**weights, 0: weights[1], 1: weights[0]}
             with pytest.raises(ValueError, match="rank"):
                 program.prepare(worker, {"x": x, "w": swapped}, placement=owners)

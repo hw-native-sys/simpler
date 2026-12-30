@@ -22,7 +22,6 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import
     physical_core_id,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (
-    bound_scan_inputs,
     check_retrieval,
     read,
 )
@@ -110,7 +109,7 @@ def test_c1_uneven_reader_rounds_and_replay(tmp_path, st_platform, st_device_ids
     # Skew candidate pool counts across tokens so server cores serve unequal reader rounds (0, 1, 2, 3+).
     uneven = dict(
         base,
-        core_ids=(143, *(physical_core_id(owner) for owner in range(1, CORES))),
+        core_ids=(119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0),
         cand_pool=[list(range(300)), [], list(range(60)), list(range(500)), [], list(range(15)), list(range(700)), [0]],
     )
     sample = dict(
@@ -141,75 +140,6 @@ def test_c1_uneven_reader_rounds_and_replay(tmp_path, st_platform, st_device_ids
                     }
                     errors, count = check_selection(sample, views, 1, True, check_attention=False, ordered=True)
                     assert count > 0 and not errors, errors
-                    assert golden.verify_scan_sources(worker, scan) > 0
-                    if previous is not None:
-                        for name, rows in views.items():
-                            for owner, row in rows.items():
-                                np.testing.assert_array_equal(row, previous[name][owner])
-                    previous = views
-        finally:
-            try:
-                scan.batch.close()
-            finally:
-                if handle is not None and scan.batch._state == "closed":
-                    worker.unregister(handle)
-
-
-@pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize("rescan", [False, True])
-def test_c1_disjoint_cache_and_scan(rescan, tmp_path, st_platform, st_device_ids, monkeypatch):
-    """Verify full C1 retrieval and replay when all 8 cache replicas lie outside the 120 Scan Cores."""
-    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    case = "candidate_capacity" if rescan else "fixed_batch"
-    base = samples.make_inputs(case)
-    # Place the 120 Scan Cores on physical Cores 8..127 while bound cache replicas stay on Cores 0..7.
-    base["core_ids"] = tuple(range(8, 8 + CORES))
-    if rescan:
-        base["cand_pool"] = [
-            list(range(240)),
-            [],
-            list(range(80)),
-            list(range(480)),
-            [],
-            list(range(16)),
-            list(range(600)),
-            [0],
-        ]
-    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
-        worker.init()
-        inputs = bound_scan_inputs(worker, base, st_device_ids)
-        cache_cores = {ep.core for ep in inputs["index_cache"]["split_k"]["endpoints"].values()}
-        assert len(cache_cores) == 8 and not (cache_cores & set(base["core_ids"]))
-        scan = program.prepare(worker, inputs, mode=RetrievalMode.C1)
-        handle = None
-        try:
-            assert len(scan.arenas) == CORES
-            assert not ({a.core for a in scan.arenas.values()} & cache_cores)
-            handle = worker.register(program.build_program(scan, tmp_path / f"build-{int(rescan)}"))
-            previous = None
-            with patch.object(worker, "copy_to", side_effect=AssertionError("Scan replay uploaded SRAM")):
-                for _ in range(2):
-                    scan.batch.wait(program.launch(worker, handle, scan, CallConfig()), timeout=300)
-                    if rescan:
-                        sample = dict(
-                            inputs,
-                            query=inputs["query_codes"],
-                            weight=inputs["scan_weights"],
-                            blocks=inputs["cand_pool"],
-                            combined=inputs["read_only_cache"]["combined_k"],
-                            combined_pages=inputs["history"][1],
-                        )
-                        views = {
-                            name: {
-                                owner: read(worker, ep, "<i4", (1, -1))
-                                for owner, ep in scan.output_addresses[name].items()
-                            }
-                            for name in ("selected_positions", "candidate_blocks")
-                        }
-                        errors, count = check_selection(sample, views, 1, True, check_attention=False, ordered=True)
-                        assert count > 0 and not errors, errors
-                    else:
-                        views = check_retrieval(worker, scan, golden, inputs)
                     assert golden.verify_scan_sources(worker, scan) > 0
                     if previous is not None:
                         for name, rows in views.items():
@@ -348,7 +278,7 @@ def test_cache_requires_prepared_images(direct_cache):
 def test_cache_at_window_start(direct_cache, tmp_path):
     worker, inputs, publish = direct_cache
     cache = publish(0)
-    inputs = dict(inputs, index_cache=cache, core_ids=tuple(range(8, 8 + CORES)))
+    inputs = dict(inputs, index_cache=cache)
     scan = program.prepare(worker, inputs, mode=RetrievalMode.C1)
     try:
         arena = next(iter(scan.arenas.values()))

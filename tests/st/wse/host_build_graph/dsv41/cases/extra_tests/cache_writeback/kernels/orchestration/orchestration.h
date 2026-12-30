@@ -44,8 +44,7 @@ inline TaskId submit_probe(
 ) {
     const unsigned start = scalar, begin = tensor;
     if (start + 7 > unsigned(args.scalar_count())) throw std::invalid_argument("short cache probe");
-    constexpr unsigned Count = 120, PhysicalCount = 144;
-    const auto device = rt_wse_device_id();
+    constexpr unsigned Count = 120, PhysicalCount = 120;
     const unsigned rows = args.scalar<unsigned>(start + 0), first = args.scalar<unsigned>(start + 1);
     const auto split = args.scalar<uint64_t>(start + 2), combined = args.scalar<uint64_t>(start + 3);
     const auto probe = args.scalar<unsigned>(start + 4), writers = rows ? 8u : 0u;
@@ -69,7 +68,7 @@ inline TaskId submit_probe(
         const auto win = rt_wse_local_sram(c);
         return k::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
     };
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(Count);
     std::vector<Tensor> frames(Count);
     std::array<int, PhysicalCount> core_to_rank;
@@ -87,7 +86,7 @@ inline TaskId submit_probe(
     launch.thread_num = 4;
     launch.group_ids = {Group};
     for (unsigned owner = 0; owner < Count; ++owner) {
-        const auto core = cores[owner] = 36 * (owner / 30) + owner % 30;
+        const auto core = cores[owner] = 30 * (owner / 30) + owner % 30;
         core_to_rank[core] = static_cast<int>(owner);
         frames[owner] = args.tensor(begin + fields + owner).ref();
         const auto win = rt_wse_local_sram(core);
@@ -108,7 +107,7 @@ inline TaskId submit_probe(
     for (unsigned owner = 0; owner < Count; ++owner) {
         const auto core = cores[owner];
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         unsigned next = 0;
         const bool writer = ordinal[core] != 0;
         const bool remote = writer && !local[core];
@@ -199,7 +198,7 @@ inline TaskId submit_probe(
             std::array<wse::CollectiveBuffer, N> p_bufs{};
             for (size_t i = 0; i < N; ++i) {
                 const unsigned r = pub_order[i];
-                p_grp.members[i] = {device, cores[r]};
+                p_grp.members[i] = {cores[r]};
                 const auto req =
                     wse::broadcast_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), pub_bytes);
                 p_bufs[i] = {
@@ -249,7 +248,7 @@ inline TaskId submit_probe(
         std::array<wse::CollectiveBuffer, N> g_bufs{};
         for (size_t i = 0; i < N; ++i) {
             const unsigned r = gather_order[i];
-            g_grp.members[i] = {device, cores[r]};
+            g_grp.members[i] = {cores[r]};
             const auto req = wse::gather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), ProbeBytes);
             g_bufs[i] = {
                 ws_offs[r] + ProbeSrcOff,

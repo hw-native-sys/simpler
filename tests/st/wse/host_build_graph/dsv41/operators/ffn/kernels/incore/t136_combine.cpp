@@ -93,9 +93,7 @@ void combine_expert_residual(
 
 extern "C" void kernel_entry(int64_t *args) {
     const unsigned rank = args[12], pe = get_pe_id();
-    const uint64_t dev_core = static_cast<uint64_t>(args[13]);
-    const uint32_t device = static_cast<uint32_t>(dev_core);
-    const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
+    const uint32_t local_core = static_cast<uint32_t>(args[13]);
     operator_linx::invoke(args, [&] {
         if (rank >= 80) {
             if (!pe) {
@@ -105,11 +103,9 @@ extern "C" void kernel_entry(int64_t *args) {
                     const uint64_t s1 = static_cast<uint64_t>(args[17 + 2 * i]);
                     const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
                     const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
-                    const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
-                    const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0x7ffffffu);
-                    const uint32_t dst_core = static_cast<uint32_t>(s1 >> 51);
-                    wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
-                    wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
+                    const auto sent = dsv41::ffn::SenderWord::unpack(s1);
+                    wse::CollectiveGroup<2> pair{0u, {{{local_core}, {sent.dst_core}}}};
+                    wse::AllToAllVSend send{1u, src_off, dst_off, sent.bytes, sent.notify_offset};
                     wse::alltoallv(args, pair, &send, 1u, {0u, 0u});
                 }
             }
@@ -126,7 +122,7 @@ extern "C" void kernel_entry(int64_t *args) {
             const auto &ext = *reinterpret_cast<const dsv41::ffn::ExtRecvTable *>(arena + dsv41::ffn::ExtInfoOffset);
             for (unsigned i = 0; i < ext.count; ++i) {
                 const auto &e = ext.entries[i];
-                wse::CollectiveGroup<2> pair{1u, {{{device, e.src_core}, {device, local_core}}}};
+                wse::CollectiveGroup<2> pair{1u, {{{e.src_core}, {local_core}}}};
                 wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
             }
             const auto *plan = arena + dsv41::ffn::PlanOffset + 64;

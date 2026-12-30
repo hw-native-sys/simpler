@@ -53,7 +53,7 @@ def _observe(worker, locations, inputs):
     encoded = program.encode_inputs(inputs)
     values = {}
     for rank, (frame, model) in enumerate(zip(locations["frame"], locations["weights"], strict=True)):
-        assert frame.core == model.core == 36 * (rank % 4) + rank // 4
+        assert frame.core == model.core == 30 * (rank % 4) + rank // 4
         record = read(worker, model, "u1", (193920,)).tobytes()
         _check_weights(record, encoded, rank)
         for name, offset, length, dtype, shape in (

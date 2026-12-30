@@ -8,11 +8,11 @@
 
 ### 单 Device Retrieval 的部署要求
 
-阶段一的开发和验收使用[标准 wsesim 配置](../../../../src/wse/platform/config/default_simulation.json)。一个 `Worker(WorkerSpec(2, device_id=0))` 绑定一个 `device_id`，管理 144 个 Core 和一个 GM 窗口。按每 36 个连续 Core 对应一个 Reticle 放置算子。四个[同步区域](../../../../src/wse/docs/groups-and-peer-dma.md#logical-ids-and-physical-synchronization-resources)共用一套 Calendar，跨 Reticle 的 SRAM 搬运仍是 Device 内跨核 DMA。区域划分决定 Group 资源范围，仿真结果不能据此推算跨 Reticle 的硬件时延。
+阶段一的开发和验收使用[标准 wsesim 配置](../../../../src/wse/platform/config/default_simulation.json)。一个 `Worker(WorkerSpec(2, device_id=0))` 绑定一个 `device_id`，管理 120 个 Core 和一个 GM 窗口。按每 30 个连续 Core 对应一个 Reticle 放置算子。四个[同步区域](../../../../src/wse/docs/groups-and-peer-dma.md#logical-ids-and-physical-synchronization-resources)共用一套 Calendar，跨 Reticle 的 SRAM 搬运仍是 Device 内跨核 DMA。区域划分决定 Group 资源范围，仿真结果不能据此推算跨 Reticle 的硬件时延。
 
-沿用 [Retrieval 的部署方式](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py)（详见 [`cases/operators/retrieval/test_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval/test_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 36 * (owner // 30) + owner % 30`。
+沿用 [Retrieval 的部署方式](../../../../tests/st/wse/host_build_graph/dsv41/operators/retrieval/program.py)（详见 [`cases/operators/retrieval/test_retrieval.py`](../../../../tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval/test_retrieval.py)）。Deploy 按逻辑 owner 顺序提供 `core_ids`。Retrieval 将 120 个 owner 分成四组，默认映射为 `core_ids[owner] = 30 * (owner // 30) + owner % 30`。
 
-默认使用的物理 Core 为 0–29、36–65、72–101 和 108–137。迁移其他算子时，保留逻辑 rank、分片和归约顺序，让 Block、Group、Tensor、DMA 和接收端等待使用同一份物理映射。
+默认使用的物理 Core 为 0–29、30–59、60–89 和 90–119。迁移其他算子时，保留逻辑 rank、分片和归约顺序，让 Block、Group、Tensor、DMA 和接收端等待使用同一份物理映射。
 
 ### 单张 HBG 的规划边界
 
@@ -21,7 +21,7 @@ Host 在[构图与绑定](../../../../src/wse/runtime/host_build_graph/host/runt
 - **图内中间 Tensor** 的所有读写都在本图内。Simpler 从首次写到最后一次使用管理存储，图内临时地址不能直接传给下一张图。
 - **跨图 Tensor** 由外部编排层持有底层存储，分别以外部输出和外部输入绑定到生产图与消费图。各图跟踪图内读写依赖，并从可分配空间中排除该存储。外部编排层须保证消费图读取前生产结果已可见，并在所有图中访问该存储的计算和 DMA 都结束后，才能释放或覆盖该存储。
 
-[L0 主路径](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/program.py) 在单个 Device 上一次提交，图内包含完整的 [Gate → FFN](../../../../tests/st/wse/host_build_graph/dsv41/operators/ffn/kernels/orchestration/orchestration.h) 依赖，两者之间无需 Host 等待。[DMA 引擎](../../../../src/wse/platform/sim/host/dma_engine.cpp)允许访问同一 GM 域内已映射的远端 SRAM。阶段一迁移的任务链须在一个 L2 Worker 上一次提交，所有 Reticle 的生产、搬运和消费节点都在同一张 HBG 内。
+[L0 主路径](../../../../tests/st/wse/host_build_graph/dsv41/layers/l0_swa/program.py) 运行在单 Device 120 核配置上，在一个 L2 Worker 上一次提交完整的 [Gate → FFN](../../../../tests/st/wse/host_build_graph/dsv41/operators/ffn/kernels/orchestration/orchestration.h) 依赖，所有 Reticle 的生产、搬运和消费节点都在同一张 HBG 内，两者之间无需 Host 等待。[DMA 引擎](../../../../src/wse/platform/sim/host/dma_engine.cpp)支持同一 Device 内各 Core 间的 peer SRAM 搬运。
 
 ### 显式通信 Task 是图中的读者和写者
 
@@ -321,7 +321,7 @@ python -m pytest tests/st/wse/host_build_graph/dma/test_dma_exchange.py --platfo
 
 | 场景 | 必须观察到的行为 |
 | ---- | ---------------- |
-| 单 Device Retrieval 回归 | C1 的 513、128K 历史长度与 C2 跨页用例均通过。每次使用 120 个不同的 Core，剩余 24 个 Core 的 PE 队列为空。重映射后核对分片归属、缓存绑定、分数和有序索引 |
+| 单 Device Retrieval 回归 | C1 的 513、128K 历史长度与 C2 跨页用例均通过。每次使用 120 个不同的 Core。重映射后核对分片归属、缓存绑定、分数和有序索引 |
 | 同一张 HBG 内跨 Reticle | 第 1 节的五个 Task 一次提交，所有端点的 `device_id` 相同。核对 Core 0、36 到 Core 72 的两笔写，再将 C 和 X 迁到 Core 108 重跑。两次都在实际目的核等待，数据一致，图内无 Host 等待或 GM 中转 |
 | 无地址构图与切片绑定 | 编排层不申请 Y、Z、X。Core 0、36、72 各生成一个中间存储对象，有效长度分别为 2048、1024、3072 B。两段目的地址分别等于 C 的 X 首地址和首地址加 2048 B，无额外中转槽 |
 | 跨图交接 | 将 C 移入第二张 HBG，改由外部持有 X。第一张图的 M0、M1 写入外部 X，第二张图的 C 读取同一存储。延迟一笔目的写，C 不得早读。延迟 C，验证两张图的临时分配都不占用 X，外部持有者在 C 及相关 DMA 结束后可回收 X |

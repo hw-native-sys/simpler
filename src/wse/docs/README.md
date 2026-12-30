@@ -1,7 +1,7 @@
 # WSE simulation
 
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
-[in-kernel groups](groups-and-peer-dma.md). For DMA between Cores in one GM domain,
+[in-kernel groups](groups-and-peer-dma.md). For DMA between Cores on one Device,
 see [DMA sources and completion](sram.md#asynchronous-dma-pushes-and-gm-prefetches).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
@@ -19,7 +19,7 @@ late observation and output delivery. WSE does not publish a separate AICPU
 result record. The scheduler and Group services keep their own execution
 identity for graph validation and coordination.
 
-See [same-domain collectives](collectives.md) for static SRAM layouts and per-stage notifications.
+See [single-Device collectives](collectives.md) for static SRAM layouts and per-stage notifications.
 To share completed `TSTORE` writes across Cores and tasks in one Device Run,
 see [Core-local byte notifications](collectives.md#core-local-byte-notifications-after-tstore).
 
@@ -60,15 +60,16 @@ LINX CPU instruction set. The cache key includes compiler flags and kernel heade
 
 The device model is defined by
 [`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
-One L2 Worker runs one Device with 144 Cores (0–143) and four PEs per Core.
+One L2 Worker runs one Device with 120 Cores (0–119) and four PEs per Core.
 Each Core has 100 MiB of Local SRAM, including a 256 KiB runtime reservation.
 The Device owns 64 GiB of GM, a 512 KiB Kernel Sync region and a separate
 512 KiB Calendar Sync region. Each Core's four PEs share one DMA engine.
 
-Every launch on this configuration starts 144 independent Core executors and
-576 PE workers. Idle Cores run no kernels. For example, the
+Every launch on this configuration starts 120 independent Core executors and
+480 PE workers. Idle Cores run no kernels. For example, the
 [120-Block test](../../../tests/st/wse/host_build_graph/calendar/test_calendar.py)
-uses Cores 114–143 and 0–89 in that order. The remaining 24 Cores are idle.
+covers all 120 Cores, binding them in the order 90–119 and then 0–89. No
+Cores are idle.
 Qwen TP36 uses a smaller subset of the same Device.
 
 The model is fixed at build time. Alternate test models select
@@ -168,7 +169,7 @@ The WSE test runner and the Qwen decode example accept three independent switche
 | ------ | ------------ | ------ |
 | `--enable-chip-swimlane [0–4]` | Single-thread and multi-thread kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
 | `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, DMA payloads, Runtime deployments and PE accesses to reserved SRAM. | The same Perfetto trace and `wse_memory_report.html` |
-| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and same-domain Group barrier rounds. | The same Perfetto trace |
+| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and Group barrier rounds. | The same Perfetto trace |
 
 For example, run the cross-core exchange with all three enabled.
 

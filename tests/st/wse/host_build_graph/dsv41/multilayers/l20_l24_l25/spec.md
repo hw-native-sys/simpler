@@ -55,7 +55,7 @@ x and pre-mix only after the preceding Combine barrier.
 
 The single L20 activation case uses the same call sequence through its
 first Combine, with 8 history positions and 2,927 tensors. The three-layer
-remap test replaces Core 0 by 143 in the WO projection and Gate mapping.
+remap test swaps Core 0 and Core 119 in the WO projection and Gate mapping.
 It has 3,609 tensors. WO attention uses 1,024 bytes per layer and rank
 on that path. The default placement keeps BF16[8,64].
 

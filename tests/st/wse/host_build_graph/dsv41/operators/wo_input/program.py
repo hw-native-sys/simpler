@@ -241,10 +241,10 @@ def placement_override(core_ids):
     cores = tuple(core_ids)
     if (
         len(cores) != 120
-        or any(type(core) is not int or not 0 <= core < 144 for core in cores)
+        or any(type(core) is not int or not 0 <= core < 120 for core in cores)
         or len(set(cores)) != 120
     ):
-        raise ValueError(f"placement requires {120} distinct physical Core IDs in [0, {144 - 1}]")
+        raise ValueError(f"placement requires {120} distinct physical Core IDs in [0, {120 - 1}]")
     return cores
 
 
@@ -264,7 +264,7 @@ def physical_core_id(owner, core_ids=None):
     if core_ids is not None:
         return core_ids[owner]
     region, local = divmod(owner, 30)
-    return 36 * region + local
+    return 30 * region + local
 
 
 def cores_for(count, placement):
@@ -291,8 +291,8 @@ def physical_core_words(cores, *, capacity=None, distinct=True):
     values = tuple(cores)
     if capacity is not None and len(values) > capacity:
         raise ValueError("physical Core list exceeds its logical capacity")
-    if any(type(core) is not int or not 0 <= core < 144 for core in values):
-        raise ValueError(f"physical Core IDs must be distinct values in [0, {144 - 1}]")
+    if any(type(core) is not int or not 0 <= core < 120 for core in values):
+        raise ValueError(f"physical Core IDs must be distinct values in [0, {120 - 1}]")
     if distinct and len(set(values)) != len(values):
         raise ValueError("physical Core IDs must be distinct")
     if capacity is None:

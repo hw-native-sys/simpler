@@ -25,7 +25,7 @@ inline constexpr unsigned Lookup = 2026;
 
 inline bool has_engram(const ChipTaskArgs &root) {
     if (root.has_error() || root.scalar_count() ||
-        (root.tensor_count() != Lookup && root.tensor_count() != Lookup + 1 && root.tensor_count() != Lookup + 104))
+        (root.tensor_count() != Lookup && root.tensor_count() != Lookup + 104))
         throw std::invalid_argument("invalid SWA entry");
     return root.tensor_count() == Lookup + 104;
 }

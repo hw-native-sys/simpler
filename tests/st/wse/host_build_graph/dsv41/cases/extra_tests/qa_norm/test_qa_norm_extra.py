@@ -38,7 +38,7 @@ def test_hc_resident(case, tmp_path, st_platform, st_device_ids):
     expected = golden.reference(dict(qa=qa, gamma=gamma))
     cores = [physical_core_id(owner) for owner in range(CORES)]
     if case == "boundary":
-        cores[30] = 143
+        cores[30], cores[119] = cores[119], cores[30]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         producer = hc.prepare(worker, inputs, cores=cores)

@@ -586,7 +586,7 @@ static void execute_sparse_attn_native(int64_t *args) {
     const uint64_t flags = args[BLOCK_FLAGS];
     if (flags & 2u) {
         if (!get_pe_id(args)) {
-            const uint32_t core = (flags >> 16) & 255, device = flags >> 32;
+            const uint32_t core = (flags >> 16) & 255;
             const unsigned count = (flags >> 8) & 255;
             // Every declared source byte belongs to exactly one transfer.
             uint64_t live = 0;
@@ -600,12 +600,12 @@ static void execute_sparse_attn_native(int64_t *args) {
             unsigned used = 0;
             for (unsigned i = 0; i < count; ++i) {
                 const uint64_t a = args[BLOCK_FLAGS + 1 + 2 * i], b = args[BLOCK_FLAGS + 2 + 2 * i];
-                const uint32_t src = a, dst = a >> 32, bytes = b & 0xffffffu, notify = (b >> 24) & 0x7ffffffu,
-                               peer = b >> 51;
-                if (used + bytes > live) __builtin_trap();
-                used += bytes;
-                wse::CollectiveGroup<2> pair{0u, {{{device, core}, {device, peer}}}};
-                const wse::AllToAllVSend send{1, src, dst, bytes, notify};
+                const uint32_t src = a, dst = a >> 32;
+                const auto sent = SenderWord::unpack(b);
+                if (used + sent.bytes > live) __builtin_trap();
+                used += sent.bytes;
+                wse::CollectiveGroup<2> pair{0u, {{{core}, {sent.dst_core}}}};
+                const wse::AllToAllVSend send{1, src, dst, sent.bytes, sent.notify_offset};
                 wse::alltoallv(args, pair, &send, 1, {0, 0});
             }
             if (used != live) __builtin_trap();
@@ -642,7 +642,7 @@ static void execute_sparse_attn_native(int64_t *args) {
         const auto &ext = *reinterpret_cast<const ExtRecvTable *>(workspace + DELIVERY_EXT_INFO);
         for (unsigned i = 0; i < ext.count; ++i) {
             const auto &e = ext.entries[i];
-            wse::CollectiveGroup<2> pair{1u, {{{ext.device, e.src_core}, {ext.device, ext.local_core}}}};
+            wse::CollectiveGroup<2> pair{1u, {{{e.src_core}, {ext.local_core}}}};
             wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
         }
         if (args[BLOCK_FLAGS] & 4u) {

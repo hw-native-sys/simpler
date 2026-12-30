@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Validate local and cross-Device collectives and cumulative destination byte counts."""
+"""Validate same-Device cross-Core collectives and cumulative destination byte counts."""
 
 from array import array
 from pathlib import Path
@@ -74,9 +74,9 @@ def check_table(out, rank, members):
     # The Host installs the group followed by the first eight broadcast buffer records.
     words = memoryview(out).cast("B")[502000:].cast("I")
     assert words[0] == rank
-    for peer, endpoint in enumerate(members):
-        assert tuple(words[1 + 2 * peer : 3 + 2 * peer]) == endpoint
-        start = 17 + 8 * peer
+    for peer, core_id in enumerate(members):
+        assert words[1 + peer] == core_id
+        start = 9 + 8 * peer
         offset = 32 * peer
         assert tuple(words[start : start + 8]) == (offset, 256, offset + 256, 256, offset + 512, 2048, offset + 2560, 6)
 
@@ -154,7 +154,7 @@ def test_collective(st_platform, st_device_ids, mapped):
             worker.copy_to(w, data)
             args.add_tensor(w.tensor(shapes=(WINDOW_FLOATS,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
         args.add_scalar(int(mapped))
-        members = [(st_device_ids[0], 2 * i + 1) for i in range(8)]
+        members = [2 * i + 1 for i in range(8)]
         if mapped:
             members.reverse()
         registration = worker.register(entry)
@@ -166,65 +166,5 @@ def test_collective(st_platform, st_device_ids, mapped):
                 worker.copy_from(out, w)
                 check_table(out, r, members)
                 check_rank(r, out, rounds)
-    finally:
-        worker.close()
-
-
-@pytest.mark.device_count(4, aligned=True)
-@pytest.mark.usefixtures("shared_domain_profile")
-@pytest.mark.parametrize("kernel", ["kernel.cpp", "missing_sender.cpp"], ids=["normal", "missing-sender"])
-def test_domain_collectives(st_platform, st_device_ids, kernel, capfd):
-    """Interleave physical Devices with identical Core IDs and asymmetric offsets."""
-    devices = list(reversed(st_device_ids))
-    worker = Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=device) for device in devices]),
-        platform=st_platform,
-        runtime="host_build_graph",
-    )
-    try:
-        entry = worker.register(
-            build_callable(
-                st_platform,
-                Path(__file__).parent,
-                "domain.cpp",
-                [D.INOUT] * 2 + [D.SCALAR] * 4,
-                [(kernel, [D.INOUT])],
-            )
-        )
-        worker.init()
-        windows = []
-        bindings = [TaskArgs() for _ in devices]
-        host = worker.create_buffer(WINDOW_FLOATS * 4)
-        try:
-            for r in range(8):
-                child = r % 4
-                w = worker.device_memory(worker_id=child).get_base_addr(coreid=1 + 2 * (r // 4))
-                windows.append(w)
-                host.host_view()[:] = rank_input(r).tobytes()
-                worker.copy_to(w, host)
-                bindings[child].add_tensor(
-                    w.tensor(shapes=(WINDOW_FLOATS,), dtype=DataType.FLOAT32), TensorArgType.INOUT
-                )
-            for binding in bindings:
-                for device in devices:
-                    binding.add_scalar(device)
-
-            def launch(orch, _args, _config):
-                orch.submit_next_level_group(entry, bindings, CallConfig(), workers=list(range(4)))
-
-            program = worker.register(launch, kind="orch")
-            if kernel == "missing_sender.cpp":
-                with pytest.raises(RuntimeError):
-                    worker.submit(program).wait(timeout=60)
-                assert "WSE DMA counter wait timed out" in capfd.readouterr().err
-                return
-            worker.submit(program).wait(timeout=120)
-            for r, w in enumerate(windows):
-                worker.copy_from(host, w)
-                out = array("f", bytes(host.host_view()))
-                check_table(out, r, [(devices[i % 4], 1 + 2 * (i // 4)) for i in range(8)])
-                check_rank(r, out)
-        finally:
-            worker.release_buffer(host)
     finally:
         worker.close()

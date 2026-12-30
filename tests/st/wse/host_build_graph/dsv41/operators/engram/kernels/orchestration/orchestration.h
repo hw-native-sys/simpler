@@ -21,7 +21,7 @@ namespace dsv41::engram {
 
 // ── Business Types ────────────────────
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     std::array<Tensor, LayerOwners> x, y, models, workspace, mask;
@@ -31,7 +31,7 @@ struct Fields {
     std::array<unsigned, 80> cores = [] {
         std::array<unsigned, 80> c{};
         for (unsigned r = 0; r < 80; ++r)
-            c[r] = 36 * (r % 4) + r / 4;
+            c[r] = 30 * (r % 4) + r / 4;
         return c;
     }();
 };
@@ -53,7 +53,7 @@ inline void bind_graph(Fields &f, const Row &row) {
     constexpr const char *names[] = {"Engram.windows", "Engram.multipliers", "Engram.buckets",
                                      "Engram.offsets", "Engram.count",       "Engram.table_ids"};
     for (unsigned r = 0; r < 80; ++r) {
-        const unsigned c = 36 * (r % 4) + r / 4;
+        const unsigned c = 30 * (r % 4) + r / 4;
         f.models[r] = row.model("engram", c);
         f.workspace[r] = row.workspace("engram", c);
         f.mask[r] = row("Engram.image_mask", c);
@@ -66,7 +66,7 @@ inline void bind_graph(Fields &f, const Row &row) {
 // ── Leaf Tasks ────────────────────────
 
 struct Placement {
-    uint32_t device, core, offset;
+    uint32_t core, offset;
 };
 
 struct CollectiveTables {
@@ -90,14 +90,13 @@ constexpr unsigned field_alignment(unsigned rank, unsigned slot) {
 
 // In a layer, K201 reads the y shards written by K104. K234 reads the same shards as the residual.
 inline void orchestrate(const Groups &graph, const Fields &fields) {
-    const auto device = rt_wse_device_id();
     const unsigned group = fields.group;
     if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("Invalid Engram group");
     const unsigned observe = fields.observe;
     if (observe > 1 || (fields.x[0].dtype != DataType::BFLOAT16 && fields.x[0].dtype != DataType::UINT8))
         throw std::invalid_argument("invalid lookup variant");
-    std::array<bool, 144> seen{};
-    std::vector<wse::GroupEndpoint> members;
+    std::array<bool, 120> seen{};
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(LayerOwners);
     std::vector<std::array<Tensor, 12>> views(LayerOwners);
     CollectiveTables tables;
@@ -108,10 +107,10 @@ inline void orchestrate(const Groups &graph, const Fields &fields) {
         // The rank interleaves four regions. Each region contributes its first 20 cores and all four PEs.
         const unsigned owner = 30 * (rank % 4) + rank / 4;
         const unsigned core = fields.cores[rank];
-        if (core >= 144 || seen[core]) throw std::invalid_argument("invalid Engram core");
+        if (core >= 120 || seen[core]) throw std::invalid_argument("invalid Engram core");
         seen[core] = true;
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
 
         // Work and directory share the layer workspace. Only T1 uses BF16 element offsets.
         auto &v = views[rank];
@@ -159,7 +158,7 @@ inline void orchestrate(const Groups &graph, const Fields &fields) {
         }
 
         // Every member contributes its SRAM offsets, even when its own directory is ready.
-        tables.places[rank] = {device, core, offset};
+        tables.places[rank] = {core, offset};
         const auto directory = offsets[2];
         const auto arena = window.base + offset;
         auto *table = reinterpret_cast<layout::Directory *>(window.base + directory);
@@ -212,7 +211,7 @@ inline void write_engram_table(
     wse::CollectiveGroup<N> group{};
     std::array<wse::CollectiveBuffer, N> bufs{};
     for (size_t r = 0; r < N; ++r) {
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
         bufs[r] = buffer_at(r, places[r]);
         const auto win = rt_wse_local_sram(places[r].core);
         if (!wse::detail::valid_buffers(bufs[r], win.bytes, false))

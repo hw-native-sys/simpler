@@ -25,9 +25,9 @@ from ...operators.ffn import program as ffn
 from ...operators.mla_prolog import program as mla
 from ...operators.sparse_attn import program as attention
 
-_CORES = tuple(36 * (o // 30) + o % 30 for o in range(120))
-_DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
-_FA = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+_CORES = tuple(30 * (o // 30) + o % 30 for o in range(120))
+_DENSE = tuple(30 * (r % 4) + r // 4 for r in range(80))
+_FA = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
 _WINDOW = tuple(sorted(_FA))
 _QUERY = (tuple(range(16)),) * 4
 _KV = (tuple(range(20, 30)),) * 4
@@ -157,7 +157,7 @@ def prepare(worker, inputs, *, built, device_ids=None, stage_placements=None):
         front = mla.bind_mla_fields(batch, values, _QUERY, _KV)
         pack = front["pack_cores"]
         if placements:
-            pack = tuple(143 if core == 0 else core for core in pack)
+            pack = tuple(119 if core == 0 else core for core in pack)
         stages = dict(mla=front, fa=attention.bind_fa_fields(batch, values, swa=True))
         stages.update(ffn.prepare_tail(batch, values, pack))
         if active:
@@ -272,7 +272,7 @@ def _outputs(binding):
 
 
 def _remapped():
-    placements = {"wo_input": (143, *_CORES[1:])}
+    placements = {"wo_input": (119, *_CORES[1:-1], 0)}
     for name, count in (("wo_projection", 4), ("hc_ffn", 8), ("gate", 2), ("ffn", 3)):
         placements[name] = (*_CORES[1:count], 0, *_CORES[count:])
     return placements
@@ -314,7 +314,7 @@ def _segments(plans, core, kind):
 def _allocate_columns(batch, plans, stages, kind):
     """Reserve one continuous column per Core before registering any stage writes."""
     layout = {}
-    cores = (*_CORES, 143) if kind and 143 in plans["wo"][1] else _CORES
+    cores = _CORES
     for name, plan in plans.items():
         if set(plan[kind]).difference(cores):
             raise ValueError(f"{name}: unbound Core in SWA layout")
@@ -370,8 +370,6 @@ def _assemble(stages, weights, workspace):
     append(stages["fa"]["args"])
     if "engram" in stages:
         append(stages["engram"]["args"])
-    if len(workspace) == 121:
-        args.add_tensor(workspace[-1], TensorArgType.INOUT)
     return args
 
 
@@ -379,9 +377,9 @@ def _entry_columns(query, kv, placements):
     """Order the public roots independently of the Blocks that consume them."""
     i, m, o = TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING
     u8, u32, f32, bf = DataType.UINT8, DataType.UINT32, DataType.FLOAT32, DataType.BFLOAT16
-    queries = tuple(sorted(36 * r + c for r, row in enumerate(query) for c in row))
-    shards = tuple(sorted(36 * r + c for r, row in enumerate(kv) for c in row[:8]))
-    hidden = tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
+    queries = tuple(sorted(30 * r + c for r, row in enumerate(query) for c in row))
+    shards = tuple(sorted(30 * r + c for r, row in enumerate(kv) for c in row[:8]))
+    hidden = tuple(30 * (k % 4) + 20 + k // 4 for k in range(40))
     yield "Window", m, u8, (256, 544), _WINDOW
     yield "layer_workspace", m, u8, None, _CORES
     yield "compact", o, bf, (32, 512), _WINDOW
@@ -398,14 +396,14 @@ def _entry_columns(query, kv, placements):
     def remap(name, cores):
         if not placements:
             return cores
-        return tuple(placements[name][30 * (c // 36) + c % 36] for c in cores)
+        return tuple(placements[name][30 * (c // 30) + c % 30] for c in cores)
 
     yield "WO.pack", o, u8, (41984,), tuple(sorted(remap("wo_input", queries)))
     if placements:
         yield "WO.local.remote", m, u8, (347136,), (0,)
     yield "WO.local", m, u8, (313344,), queries[1:] if placements else queries
     yield "WO.reduce", m, u8, (149504,), tuple(sorted(set(_DENSE) - set(queries)))
-    # Remapped K101 has a send-only block at Core 143 and one shared slot type.
+    # Remapped K101 has a send-only block at Core 119 and one shared slot type.
     if placements:
         yield "WO.attention", o, u8, (1024,), remap("wo_projection", _DENSE)
     else:
@@ -452,13 +450,11 @@ def _engram_columns():
 
 def validate_fields(binding, args):
     active = "engram" in binding.stages
-    if args.scalar_count() or args.tensor_count() != 2026 + 104 * active + bool(binding.placements):
+    if args.scalar_count() or args.tensor_count() != 2026 + 104 * active:
         raise ValueError("unexpected SWA entry signature")
     columns = list(_entry_columns(_QUERY, _KV, binding.placements))
     if active:
         columns.extend(_engram_columns())
-    if binding.placements:
-        columns.append(("WO.extra_workspace", TensorArgType.INOUT, DataType.UINT8, (65536,), (143,)))
     memory = binding.worker.device_memory()
     roots = {}
     position = 0

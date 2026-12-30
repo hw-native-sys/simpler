@@ -23,7 +23,7 @@ constexpr unsigned kernel_id(bool resident) { return resident ? 246 : 14; }
 
 inline constexpr unsigned ReticleCount = 4;
 inline constexpr unsigned LogicalCoresPerRegion = 30;
-inline constexpr unsigned PhysicalCoresPerRegion = 36;
+inline constexpr unsigned PhysicalCoresPerRegion = 30;
 
 constexpr unsigned region_owner(unsigned region, unsigned local) { return region * LogicalCoresPerRegion + local; }
 
@@ -35,7 +35,7 @@ constexpr unsigned physical_core_id(unsigned owner) {
 }
 
 inline constexpr unsigned PhysicalCoreBits = 8;
-inline constexpr unsigned PhysicalCoreCount = 144;
+inline constexpr unsigned PhysicalCoreCount = 120;
 inline constexpr unsigned CoresPerWord = sizeof(uint64_t);
 constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1) / CoresPerWord; }
 
@@ -61,7 +61,7 @@ inline uint32_t frame_offset(
     return static_cast<uint32_t>(address - window);
 }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     std::array<Tensor, 80> packet;

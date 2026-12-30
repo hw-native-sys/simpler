@@ -21,14 +21,14 @@ are separate from the valid prefix. A compressed home-GM row occupies
 
 ## Single-Device invocations
 
-Use a level-2 Worker with the standard 144-Core wsesim runtime. The resident
+Use a level-2 Worker with the standard 120-Core wsesim runtime. The resident
 backbone layers submit a single Chip callable through their
 `orchestration.cpp` entry points. A resident layer shares
 one SRAM preparation batch across its producers and consumers. Use
 `batch.wait(run)` at the existing completion point before reusing or closing
 that batch.
 
-The default logical-to-physical mapping is `36 * (owner // 30) + owner % 30`.
+The default logical-to-physical mapping is `30 * (owner // 30) + owner % 30`.
 For an explicit placement, provide 120 distinct physical Core IDs in logical
 owner order. A layer's `stage_placements` uses that same flat format on L2.
 The original order of logical rows, reductions and cache records stays the same.
@@ -189,8 +189,8 @@ output owners, including 64 projection contributors. The chain accepts the
 same dictionaries keyed by layer number (20, 24 and 25).
 
 ```python
-cores = tuple(36 * (owner // 30) + owner % 30 for owner in range(120))
-remapped = (143, *cores[1:])
+cores = tuple(30 * (owner // 30) + owner % 30 for owner in range(120))
+remapped = (119, *cores[1:-1], 0)
 stage_placements = {"wo_projection": remapped, "ffn": cores[::-1]}
 chain_placements = {20: stage_placements, 25: {"gate": remapped}}
 ```

@@ -31,13 +31,12 @@ struct Table {
 };
 
 struct CommHeader {
-    uint32_t device;
     uint32_t local_core;
     uint32_t scatter_n;
     uint32_t run_phase4_mask;
     uint32_t is_pool0;
     uint32_t has_latent;
-    uint32_t reserved[2];
+    uint32_t reserved[3];
     uint8_t scatter_pos[8];
     uint8_t pad[24];
 };

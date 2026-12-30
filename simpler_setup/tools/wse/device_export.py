@@ -14,7 +14,7 @@ from html import escape
 
 from . import gm_report, memory_capture, whole_run
 from .capture_export import build_trace
-from .group_trace import append_barrier_events, append_domain_barriers
+from .group_trace import append_barrier_events
 from .memory_events import RUNTIME_PROCESS, _dispatch_capture, append_memory_events
 from .sync_events import protocol_writes, sync_write_words
 
@@ -281,8 +281,6 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
             )
             reports.append(f'<li><a href="{dest.name}/wse_memory_report.html">Device {device}</a></li>')
     trace = _merged(parts, capture["capture_id"], settings)
-    if sync:
-        append_domain_barriers(trace, directory)
     trace["metadata"]["device_ids"] = [stream["device_id"] for stream in capture["devices"]]
     output = memory_capture._write_json(directory / "merged_swimlane.json", trace)
     if memory:

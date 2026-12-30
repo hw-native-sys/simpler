@@ -31,5 +31,5 @@ def test_resident_whole_operator(case, remapped, tmp_path, st_platform, st_devic
     from .resident import run_resident_case  # noqa: PLC0415
 
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    placement = (143, *(physical_core_id(i) for i in range(1, CORES))) if remapped else None
+    placement = (119, *(physical_core_id(i) for i in range(1, CORES - 1)), 0) if remapped else None
     run_resident_case(case, tmp_path, platform=st_platform, device_ids=st_device_ids, placement=placement)

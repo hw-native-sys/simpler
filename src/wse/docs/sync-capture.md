@@ -39,17 +39,17 @@ python -m pytest tests/st/wse/host_build_graph/sync_memory/test_exchange.py \
 The runner prints each case’s output directory. Opening its `merged_swimlane.json` shows memory and
 synchronization from that same execution. With only `--enable-sync-trace`, PE track observations
 show synchronization-word accesses as well as runtime-start, Block and explicit
-Device and same-domain cross-Device Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
+Device-local Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
 `wse_barriers.*.jsonl` files preserve exact run/task/Device/Core/PE bindings.
 The simulator creates an exclusive file per recording. Each PE capture lists its
 own files in `metadata.barrier_files`, so repeated submissions with the same
 dispatch fields can share a directory. The barrier's `epoch` counts rounds
 within the group. Version-2 records also carry the root Device and participating
-Device count. The reader reports older versions as mismatched because they
-lack the evidence needed to identify a shared round. Recapture with the
-current runtime to obtain version 2. A shared Group round joins across its parent submission; local
-Groups, startup and Block rounds keep their exact dispatch scope. The merged
-export reports shared-round completeness in `metadata.domain_barrier_evidence`.
+Device count (1 for single-Device Groups). The reader reports older versions as mismatched because they
+lack the required version-2 fields. Recapture with the
+current runtime to obtain version 2. Local Groups, startup and Block rounds keep
+their exact dispatch scope, and the merged export reports their completeness in
+`metadata.barrier_evidence`.
 The merged trace marks the last arrival, separates startup from in-kernel waits and
 reports incomplete or mismatched evidence. Protected-data ordering needs data evidence as well.
 The workload declares its producer, consumer and protected region in `memory_annotations.json`.
@@ -84,9 +84,10 @@ The caller can declare which word publishes which data interval. For the example
 
 An offline task view or a single dispatch extracted from a multi-Device capture provides partial evidence and yields a warning. A DMA write to the protected range can overlap the exchange anywhere between its recorded engine begin and completion.
 
-For a multi-Device recording, the checker considers writes from every Device
-from the producer's first write through the consumer's last read. It matches
-the target Device and Core for SRAM, or the physical domain for GM, then
+For a recording that spans Devices, the checker considers writes from every
+Device from the producer's first write through the consumer's last read. It
+matches the target Core for SRAM on the recording Device, or the physical
+domain for explicitly granted GM, then
 checks the byte ranges. A possible overwrite suppresses the protocol link
 and leaves the measured events visible.
 

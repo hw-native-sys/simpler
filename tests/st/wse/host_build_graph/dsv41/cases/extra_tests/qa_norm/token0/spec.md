@@ -21,4 +21,4 @@ owner reads twenty slices. The original Q source payload contains
 The exact checks cover QA and Gamma input readback, the ten producer code and
 scale shards, both Q projection inputs, and Q records, guards and observed
 state. The verifier must also reject the eleven single-byte corruptions used
-by the source check. The gather uses same-Device and same-domain peer SRAM sources.
+by the source check. The gather uses same-Device peer SRAM sources.

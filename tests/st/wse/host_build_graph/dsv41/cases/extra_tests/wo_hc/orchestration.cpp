@@ -32,13 +32,13 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     hc_ffn::WoHcStages stages;
     decode_resident(args, stages);
     // Pack, projection and HC each declare one distinct group (6, 7 and 0).
-    auto graph = [](uint32_t id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    auto graph = [](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
         if (canonical) {
             std::sort(members.begin(), members.end(), [](const auto &a, const auto &b) {
-                return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
+                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
             });
         }
-        if (!rt_is_fatal()) rt_define_wse_domain_group(id, std::move(members));
+        if (!rt_is_fatal()) rt_define_wse_group(id, std::move(members));
         if (rt_is_fatal()) throw std::runtime_error("WO/HC group declaration failed");
     };
     hc_ffn::orchestrate_wo_hc(graph, stages);

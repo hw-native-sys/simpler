@@ -32,13 +32,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     // carry offsets relative to that root until the final address is available.
     const auto &source = args.tensor(0).ref();
     const auto from = source.buffer.addr + source.start_offset - rt_wse_local_sram(6).base;
-    const auto device = rt_wse_device_id();
-    Handoff table{
-        {0, {{{device, 6}, {device, 2}}}},
-        rt_wse_local_sram(2).base,
-        {1, static_cast<uint32_t>(from), 0, 64, 64},
-        {64, 64}
-    };
+    Handoff table{{0, {{{6}, {2}}}}, rt_wse_local_sram(2).base, {1, static_cast<uint32_t>(from), 0, 64, 64}, {64, 64}};
     for (unsigned rank = 0; rank < 2; ++rank) {
         const auto &slot = args.tensor(3 + rank).ref();
         table.group.local_rank = rank;

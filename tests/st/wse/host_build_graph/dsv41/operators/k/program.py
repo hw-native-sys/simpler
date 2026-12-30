@@ -38,10 +38,10 @@ from ..hc_qa.program import allocate_frames, resident_dependencies
 from ..indexer_qw import program as indexer_qw
 
 CORES = 120
-DEVICE_CORES = 144
+DEVICE_CORES = 120
 LOGICAL_OWNERS_PER_REGION = 30
-REGION_CORES = 36
-PHYSICAL_CORES = 144
+REGION_CORES = 30
+PHYSICAL_CORES = 120
 __all__ = ["prepare", "build", "children", "index_key_arguments", "k_children", "k_plan"]
 
 # ── Program Build ─────────────────────
@@ -207,7 +207,7 @@ def _columns(inputs):
 
     if rows == 4:
         pools = (2, 3, 4, 5 if odd else 0)
-        cores = tuple(36 * (r % 4) + r // 4 for r in range(8))
+        cores = tuple(30 * (r % 4) + r // 4 for r in range(8))
         # Physical core order changes the fourth pool role to the first root at 128K.
         yield from column(
             "C2.rotation", sorted(pools), (64,), T.FLOAT32, i, {c: angles[r].tobytes() for r, c in enumerate(pools)}
@@ -760,12 +760,7 @@ def _validate_arrays(inputs, rows, pipeline, source_x):
 def _protected(worker, memories, devices, live_endpoints, source_records, external, shards, cache):
     for child, (memory, device) in enumerate(zip(memories, devices, strict=True)):
         root = worker.device_memory(worker_id=child).get_base_addr(coreid=0)
-        physical = memory.get_base_addr(deviceid=device, coreid=0)
-        if (
-            root.identity != physical.identity
-            or root.base != physical.base
-            or memory.get_base_addr(coreid=0).identity != root.identity
-        ):
+        if worker._config.get("device_id", 0) != device or memory.get_base_addr(coreid=0).identity != root.identity:
             raise ValueError("K endpoint does not belong to the selected Device")
     protected = [*live_endpoints, *(r["endpoint"] for r in source_records or ()), *(external or {}).values()]
     if shards is not None:
@@ -1419,7 +1414,7 @@ def global_region(name, memories, devices, offset, size):
         raise ValueError("DSv4.1 fixed GM regions require one Device")
     starts = []
     for memory, device in zip(memories, devices, strict=True):
-        if memory.get_base_addr(coreid=0).identity != memory.get_base_addr(coreid=0, deviceid=device).identity:
+        if memory._worker._config.get("device_id", 0) != device:
             raise ValueError("pool physical Device differs from the selected Device")
         home = memory.get_base_addr(memory="global")
         if type(offset) is not int or offset < 0 or offset > home.nbytes - size:
@@ -1793,7 +1788,7 @@ def _cache_placement(memories, device_ids, owners, placement):
     for child, core in placement.values():
         if child != 0:
             raise ValueError("cache owner placement must use the single Device")
-        memories[child].get_base_addr(coreid=core, deviceid=device_ids[child])
+        memories[child].get_base_addr(coreid=core)
     return placement
 
 

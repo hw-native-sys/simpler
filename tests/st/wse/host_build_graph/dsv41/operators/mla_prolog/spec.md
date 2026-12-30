@@ -18,7 +18,7 @@ I means INPUT, M means INOUT and O means OUTPUT_EXISTING.
 | ----------- | ----------------- | ------------------- |
 | 0–79, 200–279, 280–359 | Window U8[256,544] M, compact BF16[32,512] O, slot_storage U32[8] I | Ascending within each region where local % 3 differs from 2 |
 | 361–400 | K221.gather_mask U32[1] M | The other ten cores per region in ascending order |
-| 401–480, 481–560 | HCQA.work U8[215040] M, QANorm.packet U8[132] O | Rank r maps to 36 × (r % 4) + floor(r / 4) |
+| 401–480, 481–560 | HCQA.work U8[215040] M, QANorm.packet U8[132] O | Rank r maps to 30 × (r % 4) + floor(r / 4) |
 | 561–624, 737–800 | QKV.query BF16[8,512] O, MLA.qr U8[10560] O | Ascending Query cores |
 | 625–664, 697–736 | QKV.kv U8[70720] M, MLA.hidden U8[2048] O | Interleave the four regions for local columns 20–29 |
 | 665–696 | Window.shard U8[136] O | Ascending cores for the first 32 KV ranks |
@@ -31,7 +31,7 @@ placement. K216 computes the address using the actual element size,
 so the start offset counts bytes for these roots and BF16 elements for
 the default roots. The remapped sender also uses U8[2048] for rotation.
 K216 and K221 keep the original compact and Window endpoints on core 0
-when the corresponding attention reader moves to core 143.
+when the corresponding attention reader moves to core 113.
 
 The layer holds 120 read-only ModelWeights roots and 120 writable Workspace
 roots. On each participating core the HC QA record occupies 193920 bytes

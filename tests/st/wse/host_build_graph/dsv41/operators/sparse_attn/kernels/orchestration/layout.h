@@ -14,6 +14,23 @@
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
 namespace sparse_attn_layout {
+// Pure-sender Block scalar: notify offset (low 32 bits), destination Core (8 bits), byte length (high 24 bits).
+struct SenderWord {
+    uint32_t notify_offset, dst_core, bytes;
+
+    static constexpr uint64_t pack(uint32_t notify_offset, uint32_t dst_core, uint32_t bytes) {
+        return uint64_t(notify_offset) | (uint64_t(dst_core) << 32) | (uint64_t(bytes) << 40);
+    }
+
+    static constexpr SenderWord unpack(uint64_t word) {
+        return {
+            static_cast<uint32_t>(word),
+            static_cast<uint32_t>((word >> 32) & 0xffu),
+            static_cast<uint32_t>(word >> 40),
+        };
+    }
+};
+
 template <size_t N>
 struct GroupTable {
     wse::CollectiveGroup<N> group;
@@ -32,7 +49,6 @@ struct ExtRecvEntry {
 };
 struct ExtRecvTable {
     uint32_t count;
-    uint32_t device;
     uint32_t local_core;
     ExtRecvEntry entries[MAX_EXT_RECVS];
 };

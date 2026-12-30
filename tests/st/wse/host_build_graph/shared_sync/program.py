@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Prepare complete tensors and submit one native producer/consumer root."""
+"""Prepare complete tensors and submit one single-Device producer/consumer launch."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,27 +23,31 @@ class Binding:
     payload: object
     outputs: object
     observations: tuple
-    devices: tuple
 
 
 def register(worker):
-    kinds = [D.INOUT] * 4 + [D.SCALAR] * 4
+    orch_kinds = [D.INOUT] * 5 + [D.SCALAR] * 2
+    kernel_kinds = [D.INOUT] * 4 + [D.SCALAR] * 4
     return worker.register(
         build_callable(
-            "wsesim", Path(__file__).parent / "kernels", "orchestration.cpp", kinds, [("exchange.cpp", kinds)]
+            "wsesim",
+            Path(__file__).parent / "kernels",
+            "orchestration.cpp",
+            orch_kinds,
+            [("exchange.cpp", kernel_kinds)],
         )
     )
 
 
-def prepare(worker, inputs, devices):
-    producer = worker.device_memory(worker_id=0)
-    consumer = worker.device_memory(worker_id=1)
-    source = producer.alloc_local((2,), shape=(2, 128), dtype=DataType.FLOAT32)[0]
-    payload = consumer.alloc_local((6,), shape=(128,), dtype=DataType.FLOAT32)[0]
-    output = consumer.alloc_local((6,), shape=(2, 128), dtype=DataType.FLOAT32)[0]
+def prepare(worker, inputs):
+    memory = worker.device_memory()
+    source = memory.alloc_local((2,), shape=(2, 128), dtype=DataType.FLOAT32)[0]
+    # The producer pushes into the consumer's landing buffer; a consumer pull is rejected.
+    payload = memory.alloc_local((6,), shape=(128,), dtype=DataType.FLOAT32)[0]
+    output = memory.alloc_local((6,), shape=(2, 128), dtype=DataType.FLOAT32)[0]
     observations = (
-        producer.alloc_local((2,), shape=(7,), dtype=DataType.UINT64)[0],
-        consumer.alloc_local((6,), shape=(7,), dtype=DataType.UINT64)[0],
+        memory.alloc_local((2,), shape=(7,), dtype=DataType.UINT64)[0],
+        memory.alloc_local((6,), shape=(7,), dtype=DataType.UINT64)[0],
     )
     host = worker.create_buffer(inputs.nbytes)
     try:
@@ -51,27 +55,19 @@ def prepare(worker, inputs, devices):
         worker.copy_to(source, host)
     finally:
         worker.release_buffer(host)
-    return Binding(source, payload, output, observations, tuple(devices))
+    return Binding(source, payload, output, observations)
 
 
 def submit(worker, entry, binding, *, epoch, config, invalid=0):
-    arguments = []
-    for observation in binding.observations:
-        args = TaskArgs()
-        for address, shape, dtype in (
-            (binding.inputs, (2, 128), DataType.FLOAT32),
-            (binding.payload, (128,), DataType.FLOAT32),
-            (binding.outputs, (2, 128), DataType.FLOAT32),
-            (observation, (7,), DataType.UINT64),
-        ):
-            args.add_tensor(address.tensor(shapes=shape, dtype=dtype), TensorArgType.INOUT)
-        args.add_scalar(binding.devices[0])
-        args.add_scalar(binding.devices[1])
-        args.add_scalar(epoch)
-        args.add_scalar(invalid)
-        arguments.append(args)
-
-    def root(orch, _args, _config):
-        orch.submit_next_level_group(entry, arguments, config, workers=[0, 1])
-
-    return worker.submit(worker.register(root, kind="orch"))
+    args = TaskArgs()
+    for address, shape, dtype in (
+        (binding.inputs, (2, 128), DataType.FLOAT32),
+        (binding.payload, (128,), DataType.FLOAT32),
+        (binding.outputs, (2, 128), DataType.FLOAT32),
+        (binding.observations[0], (7,), DataType.UINT64),
+        (binding.observations[1], (7,), DataType.UINT64),
+    ):
+        args.add_tensor(address.tensor(shapes=shape, dtype=dtype), TensorArgType.INOUT)
+    args.add_scalar(epoch)
+    args.add_scalar(invalid)
+    return worker.submit(entry, args, config)

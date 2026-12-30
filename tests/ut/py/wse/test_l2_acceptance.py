@@ -23,7 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import chec
 
 OPTIONS = {"index_ratio": 2, "index_start": 1}
 DEFAULT = tuple(physical_core_id(i) for i in range(120))
-Q = (143, *DEFAULT[1:])
+Q = (119, *DEFAULT[1:-1], 0)
 ATTENTION = tuple(DEFAULT[(7 * i + 13) % 120] for i in range(120))
 
 

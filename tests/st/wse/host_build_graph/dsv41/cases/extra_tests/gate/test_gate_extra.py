@@ -44,7 +44,7 @@ def test_resident_hc_ffn(worker, tmp_path, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     case = "fixed_batch"
     inputs = hc_samples.make_inputs(case)
-    placement = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+    placement = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)
     producer = hc_ffn.prepare_fields(worker, inputs, placement=placement)
     with ExitStack() as resources:
         resources.callback(producer["batch"].close)
@@ -59,7 +59,7 @@ def test_resident_hc_ffn(worker, tmp_path, monkeypatch):
         assert count > 0 and not errors, errors
         original = producer["outputs"]["xffn"]
         allocations = {ep.address.identity for ep in original}
-        assert original[0].core == 143
+        assert original[0].core == 119
         sample = samples.make_inputs(case)
         gate_inputs = dict(sample, local=values["xffn"].transpose(1, 0, 2).reshape(8, 5120))
 

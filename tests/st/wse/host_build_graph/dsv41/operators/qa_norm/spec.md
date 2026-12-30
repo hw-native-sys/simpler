@@ -1,7 +1,7 @@
 # C2 QA normalization
 
 K14 runs 80 blocks with four PEs each. Rank `r` runs on physical core
-`36 * (r % 4) + r // 4`. It reads the local HC QA result as 20,480 bytes
+`30 * (r % 4) + r // 4`. It reads the local HC QA result as 20,480 bytes
 of BF16 data and the first 256 bytes of the Window model record as BF16
 gamma lane `r % 10`. The two scalar arguments are rank and the disabled
 BF16 publication flag. The Flash normalization epsilon is 1e-20.

@@ -40,12 +40,12 @@ extern "C" void gate_fields_entry(const ChipTaskArgs &root) {
     decode_gate(root, f);
 
     // K238 checks all owner spans and installs the two distinct groups before its only submission.
-    auto graph = [](uint32_t id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    auto graph = [](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
         if (canonical)
             std::sort(members.begin(), members.end(), [](const auto &a, const auto &b) {
-                return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
+                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
             });
-        rt_define_wse_domain_group(id, std::move(members));
+        rt_define_wse_group(id, std::move(members));
         if (rt_is_fatal()) throw std::runtime_error("Gate group declaration failed");
     };
     dsv41::gate::stage::orchestrate(graph, f);

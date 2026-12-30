@@ -16,7 +16,7 @@
 
 namespace wse {
 struct CollectiveMember {
-    uint32_t device_id, core_id;
+    uint32_t core_id;
 };
 
 // Each Core receives its own rank and the same ordered physical members.

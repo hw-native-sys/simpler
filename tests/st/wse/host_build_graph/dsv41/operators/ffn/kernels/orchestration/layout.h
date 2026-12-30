@@ -16,6 +16,23 @@
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
 namespace dsv41::ffn {
+// Pure-sender Block scalar: notify offset (low 32 bits), destination Core (8 bits), byte length (high 24 bits).
+struct SenderWord {
+    uint32_t notify_offset, dst_core, bytes;
+
+    static constexpr uint64_t pack(uint32_t notify_offset, uint32_t dst_core, uint32_t bytes) {
+        return uint64_t(notify_offset) | (uint64_t(dst_core) << 32) | (uint64_t(bytes) << 40);
+    }
+
+    static constexpr SenderWord unpack(uint64_t word) {
+        return {
+            static_cast<uint32_t>(word),
+            static_cast<uint32_t>((word >> 32) & 0xffu),
+            static_cast<uint32_t>(word >> 40),
+        };
+    }
+};
+
 template <size_t N>
 struct GroupHeader {
     wse::CollectiveGroup<N> group;
@@ -28,19 +45,9 @@ struct Table {
     std::array<wse::CollectiveBuffer, N> buffers;
 };
 inline constexpr uint32_t align64(uint32_t n) { return (n + 63u) & ~63u; }
-inline constexpr unsigned ExtNotifyOff = 3968;
-inline constexpr unsigned ExtRecvOff = 4000;
-inline constexpr unsigned MaxExtGateSenders = 4;
-inline constexpr unsigned MaxExtGateSendsPerCore = 6;
+// Upper bound of the internal exchange notify/count region inside the dispatch plan.
+inline constexpr unsigned InNotifyCapOff = 3968;
 inline constexpr unsigned DispatchPlan = 4096;
-struct ExtDispatchEntry {
-    uint32_t src_core, bytes, notify_offset;
-};
-struct ExtDispatchTable {
-    uint32_t count, device, self_core, has_any_ext;
-    ExtDispatchEntry entries[MaxExtGateSenders];
-};
-static_assert(ExtRecvOff + sizeof(ExtDispatchTable) <= DispatchPlan);
 inline constexpr unsigned CommHeaderOff = DispatchPlan;
 inline constexpr unsigned NotifyOff = CommHeaderOff + 128;
 inline constexpr unsigned AgNotifyStride = 64;

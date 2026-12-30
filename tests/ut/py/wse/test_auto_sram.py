@@ -47,7 +47,7 @@ def _allocate(memory, core, nbytes):
 
 def test_local_allocation_contract(worker):
     memory = worker.device_memory()
-    assert tuple(inspect.signature(memory.alloc_local).parameters) == ("cores", "shape", "dtype", "deviceid")
+    assert tuple(inspect.signature(memory.alloc_local).parameters) == ("cores", "shape", "dtype")
     root = memory.get_base_addr(coreid=72)
     first = _allocate(memory, 72, 73)
     middle = _allocate(memory, 72, 3080)
@@ -575,18 +575,25 @@ def test_completion_lost_before_fixed_publication(worker, pool_program, monkeypa
     native = SimpleNamespace(wait=fail_wait, _owner_recovery_required=True, lane_poisoned=False)
     monkeypatch.setattr(type(worker._chip_worker), "_submit_chip_run_direct", lambda *_: native)
     previous = worker.submit(handle, args)
-    grant = worker._grant_fixed_mapping
+    for core in (0, 72):
+        memory.get_base_addr(coreid=core)
+    burn = worker._burn_buffer_identity
+    calls = 0
 
-    def lose_completion(buffer, worker_id, core, device):
-        grant(buffer, worker_id, core, device)
-        if core == 72:
+    def lose_completion():
+        nonlocal calls
+        calls += 1
+        identity = burn()
+        if calls == 2:
             # Retire the other Core's run after placement but before publication.
             with pytest.raises(RuntimeError, match="native completion lost"):
                 previous.wait(timeout=0)
+        return identity
 
-    monkeypatch.setattr(worker, "_grant_fixed_mapping", lose_completion)
+    monkeypatch.setattr(worker, "_burn_buffer_identity", lose_completion)
     with pytest.raises(RuntimeError, match="unconfirmed"):
         memory.alloc_local([0, 72], shape=(512,), dtype=DataType.UINT8)
+    assert calls == 2
     assert set(worker._fixed_allocations) == {held.identity}
     assert not worker._run_local_allocations
 

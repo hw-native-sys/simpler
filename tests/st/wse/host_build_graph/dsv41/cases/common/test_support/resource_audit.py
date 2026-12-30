@@ -52,8 +52,9 @@ class SramLedger:
         self.windows = {}
         self.allocations = defaultdict(list)
         with worker._fixed_memory_lock:
-            for owner, window in worker._fixed_sram_windows.items():
-                self.windows[window.identity] = owner
+            for (worker_id, core), window in worker._fixed_windows.items():
+                if core >= 0:
+                    self.windows[window.identity] = (worker._fixed_memory_source_device(worker_id), core)
             for buffer, origin, offset, _ in worker._fixed_allocations.values():
                 if origin in self.windows and not buffer.closed:
                     self.allocations[origin].append((offset, buffer.nbytes, buffer.identity))
@@ -401,11 +402,11 @@ def collect(work, *, edge=False):
     upload = Worker.copy_to
 
     @wraps(get_window)
-    def observe_window(self, worker_id, memory, coreid, deviceid=None):
-        address = get_window(self, worker_id, memory, coreid, deviceid)
+    def observe_window(self, worker_id, memory, coreid):
+        address = get_window(self, worker_id, memory, coreid)
         key = None
         if coreid is not None:
-            device = self._fixed_memory_source_device(worker_id, -1 if deviceid is None else deviceid)
+            device = self._fixed_memory_source_device(worker_id)
             key = f"{device}/{coreid}"
             cores.setdefault(key, dict(capacity=address.nbytes, high_water=0))
             _existing_allocations(self, address, key, windows)

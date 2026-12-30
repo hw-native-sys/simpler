@@ -19,7 +19,7 @@ def unpack(words, count):
         live = min(8, max(0, count - 8 * i))
         assert int(word) >> (8 * live) == 0
         result.extend((int(word) >> (8 * j)) & 0xFF for j in range(live))
-    assert len(result) == len(set(result)) == count and max(result) < 144
+    assert len(result) == len(set(result)) == count and max(result) < 120
     return tuple(result)
 
 

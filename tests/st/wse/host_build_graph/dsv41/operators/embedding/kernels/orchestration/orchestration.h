@@ -31,7 +31,7 @@ inline void preflight(
     if (!n || n > 8) throw std::invalid_argument("invalid valid row count");
     for (unsigned row = 0; row < n; ++row)
         if (ids[row] >= vocab::Size) throw std::invalid_argument("invalid embedding ID");
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned r = 0; r < 120; ++r) {
         const auto core = cores[r];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid embedding placement");
@@ -75,7 +75,7 @@ inline void deploy(
     wse::CollectiveGroup<120> group{};
     std::array<unsigned, 80> destinations{};
     for (unsigned r = 0; r < 120; ++r) {
-        group.members[r] = {rt_wse_device_id(), cores[r]};
+        group.members[r] = {cores[r]};
         if (r < 80)
             destinations[r] = workspace[r].buffer.addr + workspace[r].start_offset - rt_wse_local_sram(cores[r]).base;
     }

@@ -41,7 +41,7 @@ pytestmark = [
 def draft_worker(st_platform, st_device_ids):
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
-        assert worker.device_memory().get_base_addr(coreid=143).nbytes > 0
+        assert worker.device_memory().get_base_addr(coreid=119).nbytes > 0
         yield worker
 
 

@@ -24,7 +24,7 @@
 
 namespace dsv41::k {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 inline constexpr unsigned Kernel = 132;
 constexpr unsigned kernel_id(bool fused) { return fused ? 250 : Kernel; }
@@ -38,7 +38,7 @@ inline constexpr unsigned workspace_bytes(unsigned o, unsigned rows = 4, unsigne
 }
 
 struct Placement {
-    unsigned device, core, offset;
+    unsigned core, offset;
 };
 inline uint32_t frame_offset(
     uint64_t window, uint64_t capacity, uint64_t address, uint64_t size, uint32_t required, uint32_t alignment
@@ -68,7 +68,7 @@ struct KeyFrames {
     std::array<Layout, 8> hdrs{};
 
     void install_collectives(
-        unsigned device, uint32_t record_offset, unsigned rows, unsigned owner = 0,
+        uint32_t record_offset, unsigned rows, unsigned owner = 0,
         std::array<unsigned, 8> cores = {0, 1, 2, 3, 4, 5, 6, 7}, bool cache = true
     ) const;
 };
@@ -162,7 +162,6 @@ inline void submit_key(
 ) {
     constexpr unsigned group = 0;
     if ((rows != 4 && rows != 8) || start > 131072 - rows) throw std::invalid_argument("invalid Full K update");
-    const auto device = rt_wse_device_id();
     const unsigned pages = (start + rows + 127) / 128;
     if (f.transform > 2 || (rows == 4 && f.transform)) throw std::invalid_argument("invalid K transform");
     // Explicit matrices are the exact BF16 request views supplied to both K and Post.
@@ -188,10 +187,10 @@ inline void submit_key(
     const auto record_offset = k::frame_offset(home.base, home.bytes, records, rows * 68, rows * 68, 64);
 
     // All four PEs participate on each of the eight identity-mapped cores.
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, rank, pe});
+            members.push_back({rank, pe});
     graph(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<simpler::hbg::Tensor, 6>, 8> fields;
@@ -251,7 +250,7 @@ inline void submit_key(
         launch.block_args.push_back(&b);
     }
 
-    frames.install_collectives(device, record_offset, rows);
+    frames.install_collectives(record_offset, rows);
 
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(8);
@@ -271,7 +270,7 @@ inline uint32_t page_word(const Tensor &table, DataType dtype, unsigned pages, u
 }
 
 inline void KeyFrames::install_collectives(
-    unsigned device, uint32_t record_offset, unsigned rows, unsigned owner, std::array<unsigned, 8> cores, bool cache
+    uint32_t record_offset, unsigned rows, unsigned owner, std::array<unsigned, 8> cores, bool cache
 ) const {
     std::array<size_t, 8> order{};
     for (size_t lr = 0; lr < 8; ++lr)
@@ -282,7 +281,7 @@ inline void KeyFrames::install_collectives(
     bool need_init = false;
     for (size_t lr = 0; lr < 8; ++lr) {
         const size_t r = order[lr];
-        ordered[lr] = {device, cores[r], frame_offs[r]};
+        ordered[lr] = {cores[r], frame_offs[r]};
         auto *tables = reinterpret_cast<CollectiveTables *>(frame_ptrs[r] + hdrs[r].lanes);
         if (!tables->ready[0]) {
             need_init = true;
@@ -301,7 +300,7 @@ inline void KeyFrames::install_collectives(
             const size_t r = order[lr];
             const auto &m = ordered[lr];
             const auto win = rt_wse_local_sram(m.core);
-            group.members[lr] = {m.device, m.core};
+            group.members[lr] = {m.core};
             // Gather partials to core zero using the first notification range.
             const auto greq = wse::gather_requirements(8, lr, payload);
             const uint32_t src_off = m.offset + hdrs[r].partial;
@@ -357,7 +356,7 @@ inline void submit_post(const ChipTaskArgs &args, unsigned &tensor, unsigned &sc
     if (tensor + 10 > args.tensor_count() || scalar + 2 > args.scalar_count())
         throw std::invalid_argument("short K post");
     const auto mode = args.scalar<unsigned>(scalar++), core = args.scalar<unsigned>(scalar++);
-    if (mode > 1 || core >= 144) throw std::invalid_argument("invalid K post placement");
+    if (mode > 1 || core >= 120) throw std::invalid_argument("invalid K post placement");
     CoreTaskArgs block, invocation;
     for (unsigned i = 0; i < 5; ++i)
         block.add_input(args.tensor(tensor++).ref());
@@ -391,16 +390,15 @@ inline TaskId submit_pipeline(
         tensor + 24 + (shared ? 0 : 24 * cache) > unsigned(args.tensor_count()) ||
         (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
-    const auto device = rt_wse_device_id();
     auto core_at_rank = [&](unsigned rank) {
         unsigned core = (args.scalar<uint64_t>(first + 9) >> (rank * 8)) & 255;
-        if (core >= 144) throw std::invalid_argument("invalid K core");
+        if (core >= 120) throw std::invalid_argument("invalid K core");
         return core;
     };
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core_at_rank(rank), pe});
+            members.push_back({core_at_rank(rank), pe});
     graph(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<simpler::hbg::Tensor, 3>, 8> fields;
@@ -427,7 +425,7 @@ inline TaskId submit_pipeline(
         b.add_input(v[1]);
         address(v[2], DataType::UINT8, 16384 + (rank == owner ? 256 + (mode != 2 ? 32768 : 0) : 0));
         b.add_input(v[2]);
-        b.add_scalar(rank, owner, rows, mode, device, group, cache);
+        b.add_scalar(rank, owner, rows, mode, 0u, group, cache);
         for (unsigned i = 0; i < 3; ++i) {
             uint64_t base = 0;
             if (cache) {
@@ -447,7 +445,7 @@ inline TaskId submit_pipeline(
     std::array<unsigned, 8> cores;
     for (unsigned r = 0; r < 8; ++r)
         cores[r] = core_at_rank(r);
-    frames.install_collectives(device, frame_offs[owner] + hdrs[owner].records, rows, owner, cores, cache);
+    frames.install_collectives(frame_offs[owner] + hdrs[owner].records, rows, owner, cores, cache);
     tensor += 24 + (shared ? 0 : 24 * cache);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(8);

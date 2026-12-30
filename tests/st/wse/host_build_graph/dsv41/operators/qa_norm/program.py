@@ -128,7 +128,7 @@ def qa_weights(gamma):
     packed = encode_bf16(gamma)
     if len(packed) != 2560:
         raise ValueError("expected 1280 QA normalization coefficients")
-    return {36 * (rank % 4) + rank // 4: packed[256 * (rank % 10) : 256 * (rank % 10 + 1)] for rank in range(80)}
+    return {30 * (rank % 4) + rank // 4: packed[256 * (rank % 10) : 256 * (rank % 10 + 1)] for rank in range(80)}
 
 
 # ── Request Preparation ───────────────
@@ -225,10 +225,9 @@ def _bind(batch, inputs, *, device_ids=(0,), cores=None, token_count=8, publish_
     placement, source_windows = _placement(qa, devices, cores, token_count)
     memories = (worker.device_memory(),)
     for child, memory in enumerate(memories):
-        actual = memory.get_base_addr(coreid=0)
-        declared = memory.get_base_addr(coreid=0, deviceid=devices[child])
-        if actual.identity != declared.identity or actual.base != declared.base:
+        if worker._config.get("device_id", 0) != devices[child]:
             raise ValueError("physical Device ID differs from the Worker's selected Device")
+        memory.get_base_addr(coreid=0)
     packet_start = 256 if publish_bf16 else 0
     length = packet_start + 132
     host_offset = (length + 63) // 64 * 64
@@ -416,7 +415,7 @@ def arguments(binding, child):
 
 
 def endpoint(tensor, memory, *, child, core, device_id):
-    base = memory.get_base_addr(coreid=core, deviceid=device_id)
+    base = memory.get_base_addr(coreid=core)
     size = get_element_size(DataType(tensor.dtype))
     offset = int.from_bytes(tensor.buffer.body, "little") + tensor.byte_offset - base.base
     n = int(np.prod(tensor.shapes)) * size

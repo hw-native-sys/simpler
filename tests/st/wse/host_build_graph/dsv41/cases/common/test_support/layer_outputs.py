@@ -176,7 +176,8 @@ def tail_fields(binding, expected):
             owners = list(range(8))
             for score, ep in enumerate(endpoints):
                 selection = binding.stages["experts"]["selection"][score]
-                placement = binding.stages.get("placements", {}).get("gate")
+                placements = binding.stages.get("placements", {})
+                placement = placements.get("hc_ffn", placements.get("gate"))
                 assert (ep.child, ep.core) == (0, physical_core_id(30 * (score % 4) + score // 4, placement))
                 assert same_span(ep, selection.slice(0 if name == "selected" else 24, 24))
         elif name.startswith("slot"):
@@ -334,7 +335,7 @@ def verify_indexer(binding):
     packets = front["roots"]["QANorm.packet"]
     assert len(packets) == 80
     for rank, ep in enumerate(packets):
-        assert (ep.child, ep.core, ep.nbytes) == (0, 36 * (rank % 4) + rank // 4, 132)
+        assert (ep.child, ep.core, ep.nbytes) == (0, 30 * (rank % 4) + rank // 4, 132)
     qr = front["roots"]["MLA.qr"]
     assert len(qr) == 64
     assert {ep.core for ep in qr} == set(front["pack_cores"])

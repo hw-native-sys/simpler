@@ -202,7 +202,7 @@ public:
     virtual void initialize_fixed_memory() = 0;
     virtual std::vector<wse::GlobalMemoryWindow> global_memory_windows() const = 0;
     virtual std::vector<wse::SramAllocation> sram_allocations() const = 0;
-    virtual std::vector<wse::KernelSyncWindow> kernel_sync_windows() const = 0;
+    virtual wse::MemoryWindow kernel_sync_window() const = 0;
     virtual void *allocate_graph_storage(size_t bytes) { return allocate_tensor(bytes); }
     virtual void free_graph_storage(void *ptr) { free_tensor(ptr); }
     /** Total physical device backing committed by this runner. */

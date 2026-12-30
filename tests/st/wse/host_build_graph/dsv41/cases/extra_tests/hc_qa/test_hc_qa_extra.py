@@ -45,7 +45,7 @@ def test_resident_fields(tmp_path, st_platform, st_device_ids):
         endpoints = source.input_endpoints
         retained = source["cleanup"].pop_all()
         try:
-            placement = tuple(36 * region + local for region in range(4) for local in range(30))
+            placement = tuple(30 * region + local for region in range(4) for local in range(30))
             swapped = tuple(core ^ 1 for core in placement)
             for mask, cores in ((1, placement), (2, placement), (3, placement), (3, swapped)):
                 values = dict(inputs)

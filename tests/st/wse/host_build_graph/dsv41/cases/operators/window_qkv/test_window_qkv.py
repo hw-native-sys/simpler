@@ -56,18 +56,18 @@ def test_c2_fields(tmp_path, monkeypatch, st_platform, st_device_ids):
     scales = cache_gamma(options)
     assert len(model) == 120 and workspace == dict.fromkeys(model, 24576)
     for rank in range(80):
-        core = 36 * (rank % 4) + rank // 4
+        core = 30 * (rank % 4) + rank // 4
         lane = rank % 10
         assert model[core][:256] == gamma[256 * lane : 256 * (lane + 1)]
         if rank // 4 not in QUERY:
             assert len(model[core]) == 256
     for rank in range(64):
-        core = 36 * (rank % 4) + QUERY[rank // 4]
+        core = 30 * (rank % 4) + QUERY[rank // 4]
         weight = q["wq"][16 * rank : 16 * (rank + 1)].transpose(1, 0, 2)
         scale = q["sq"][:, 512 * rank : 512 * (rank + 1)].transpose(1, 0, 2)
         assert model[core][256:] == weight.tobytes() + scale.tobytes()
     for rank in range(40):
-        core = 36 * (rank % 4) + KV[rank // 4]
+        core = 30 * (rank % 4) + KV[rank // 4]
         weight = kv["wkv"][:, 128 * rank : 128 * (rank + 1)].transpose(1, 0, 2)
         scale = kv["skv"][:, 4 * rank : 4 * (rank + 1)]
         tail = scales[rank % 4].tobytes() if rank < 32 else b""
@@ -78,9 +78,9 @@ def test_c2_fields(tmp_path, monkeypatch, st_platform, st_device_ids):
         with SramBinding(worker) as batch:
             roots = bind_window_fields(batch, inputs, *rows)
         try:
-            receivers = [36 * r + j for r in range(4) for j in range(30) if j % 3 != 2]
-            replicas = [36 * r + j for r in range(4) for j in sorted(QUERY + KV[:8])]
-            masks = [36 * r + j for r in range(4) for j in range(2, 30, 3)]
+            receivers = [30 * r + j for r in range(4) for j in range(30) if j % 3 != 2]
+            replicas = [30 * r + j for r in range(4) for j in sorted(QUERY + KV[:8])]
+            masks = [30 * r + j for r in range(4) for j in range(2, 30, 3)]
             for name, cores, payload in (
                 ("Window", receivers, cache["window"].tobytes()),
                 ("slot_storage", receivers, cache["slots"].tobytes()),
@@ -114,7 +114,7 @@ def test_window_qkv(case, compensated, tmp_path, st_platform, st_device_ids, mon
     monkeypatch.setenv("DSV41_FIXTURES", str(fixtures))
     inputs = golden.make_inputs(case, fixture_dir=fixtures)
     core_ids = [physical_core_id(owner) for owner in range(CORES)]
-    core_ids[119] = 143
+    core_ids[0], core_ids[119] = core_ids[119], core_ids[0]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         binding = program.prepare(worker, inputs, core_ids=core_ids, compensated=compensated)
@@ -142,7 +142,7 @@ def test_window_qkv(case, compensated, tmp_path, st_platform, st_device_ids, mon
             for task in (0, 1)
         }
         assert len(cores[0]) == 64 and len(cores[1]) == 40
-        assert cores[0].isdisjoint(cores[1]) and 143 in cores[1]
+        assert cores[0].isdisjoint(cores[1]) and 0 in cores[1] and 119 in cores[0]
         if handoff:
             resident = {
                 name: dict(binding["outputs"][source], completion=run)

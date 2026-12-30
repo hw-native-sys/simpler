@@ -117,8 +117,8 @@ class DevicePool:
     def __init__(self, device_ids: list[int]):
         self._available = list(device_ids)
 
-    def allocate(self, n: int = 1, *, aligned: bool = False) -> list[int]:
-        return _ps.allocate_devices(self._available, n, aligned=aligned)
+    def allocate(self, n: int = 1) -> list[int]:
+        return _ps.allocate_devices(self._available, n)
 
     def release(self, ids: list[int]) -> None:
         self._available.extend(ids)
@@ -702,9 +702,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "direct_mpi: select MPI candidates; L3 scenes report the actual l2_transport")
     config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
     config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
-    config.addinivalue_line(
-        "markers", "device_count(n, aligned=False): request n devices, optionally in one n-aligned contiguous block"
-    )
+    config.addinivalue_line("markers", "device_count(n): request n devices from the --device pool")
     config.addinivalue_line(
         "markers", "precompile(prepare): prepare standalone callable artifacts before device allocation"
     )
@@ -993,7 +991,6 @@ class _ResourceJob(typing.NamedTuple):
     # ``--runtime``.
     runtime: str | None
     device_count: int
-    aligned_devices: bool = False
 
 
 def _collect_st_runtimes(items, level=None):
@@ -1081,7 +1078,6 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
             label=item.name,
             runtime=runtime,
             device_count=dev_count,
-            aligned_devices=dev_marker.kwargs.get("aligned", False),
         )
     jobs.extend(standalone_by_nodeid.values())
 
@@ -1475,7 +1471,6 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
                 _ps.Job(
                     label=label,
                     device_count=spec.device_count,
-                    aligned_devices=spec.aligned_devices,
                     build_cmd=_build,
                     cwd=str(cwd),
                     nodeid=spec.nodeid,
@@ -2500,10 +2495,9 @@ def st_device_ids(request, device_pool, _l2_worker_pool, _check_allocated_capabi
     """Allocate device IDs. Use @pytest.mark.device_count(n) to request multiple."""
     marker = request.node.get_closest_marker("device_count")
     n = int(marker.args[0]) if marker and marker.args else 1
-    aligned = marker.kwargs.get("aligned", False) if marker else False
-    ids = device_pool.allocate(n, aligned=aligned)
+    ids = device_pool.allocate(n)
     if not ids:
-        pytest.fail(f"need {n} aligned devices" if aligned else f"need {n} devices")
+        pytest.fail(f"need {n} devices")
     # Standalone/manual Worker tests can be selected into the same direct
     # pytest process as SceneTestCase classes. A pooled ChipWorker owns the
     # physical device, so retire it before handing that id to an independent

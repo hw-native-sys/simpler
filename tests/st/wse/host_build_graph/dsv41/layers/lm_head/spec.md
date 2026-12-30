@@ -24,7 +24,7 @@ ranks. K255 AllGatherV places the 1024 bytes of each rank r at 1024r on
 all 120 Cores. The last 40 ranks contribute zero bytes. Each PE reorders
 40 BF16 tiles of shape [4,64] from [80,8,64] to [8,80,64] using a strided
 store. The same placement supplies every Block, weight and collective rank.
-Tests remap rank 0 to Core 143 and the final vocabulary rank to Core 142.
+Tests remap rank 0 to Core 119 and the final vocabulary rank to Core 0.
 
 ## Arguments and lifetime
 

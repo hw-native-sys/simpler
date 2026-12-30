@@ -50,7 +50,7 @@ def test_li_chain(case, replay, remap, tmp_path, st_platform, st_device_ids):
 
         def run(inputs):
             cores = tuple(physical_core_id(owner) for owner in range(CORES))
-            placement = dict(q_placement=(143, *cores[1:]), k_placement=cores[::-1]) if remap else {}
+            placement = dict(q_placement=(119, *cores[1:-1], cores[0]), k_placement=cores[::-1]) if remap else {}
             binding = deploy(worker, inputs, device_ids=st_device_ids, **placement)
             entry = None
             try:

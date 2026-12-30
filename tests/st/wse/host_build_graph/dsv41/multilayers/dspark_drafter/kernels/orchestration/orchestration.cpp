@@ -94,7 +94,7 @@ void decode(Fields &f, const ChipTaskArgs &root) {
     for (unsigned r = 0; r < 120; ++r) {
         const unsigned o = 30 * (r % 4) + r / 4;
         const auto core = unsigned((root.scalar<uint64_t>(r / 8) >> (8 * (r % 8))) & 255);
-        if (core != 36 * (r % 4) + r / 4) throw std::invalid_argument("invalid Draft placement");
+        if (core != 30 * (r % 4) + r / 4) throw std::invalid_argument("invalid Draft placement");
         f.cores[r] = placement[o] = core;
         const auto score = vocab::score_bytes(r), table = 640 * score;
         f.logits[r] = single.bytes(o, core, score);

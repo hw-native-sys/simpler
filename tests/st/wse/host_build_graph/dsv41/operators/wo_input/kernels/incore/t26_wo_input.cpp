@@ -195,7 +195,6 @@ extern "C" void kernel_entry(int64_t *args) {
         if (!pe) {
             const uint64_t tag = static_cast<uint64_t>(args[11]);
             const uint32_t local_core = static_cast<uint32_t>((tag >> 8) & 0xffu);
-            const uint32_t device = static_cast<uint32_t>(tag >> 16);
             const unsigned send_count = transfers >> 8;
             for (unsigned i = 0; i < send_count; ++i) {
                 const uint64_t w0 = static_cast<uint64_t>(args[13 + 2 * i]);
@@ -205,7 +204,7 @@ extern "C" void kernel_entry(int64_t *args) {
                 const uint32_t notify_off = static_cast<uint32_t>(w1);
                 const uint32_t dst_core = static_cast<uint32_t>((w1 >> 32) & 0xffu);
                 const uint32_t bytes_len = static_cast<uint32_t>(w1 >> 40);
-                wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+                wse::CollectiveGroup<2> pair{0u, {{{local_core}, {dst_core}}}};
                 const wse::AllToAllVSend send{1u, src_off, dst_off, bytes_len, notify_off};
                 wse::alltoallv(args, pair, &send, 1u, {});
             }
@@ -225,14 +224,13 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto &attn_group =
             *reinterpret_cast<const wse::CollectiveGroup<64> *>(arena + layout::EXCHANGE + layout::ATTN_GROUP);
         const uint32_t ex_off = hdr.ex_off;
-        const uint32_t device = hdr.device;
         const uint32_t local_core = hdr.local_core;
         if (!pe && (hdr.flags & 1u)) {
-            wse::CollectiveGroup<2> hop{1u, {{{device, hdr.rot_hop_src_core}, {device, local_core}}}};
+            wse::CollectiveGroup<2> hop{1u, {{{hdr.rot_hop_src_core}, {local_core}}}};
             wse::alltoallv(args, hop, nullptr, 0u, {ex_off + layout::ROT_HOP_NOTIFY, 2048u});
         }
         if (!pe && (hdr.flags & 2u)) {
-            wse::CollectiveGroup<2> hop{1u, {{{device, hdr.attn_hop_src_core}, {device, local_core}}}};
+            wse::CollectiveGroup<2> hop{1u, {{{hdr.attn_hop_src_core}, {local_core}}}};
             wse::alltoallv(args, hop, nullptr, 0u, {ex_off + layout::ATTN_HOP_NOTIFY, hdr.attn_hop_bytes});
         }
         if (hdr.rot_mode == 1u) {

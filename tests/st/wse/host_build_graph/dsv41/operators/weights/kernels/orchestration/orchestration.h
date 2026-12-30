@@ -23,7 +23,7 @@ namespace dsv41::weights {
 
 // ── Business Types ────────────────────
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 struct Fields {
     std::array<Tensor, Ranks> models, workspace, norm;
     std::array<unsigned, Ranks> cores;
@@ -45,7 +45,7 @@ inline TaskId project(const Groups &graph, const Index &index) {
     for (unsigned r = 0; r < Ranks; ++r) {
         unsigned o = 30 * (r % 4) + r / 4;
         if (o == index.w_owner) f.home = r;
-        f.cores[r] = 36 * (r % 4) + r / 4;
+        f.cores[r] = 30 * (r % 4) + r / 4;
         f.models[r] = index.models[o].slice(0, 0, 4096);
         f.workspace[r] = index.workspace[o].slice(0, 0, WorkspaceBytes + Payload * (1 + (o == index.w_owner)));
         f.norm[r] = index.norm[r];
@@ -74,7 +74,7 @@ inline Fields decode(const ChipTaskArgs &root, unsigned &tensor, unsigned &scala
     f.projection = root.scalar<unsigned>(scalar++) != 0;
     if (f.home >= Ranks || f.group >= 8 || tensor + (2 + f.projection) * Ranks + 1 > root.tensor_count())
         throw std::invalid_argument("invalid W arguments");
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned r = 0; r < Ranks; ++r) {
         unsigned k = (root.scalar<uint64_t>(scalar + r / 8) >> (8 * (r % 8))) & 255;
         if (k >= seen.size() || seen[k]) throw std::invalid_argument("invalid W rank");
@@ -106,7 +106,7 @@ field_offset(uint64_t base, uint64_t capacity, uint64_t addr, uint64_t bytes, ui
     return addr - base;
 }
 struct RankPlacement {
-    uint32_t device, core, offset;
+    uint32_t core, offset;
 };
 struct ReductionPlan {
     std::array<RankPlacement, Ranks> rank_places{};
@@ -120,8 +120,7 @@ struct ReductionPlan {
 
 inline TaskId reduce(const Groups &graph, const Fields &f, std::optional<TaskId> transfer) {
     const unsigned group = f.group, owner = f.home;
-    const auto device = rt_wse_device_id();
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(Ranks);
     std::vector<std::array<Tensor, 4>> views(Ranks);
     ReductionPlan reduction;
@@ -135,7 +134,7 @@ inline TaskId reduce(const Groups &graph, const Fields &f, std::optional<TaskId>
         const auto core = f.cores[rank];
         const bool home = rank == owner;
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[rank];
         const auto &ws = f.workspace[rank];
         v[1] = f.norm[rank];
@@ -159,7 +158,7 @@ inline TaskId reduce(const Groups &graph, const Fields &f, std::optional<TaskId>
         if (v[1].nbytes() != 1024 || (home && v[3].nbytes() != 512)) throw std::invalid_argument("invalid W inputs");
         const auto addr = ws.buffer.addr + ws.start_offset;
         const auto offset = field_offset(win.base, win.bytes, addr, ws.nbytes(), WorkspaceBytes, 64);
-        reduction.rank_places[rank] = {device, core, offset};
+        reduction.rank_places[rank] = {core, offset};
         reduction.ws_ptrs[rank] = reinterpret_cast<uint8_t *>(addr);
         reduction.src_offs[rank] =
             f.projection ?
@@ -213,7 +212,7 @@ inline void ReductionPlan::prepare(unsigned owner) {
             const size_t r = order[lr];
             const auto &m = ordered[lr];
             const auto req = wse::reduce_requirements<float>(Ranks, lr, Payload);
-            group.members[lr] = {m.device, m.core};
+            group.members[lr] = {m.core};
             bufs[lr] = {
                 src_offs[r],
                 Payload,

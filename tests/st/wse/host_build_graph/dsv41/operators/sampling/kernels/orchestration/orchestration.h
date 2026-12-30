@@ -25,7 +25,7 @@ using Cores = std::array<unsigned, Ranks>;
 // ── Business Orchestration ────────────
 
 inline void preflight(const Shards &scores, const Tensor &result, const Shards &workspace, const Cores &cores) {
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned rank = 0; rank < Ranks; ++rank) {
         const auto core = cores[rank];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid Sampling placement");
@@ -108,7 +108,7 @@ bind_collectives(Tables &tables, unsigned rank, unsigned core, uint32_t offset, 
     auto at = [offset](uint32_t field) {
         return offset + field;
     };
-    tables.group.members[rank] = {rt_wse_device_id(), core};
+    tables.group.members[rank] = {core};
     tables.scores[rank] = {at(offsetof(Workspace, local)),         sizeof(Workspace::local),
                            at(offsetof(Workspace, maximum)),       sizeof(Workspace::maximum),
                            at(offsetof(Workspace, score_scratch)), Scores.scratch_bytes,

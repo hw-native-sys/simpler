@@ -89,7 +89,7 @@ def test_target_projection_bf16(tmp_path, st_platform, st_device_ids):
 @pytest.mark.parametrize("remap", [False, True])
 def test_draft_head(tmp_path, st_platform, st_device_ids, remap):
     x, pre, gamma, weight = inputs.head_data()
-    placement = (143, *DEFAULT_CORE_IDS[1:-1], 142) if remap else None
+    placement = (119, *DEFAULT_CORE_IDS[1:-1], 0) if remap else None
     x[0] = 0
     x[1] = 2**-13
     pre[1] = [1, 0, 0, 0]
@@ -118,7 +118,7 @@ def test_draft_head(tmp_path, st_platform, st_device_ids, remap):
 def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
     x, pre, gamma, weight = inputs.head_data()
     expected, h_ref, z_ref = golden.reference_head(x, pre, gamma, weight, target=True)
-    placement = (143, *DEFAULT_CORE_IDS[1:-1], 142)
+    placement = (119, *DEFAULT_CORE_IDS[1:-1], 0)
     config = CallConfig()
     config.enable_dep_gen = True
     config.output_prefix = str(tmp_path / "capture")
@@ -132,7 +132,7 @@ def test_target_placement(tmp_path, st_platform, st_device_ids, monkeypatch):
             args,
         ):
             result = views["result"][0]
-            assert result.core == 143
+            assert result.core == 119
             roles = [TensorArgType.INPUT] * 360 + [TensorArgType.OUTPUT_EXISTING] * 400
             roles += [TensorArgType.INOUT] * 240 + [TensorArgType.OUTPUT_EXISTING]
             assert (args.tensor_count(), args.scalar_count()) == (len(roles), 15)

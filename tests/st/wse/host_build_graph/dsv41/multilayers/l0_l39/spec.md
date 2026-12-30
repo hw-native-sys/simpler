@@ -87,8 +87,9 @@ combine. The case does not simulate inter-rank dispatch and combine traffic.
 For every L24 invocation in the complete graph, L23 supplies the activation.
 L20 supplies the cache, split index and original candidate records. K136
 on group 3 delivers the activation after the packed rows arrive. The routed
-sender on Core 128 transmits three 1024-byte records in slot order to Core
-127 with one notification threshold of 3072 bytes. For each of L36–38,
+sender, the expert owner Core that holds the packed rows, transmits three
+1024-byte records in slot order to the K136 receiver Core with one
+notification threshold of 3072 bytes. For each of L36–38,
 the corresponding K230 and next front end are independent readers of that
 layer's K136. The Host assembles F in increasing layer and shard order.
 
@@ -103,7 +104,7 @@ that many IDs. The managed query receiver contains 32768 bytes of BF16 data.
 
 ### Placement and lifetime
 
-The single-Device 144-Core profile (`dsv41_l0_l39_144core.json`) provides 160 MiB per Core. The runtime reserves
+The single-Device 120-Core profile (`dsv41_l0_l39.json`) provides 160 MiB per Core. The runtime reserves
 2 MiB for task and tensor descriptors, leaving 158 MiB for application data.
 Weights, private windows, inputs and scratch frames share one SRAM binding.
 The same allocator reserves the cache records, candidates and selection
@@ -112,8 +113,9 @@ Core before initialization. GM pools are outside this budget.
 
 Each participating Core owns a read-only model column and a separate
 writable workspace. The latter starts with one 32768-byte Combine area
-per layer on the 80 receiver Cores. Its notification offsets must fit
-27 bits. Remaining workspace and model segments start at 128-byte
+per layer on the 80 receiver Cores. Its notification offsets are 32-bit
+unsigned fields and must stay below 2³² and inside the SRAM window.
+Remaining workspace and model segments start at 128-byte
 boundaries. No layer reuses a sibling's scratch or notification area.
 
 The test reconstructs the live reservations and pool intervals from

@@ -39,8 +39,6 @@ struct WseLaunchSpec {
     // Shared arguments and sync-start launches use a single set of waits.
     std::vector<const CoreTaskArgs *> block_args;
     std::vector<uint32_t> group_ids;
-    // Expose only named remote SRAM windows. No synchronization slots are allocated.
-    std::vector<wse::CollectiveMember> collective_peers;
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
 };
 
@@ -52,8 +50,8 @@ static_assert(std::is_same_v<EntryArgLimits, wse::ChipArgLimits>, "WSE orchestra
 struct WseOrchOps : OrchOps {
     uint32_t device_id;
     void *launch_state;
-    uint64_t (*kernel_sync_address)(OrchContext *, uint32_t, uint64_t, uint32_t);
-    void (*define_group)(OrchContext *, uint32_t, std::vector<wse::GroupEndpoint>);
+    uint64_t (*kernel_sync_address)(OrchContext *, uint64_t, uint32_t);
+    void (*define_group)(OrchContext *, uint32_t, std::vector<wse::GroupMember>);
     TaskOutputTensors (*submit_wse)(OrchContext *, int32_t, const CoreTaskArgs &, const WseLaunchSpec &);
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
     const std::vector<wse::SramAllocation> *sram{};  // Borrowed for the Host orchestration call.

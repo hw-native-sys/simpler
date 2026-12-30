@@ -1,17 +1,15 @@
 # Group implementation and peer DMA
 
 The implemented contract is [in-kernel groups](groups-and-peer-dma.md).
-A producer can push its local SRAM to a peer in the same GM domain.
+A producer can push its local SRAM to a peer Core on the same Device.
 A consumer can prefetch from home GM into local SRAM.
 
 ## Feature summary
 
-Each Device has four regions of 16 local slots and eight cross-region slots. The application declares
-`GroupMember{core_id, pe_id}`. The orchestration wrapper adds the executing
-Device ID to form each `GroupEndpoint` in the launch image. Admission and DFX
-retain physical ownership. The kernel receives the complete physical endpoint
-from `member(rank)`. The [shared-domain test model](../../../tests/st/wse/configs/README.md)
-exercises `rt_define_wse_domain_group` on all participating Devices.
+Each Device has four regions of 16 local slots and eight cross-region slots.
+The application declares `GroupMember{core_id, pe_id}` via `rt_define_wse_group`.
+The kernel receives `GroupMember` from `member(rank)`, and barrier state is
+managed in-process per Device.
 
 Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
@@ -20,7 +18,7 @@ Sync SRAM remains available for ordinary address-based dependencies.
 
 After each copy, a notified DMA adds the payload bytes written to the
 receiving Core's counter. A raw counter occupies a word in that Core's
-application SRAM. For a destination on the same Device, a registered
+application SRAM. For any application SRAM destination, a registered
 [kernel sync key](collectives.md#combining-dma-and-sa-on-one-counter) can
 select the Core's Sync Agent (SA) counter. DMA leaves the key's memory untouched.
 
@@ -29,11 +27,6 @@ arrivals/releases with exact dispatch and kernel identities. Exclusive
 per-dispatch files preserve shared-prefix captures. The merged swimlane uses
 Device/Core/PE tracks, identifies the last arrival and reports incomplete or
 mismatched evidence without implying a successful release.
-
-The four-Device native LINX example publishes to shared GM, completes its
-producer dispatches, and explicitly DMA-loads into each consumer's own Local
-SRAM. It demonstrates this transport protocol, not direct peer-Device SRAM DMA
-or hardware cycle accuracy.
 
 ## Implemented paths
 
@@ -65,22 +58,21 @@ each lease by slot. Kernels still look up their logical ID under the current
 task. Barrier generations belong to slots, so trace correlation includes the
 physical slot as well as the logical ID.
 
-Each domain control image has 72 resources per active Device and member
-storage sized from the actual domain Core/PE topology. This is simulator control
+Each Device control image has 72 resources and member storage sized from its
+actual Core/PE topology. This is simulator control
 metadata, not application GM payload. A root lease owns the parent Worker
 incarnation, run and grouped task, plus a monotonically increasing generation.
 Aliases preserve their own generation counters and refer to the root generation.
 Initialization of an in-core handle does not allocate, change membership or reset
-epochs. Robust-mutex owner death aborts only the owning invocation's roots.
-Each joined Device lease retains its process identity. Service admission, barrier
-and cleanup paths detect exited participants, including unreaped processes, and
-fail and wake only affected instances. A confirmed dead participant retires its
+epochs. A failed invocation aborts only its own roots. Each joined lease retains
+its owner. Admission, barrier and cleanup paths detect failed invocations and
+fail and wake only affected instances. A confirmed failed participant retires its
 own join; surviving participants still drain before generation-matched leases
 are reusable. An idle blocked waiter retains the existing bounded deadline;
 there is no separate process-monitor thread.
 Barrier rounds inspect only their own root's participants, while admission and
-cleanup sweep the domain leases. Independent Device-local Groups therefore do
-not trigger peer-process probes on every local synchronization round.
+cleanup sweep the Device leases. Independent Groups therefore do not trigger
+admission probes on every local synchronization round.
 
 Admission compares complete definitions and validates each local member's
 selected-PE placement across the tasks bound to its declaration.
@@ -95,7 +87,7 @@ record includes ordinary SS participants and releases no kernels until every
 submitted Device is ready; local Group readiness alone is insufficient.
 
 Reusable barriers share the epoch protocol in `wse/host/barrier.h`. Explicit Groups
-use process-shared synchronization; local Block barriers use one selected-PE state
+use process-private synchronization; local Block barriers use one selected-PE state
 per logical Block, including nonconsecutive/reordered PE selections. Runtime
 `sync_start` uses that same primitive over every selected PE of the task, releases
 the calendar lock before blocking and consumes no public Group ID or sync word.
@@ -114,15 +106,15 @@ failures do not reject collectives, and abort wakes peers before writing traces.
 
 Worker submission identity is forwarded even with a default `CallConfig`;
 sidecars remain diagnostic-only. Closing a device drains its active run before
-releasing the service. Rebinding uses the current device-group mapping. Ordinary
-workloads do not allocate collective storage or inherit its 32-device mask limit.
+releasing the service. Rebinding uses the current Device mapping. Ordinary
+workloads do not allocate collective storage.
 
 Each node captures its declaration indices under the launch lock. Group operations
 look up the declaration by task and ID. Local member departures count remaining
 placements across tasks, so a member can participate again in a later stage.
-The last departure makes a missing future arrival an error. A Device-local
+The last departure makes a missing future arrival an error. A Group
 redefinition reuses the leased slot only after previous members depart.
-The internal multi-Device tests use one jointly admitted ordered list.
+The internal Group tests use one jointly admitted ordered list.
 
 Admission checks for shared Cores and task dependency paths among local
 participants in the same use of a declaration. Applications must still match
@@ -143,11 +135,11 @@ python -m pytest tests/st/wse/host_build_graph/groups --platform wsesim --manual
   --require-pto-isa -q
 ```
 
-Tests cover same-domain cross-Device four-PE barriers, independent IDs, all 72 slots on one Device, one group containing all selected
+Tests cover Device-local barriers, independent IDs, all 72 slots on one Device, one group containing all selected
 PEs, repeated in-kernel epochs, independent PE lanes combined with local Block
-barriers, reversed device ordering and ID reuse across submissions. Negative
+barriers, and ID reuse across submissions. Negative
 checks name duplicate/conflicting membership, an out-of-range ninth ID, missing
-PE placement, cross-domain membership, missing remote bindings, ordered-list conflicts, unknown devices and a real injected member exception. Error checks
+PE placement, unknown cores and a real injected member exception. Error checks
 retain the actual originating diagnostic rather than accepting any exception.
 
 The integer reduction kernels prove publication and reuse with three or ten
@@ -159,8 +151,8 @@ regression coverage. The output bundle records the exact executed checks.
 ## Direct peer DMA checks
 
 The [DMA engine tests](../../../tests/ut/py/wse/dma_engine_check.cpp) cover
-cross-Device pushes within a GM domain, reject peer SRAM as a DMA source
-and check that home-GM prefetch stays local.
+single-Device peer pushes, reject peer SRAM as a DMA source and check that
+home-GM prefetch stays local.
 The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
 holds the producer through a delayed copy and a timed-out wait.
 

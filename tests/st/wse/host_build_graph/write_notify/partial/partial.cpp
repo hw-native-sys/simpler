@@ -121,8 +121,7 @@ void trial(
     auto admitted = windows;
     auto create = [&] {
         return wse_create_run_with_gm_windows(
-            &wire.descriptor, 2, regions, 2, 1, admitted.data(), admitted.size(), &binding, 3, error, sizeof(error),
-            ports
+            &wire.descriptor, 2, regions, 2, admitted.data(), admitted.size(), &binding, 3, error, sizeof(error), ports
         );
     };
     if (success) {
@@ -138,7 +137,7 @@ void trial(
         wire.output.counter.core = 1;
         // ID 1 is referenced, but initialization also clears the unreferenced ID 0.
         admitted[1].bytes = total;
-        admitted.push_back({reinterpret_cast<uintptr_t>(counter), sizeof(uint32_t), 1, 0});
+        admitted.push_back({reinterpret_cast<uintptr_t>(counter), sizeof(uint32_t), 1});
         counters[0] = 0xA5A5A5A5;
         assert(!create() && std::strstr(error, "unallocated") && counters[0] == 0xA5A5A5A5);
         admitted = windows;
@@ -247,7 +246,7 @@ int main() {
     for (unsigned core = 0; core < 2; ++core) {
         const auto base = reinterpret_cast<uint64_t>(sram[core]);
         regions[core] = {base, 32768, 16384, base + 16384};
-        windows.push_back({base, 16384, core, 0});
+        windows.push_back({base, 16384, core});
     }
     for (uint32_t i = 0; i < total; ++i)
         sram[0][i] = i;
@@ -283,7 +282,7 @@ int main() {
         wire.blocks[i].thread_pes[1] = 1;
         wire.tensors[i] = simpler::hbg::make_tensor_external(sram[i], shape, 2, DataType::UINT8);
     }
-    wse::DmaEngine engine(0, windows, {}, 1);
+    wse::DmaEngine engine(0, windows, {});
     for (auto mode :
          {Trial::REJECT_SECOND, Trial::CANCEL_FIRST, Trial::LEAK_LAST, Trial::RETIRE_FIRST, Trial::ARRIVE_FIRST})
         trial(mode, engine, windows, regions, wire);
