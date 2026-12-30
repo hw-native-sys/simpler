@@ -15,7 +15,6 @@
 #include "scheduler/scheduler_graph.h"
 
 namespace wse {
-struct ManagedDma;
 // Immutable calendar operands. Only the pointed-to words carry inter-Core state.
 struct SyncCondition {
     uint32_t *address;
@@ -44,7 +43,6 @@ struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
     uint16_t group_count;
-    bool reclaim_output : 1;
     Retirement retirement : 2;
     // A rank is a local lane index. Pack the four ranks to retain the 72-byte calendar row.
     static constexpr uint8_t INACTIVE_PE = UINT8_MAX;
@@ -70,7 +68,6 @@ struct CoreControl {
     NotifySlot *subscriptions;
     uint64_t counter_base;
     uint32_t counter_count, pending_arrivals;
-    ManagedDma *managed_dma;
 };
 static_assert(std::is_standard_layout_v<TaskRecord> && std::is_trivially_copyable_v<TaskRecord>);
 static_assert(sizeof(NotifySlot) == 16 && std::is_trivially_copyable_v<NotifySlot>);

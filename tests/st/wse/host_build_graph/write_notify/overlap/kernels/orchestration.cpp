@@ -20,17 +20,16 @@ TaskId move_rows(const View &source, const View &destination) {
     return rt_submit_wse_comm_task(transfer).task_id();
 }
 
-void gemm(uint32_t core, const View &input, const View &output, uint32_t gate = 0, const TaskId *after = nullptr) {
+void gemm(uint32_t core, const View &input, const View &output, const TaskId *after = nullptr) {
     CoreTaskArgs compute;
     compute.add_input(input);
     compute.add_output(output);
-    compute.add_scalar(gate);
     if (after) compute.set_dependencies(after, 1);
     rt_submit_wse_task(0, compute, {.placement = {{core}}});
 }
 }  // namespace
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 11}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 10}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_wse_bind_sram(7);
@@ -48,10 +47,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     move_rows(args.tensor(1).ref(), reverse);
     gemm(6, args.tensor(0).ref(), u);
     move_rows(u, args.tensor(3).ref());
-    gemm(6, reverse, args.tensor(4).ref(), args.scalar<uint32_t>(0));
+    gemm(6, reverse, args.tensor(4).ref());
 
     // The next tile is control-dependent on the first transfer and does not read X.
-    gemm(36, args.tensor(2).ref(), next, 0, &first);
+    gemm(36, args.tensor(2).ref(), next, &first);
     move_rows(next, x.view(tile, tile));
     move_rows(x, forwarded);
     gemm(2, x, args.tensor(5).ref());

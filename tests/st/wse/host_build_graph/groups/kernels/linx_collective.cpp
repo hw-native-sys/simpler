@@ -73,7 +73,7 @@ extern "C" void kernel_entry(int64_t *args) {
         Elements * sizeof(float),
         Elements * sizeof(float)
     };
-    const auto event = wse::dma_submit(args, transfer);
+    const auto event = wse::dma_copy_async(args, transfer);
     wse::dma_wait_source(args, event);
     block.sync();
     if (no_work) {

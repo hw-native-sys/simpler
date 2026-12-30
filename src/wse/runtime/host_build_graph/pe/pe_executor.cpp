@@ -111,7 +111,7 @@ struct TaskCalendar {
     std::vector<uint32_t> row_by_block;
     uint32_t last_row{};
     uint32_t local_source{UINT32_MAX};
-    bool multi_core{}, reclaim_output{}, needs_word{};
+    bool multi_core{}, needs_word{};
     uint64_t first_tick = UINT64_MAX;
     uint64_t finish_tick = 0;
 };
@@ -461,8 +461,7 @@ struct WseRun {
         }
         return pending;
     }
-    // Either the last write or the send's retirement can arrive first. The
-    // simulated receiver rechecks its own word when either side progresses.
+    // A receiver callback may precede or follow retirement of the synchronous send.
     void publish_arrival(uint32_t core, uint32_t id) {
         auto &home = local(core);
         auto &slot = home.subscriptions[id];
@@ -530,6 +529,24 @@ struct WseRun {
         // Rowless controls never dispatch. Only transfer rows have no kernel entry.
         if (work.task->entry) return nullptr;
         return reinterpret_cast<const WseCommPlan *>(local(core).base + work.parameters_offset);
+    }
+
+    void send_sync(uint32_t core, uint32_t pe, uint32_t task, const wse::DmaTransfer &transfer) {
+        const auto &dma = local(core).global.dma;
+        const auto worker = core * WSE_PE_PER_CORE + pe;
+        uint32_t index = 0;
+        wse::for_each_write_notify_segment(transfer, [&](const wse::DmaTransfer &segment) {
+            if (failed) throw RunAborted{};
+            const auto ticket = dma.submit(dma.engine, pe, segment);
+            record(worker, core, pe, WseEventKind::COMM_SUBMITTED, task, index, ticket.id, event_time_ns(1));
+            // A cancelled PE can exit while unbind drains the accepted copy before releasing SRAM.
+            while (!dma.test(dma.engine, ticket)) {
+                if (failed) throw RunAborted{};
+            }
+            dma.wait_source(dma.engine, ticket);
+            record(worker, core, pe, WseEventKind::COMM_RELEASED, task, index, ticket.id, event_time_ns(1));
+            ++index;
+        });
     }
 
     void retire_block(uint32_t core, wse::Work &work, uint64_t generation) {
@@ -792,13 +809,12 @@ struct WseRun {
                     );
                 auto &task = calendar[row.task];
                 const auto &comm = d->communication(plan);
-                if (comm.reclaim_before != UINT32_MAX) {
-                    const auto next = comm.reclaim_before;
+                if (comm.next_writer != UINT32_MAX) {
+                    const auto next = comm.next_writer;
                     if (comm.kind != WseCommKind::WRITE_WITH_NOTIFY || next <= row.task || next >= count ||
                         !source_plans[next].entry || source_plans[next].blocks != 1 || owners[next] != core ||
                         !calendar[next].row_by_block.empty())
                         throw std::invalid_argument("invalid WSE output ring writer");
-                    calendar[next].reclaim_output = true;
                 }
                 if (task.row_by_block.empty()) task.row_by_block.resize(plan.blocks, UINT32_MAX);
                 if (task.row_by_block[row.block] != UINT32_MAX)
@@ -1075,7 +1091,6 @@ struct WseRun {
                 work.block = b;
                 work.retirement =
                     task_calendar.multi_core || row == task_calendar.last_row ? retirement : wse::Retirement::NONE;
-                work.reclaim_output = task_calendar.reclaim_output;
                 const auto &ids = checks.empty() ? no_checks : checks[row];
                 if (binding.ready_checks) binding.ready_checks[row] = ids.size();
                 if (!ids.empty()) {
@@ -1161,17 +1176,10 @@ struct WseRun {
                     wse::validate_comm_row(comm, core, storage, cores, image.at<Tensor>(core, work.tensors_offset));
                     work.parameters_offset = image.allocate<WseCommPlan>(core, 1, WseSectionKind::COMMUNICATION);
                     *image.at<WseCommPlan>(core, work.parameters_offset) = comm;
-                    auto &control = local(core);
-                    if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY && !control.managed_dma) {
-                        const auto &port = control.global.dma;
+                    if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+                        const auto &port = local(core).global.dma;
                         if (!port.engine || !port.submit || !port.test || !port.wait_source || !port.has_tickets)
                             throw std::invalid_argument("WSE communication row has no DMA port");
-                        control.managed_dma = image.objects<wse::ManagedDma>(core, 1, WseSectionKind::COMMUNICATION);
-                        auto &managed = *control.managed_dma;
-                        managed.raw = port;
-                        managed.core = core;
-                        managed.run = this;
-                        control.global.dma = managed.kernel_port();
                     }
                     continue;
                 }
@@ -1301,99 +1309,6 @@ struct WseRun {
         }
     }
 };
-
-bool wse::ManagedDma::reap(uint32_t pe, uint32_t task) {
-    bool pending = false;
-    for (auto &slot : tickets[pe]) {
-        if (!slot.event.id || (task != UINT32_MAX && slot.task != task)) continue;
-        if (!raw.test(raw.engine, slot.event)) {
-            pending = true;
-            continue;
-        }
-        raw.wait_source(raw.engine, slot.event);
-        run->record(
-            core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_RELEASED, slot.task, slot.segment, slot.event.id,
-            run->event_time_ns(1)
-        );
-        slot.event = {};
-    }
-    return pending;
-}
-
-bool wse::ManagedDma::has_kernel_tickets(uint32_t pe) {
-    // Kernel submission drains managed tickets before acquiring a slot.
-    // Any pending managed ticket therefore excludes kernel ownership.
-    return !reap(pe) && raw.has_tickets(raw.engine, pe);
-}
-
-// Between rows the Core owns all PE slots. Only wait for sends that
-// still read the slot about to be overwritten.
-void wse::ManagedDma::reclaim_output(uint32_t writer) {
-    for (uint32_t pe = 0; pe < PE_PER_CORE; ++pe)
-        for (const auto &slot : tickets[pe])
-            if (slot.event.id && slot.reclaim_before == writer) drain(pe, slot.task);
-}
-
-void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const WseCommPlan &plan) {
-    if (has_kernel_tickets(pe))
-        throw std::logic_error("consume kernel DMA tickets before a managed transfer on the same PE");
-    uint32_t index = 0;
-    for_each_write_notify_segment(plan.transfer, [&](const DmaTransfer &segment) {
-        while (!run->failed) {
-            reap(pe);
-            for (auto &slot : tickets[pe]) {
-                if (slot.event.id) continue;
-                if (run->failed) throw RunAborted{};
-                slot = {raw.submit(raw.engine, pe, segment), task, index++, plan.reclaim_before};
-                run->record(
-                    core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_SUBMITTED, task, slot.segment, slot.event.id,
-                    run->event_time_ns(1)
-                );
-                return;
-            }
-        }
-        throw RunAborted{};
-    });
-}
-
-void wse::ManagedDma::drain(uint32_t pe, uint32_t task) {
-    if (pe >= PE_PER_CORE) throw std::invalid_argument("invalid WSE kernel DMA PE");
-    // Poll only live tickets. A cancelled PE can leave while the engine
-    // drains the accepted prefix during unbind, before SRAM is released.
-    while (!run->failed)
-        if (!reap(pe, task)) return;
-    throw RunAborted{};
-}
-
-// A collective requires an idle PE and may use both slots. Hand over
-// the entire set only at the first DMA operation or collective preflight.
-// Compute without DMA does not wait for outstanding source tickets.
-wse::DmaPort wse::ManagedDma::kernel_port() {
-    return {
-        this,
-        [](void *self, uint32_t pe, const DmaTransfer &t) {
-            auto &port = *static_cast<ManagedDma *>(self);
-            check_dma_pe(port.core, pe);
-            check_sram_reads();
-            port.drain(pe);
-            return port.raw.submit(port.raw.engine, pe, t);
-        },
-        [](void *self, DmaEvent event) {
-            const auto &port = static_cast<ManagedDma *>(self)->raw;
-            return port.test(port.engine, event);
-        },
-        [](void *self, DmaEvent event) {
-            const auto &port = static_cast<ManagedDma *>(self)->raw;
-            port.wait_source(port.engine, event);
-        },
-        [](void *self, uint32_t pe) {
-            auto &port = *static_cast<ManagedDma *>(self);
-            check_dma_pe(port.core, pe);
-            port.drain(pe);
-            return port.raw.has_tickets(port.raw.engine, pe);
-        }
-    };
-}
 
 extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, size_t region_count,
@@ -1566,11 +1481,10 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             }
             run->begin_block(worker, core, *work, generation);
         }
-        auto &local = run->local(core);
-        if (local.managed_dma) local.managed_dma->reap(pe);
+        wse::ReusableBarrier *barrier = nullptr;
         if (const auto *comm = run->communication(core, *work)) {
             if (comm->kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                local.managed_dma->issue(pe, plan.ref, *comm);
+                run->send_sync(core, pe, plan.ref, comm->transfer);
             } else if (comm->kind == WseCommKind::LOCAL_COPY) {
                 wse_copy_local_rows(plan.ref, comm->transfer);
             }
@@ -1579,8 +1493,8 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             int64_t args[SPMD_GLOBAL_CONTEXT_INDEX + 1]{};
             LocalContext context{};
             run->fill_kernel_args(core, *work, args, context);
-            auto &barrier = *run->block_barriers.at({plan.ref, work->block});
-            context.block_group = {&barrier, rank, work->thread_num, [](void *p, uint32_t member) {
+            barrier = run->block_barriers.at({plan.ref, work->block}).get();
+            context.block_group = {barrier, rank, work->thread_num, [](void *p, uint32_t member) {
                                        static_cast<wse::ReusableBarrier *>(p)->sync(member);
                                    }};
             run->record_phase(worker, core, pe, WseEventKind::PREPARE_ARGUMENTS, *work, prepare_begin, generation);
@@ -1602,15 +1516,16 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             );
             run->stamp_work(ended, *work, rank, generation);
             run->check_kernel_status(context);
-            const auto &dma = local.global.dma;
-            // Direct port submissions also own tickets. Inspect the PE without
-            // draining an unrelated managed send on a compute-only row.
-            if (dma.engine) {
-                const bool outstanding = local.managed_dma ? local.managed_dma->has_kernel_tickets(pe) :
-                                                             (!dma.has_tickets || dma.has_tickets(dma.engine, pe));
-                if (outstanding) throw std::runtime_error("WSE kernel must consume its DMA tickets before returning");
-            }
-            if (work->thread_num > 1) barrier.depart(rank);
+        }
+        // A PE may report its exit only after consuming every ticket issued by this row.
+        const auto &dma = run->local(core).global.dma;
+        if (dma.engine && (!dma.has_tickets || dma.has_tickets(dma.engine, pe)))
+            throw std::runtime_error(
+                plan.entry ? "WSE kernel must consume its DMA tickets before returning" :
+                             "WSE communication task must consume its DMA tickets before returning"
+            );
+        if (barrier) {
+            if (work->thread_num > 1) barrier->depart(rank);
             if (work->group_count) run->groups.depart(run->groups.context, plan.ref, core, pe);
         }
         {
@@ -1630,7 +1545,6 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             if (!slot.remaining) slot.block_done.notify_one();
         }
     }
-    if (auto *dma = run->local(core).managed_dma) dma->drain(pe);
     std::unique_lock lock(run->mutex);
     if (run->failed) throw RunAborted{};
     if (!run->stop) {
@@ -1787,7 +1701,6 @@ static void execute_core_loop(WseRun *run, uint32_t core) {
         run->evaluate_block(work);
         if (work.has_notify) std::fill_n(run->core_dispatch(core).issued_bytes.begin(), work.tensor_count, 0u);
         lock.unlock();
-        if (work.reclaim_output) home.managed_dma->reclaim_output(task.ref);
         if (!work.execute) {
             run->begin_block(stream, core, work, generation);
         } else if (task.mode == WseKernelMode::MULTI_THREAD) {

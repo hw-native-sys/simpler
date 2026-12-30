@@ -33,23 +33,23 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
     if (mode == 3) {
-        wse::dma_with_notify(args, input, src, 512);
+        wse::dma_with_notify_async(args, input, src, 512);
         return;
     }
     if (mode == 4) {
         auto copy = x;
-        wse::dma_with_notify(args, copy, src, 512);
+        wse::dma_with_notify_async(args, copy, src, 512);
         return;
     }
     if (mode == 5) {
-        wse::dma_with_notify(args, x, src, 512, 513);
+        wse::dma_with_notify_async(args, x, src, 512, 513);
         return;
     }
 
     if (mode == 11) {
         const auto offset = 512 * get_pe_id(args);
         for (const auto *view : {&x, &y})
-            wse::dma_wait_source(args, wse::dma_with_notify(args, *view, src + offset, 512, offset));
+            wse::dma_with_notify_sync(args, *view, src + offset, 512, offset);
         return;
     }
     if (mode >= 15) {
@@ -58,7 +58,7 @@ extern "C" void kernel_entry(int64_t *args) {
         pto::global_tensor<uint8_t, pto::RowMajor<4, 96>> input_tail(reinterpret_cast<uint8_t *>(src + 640));
         pto::TLOAD(tail, input_tail);
         if (mode == 16) wse::tstore_with_notify(args, x, tail, 640);
-        wse::dma_wait_source(args, wse::dma_with_notify(args, x, src, 640));
+        wse::dma_with_notify_sync(args, x, src, 640);
         if (mode == 15) {
             // Odd and even widths both require a remote read to preserve the other nibble.
             pto::global_tensor<__uint4x2, pto::RowMajor<1, 32>> packed(reinterpret_cast<__uint4x2 *>(src + 128));
@@ -75,19 +75,23 @@ extern "C" void kernel_entry(int64_t *args) {
         }
         if (mode != 16) wse::tstore_with_notify(args, x, tail, 640);
         if (mode == 17) wse::tstore_with_notify(args, x, tail);
+    } else if (mode == 1) {
+        // The X readers can finish before this ordinary communication kernel starts Y.
+        wse::dma_with_notify_sync(args, x, src, 512);
+        wse::dma_with_notify_sync(args, x, src + 512, 512, 512);
     } else {
-        const auto first = wse::dma_with_notify(args, x, src, 512);
+        const auto first = wse::dma_with_notify_async(args, x, src, 512);
         if (mode == 2 || mode == 9) {
             wse::dma_wait_source(args, first);
             return;
         }
-        const auto second = wse::dma_with_notify(args, x, src + 512, 512, 512);
+        // The synchronous send consumes only its own ticket, leaving the first for this PE.
+        wse::dma_with_notify_sync(args, x, src + 512, 512, 512);
         wse::dma_wait_source(args, first);
-        wse::dma_wait_source(args, second);
         if (mode == 10 || mode == 12) {
             // X exceeds its own extent even when the two outputs share a threshold.
-            wse::dma_wait_source(args, wse::dma_with_notify(args, x, src, 512));
-            wse::dma_wait_source(args, wse::dma_with_notify(args, y, src, 512));
+            wse::dma_with_notify_sync(args, x, src, 512);
+            wse::dma_with_notify_sync(args, y, src, 512);
             return;
         }
     }
@@ -103,5 +107,5 @@ extern "C" void kernel_entry(int64_t *args) {
         pto::global_tensor<uint8_t, pto::RowMajor<8, 128>> source(reinterpret_cast<uint8_t *>(src));
         pto::TLOAD(tile, source);
         wse::tstore_with_notify(args, y, tile);
-    } else wse::dma_wait_source(args, wse::dma_with_notify(args, y, src, 1024));
+    } else wse::dma_with_notify_sync(args, y, src, 1024);
 }

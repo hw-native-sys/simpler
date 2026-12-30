@@ -45,7 +45,7 @@ struct WseCommPlan {
     wse::DmaTransfer transfer;
     uint32_t target, generation, previous;
     uint32_t counter_id{UINT32_MAX};
-    uint32_t reclaim_before{UINT32_MAX};  // Next local writer of a circular output slot.
+    uint32_t next_writer{UINT32_MAX};  // Next local writer of a circular output slot.
 
     WseCounterRef counter() const { return {dst_core, counter_id}; }
 };
@@ -171,7 +171,7 @@ struct WseGraphDescriptor {
     uint64_t groups_offset;
 
     // A later row on this Core observes the whole producer's retirement.
-    // A remote push can outlive its row and must retain its arrival wait.
+    // The destination publishes remote completion after checking its byte threshold.
     uint32_t serial_source_core(const WseNodePlan &node) const {
         if (!node.block_plan_count || communication(node).kind == WseCommKind::WRITE_WITH_NOTIFY) return UINT32_MAX;
         const auto *base = reinterpret_cast<const std::byte *>(this);

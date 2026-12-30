@@ -32,7 +32,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         CoreTaskArgs writer, forward;
         writer.add_input(packet, input);
         writer.add_output(work);
-        writer.add_scalar(mode > 1 && i == 1 ? mode : 0, 0);
+        writer.add_scalar(0, 0);
         rt_submit_wse_task(0, writer, {.placement = {{6}}});
         // A delayed first send leaves two live outputs at the second writer.
         if (mode < 0 && !i) continue;
@@ -44,10 +44,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         }
         forward.add_input(work);
         forward.add_output(args.tensor(i + 3).ref());
-        // Order the two sends in the gate case. Computing the second
-        // output is independent of the first send's completion.
+        // Only the second send has an explicit control dependency.
         if (mode > 1 && i == 1) forward.set_dependencies(&first_send, 1);
-        // The next writer on PE 0 also needs to reclaim a send issued on PE 3.
+        // A later writer on PE 0 can reuse the source after PE 3 returns.
         const auto sent = rt_submit_wse_comm_task(forward, {.pe = i == 1 ? 3u : 0u}).task_id();
         if (!i) first_send = sent;
     }

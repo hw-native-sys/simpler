@@ -51,4 +51,5 @@ def test_partial_delivery(tmp_path, st_platform):
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "injected DMA submission failure" in result.stderr
+    assert "communication task must consume its DMA tickets" in result.stderr
     assert "peer cancelled" in result.stderr

@@ -33,7 +33,7 @@ inline bool dma_has_tickets(const int64_t *args) {
 }  // namespace detail
 
 // Issue SRAM pushes on the source Core and home-GM prefetches on the destination Core.
-inline DmaEvent dma_submit(const int64_t *args, const DmaTransfer &transfer) {
+inline DmaEvent dma_copy_async(const int64_t *args, const DmaTransfer &transfer) {
     const auto &port = dma_port(args);
     return port.submit(port.engine, get_pe_id(), transfer);
 }
@@ -84,11 +84,12 @@ inline void write_output(const int64_t *args, const Tensor &output, uint64_t byt
 
 // Only writes contributing to the final output use this helper. Both offsets
 // and lengths are in bytes. AUTO outputs use the same DMA without a counter.
-inline DmaEvent
-dma_with_notify(const int64_t *args, const Tensor &output, uint64_t src, uint64_t bytes, uint64_t dst_offset = 0) {
+inline DmaEvent dma_with_notify_async(
+    const int64_t *args, const Tensor &output, uint64_t src, uint64_t bytes, uint64_t dst_offset = 0
+) {
     DmaEvent event{};
     detail::write_output(args, output, bytes, dst_offset, [&](uint64_t dst, uint64_t counter) {
-        event = dma_submit(args, {dst, src, 1, bytes, 0, 0, counter});
+        event = dma_copy_async(args, {dst, src, 1, bytes, 0, 0, counter});
     });
     return event;
 }
@@ -103,6 +104,16 @@ inline bool dma_test(const int64_t *args, DmaEvent event) {
 inline void dma_wait_source(const int64_t *args, DmaEvent event) {
     const auto &port = dma_port(args);
     port.wait_source(port.engine, event);
+}
+
+// Each synchronous copy releases only its own source and submission slot.
+inline void dma_copy_sync(const int64_t *args, const DmaTransfer &transfer) {
+    dma_wait_source(args, dma_copy_async(args, transfer));
+}
+
+inline void
+dma_with_notify_sync(const int64_t *args, const Tensor &output, uint64_t src, uint64_t bytes, uint64_t dst_offset = 0) {
+    dma_wait_source(args, dma_with_notify_async(args, output, src, bytes, dst_offset));
 }
 
 // A subscription is local to the receiving Core. It owns no DMA slot and never resets the counter.

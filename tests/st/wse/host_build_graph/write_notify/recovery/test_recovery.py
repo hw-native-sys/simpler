@@ -8,16 +8,19 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check managed Block retirement, PE failure and a second run on the same Device."""
 
+import ctypes
 import json
 import os
 import selectors
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.task_interface import DataType
 
 from tests.st.wse.host_build_graph import scene_helpers as scenes
 
@@ -29,6 +32,7 @@ pytestmark = [
 
 # WseEventKind values in wse_events.jsonl.
 TASK_DONE, THREAD_BEGIN, THREAD_END, ROW_RETIRED, COMM_SUBMITTED, COMM_ARRIVED = 6, 16, 17, 28, 29, 30
+PRODUCER_FAULT, CANCEL_IN_FLIGHT = 1, 2
 
 
 def _program(platform):
@@ -56,7 +60,7 @@ def _check_trace(path):
         (event,) = [e for e in events if e["task"] == task and e["kind"] == kind and (pe is None or pe == e["pe"])]
         return event["seq"]
 
-    assert seq(0, 0, COMM_SUBMITTED) < seq(2, 0, THREAD_BEGIN)
+    assert seq(0, 0, COMM_SUBMITTED) < seq(0, None, ROW_RETIRED) < seq(2, 0, THREAD_BEGIN)
     assert seq(0, None, COMM_ARRIVED) < seq(1, 0, THREAD_BEGIN)
     last = seq(2, 3, THREAD_END)
     assert seq(2, 0, THREAD_END) < last
@@ -73,35 +77,65 @@ def _receive(fd):
         return os.read(fd, 1)
 
 
-def _verify_witness(run, notices, release, dma_gate, memory, source):
-    expected = {b"E", b"P"} if dma_gate is not None else {b"E"}
+def _verify_witness(run, notices, release, fail, memory, source):
+    expected = {b"E", b"P"} if fail else {b"E"}
     assert {_receive(notices) for _ in expected} == expected
     with pytest.raises(TimeoutError):
         run.wait(timeout=0)
     os.write(release, b"x")
-    if dma_gate is None:
+    if not fail:
         run.wait(timeout=60)
         return
 
     assert _receive(notices) == b"F"
-    # Cancellation has reached PE 2. The first DMA is still pending.
+    # PE 2 observed cancellation but still holds the run open.
     with pytest.raises(TimeoutError):
         run.wait(timeout=0)
     with pytest.raises(RuntimeError, match="in-flight"):
         memory.free_local([source])
-    os.write(dma_gate, b"x")
+    os.write(release, b"x")
     with pytest.raises(RuntimeError):
         run.wait(timeout=60)
 
 
-def _run(program, platform, device, path, *, fail=False):
+def _cancel_in_flight(run, notices, release, dma_gate, memory, source):
+    state = ctypes.CDLL(None).wse_dma_state
+    idle, pending, draining = 0, 1, 2
+
+    def wait_transition(before, after):
+        deadline = time.monotonic() + 30
+        while (current := state()) == before:
+            assert time.monotonic() < deadline, f"DMA state stuck at {before}"
+        assert current == after
+
+    def observe():
+        try:
+            wait_transition(pending, draining)
+            assert not run.finalized
+            with pytest.raises(RuntimeError, match="in-flight"):
+                memory.free_local([source])
+        finally:
+            os.write(dma_gate, b"x")
+
+    assert _receive(notices) == b"E"
+    wait_transition(idle, pending)
+    os.write(release, b"x")
+    # The owner drives the blocking drain. Only the observer releases the DMA gate.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        observed = pool.submit(observe)
+        with pytest.raises(RuntimeError):
+            run.wait(timeout=60)
+        observed.result()
+
+
+def _run(program, platform, device, path, *, fault=0):
     path.mkdir()
     with ExitStack() as resources:
         notices = os.pipe()
         release = os.pipe()
         for fd in (*notices, *release):
             resources.callback(os.close, fd)
-        worker, dma_gate = resources.enter_context(scenes.dma_worker(platform, device, gated=fail))
+        worker, dma_gate = resources.enter_context(scenes.dma_worker(platform, device, gated=fault == CANCEL_IN_FLIGHT))
         handle = worker.register(program)
         memory = worker.device_memory()
         source, first, second = memory.alloc_local([6, 36, 72], shape=(64,), dtype=DataType.UINT8)
@@ -109,21 +143,20 @@ def _run(program, platform, device, path, *, fail=False):
         data = bytearray(range(64))
         worker.copy_to(source, data)
         guard = bytearray([255] * 64)
+        worker.copy_to(first, guard)
         worker.copy_to(second, guard)
-        args = TaskArgs()
-        args.add_tensor(source.tensor((64,), DataType.UINT8), TensorArgType.INPUT)
-        for dst in (first, second):
-            args.add_tensor(dst.tensor((64,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
-        for scalar in (int(fail), notices[1], release[0]):
-            args.add_scalar(scalar)
+        args = scenes.byte_args((source, first, second), fault, notices[1], release[0])
         config = scenes.capture_config(path)
-        resources.callback(os.write, release[1], b"x")
+        resources.callback(os.write, release[1], b"xx")
         run = worker.submit(handle, args, config)
-        _verify_witness(run, notices[0], release[1], dma_gate, memory, source)
-        if not fail:
+        if dma_gate is not None:
+            _cancel_in_flight(run, notices[0], release[1], dma_gate, memory, source)
+        else:
+            _verify_witness(run, notices[0], release[1], fault, memory, source)
+        if not fault:
             _check_trace(path)
         result = bytearray(64)
-        expected = guard if fail else bytearray(reversed(data))
+        expected = guard if fault else bytearray(reversed(data))
         for dst, reference in ((first, data), (second, expected)):
             worker.copy_from(result, dst)
             assert result == reference
@@ -133,8 +166,16 @@ def test_managed_join(tmp_path, st_platform, st_device_ids):
     _run(_program(st_platform), st_platform, st_device_ids[0], tmp_path / "join")
 
 
+def test_managed_dma_abort(tmp_path, st_platform, st_device_ids, capfd):
+    program = _program(st_platform)
+    _run(program, st_platform, st_device_ids[0], tmp_path / "fault", fault=PRODUCER_FAULT)
+    assert "injected producer fault" in capfd.readouterr().err
+    # A post-launch kernel fault poisons the lane. Reopen the same Device.
+    _run(program, st_platform, st_device_ids[0], tmp_path / "retry")
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="The DMA copy gate uses Linux LD_PRELOAD")
-def test_managed_dma_abort(tmp_path, st_platform, st_device_ids, pytestconfig):
+def test_cancel_in_flight(tmp_path, st_platform, st_device_ids, pytestconfig):
     result = scenes.run_with_dma_gate(__spec__.name, pytestconfig.rootpath, tmp_path, st_platform, st_device_ids[0])
     assert "injected producer fault" in result.stderr
 
@@ -142,6 +183,5 @@ def test_managed_dma_abort(tmp_path, st_platform, st_device_ids, pytestconfig):
 if __name__ == "__main__":
     platform, device, root = scenes.dma_scene_args()
     program = _program(platform)
-    _run(program, platform, device, root / "fault", fail=True)
-    # A post-launch kernel fault poisons the lane. Reopen the same Device.
+    _run(program, platform, device, root / "pending", fault=CANCEL_IN_FLIGHT)
     _run(program, platform, device, root / "retry")

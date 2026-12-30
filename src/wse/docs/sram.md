@@ -221,8 +221,10 @@ and obtain its logical output with `get_ref`. The Host checks the required
 byte ranges and packs each Core separately. A same-address alias publishes a
 dependency, a local copy needs no counter and a remote push contributes
 `rows * row_bytes` on the destination. Byte pitches exclude padding from
-the count. The source PE can execute independent work after submission.
-The graph keeps the source live through destination visibility.
+the count. The source PE waits for each DMA segment and releases its
+ticket before issuing the next segment. The source Core can start its
+next calendar row only after the send returns. Other Cores can progress
+independently.
 
 For managed graphs, the Host checks the declared access direction of both
 SRAM and GM arguments. A task can read an `OUT` argument only after earlier
@@ -250,13 +252,12 @@ checks the actual rows of pitched copies, including fixed application
 destinations. Even a one-byte intersection requires a different layout.
 To write another round into a slot, keep the original slice and geometry
 and name its previous transfer. Use an ordinary tracked view for each
-managed endpoint. Private DMA uses separate counters. A kernel must release its DMA
-tickets before managed DMA uses the same PE and finish producing its data
-before the kernel returns. A kernel's first DMA submission or
-collective preflight drains that PE's managed tickets. The collective
-requires an idle PE and can use both slots. The owner consumes each
-ticket once through `wait_source`. Compute without DMA can proceed
-while managed requests are outstanding.
+managed endpoint. Private DMA uses separate counters. Each communication
+row consumes its own tickets. The PE checks that no tickets remain
+before reporting a worker return for a kernel or a communication row.
+A leaked ticket fails the run. A following kernel starts with free DMA
+slots and may use both slots for a collective. A kernel that explicitly
+submits asynchronous DMA must consume all of its tickets before returning.
 
 The [mixed AllToAllV example](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
 declares its scratch space as a graph tensor. The planner places the
@@ -310,10 +311,10 @@ Counters are released with the submission's pool.
 For graph outputs, WSEsim uses the destination Core and counter address
 to look up one subscription by local ID. DMA and synchronous stores contribute
 to the same word. A kernel output can become ready while its producer is
-running. A managed transfer also requires its submission row to retire.
-The receiver checks the count on both arrival and row retirement so either
-can happen first. Each NotifyID uses one 16-byte subscription across all its
-rounds. It publishes each cumulative threshold once. A late reader can still
+running. A single managed push publishes readiness when the sending
+row retires and the destination count meets the threshold. The receiver
+checks both on retirement and on the DMA completion callback.
+Each NotifyID uses one 16-byte subscription across all its rounds. It publishes each cumulative threshold once. A late reader can still
 wait on an earlier threshold.
 
 ### Data-driven kernel outputs
@@ -322,14 +323,18 @@ Choose the InCore call based on who binds the destination and counter.
 
 | Transfer | Explicit destination and notification | Original graph output |
 | -------- | ------------------------------------- | --------------------- |
-| Asynchronous DMA | `wse::dma_submit(args, transfer)` | `wse::dma_with_notify(args, output, src, bytes, offset)` |
+| Synchronous DMA | `wse::dma_copy_sync(args, transfer)` | `wse::dma_with_notify_sync(args, output, src, bytes, offset)` |
+| Asynchronous DMA | `wse::dma_copy_async(args, transfer)` | `wse::dma_with_notify_async(args, output, src, bytes, offset)` |
 | Synchronous TSTORE | [`wse::tstore_publish(args, dst, tile, key)`](collectives.md#combining-dma-and-sa-on-one-counter) | `wse::tstore_with_notify(args, output, tile, offset)` |
 
 For an explicit TSTORE, `dst` is a PTO view and `key` identifies a
-receiver-initialized SA counter. For either graph call, the last
+receiver-initialized SA counter. For graph calls, the last
 argument is an optional byte offset. The graph selects the counter
-for `DATA_DRIVEN` and skips notification for `AUTO`. Only DMA returns
-a source ticket.
+for `DATA_DRIVEN` and skips notification for `AUTO`. Only asynchronous DMA returns a ticket to the caller.
+A synchronous DMA call waits for its own transfer and consumes its ticket.
+On return, this copy no longer needs the source. Keep the source stable
+for any other outstanding readers. The call does not wait for other
+producers of the same output or for the receiver to consume it.
 
 Use `DepMode::DATA_DRIVEN` for a managed SRAM Tensor written through DMA
 or synchronous TSTORE by one or more InCore kernels. Before dispatch, the runtime waits for
@@ -362,16 +367,15 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
 const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
 const auto src = input.buffer.addr + input.start_offset;
-auto first = wse::dma_with_notify(args, output, src, 512);
-auto second = wse::dma_with_notify(args, output, src + 512, 512, 512);
-wse::dma_wait_source(args, first);
-wse::dma_wait_source(args, second);
+wse::dma_with_notify_sync(args, output, src, 512);
+wse::dma_with_notify_sync(args, output, src + 512, 512, 512);
 ```
 
 Include `<wse/dma.h>`. Pass the original output argument by reference.
 The fourth argument is the byte count and the optional fifth argument
 is the byte offset from the start of the output view, defaulting to zero.
-Each call returns a DMA ticket. Consume it once and keep the source
+Use `dma_with_notify_async` when independent work can run before the wait.
+Consume its ticket once with `dma_wait_source` and keep the source
 stable until then.
 The usual DMA endpoint and per-PE ticket limits apply. Direct DMA port
 calls must use the executing physical PE ID. A logical rank can differ
@@ -391,7 +395,7 @@ without a DMA ticket. Both helpers charge the same per-view byte budget.
 
 ```cpp
 // Fill a 1,024-byte output with one DMA and a partial UINT8 tile.
-auto ticket = wse::dma_with_notify(args, output, src, 640);
+auto ticket = wse::dma_with_notify_async(args, output, src, 640);
 pto::VecTileM16<uint8_t, 4, 128, 4, 96> tail;
 pto::global_tensor<uint8_t, pto::RowMajor<4, 96>> input_tail(
     reinterpret_cast<uint8_t *>(src + 640));
@@ -465,8 +469,9 @@ It can then reserve a per-Core output ring for local single-Block kernel
 outputs that each feed exactly one managed cross-Core send and have no
 other users. The Host assigns aligned slot offsets in submission order.
 No allocation runs on the Device. The ring has enough slots to cover all
-simultaneously live outputs and uses two slots for overlap when the budget
-permits. Ring space cannot increase the original peak or exceed the pool.
+simultaneously live outputs. A sequence of alternating writes and sends
+uses one slot even when the pool has room for two. Ring space cannot
+increase the original peak or exceed the pool.
 If multiple Tasks bind the same Group declaration, each Core whose Task
 layout fits keeps that layout. A wrap could otherwise make a barrier
 member wait for a send that depends on its peer leaving the barrier.
@@ -474,9 +479,8 @@ When a ring is needed to fit the pool, its handoffs participate in Group
 ordering even if the graph has no Tensor waits.
 
 The Host places each send before the next writer of the same ring slot
-on the same Core. Other slots can still overlap with the DMA. Before
-wrapping, the Core consumes any outstanding source tickets for that
-slot, including those issued on other PEs. The receiver consumes its
+on the same Core. The sending row releases the source before any PE
+on that Core can overwrite it. The receiver consumes its
 own landing slot independently. An explicit dependency on the send
 still waits for destination arrival. A successor on the receiving Core
 uses its local threshold (`arrival_waits` in `calendar.json`). A successor
@@ -491,14 +495,13 @@ Tasks, the Host can order local kernels by submission for both packing
 and calendar construction. With this ordering it tries declaration order
 first, then first-use order if the buffers still exceed the pool.
 Only compute Tasks whose Blocks all run on
-that Core participate. Row order alone cannot retire an asynchronous
-send. A source with multiple managed sends needs enough space or
+that Core participate. A source with multiple managed sends needs enough space or
 dependencies that protect every send.
 
 All layouts keep landing slots disjoint. If no safe layout fits, or the
 calendar contains a cycle, preparation fails. A kernel must consume its
-own DMA tickets before returning. A compute-only row may run while an
-unrelated managed send is pending.
+own DMA tickets before returning. A failed send stops issuing segments.
+The engine drains accepted requests before the graph releases storage.
 
 The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sram_lifetime.py)
 cover multi-destination sends, pressure, Group ordering and ring wrap.
@@ -715,7 +718,7 @@ into three adjacent rows on a peer Core.
 
 ```cpp
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
-auto event = wse::dma_submit(args, copy);
+auto event = wse::dma_copy_async(args, copy);
 // The issuing PE can compute on other data here.
 wse::dma_wait_source(args, event);
 ```
@@ -762,8 +765,7 @@ receiver initializes their shared counter to zero before either submission.
 ```cpp
 // Each producer uses its own dst, src and destination counter mapping.
 wse::DmaTransfer transfer{dst, src, 1, bytes, 0, 0, remote_counter_addr};
-auto event = wse::dma_submit(args, transfer);
-wse::dma_wait_source(args, event);
+wse::dma_copy_sync(args, transfer);
 ```
 
 ```cpp

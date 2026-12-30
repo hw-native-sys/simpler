@@ -19,15 +19,28 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto first = rt_wse_tensor(36, TensorCreateInfo(shape, 1, DataType::UINT8));
     auto next = rt_wse_tensor(6, TensorCreateInfo(shape, 1, DataType::UINT8));
     if (rt_is_fatal()) return;
-    const bool fault = args.scalar<uint32_t>(0);
+    const auto fault = args.scalar<uint32_t>(0);
     auto arguments = [&](CoreTaskArgs &task, uint32_t role, const simpler::hbg::Tensor &result) {
         task.add_output(result);
-        task.add_scalar(role, args.scalar<uint32_t>(0), args.scalar<uint32_t>(1), args.scalar<uint32_t>(2));
+        task.add_scalar(role, fault, args.scalar<uint32_t>(1), args.scalar<uint32_t>(2));
     };
 
     CoreTaskArgs pending, control, producer, publish, independent;
     pending.add_input(args.tensor(0).ref());
     pending.add_output(args.tensor(1).ref());
+    if (fault == 2) {
+        // The host observes PE 0's next send. The faulting producer runs independently on Core 36.
+        arguments(control, 0, y);
+        const auto armed = rt_submit_wse_task(0, control, {.placement = {{6}}}).task_id();
+        pending.set_dependencies(&armed, 1);
+        rt_submit_wse_comm_task(pending);
+        arguments(producer, 2, first);
+        rt_submit_wse_task(0, producer, {.placement = {{36, {0, 3}}}});
+        publish.add_input(first);
+        publish.add_output(args.tensor(2).ref());
+        rt_submit_wse_comm_task(publish);
+        return;
+    }
     const auto transfer = rt_submit_wse_comm_task(pending).task_id();
     arguments(control, 1, first);
     control.set_dependencies(&transfer, 1);

@@ -45,7 +45,7 @@ Python 负责部署和提交，详见 [Worker 用法](../../../../src/wse/docs/s
 4. **声明搬运。** `CoreTaskArgs` 依次添加 `add_input(src)` 和 `add_output(dst)`，可通过 `set_dependencies` 添加控制前驱。调用 `rt_submit_wse_comm_task(args, spec)`，默认由源核 PE 0 提交，可显式指定 `spec.pe`。连续等长视图可省略 `spec`。多行搬运以 `rows` 指定行数，`row_bytes`、`src_pitch` 和 `dst_pitch` 的单位均为字节。同图内展开连续轮次时，将上一笔写的 `task_id()` 传给 `spec.previous_round`。Host 校验同一落地切片和累加门限，并保留前一轮的读者。
 5. **回收与诊断。** 应用通过 `run.wait()` 等待本次运行。配置独立的 `output_prefix` 后，模拟器在 DMA 排空后保存计数器终值，WSE 在成功完成时自动将提交时的分配快照写入 `wse_sram.json`，随后释放图池。等待超时会保留图池，直到确认执行结束。无法确认完成时关闭失效的 Worker，再在同一 Device 重新初始化。
 
-受管图支持直接提交、形状和搬运长度在绑定时确定、无条件执行的 Task。需要由 Simpler 跟踪的区域不能通过 `NO_DEP` 或 `manual_dep` 与通信端点重叠。使用私有计数器的 DMA 由算子管理计数器。所有核内 DMA 都要在同一 PE 切回框架提交前释放所占的 ticket。Host 只能检查已声明的等待关系，无法从任意 kernel 的 C++ 控制流中推导隐藏等待。
+受管图支持直接提交、形状和搬运长度在绑定时确定、无条件执行的 Task。需要由 Simpler 跟踪的区域不能通过 `NO_DEP` 或 `manual_dep` 与通信端点重叠。使用私有计数器的 DMA 由算子管理计数器。异步 InCore DMA 的 ticket 必须在 Kernel 返回前回收。Host 只能检查已声明的等待关系，无法从任意 kernel 的 C++ 控制流中推导隐藏等待。
 
 独立通信 Task 表达一次从源视图到目的视图的搬运。复杂 AllGather 需要编排层先拆出各次搬运。每个片段的提交、通知和等待由 Simpler 生成。InCore 算子仍可调用集合通信原语或自行管理 DMA。每次物理搬运只交给一条路径执行。
 
@@ -53,12 +53,13 @@ Python 负责部署和提交，详见 [Worker 用法](../../../../src/wse/docs/s
 
 | 数据通路 | 算子指定目的地址和通知 | 编排传入原始输出 Tensor |
 | -------- | ---------------------- | ----------------------- |
-| 异步 DMA | `wse::dma_submit(args, transfer)` | `wse::dma_with_notify(args, output, src, bytes, offset)` |
+| 同步 DMA | `wse::dma_copy_sync(args, transfer)` | `wse::dma_with_notify_sync(args, output, src, bytes, offset)` |
+| 异步 DMA | `wse::dma_copy_async(args, transfer)` | `wse::dma_with_notify_async(args, output, src, bytes, offset)` |
 | 同步 TSTORE | `wse::tstore_publish(args, dst, tile, key)` | `wse::tstore_with_notify(args, output, tile, offset)` |
 
 显式发送时，`dst` 是 PTO 目的视图，`key` 是接收核已初始化的 SA 计数器键。发送端从 `args` 取得 SA 上下文，写入成功后只发布一次。DMA 的 `transfer.notify_address` 可以使用同一个键，接收核按两者的累计字节数订阅和等待。参见[两个生产者共享计数器的示例](../../../../examples/wse/host_build_graph/sa_collectives/kernels/collectives.cpp)。
 
-图管理的两个接口都由框架绑定通知，`offset` 是相对输出视图起点的字节偏移，省略时为 0。只有 DMA 返回需要回收的源端票据。
+图管理接口由框架绑定通知，`offset` 是相对输出视图起点的字节偏移，省略时为 0。只有异步 DMA 返回需要调用方回收的 ticket。同步 DMA 在返回前等待本笔传输并回收 ticket。若源区间没有其他读者，调用返回后即可复用。此时其他发送方可能尚未完成，接收核仍按输出 View 的累计字节数判断数据是否就绪。
 
 生产者通过 DMA 写入受管 SRAM 时，可以把通知绑定到逻辑 Tensor。以下示例中，Core 6 的计算 Task 将 1024 字节分两次写入 Core 2，两个消费者继续使用普通的 `add_input`。
 
@@ -85,11 +86,11 @@ rt_submit_wse_task(2, c, {.placement = {{2, {1}}}});
 const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
 const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
 const auto src = input.buffer.addr + input.start_offset;
-auto first = wse::dma_with_notify(args, output, src, 512);
-auto second = wse::dma_with_notify(args, output, src + 512, 512, 512);
-wse::dma_wait_source(args, first);
-wse::dma_wait_source(args, second);
+wse::dma_with_notify_sync(args, output, src, 512);
+wse::dma_with_notify_sync(args, output, src + 512, 512, 512);
 ```
+
+只做通信的 Kernel 也可以用普通的 `rt_submit_wse_task` 提交。[双输出编排](../../../../tests/st/wse/host_build_graph/write_notify/kernels/tensor_notify.cpp) 为 X 和 Y 分别声明 `DATA_DRIVEN` 输出。[发送 Kernel](../../../../tests/st/wse/host_build_graph/write_notify/kernels/notify_producer.cpp) 在 `mode == 1` 时先同步写 X 的两个 512 B 分片，等两个 X 读者完成后才发送 Y。X 的放行不依赖 Y。显式依赖整个发送 Task 的后继仍要等 Kernel 返回。每次同步发送仅结束本笔 DMA 对源区间的读取。
 
 生产者也可以从本核寄存器同步写入远端 SRAM。包含 [`<wse/tensor_store.h>`](../../../../src/wse/platform/include/wse/tensor_store.h)，调用 `wse::tstore_with_notify(args, output, tile, dst_offset)`。框架按行连续写出 Tile 的有效矩形，写入成功后按有效字节数通知，无需回收 DMA 票据。两种写入可以共同构成一个输出。例如 DMA 写前 640 B，TStore 写偏移 640 B 处的 4 行、每行 96 B，接收核只需等一个 1024 B 的门限。
 
@@ -107,7 +108,7 @@ wse::dma_wait_source(args, second);
 
 Host 把连续的输出编号压成区间。同一 Task 的所有 Block 按相同顺序读取相同输出时，共用一份等待表。`calendar.json` 的 `tensor_wait_bytes` 记录压缩后的表大小。`cores` 下每行对应一个消费 Block，`tensor_waits` 保留原始输入顺序和每个生产者的 Task、Block、输出参数下标、字节数及计数门限。每个 Core 只在第一次使用某个计数器时检查 Ready，`ready_checks` 统计实际条件数，不含重试。图描述与核内上下文布局已更新，模拟器、执行器和 Kernel 需要一起重编，编排接口保持不变。
 
-`waits` 保留逻辑前驱，`sync_waits` 只列出实际检查的完成字。同核串行的后继依靠日历行序，远端后继和无执行行的控制节点保留完成等待。异步发送可以晚于发起行结束，仍需等待目的端到达。接收核上的后继直接等待本核门限，记录在 `arrival_waits`。其他核上的显式后继通过 `sync_waits` 等待接收核在数据到达且发送行退出后发布的公共完成字。
+`waits` 保留逻辑前驱，`sync_waits` 只列出实际检查的完成字。同核串行的后继依靠日历行序，远端后继和无执行行的控制节点保留完成等待。独立通信行在最后一段 DMA 同步返回后才能结束。接收核上的后继直接等待本核门限，记录在 `arrival_waits`。其他核上的显式后继通过 `sync_waits` 等待接收核在数据到达且发送行退出后发布的公共完成字。
 
 单核 Task 由最后执行的行报告完成。跨核 Task 没有完成等待者且无需 Group 或同步启动时，可以省去完成字。开启采集时，WSEsim 在 Host 逐 Block 统计，保留每个 Task 的准确完成事件。关闭采集后，所有核执行完本核日历、处理完控制节点并收齐发往本核的传输后会合，统一计入这类 Task 并核对总数。只有接收任务的核也要参加。
 
@@ -115,15 +116,15 @@ Host 把连续的输出编号压成区间。同一 Task 的所有 Block 按相�
 
 例如，同一核上的两个 512 B 落地槽分别从偏移 0 和 1024 开始。加上两个 4 B 计数器，图池至少需要 1544 B。即使两个生产者有完成依赖，640 B 池也会在启动前被拒绝。`wse_sram.json` 的 `intermediates` 用 `landing` 标出落地槽，其 `reused_from` 为空。
 
-本核单 Block 计算输出若只供一笔受管跨核发送读取，Host 可以为同核的这类输出静态分配输出环。按提交顺序循环使用槽位，确保同时存活的输出不会重叠。容量允许时保留双槽以重叠计算与发送。绕回原槽前，发起核回收该槽对应的所有在途发送票据。显式依赖发送完成的后继仍然等待目的端到达。目的端使用独立的落地槽。环的槽号记录在 `wse_sram.json` 的 `output_ring_slot`。独立输出环放不下时沿用通用规划，核内 DMA 的票据契约保持不变。
+本核单 Block 计算输出若只供一笔受管跨核发送读取，Host 可以为同核的这类输出静态分配输出环。按提交顺序循环使用槽位，确保同时存活的输出不会重叠。输出环深度由同时存活的输出数量决定。若生成和发送交替进行，一个槽即可周转。Host 保证同核发送行先于复用该槽的下一次写入，发送行返回时已回收本行全部 ticket。显式依赖发送完成的后继仍然等待目的端到达。目的端使用独立的落地槽。环的槽号记录在 `wse_sram.json` 的 `output_ring_slot`。独立输出环放不下时沿用通用规划，核内 DMA 的票据契约保持不变。
 
 多个 Task 绑定同一份 Group 声明时，普通 Task 布局已能放入图池的 Core 保留原布局。否则，输出环回绕可能让屏障成员等待一笔依赖同轮另一成员退出的发送。需要靠输出环满足容量限制时，即使图中没有 Tensor 等待，Host 也会把本核的发送与回绕顺序和 Group 轮次一起排程。
 
 Host 先按 Task 完成关系规划工作区地址。若图中存在 Tensor 等待且某核超出池容量，Host 会按首次使用顺序重排等大的普通存储，保持原有依赖。如果仍超预算且没有多个 Task 共用同一 Group 声明，Host 可以将全部 Block 都在该核的计算 Task 按提交顺序排入日历。在该行序下，Host 先按声明顺序放置等大的普通存储，仍超出容量时再按首次使用顺序尝试。核内行序只约束编排，不增加设备等待或独立计数器。多笔受管发送共用同一个源时，必须为其保留空间或通过原有依赖保证每笔发送都已完成。若仍放不下或日历出现环，框架在启动前报错。
 
-核间 SRAM 传输只允许源核发起 Push，目的核可以从本域 GM 预取片外 KV Cache。TLOAD、Gather 和标量解引用也只能读取本核的 SRAM。WSEsim 检测到非法读取后会拒绝同一 PE 本次调用后续的 DMA 提交、SA 初始化和发布、带通知的 TStore，并在 Kernel 返回时复查。四位 TStore 会读取目的字节，使用 `tstore_with_notify` 前应把四位数据打包成整字节 Tile。内核返回前须回收自行提交的 DMA 票据。无关的受管发送可以与本核后续计算重叠。
+核间 SRAM 传输只允许源核发起 Push，目的核可以从本域 GM 预取片外 KV Cache。TLOAD、Gather 和标量解引用也只能读取本核的 SRAM。WSEsim 检测到非法读取后会拒绝同一 PE 本次调用后续的 DMA 提交、SA 初始化和发布、带通知的 TStore，并在 Kernel 返回时复查。四位 TStore 会读取目的字节，使用 `tstore_with_notify` 前应把四位数据打包成整字节 Tile。内核返回前须回收自行提交的 DMA 票据。本核后续计算等待独立通信行结束，其他核可继续运行。
 
-同一个 Tensor 可以由多个 Task 分片写入。下面的两个生产者分别向 Core 2 写入 512 字节，消费者使用普通的 `add_input` 读取完整的 1024 字节。这里假定两个输入分别位于 Core 6 和 Core 7，生产 Kernel 对各自的输出 View 调用一次 `dma_with_notify`，传输 512 字节，目的偏移均为 0。
+同一个 Tensor 可以由多个 Task 分片写入。下面的两个生产者分别向 Core 2 写入 512 字节，消费者使用普通的 `add_input` 读取完整的 1024 字节。这里假定两个输入分别位于 Core 6 和 Core 7，生产 Kernel 对各自的输出 View 调用一次 `dma_with_notify_sync`，传输 512 字节，目的偏移均为 0。
 
 ```cpp
 rt_wse_bind_sram(3);
@@ -158,7 +159,7 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 
 ### 与算子内部集合通信的分工
 
-[算子内部集合通信方案](https://github.com/hw-native-sys/simpler/pull/3908)由算子持有私有缓冲区、接收计数器和 DMA ticket，并在返回前保证已声明输出可见。受管通信 Task 的计数器和 ticket 由 WSE 调度器持有，调度器在目的数据可见时放行读者。同一个 PE 首次提交私有 DMA 或进入 Collective 的 `has_tickets` 检查时，需要先回收该 PE 已发出的受管 ticket。Collective 要求空闲 PE，后续可以占满两个槽。即使有一个空槽也要完成交接。纯计算可与受管 DMA 重叠。切回受管通信前，算子必须释放私有 ticket，否则运行时拒绝发起新传输。
+[算子内部集合通信方案](https://github.com/hw-native-sys/simpler/pull/3908)由算子持有私有缓冲区、接收计数器和 DMA ticket，并在返回前保证已声明输出可见。独立通信 Task 在发送行内逐段提交并等待，每段只有一个局部 ticket。调度器负责接收端计数器和消费者放行。后续 InCore Kernel 启动时没有先前任务遗留的 ticket，集合通信仍可在本次调用内使用两个 DMA 槽位。若要在同一 PE 上穿插计算与传输，可在一个 Kernel 内使用异步 API，并在返回前调用 `dma_wait_source`。
 
 [混合执行用例](../../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)在同一张图内用 `rt_wse_tensor` 为 AllToAllV 声明 72 B 临时区，含 64 B 数据及各 4 B 的私有到达值和期望值。Host 将它和受管通信的 4 B 计数器放在同一个图池中。算子在组同步前初始化私有计数器，调度器初始化受管计数器。两条路径都通过同一个 `DmaPort` 收发，各自只消费自己提交的 ticket。
 
@@ -197,7 +198,7 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 
 Host 将存储根按 Core 分组，用[公共 Heap Planner](../../../../src/common/host_build_graph/host/heap_planner.h) 根据已有依赖判断能否复用。多个视图共享一个根。直到最后一次计算读取或 DMA 转发结束，整块存储都受保护。图外持有的缓冲始终排除在复用池之外。
 
-例如 M0 提交后，Core 0 可以计算独立任务 U。如果 M0 仍可能读取 Y，规划器给 U 分配独立槽。只有已有依赖能证明 Y 的所有读者都已结束时，才允许 U 复用 Y。容量不足时在启动前报告核号、可用容量、峰值和活跃 Tensor，并回滚本次申请。
+例如 Core 0 的通信行 M0 读取 Y，后续计算 U 在 M0 同步返回后执行。若 M0 是 Y 的唯一读者，输出环可把 Y 的槽位交给 U。若还有其他读者，规划器仍要证明每个读者先于覆盖写结束。容量不足时在启动前报告核号、可用容量、峰值和活跃 Tensor，并回滚本次申请。
 
 每核只有一个存储根时可以直接放置。多个根共有不超过 64 个使用任务时，Host 用一个 64 位掩码记录每条依赖路径上最近的本核使用者，把跨其他核的路径保留为这些使用者之间的依赖。公共规划器只需对缩小后的子图计算传递闭包。超过 64 个使用任务时仍使用完整依赖图。报告中的任务编号始终来自原图。
 
@@ -205,28 +206,26 @@ Host 将存储根按 Core 分组，用[公共 Heap Planner](../../../../src/comm
 
 ## 3. 计算与传输如何并行
 
-[PE 执行器](../../../../src/wse/runtime/host_build_graph/pe/pe_executor.cpp) 按队列执行。计算行沿用原有的线程映射与组同步，所有参与者完成后才发布计算结果。通信行则区分三个时刻。
+[PE 执行器](../../../../src/wse/runtime/host_build_graph/pe/pe_executor.cpp) 按队列执行。计算行沿用原有的线程映射与组同步，所有参与者完成后才报告 Block 完成。数据驱动的输出可以提前就绪。独立通信行遵循以下顺序。
 
-1. **提交完成。** 源 PE 通过 [ManagedDma](../../../../src/wse/runtime/host_build_graph/pe/communication.h) 发出各段并登记 ticket，随后可以执行无关计算。槽满时等待空槽。
+1. **源端同步发送。** 源 PE 对每段执行 `submit → wait_source`，回收本段 ticket 后再提交下一段。计算和通信共用 PE 退出检查。若仍有未消费的 ticket，运行失败，PE 不得报告 `WORKER_RETURN`。其他核不受本核同步等待的约束。
 2. **目的可读。** 发送行退役时登记本轮门限。行退役和 DMA 到达回调都会检查目的核的 `NotifySlot`。两者无论谁先发生，都要等发送行退役且累计字节数达到门限，才发布本轮就绪状态，每轮只发布一次。多个后继可以等待同一门限。例如 D 等 M0，M1 又等 D，D 只需等 M0，C 仍须等齐两笔写。
-3. **资源归还。** 每个 ticket 经 `wait_source` 消费一次。最后一个读者和转发任务完成后才允许复用相应存储。失败时停止新增提交，唤醒等待方，并在引擎排空后归还图池。
+3. **存储归还。** 最后一个读者和转发任务完成后才允许复用相应存储。运行取消时发送行可中止等待，后续 Task 不再启动。引擎排空已接受的请求后才归还图池。
 
 ### 当前算子怎样使用本核 SRAM
 
 以 DSv4.1 [Sparse Attention](../../../../tests/st/wse/host_build_graph/dsv41/operators/sparse_attn/kernels/incore/t134_sparse_attention.cpp) 为例，算子已在本核 SRAM 中分片填充 `kv_block`，通过内部 `block.sync()` 交给 QK 和 PV 共用。迁移时，算子可在本核 workspace 中安排这类内部临时数据。供其他 Task 读取的输出由 Simpler 单独绑定。多个计算参与者共同生成一个输出时，后继通信行按声明的区域发送一次。L1 中已有可读的同版本视图可直接绑定，重用其物理空间必须等最后一个计算或 DMA 读者结束。
 
-### 两核 AllGather → GEMM 的并发目标
+### 两核 AllGather → GEMM 的并发边界
 
-两核分别生产 X2、X6。PyPTO 提交两条相反方向的独立通信 Task，并把沿 M 维互不依赖的本地行和远端行表达为两个 GEMM。下图中每个提交框都是一条独立通信行。发送队列提交 DMA 后执行本地 GEMM，接收方在远端 GEMM 前等待所需数据。
+两核分别生产 X2 和 X6。PyPTO 提交两条相反方向的独立通信 Task，并把沿 M 维互不依赖的本地行和远端行表达为两个 GEMM。两条通信行可以在不同 Core 同时执行。假设 2→6 先完成，Core 2 可开始本地 GEMM，Core 6 仍在等待 6→2 传输。
 
 ```text
-Core 2  [生产 X2][提交 2→6][GEMM X2·W2][等 X6@2][GEMM X6·W2]
-DMA 2→6                   [传输 X2 ……]
-DMA 6→2                   [传输 X6 ………………]
-Core 6  [生产 X6][提交 6→2][GEMM X6·W6][等 X2@6][GEMM X2·W6]
+Core 2  [生产 X2][同步发送 2→6][GEMM X2·W2][等 X6@2][GEMM X6·W2]
+Core 6  [生产 X6][同步发送 6→2 ………………][GEMM X6·W6][GEMM X2·W6]
 ```
 
-若 2→6 先完成，Core 6 算完本地行即可消费 X2，不必等待自己发出的 X6。若前端只提供一次整块 GEMM，框架必须等齐其全部输入。任务划分和归约精度仍由前端决定。链内按静态顺序执行，Host 应把独立计算排在可能阻塞的等待之前。将来增加多链选择时，可复用同一组输入条件。
+Core 6 即使已收到 X2，也要先结束本核的发送行。Core 2 的远端 GEMM 仍须等待 X6 到达。如果把两个 GEMM 合成一个消费整块输入的 Task，就要先等齐全部输入。需要让同一 PE 在发送期间计算时，可在 InCore 内显式安排异步 DMA、独立计算和源端等待。
 
 ## 4. WriteWithNotify 的硬件语义与资源管理
 
@@ -292,23 +291,23 @@ Core 6  [生产 X6][提交 6→2][GEMM X6·W6][等 X2@6][GEMM X2·W6]
 - 为每个到达事件指定一个等待者。`Wait(spr_id)` 成功返回清除就绪位并保证后续读可见。通过本核已有的有序执行或 release/acquire 交接，把本批已就绪状态传给其他读者。最后一个读者退出后才能回收该记录，禁止重复消费同一 SPR 事件。
 - 读取完整 X 的任务等待 M0 和 M1 两个条件。若另一任务只读取 M0 写入的片段，它可以在 M0 到达后独立执行，后续读取完整 X 的任务复用 M0 的就绪状态。
 
-[接收端进度](../../../../src/wse/runtime/host_build_graph/pe/pe_executor.cpp)由源端完成本行提交和 DMA 完成回调共同触发。两条路径在同一把调度锁下检查目的核的等待记录，提交和字节门限都满足时消费一次并发布就绪。目的核四个 PE 都在 kernel 内时仍能推进。接收回调在目的核独立记录，`pe` 为空。二级及以上泳道把每段 DMA 的最后一次有效数据写入连到同一逻辑传输的就绪点，再从该点连到实际等待的 PE。五 Task 用例让接收核的 PE 0 和 1 空闲，只有 PE 2 和 3 消费。模拟器保守地保护源到目的端可见。
+[接收端进度](../../../../src/wse/runtime/host_build_graph/pe/pe_executor.cpp)由源端发送行退役和 DMA 完成回调共同触发。两条路径在同一把调度锁下检查目的核的等待记录，发送行退役且字节门限满足时消费一次并发布就绪。目的核四个 PE 都在 kernel 内时仍能推进。接收回调在目的核独立记录，`pe` 为空。二级及以上泳道把每段 DMA 的最后一次有效数据写入连到同一逻辑传输的就绪点，再从该点连到实际等待的 PE。五 Task 用例让接收核的 PE 0 和 1 空闲，只有 PE 2 和 3 消费。模拟器保守地保护源到目的端可见。
 
 ### 分开跟踪源可复用、目的可读与最后使用
 
 | 事件 | 可以做什么 | 不能推断什么 |
 | ---- | ---------- | ------------ |
-| DMA 描述符被接收，返回本地 ticket | 记录在途读者。完成本行提交汇合后可执行独立工作 | 源已读完、目的已可读 |
+| DMA 描述符被接收，返回本地 ticket | 显式异步 API 可在本次 Kernel 内穿插独立计算。同步 API 继续等待本笔源端完成 | 源已读完、目的已可读 |
 | `DmaWaitSource(ticket)` 返回 | 该请求不再读取源，所有 DMA 和本地读者结束后可覆盖源 | 目的端已写入且数据可见 |
 | LSU 直发 `WriteWithNotify` 返回 | 该笔源数据已被本地接收，按源读者规则管理复用 | 对端已写入 |
 | 目的端 `Wait(spr_id)` 返回 | 本轮所需的对应 SRAM 写可见，满足其他依赖后可读 | 所有读者已用完 |
 | 最后一个消费和转发读者结束 | 满足下一轮写入约束后可复用落地槽 | 计数器和通知通道已经清空 |
 
-Host 按物理区间检查别名，覆盖源之前对仍在读取该区间的所有 ticket 执行 `DmaWaitSource` 或验证等价的完成条件。跨 PE 复用须显式传递读完的先后关系。日历 tick 不同无法证明异步搬运已结束。转发中的落地槽也属于 DMA 源，必须受相同保护。
+Host 按物理区间检查别名，源 PE 在覆盖之前对仍在读取该区间的所有 ticket 执行 `DmaWaitSource` 或验证等价的完成条件。跨 PE 复用须显式传递读完的先后关系。日历 tick 不同无法证明异步搬运已结束。转发中的落地槽也属于 DMA 源，必须受相同保护。
 
-[现有模拟器](../../../../src/wse/platform/sim/host/dma_engine.cpp) 在最后一次字节累加后发布发送侧 `DmaEvent`。用它等待源释放是保守实现，可能延长源占用。评估双缓冲或跨任务复用时，应独立模拟“DMA 已取完且不再读源”。允许源释放早于远端可读。若模拟器仍要从源地址执行后续复制，就不能提前报告源释放。
+[现有模拟器](../../../../src/wse/platform/sim/host/dma_engine.cpp) 在最后一次字节累加后写入发送端完成字。用它等待源释放是保守实现，可能延长源占用。评估双缓冲或跨任务复用时，应独立模拟“DMA 已取完且不再读源”。允许源释放早于远端可读。若模拟器仍要从源地址执行后续复制，就不能提前报告源释放。
 
-当前 wsesim 每 Core 的四个 PE 共用一台引擎，每个 PE 有两个描述符槽。[DmaPort](../../../../src/wse/platform/include/wse/dma_types.h) 的 `test` 只查询状态，`wait_source` 同时消费 ticket 和归还对应槽。调度器轮询自己持有的 ticket，可以乱序回收。取消后停止提交，等待中的 PE 可以退出。引擎在解绑前排空所有已接受的请求，然后才能复用 SRAM。
+当前 wsesim 每 Core 的四个 PE 共用一台引擎，每个 PE 有两个描述符槽。[DmaPort](../../../../src/wse/platform/include/wse/dma_types.h) 的 `test` 只查询状态，`wait_source` 同时消费 ticket 和归还对应槽。独立通信行只持有当前段的 ticket。计算 Kernel 可显式使用两个异步槽位，在本次调用内分别回收。取消后停止提交，等待中的 PE 可以退出。引擎在解绑前排空所有已接受的请求，然后才能复用 SRAM。
 
 ### 多轮与错误处理
 
@@ -351,7 +350,7 @@ python -m pytest tests/st/wse/host_build_graph/dma/test_dma_exchange.py --platfo
 | 每核分配 | 在接收核申请 1024 B workspace 并写入首尾保护值，运行后确认未被覆盖。其余核的 workspace 占用为 0 B。交错申请和释放固定区间、图池和多个 workspace，检查对齐和空洞复用 |
 | 区间边界 | 固定权重与在用空间重叠、重复提交或连续空闲空间不足时拒绝申请，并保留原有分配。Runtime 保留区始终排除在应用窗口之外 |
 | 同核空间复用 | 在 Core 0 仅留一个对齐的 2048 B 空槽。Y 和同大小的后继临时量有明确先后时复用该槽。延迟 M0 取数时，后继不能提前覆盖 Y。若要求两者同时存活则报告容量不足 |
-| 复用不牺牲并发 | 给 Core 0 留出两个槽，暂停 M0 取数。独立计算 U 应能在另一槽完成，规划前后任务前驱和等待集合不变。再用已有依赖保证读完，验证可复用原槽 |
+| 输出环深度 | 对交替生成和发送的三个输出，即使有双槽容量也只需一槽。若先生成两个输出再发送，单槽预算应被拒绝 |
 | 公共规划器回归 | 扩展公共模块时重跑 [HBG Heap Planner 单测](../../../../tests/ut/cpp/common/host_build_graph/test_hbg_heap_planner.cpp)，保留 A5 的单域分配与回退语义。WSE 在不同核使用相同偏移时，物理地址应分别落在各自的 SRAM 窗口内 |
 | 目的槽与并发运行 | 延迟 C 或从 X 转发的 DMA，下一轮发送不得覆盖旧 X。并发调用不得占用相同的活跃区间，结束或取消并排空后图内槽位可再次安全使用 |
 | 容量与重绑 | 单核容量不足、固定范围冲突或步幅越界时在下发前失败并回滚。改变图内分配的基址后，源、目的和计算实参一致更新，其他核的空闲容量不能掩盖本核超限 |
@@ -360,19 +359,19 @@ python -m pytest tests/st/wse/host_build_graph/dma/test_dma_exchange.py --platfo
 | 混合搬运 | 同址直接绑定不发 DMA。M1 本地复制时仅 M0 贡献 2048 B。分别推迟本地复制和远端写，C 都不得早读。自管 DMA 不重复生成或重复计数 |
 | 合法性与死锁 | 缺失片段、重复写、重复归属、越界、跨轮别名、门限溢出和无法解除的等待环均在下发前报错，指出任务及区间 |
 | 参与集合与计算汇合 | 使用现有算子的真实放置，延迟最后一个计算参与者。首次受管发送和本行参与者的下一项均不得提前。无输出时同样检查，非参与者无需报到 |
-| 提交与完成分离 | 让 D 依赖 M0 完成，M1 再依赖 D，C 消费整块 X。暂停 M0 的目的写，源核仍可执行无关计算，D 必须等待。恢复写入后 D 只等 M0 就能启动，C 仍须等 M1 |
-| 同一执行队列内的重叠 | 参考 [copy_gate.cpp](../../../../tests/st/wse/host_build_graph/dma/copy_gate.cpp) 暂停 6→2 的 DMA。提交后 Core 6 可执行本地 GEMM，收到 2→6 后可执行远端 GEMM。Core 2 的远端 GEMM 仍等待 |
-| 槽位与源释放 | 提交槽满时只等待必要的空槽。乱序完成后逐一回收。同一 PE 进入集合通信前完成受管 ticket 交接。扇出时所有源读者结束才能覆盖 |
+| 提交与完成分离 | 让 D 依赖 M0 完成，M1 再依赖 D，C 消费整块 X。暂停 M0 的目的写，M0 和 D 均不能完成。恢复后 D 等 M0 即可启动，C 仍须等 M1 |
+| 同核行序与跨核进度 | 6→2 的 DMA 回收 ticket 后才能执行本核下一行。接收核可在发送期间执行独立工作，包括进入等候私有 DMA 的 Kernel |
+| 槽位与源释放 | 每段提交后先回收对应的 ticket，再提交下一段。发送行退役后同一 PE 可直接进入集合通信。扇出时所有源读者结束才能覆盖 |
 | 通知与多读者 | 192 B 拆为 64+128，两种顺序、晚订阅、重试均只通知一次。共享副本只消费一次 SPR。独立消费 A 时，B 先到不能满足 A |
 | 描述符与步幅 | 逐段核对源、目的地址和行距。4 行各 128 B、目的行距 160 B 拆 4 段，只计 512 B。保护区不变，地址溢出与计数器重叠不能通过 |
 | 跨轮与取消 | 延迟最后一个读者或信用，下一轮不得覆盖槽。部分提交失败、参与者失败和运行退出均能解除等待并安全排空，后续运行不受污染 |
 
 用受控事件的先后关系判定并发正确性。在 `calendar.json` 中导出每个 Task 的类型、前驱、执行行、控制等待、数据等待和视图绑定。在 [wse_sram.json](../../../../src/wse/docs/sram.md#runtime-reservation) 中导出每核图池范围、计数器终值、包含 workspace 的固定占用、中间 Tensor 的存储 ID、版本、槽偏移、保留字节、首次写、最后使用、复用对象与峰值。以 `(run, transfer_id, generation, segment)` 关联 `wse_events.jsonl` 与 [DMA 泳道](../../../../src/wse/docs/sram.md#trace-application-and-runtime-memory-in-wsesim)，核对计算汇合、提交、源释放、目的可见、SPR 消费和槽回收。
 
-[阶段一用例目录](../../../../tests/st/wse/host_build_graph/write_notify/)按验证对象组织。`test_write_notify.py` 检查五 Task 的绑定表和分段请求。`handoff` 检查外部 X 的存续期。`validation` 检查容量、步幅、跨 Block 访问和非法图。`overlap` 暂停真实 DMA 取数，检查独立 GEMM 与转发的推进顺序。`rounds` 交换到达次序并连续使用两轮。`progress` 检查私有 DMA 和受管 DMA 混排。`partial` 与 `recovery` 覆盖取消、参与者失败和恢复。`query` 检查 DSv4.1 Query 分片、扇出与消费端布局。
+[阶段一用例目录](../../../../tests/st/wse/host_build_graph/write_notify/)按验证对象组织。`test_write_notify.py` 检查五 Task 的绑定表和分段请求。`handoff` 检查外部 X 的存续期。`validation` 检查容量、步幅、跨 Block 访问和非法图。`overlap` 核对双向传输、本核 GEMM 和转发的执行顺序。`rounds` 交换到达次序并连续使用两轮。`progress` 检查私有 DMA 和受管 DMA 混排。`partial` 与 `recovery` 覆盖取消、参与者失败和恢复。`query` 检查 DSv4.1 Query 分片、扇出与消费端布局。
 
 ### 后续优化
 
 下一步在 DSv4.1 MLA Prolog 中选取包含投影和 Query 交付的真实算子，固定同一组输入、权重和核映射，对照手工布局与受管布局。逐项核对输出、含计数器在内的每核峰值 SRAM、复用槽位和 DMA 有效字节总量。现有 K216 用例从已投影的 Query 开始，Retrieval 用例继续覆盖原有放置路径。
 
-首版以独立通信行的功能正确性和可观察的计算通信重叠为验收目标。待基线跑通并测得调度成本后，再评估把 DMA 提交放到生产行末尾以减少一次行调度，以及跨 Task 共享计数器、提前订阅和连续段合并。这些优化均不属于首版验收条件。
+独立通信行以逐段同步、源存储安全复用和接收端独立就绪为验收目标。待基线跑通并测得调度成本后，再评估把 DMA 提交放到生产行末尾以减少一次行调度，以及跨 Task 共享计数器、提前订阅和连续段合并。这些优化均不属于首版验收条件。

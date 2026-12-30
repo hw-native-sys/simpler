@@ -24,8 +24,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto dst = address(1);
     const auto counter = dst + 64;
     if (get_core_id() == 6) {
-        const auto event = wse::dma_submit(args, {dst, address(0), 1, 64, 0, 0, counter});
-        wse::dma_wait_source(args, event);
+        wse::dma_copy_sync(args, {dst, address(0), 1, 64, 0, 0, counter});
         return;
     }
     const auto ready = wse::dma_subscribe(args, counter, 64);

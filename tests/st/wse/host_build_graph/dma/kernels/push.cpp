@@ -53,8 +53,8 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
     wait_for(signals.ready, 1);
-    const auto contiguous = wse::dma_submit(args, {address(1), address(0), 1, 512, 512, 512});
-    const auto strided = wse::dma_submit(args, {address(2), address(0), 4, 128, 128, 160, notice});
+    const auto contiguous = wse::dma_copy_async(args, {address(1), address(0), 1, 512, 512, 512});
+    const auto strided = wse::dma_copy_async(args, {address(2), address(0), 4, 128, 128, 160, notice});
     wait_for(signals.consumed, 1);
     wse::dma_wait_source(args, strided);
     wse::dma_wait_source(args, contiguous);

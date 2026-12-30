@@ -18,7 +18,7 @@
 
 namespace {
 constexpr uint32_t row_bytes = 16, rows = 4, total = rows * row_bytes;
-enum class Trial { REJECT_SECOND, CANCEL_FULL, SUBMIT_FIRST, ARRIVE_FIRST };
+enum class Trial { REJECT_SECOND, CANCEL_FIRST, LEAK_LAST, RETIRE_FIRST, ARRIVE_FIRST };
 
 struct Wire {
     WseGraphDescriptor descriptor{};
@@ -81,7 +81,7 @@ void trial(
     Trial mode, wse::DmaEngine &engine, const std::vector<wse::SramAllocation> &windows, const wse::SramRegion *regions,
     Wire &wire
 ) {
-    const bool success = mode == Trial::SUBMIT_FIRST || mode == Trial::ARRIVE_FIRST;
+    const bool success = mode == Trial::RETIRE_FIRST || mode == Trial::ARRIVE_FIRST;
     const auto &t = wire.transfer.transfer;
     auto *counters = reinterpret_cast<uint32_t *>(wire.pool.base + wire.pool.bytes) - wire.pool.counter_count;
     const auto *counter = counters + wire.transfer.counter_id;
@@ -103,9 +103,17 @@ void trial(
     };
     wse::DmaPort ports[2]{engine.port(), {}};
     SubmitGate gate{ports[0], mode};
-    if (mode == Trial::REJECT_SECOND || mode == Trial::ARRIVE_FIRST) {
+    if (mode == Trial::REJECT_SECOND || mode == Trial::ARRIVE_FIRST || mode == Trial::LEAK_LAST) {
         SubmitGate::active = &gate;
         ports[0].submit = SubmitGate::submit;
+    }
+    if (mode == Trial::LEAK_LAST) {
+        // A faulty port completes the last copy but fails to release its slot.
+        ports[0].wait_source = [](void *engine, wse::DmaEvent event) {
+            auto &gate = *SubmitGate::active;
+            if (gate.calls != rows) gate.raw.wait_source(engine, event);
+        };
+        allow_exit.set_value();
     }
     char error[256]{};
     auto admitted = windows;
@@ -146,18 +154,18 @@ void trial(
     assert(pool != sections + n);
     auto *slots = reinterpret_cast<wse::DmaDescriptor *>(pool->address);
     wse::DmaCompletionWord done[wse::DmaSlotsPerCore]{};
-    std::promise<void> begun, resume, full;
+    std::promise<void> begun, resume;
     auto open = resume.get_future().share();
     bool first = true;
     std::atomic<uint32_t> submitted{0}, completed{0};
     engine.bind(slots, done, {}, [&](const wse::DmaTraceEntry &e) {
-        if (e.phase == wse::DmaPhase::Submit && ++submitted == wse::DmaSlotsPerPe) full.set_value();
-        if (mode == Trial::SUBMIT_FIRST && e.phase == wse::DmaPhase::Begin && completed == rows - 1)
-            sender_retired.get_future().wait();
+        if (e.phase == wse::DmaPhase::Submit) ++submitted;
         if (e.phase == wse::DmaPhase::Complete) {
             ++completed;
+            // The completion word can release the sender before this receiver callback runs.
+            if (mode == Trial::RETIRE_FIRST && completed == rows) sender_retired.get_future().wait();
             const auto address = e.transfer.notify_address;
-            if (success && completed == rows) {
+            if (mode == Trial::ARRIVE_FIRST && completed == rows) {
                 // All bytes are visible, but neither a private counter nor ID 0 can publish ID 1.
                 wse_notify_visible(run, e.dst_core, wire.pool.base);
                 wse_notify_visible(run, e.dst_core, address - sizeof(uint32_t));
@@ -182,14 +190,16 @@ void trial(
 
     begun.get_future().wait();
     assert(counters[0] == 0);
-    if (mode == Trial::REJECT_SECOND) gate.second.get_future().wait();
-    else full.get_future().wait();
     wait_until_readers_block(run);
-    assert(!reads && !completed && !__atomic_load_n(counter, __ATOMIC_ACQUIRE));
-    if (mode == Trial::REJECT_SECOND) gate.release.set_value();
-    else if (mode == Trial::CANCEL_FULL) wse_cancel_run(run);
-    else {
-        resume.set_value();
+    assert(submitted == 1 && !reads && !completed && !__atomic_load_n(counter, __ATOMIC_ACQUIRE));
+    if (mode == Trial::CANCEL_FIRST) wse_cancel_run(run);
+    else resume.set_value();
+    if (mode == Trial::REJECT_SECOND) {
+        gate.second.get_future().wait();
+        assert(submitted == 1 && !reads && __atomic_load_n(counter, __ATOMIC_ACQUIRE) == row_bytes);
+        gate.release.set_value();
+    }
+    if (success) {
         // The two-PE consumer has no Tensor outputs or successors. Delay PE 1
         // and verify that PE 0 cannot retire the row even in this terminal case.
         if (entered.get_future().wait_for(std::chrono::seconds(10)) != std::future_status::ready)
@@ -212,13 +222,13 @@ void trial(
 
     threads.join();
     assert(threads.all(success ? 0 : -1));
-    if (!success) {
+    if (mode == Trial::CANCEL_FIRST) {
         // PE cancellation does not retire the accepted DMA prefix.
         assert(!reads && !completed && !wse_completed_tasks(run));
         resume.set_value();
     }
     engine.unbind();
-    const auto committed = success ? rows : mode == Trial::REJECT_SECOND ? 1u : wse::DmaSlotsPerPe;
+    const auto committed = success || mode == Trial::LEAK_LAST ? rows : 1u;
     assert(submitted == committed && completed == committed);
     assert(__atomic_load_n(counter, __ATOMIC_ACQUIRE) == committed * row_bytes);
     for (uint32_t i = 0; i < total; ++i)
@@ -290,6 +300,7 @@ int main() {
         wire.tensors[i] = simpler::hbg::make_tensor_external(sram[i], shape, 1, DataType::UINT8);
     }
     wse::DmaEngine engine(0, windows, {}, 1);
-    for (auto mode : {Trial::REJECT_SECOND, Trial::CANCEL_FULL, Trial::SUBMIT_FIRST, Trial::ARRIVE_FIRST})
+    for (auto mode :
+         {Trial::REJECT_SECOND, Trial::CANCEL_FIRST, Trial::LEAK_LAST, Trial::RETIRE_FIRST, Trial::ARRIVE_FIRST})
         trial(mode, engine, windows, regions, wire);
 }

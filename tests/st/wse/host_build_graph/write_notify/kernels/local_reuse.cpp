@@ -10,7 +10,7 @@
  */
 #include "orchestration_api.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 6}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 5}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_wse_bind_sram(3);
@@ -21,7 +21,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto packet = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
     const auto &source = args.tensor(0).ref();
 
-    // The transfer holds a managed ticket on PE 0 but does not touch A or C.
+    // The synchronous transfer does not touch A or C.
     CoreTaskArgs move, produce, replace, send, result;
     move.add_input(source);
     move.add_output(args.tensor(1).ref());
@@ -30,10 +30,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     produce.add_output(a);
     rt_submit_wse_task(0, produce, {.placement = {{6}}});
 
-    // This Block reuses A's local slot and opens the unrelated DMA gate.
+    // This Block reuses A's local slot.
     replace.add_input(source, source);
     replace.add_output(c);
-    replace.add_scalar(args.scalar<int32_t>(0), 0);
+    replace.add_scalar(0, 0);
     rt_submit_wse_task(1, replace, {.placement = {{6}}});
     send.add_input(c);
     send.add_output(packet);

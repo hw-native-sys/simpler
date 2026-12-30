@@ -104,10 +104,10 @@ In `calendar.json`, `waits` preserves all logical Task dependencies.
 Each row's `sync_waits` lists the completion words it actually checks.
 A later row on the same Core observes a local producer's retirement
 through row order. Remote consumers and rowless controls retain their
-waits. A managed push can outlive its issuing row. A successor on the
+waits. A managed push releases its source within its issuing row. A successor on the
 destination Core waits on its local threshold in `arrival_waits`.
 An off-Core successor waits on the completion word published by
-that destination once both submission and arrival have finished.
+that destination once the sending row retires and the byte threshold is met.
 
 A local Task reports completion on its last calendar row, even when
 Block IDs run out of order. If a completion word is needed, that row
@@ -135,10 +135,10 @@ DMA has separate completion points:
   before returning. WSEsim waits for the copy, but source release is not
   the receiver's notification. A receiver using `dma_wait_notify` can
   observe the destination byte threshold before the issuer consumes its ticket.
-- For a managed `WRITE_WITH_NOTIFY`, the source row can retire after
-  submission. The receiver completes the communication Task only after
-  submission and destination visibility at the requested byte threshold.
-  The scheduler reclaims source tickets separately.
+- For a single managed `WRITE_WITH_NOTIFY`, the PE submits one segment at
+  a time and waits for its ticket before continuing. The next row on
+  the source Core cannot overlap the send. The destination publishes
+  completion after row retirement and the requested byte threshold.
 - A [data-driven output](sram.md#data-driven-kernel-outputs) notification
   can release readers of that view while its producer is still running.
   It does not complete the producer Task or satisfy ordinary control edges.

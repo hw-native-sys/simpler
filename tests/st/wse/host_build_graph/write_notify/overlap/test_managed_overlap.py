@@ -6,10 +6,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Force a pending managed DMA while its issuing PE computes and then consumes the reverse transfer."""
+"""Verify synchronous sends, reverse traffic and forwarding across four Cores."""
 
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -23,7 +22,6 @@ pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(1),
-    pytest.mark.skipif(sys.platform != "linux", reason="The DMA copy gate uses Linux LD_PRELOAD"),
 ]
 
 # WseEventKind IDs persisted in wse_events.jsonl.
@@ -37,8 +35,8 @@ def build_overlap(platform):
         platform,
         Path(__file__).parent / "kernels",
         "orchestration.cpp",
-        [D.IN] * 3 + [D.OUT] * 4 + [D.SCALAR],
-        [("gemm.cpp", [D.IN, D.OUT, D.SCALAR])],
+        [D.IN] * 3 + [D.OUT] * 4,
+        [("gemm.cpp", [D.IN, D.OUT])],
         pools=((6, 2 * 1024 + 256 + 4), (2, 4096), (36, 4096), (72, 4096)),
     )
 
@@ -75,17 +73,14 @@ def _check_events(output):
 
     for task in (a, b, e, f):
         submitted = single(task, COMM_SUBMITTED)
-        assert submitted["seq"] < single(task, COMM_ARRIVED)["seq"]
-        assert submitted["seq"] < single(task, COMM_RELEASED)["seq"]
+        assert submitted["seq"] < single(task, COMM_RELEASED)["seq"] < single(task, COMM_ARRIVED)["seq"]
     dma = json.loads((output / "chip_swimlane_records.json").read_text())["dma_records"]
     (begin,) = [r for r in dma if r["phase"] == "begin" and r["core_id"] == 6]
-    assert single(a, COMM_SUBMITTED)["seq"] < single(local, THREAD_BEGIN)["seq"]
+    assert single(a, COMM_RELEASED)["seq"] < single(local, THREAD_BEGIN)["seq"]
     assert single(local, THREAD_END)["seq"] < single(reverse, THREAD_BEGIN)["seq"]
     assert single(publish, TASK_DONE)["seq"] < single(reverse, THREAD_BEGIN)["seq"]
     assert single(b, COMM_ARRIVED)["seq"] < single(reverse, THREAD_BEGIN)["seq"]
-    # The reverse GEMM opens the gate after writing its output and before it returns.
-    assert single(reverse, THREAD_BEGIN)["monotonic_ns"] <= begin["monotonic_ns"]
-    assert begin["monotonic_ns"] <= single(a, COMM_ARRIVED)["monotonic_ns"]
+    assert begin["monotonic_ns"] <= single(a, COMM_RELEASED)["monotonic_ns"]
     assert single(a, COMM_ARRIVED)["seq"] < single(d, THREAD_BEGIN)["seq"]
     assert single(d, THREAD_END)["seq"] < single(e, COMM_SUBMITTED)["seq"]
     assert single(e, COMM_ARRIVED)["seq"] < single(f, COMM_SUBMITTED)["seq"]
@@ -93,7 +88,7 @@ def _check_events(output):
     assert single(f, COMM_ARRIVED)["seq"] < single(downstream, THREAD_BEGIN)["seq"]
 
 
-def _run(worker, handle, gate, output):
+def _run(worker, handle, output):
     memory = worker.device_memory()
     inputs = memory.alloc_local([6, 2, 36], shape=(64,), dtype=DataType.FLOAT32)
     early = memory.alloc_local([6], shape=(128,), dtype=DataType.FLOAT32)
@@ -108,7 +103,6 @@ def _run(worker, handle, gate, output):
         args.add_tensor(dst.tensor((64,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
     for dst in late:
         args.add_tensor(dst.tensor((128,), DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
-    args.add_scalar(gate)
     config = scenes.capture_config(output)
     worker.submit(handle, args, config).wait(timeout=60)
     squares = values @ values.transpose(0, 2, 1)
@@ -123,12 +117,7 @@ def _run(worker, handle, gate, output):
     memory.free_local(early + late + inputs)
 
 
-def test_managed_overlap(tmp_path, st_platform, st_device_ids, pytestconfig):
-    scenes.run_with_dma_gate(__spec__.name, pytestconfig.rootpath, tmp_path, st_platform, st_device_ids[0])
-
-
-if __name__ == "__main__":
-    platform, device, output = scenes.dma_scene_args()
-    program = build_overlap(platform)
-    with scenes.dma_worker(platform, device) as (worker, gate):
-        _run(worker, worker.register(program), gate, output)
+def test_synchronous_forwarding(tmp_path, st_platform, st_device_ids):
+    program = build_overlap(st_platform)
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        _run(worker, worker.register(program), tmp_path)

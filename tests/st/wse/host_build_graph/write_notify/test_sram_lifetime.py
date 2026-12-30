@@ -10,7 +10,6 @@
 
 import json
 import os
-import sys
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -306,7 +305,7 @@ def _ring_program(platform, capacity):
     )
 
 
-def _run_ring(worker, program, tmp_path, mode, capfd=None):
+def _run_ring(worker, program, tmp_path, mode, capfd=None, *, exhausted=False):
     handle = worker.register(program)
     memory = worker.device_memory()
     bufs = [memory.alloc_local([c], shape=(512,), dtype=DataType.UINT8)[0] for c in (2, 6, 6, 1, 1, 1)]
@@ -314,7 +313,7 @@ def _run_ring(worker, program, tmp_path, mode, capfd=None):
     data = [bytearray([value] * 512) for value in (5, 17, 43)]
     for addr, payload in zip(bufs[:3], data):
         worker.copy_to(addr, payload)
-    if mode < 0:
+    if exhausted:
         with pytest.raises(RunPreparationRefused):
             worker.submit(handle, args).wait(timeout=60)
         assert "WSE SRAM exhausted Core 6" in capfd.readouterr().err
@@ -338,7 +337,7 @@ def test_ring_reuse_after_managed_dma(tmp_path, st_platform, st_device_ids, capf
     """One output slot is safe for three generations, including failure on a leaked ticket."""
     program = _ring_program(st_platform, 1540)
     with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
-        _run_ring(worker, program, tmp_path, mode, capfd)
+        _run_ring(worker, program, tmp_path, mode, capfd, exhausted=mode < 0)
     if mode:
         return
 
@@ -360,15 +359,38 @@ def test_ring_reuse_after_managed_dma(tmp_path, st_platform, st_device_ids, capf
         assert reclaimed["seq"] < writer["seq"]
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="The DMA copy gate uses Linux LD_PRELOAD")
-def test_local_reuse_with_managed_dma(tmp_path, st_platform, st_device_ids, pytestconfig):
-    """A compute-only Block can retire while its PE has an unrelated managed transfer."""
-    scenes.run_with_dma_gate(__spec__.name, pytestconfig.rootpath, tmp_path, st_platform, st_device_ids[0])
+def test_local_reuse_with_managed_dma(tmp_path, st_platform, st_device_ids):
+    """A synchronous transfer releases its ticket before independent local reuse."""
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "local_reuse.cpp",
+        [D.IN, D.OUT, D.OUT],
+        [
+            ("copy.cpp", [D.IN, D.OUT]),
+            ("slot_writer.cpp", [D.IN, D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+            ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
+        ],
+        pools=((6, 640), (2, 640)),
+    )
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        handle = worker.register(program)
+        memory = worker.device_memory()
+        bufs = [memory.alloc_local([core], shape=(512,), dtype=DataType.UINT8)[0] for core in (6, 2, 2)]
+        args = byte_args(bufs)
+        data = bytearray([19] * 512)
+        worker.copy_to(bufs[0], data)
+        worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=15)
+        for dst in bufs[1:]:
+            actual = bytearray(512)
+            worker.copy_from(actual, dst)
+            assert actual == data
+        memory.free_local(bufs)
     _, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
 
     def stamp(task, kind):
-        (time,) = [event["monotonic_ns"] for event in events if event["task"] == task and event["kind"] == kind]
-        return time
+        (seq,) = [event["seq"] for event in events if event["task"] == task and event["kind"] == kind]
+        return seq
 
     # Core 6 retires its previous row before advancing. No signal or wait is needed.
     cal = json.loads((tmp_path / "calendar.json").read_bytes())
@@ -376,18 +398,18 @@ def test_local_reuse_with_managed_dma(tmp_path, st_platform, st_device_ids, pyte
     mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
     first, second = [r for r in mem["intermediates"] if r["core"] == 6]
     assert first["address"] == second["address"] and not cal["waits"][2]
-    assert stamp(0, 29) <= stamp(1, 16) <= stamp(1, 5) <= stamp(2, 16) <= stamp(0, 31)
+    assert stamp(0, 29) < stamp(0, 31) < stamp(0, 28) < stamp(1, 16) < stamp(1, 5) < stamp(2, 16)
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="The DMA copy gate uses Linux LD_PRELOAD")
-def test_output_ring_overlap(tmp_path, st_platform, st_device_ids, pytestconfig):
-    """Compute into slot 1 while the first DMA still holds slot 0."""
-    scenes.run_with_dma_gate(__spec__.name, pytestconfig.rootpath, tmp_path, st_platform, st_device_ids[0], "ring")
+def test_output_ring_sync(tmp_path, st_platform, st_device_ids):
+    """Spare capacity does not force double buffering when source lifetimes do not overlap."""
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        _run_ring(worker, _ring_program(st_platform, 2564), tmp_path, 2)
     mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
     landing, *work = mem["intermediates"]
     assert landing["landing"] and "output_ring_slot" not in landing
-    assert [v["output_ring_slot"] for v in work] == [0, 1, 0]
-    assert [v["offset"] for v in work] == [1024, 2048, 1024]
+    assert [v["output_ring_slot"] for v in work] == [0, 0, 0]
+    assert [v["offset"] for v in work] == [1024, 1024, 1024]
     cal = json.loads((tmp_path / "calendar.json").read_bytes())
     assert cal["waits"] == [[], [], [1], [], [2, 3], [], [5]]
     sends = {r["task"]: r for r in cal["cores"][6] if r["task"] in (2, 4, 6)}
@@ -403,40 +425,17 @@ def test_output_ring_overlap(tmp_path, st_platform, st_device_ids, pytestconfig)
         (n,) = [e["seq"] for e in events if e["task"] == task and e["kind"] == kind]
         return n
 
-    assert seq(2, 29) < seq(3, 16) < seq(2, 31) < seq(5, 16)
+    assert seq(2, 29) < seq(2, 31) < seq(3, 16) < seq(4, 31) < seq(5, 16)
     # Core 1 has no rows but must finish receiving the last push before STOP.
     (stop,) = [e["seq"] for e in events if e["kind"] == 10]
     assert not cal["cores"][1] and seq(6, 30) < seq(6, 6) < stop
 
 
-if __name__ == "__main__":
-    platform, device, output, *extra = scenes.dma_scene_args()
-    if extra == ["ring"]:
-        with scenes.dma_worker(platform, device) as (worker, gate):
-            _run_ring(worker, _ring_program(platform, 2564), output, gate)
-        sys.exit(0)
-    program = build_callable(
-        platform,
-        Path(__file__).parent / "kernels",
-        "local_reuse.cpp",
-        [D.IN, D.OUT, D.OUT, D.SCALAR],
-        [
-            ("copy.cpp", [D.IN, D.OUT]),
-            ("slot_writer.cpp", [D.IN, D.IN, D.OUT, D.SCALAR, D.SCALAR]),
-            ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]),
-        ],
-        pools=((6, 640), (2, 640)),
-    )
-    with scenes.dma_worker(platform, device) as (worker, gate):
-        handle = worker.register(program)
-        memory = worker.device_memory()
-        bufs = [memory.alloc_local([core], shape=(512,), dtype=DataType.UINT8)[0] for core in (6, 2, 2)]
-        args = byte_args(bufs, gate)
-        data = bytearray([19] * 512)
-        worker.copy_to(bufs[0], data)
-        worker.submit(handle, args, capture_config(output)).wait(timeout=15)
-        for dst in bufs[1:]:
-            actual = bytearray(512)
-            worker.copy_from(actual, dst)
-            assert actual == data
-        memory.free_local(bufs)
+def test_output_ring_live_pair(tmp_path, st_platform, st_device_ids):
+    """Two writes before the first send need two slots even when each send is synchronous."""
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        _run_ring(worker, _ring_program(st_platform, 2564), tmp_path, -1)
+    mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
+    work = [root for root in mem["intermediates"] if not root["landing"]]
+    assert [v["output_ring_slot"] for v in work] == [0, 1, 0]
+    assert [v["offset"] for v in work] == [1024, 2048, 1024]

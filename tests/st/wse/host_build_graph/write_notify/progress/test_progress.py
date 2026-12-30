@@ -66,7 +66,8 @@ def _check_handoff(path):
     assert submit["seq"] < sender["seq"]
     (arrival,) = [e for e in events if e["kind"] == COMM_ARRIVED]
     (release,) = [e for e in events if e["kind"] == COMM_RELEASED]
-    assert len(entered) == 2 and max(entered) < min(arrival["seq"], release["seq"])
+    assert len(entered) == 2
+    assert min(entered) < release["seq"] < arrival["seq"] < sender["seq"]
     managed, collective = _submissions(path)
     assert managed["request_id"] == release["request_id"]
     assert release["monotonic_ns"] <= collective["monotonic_ns"]

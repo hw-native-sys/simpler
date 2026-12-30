@@ -32,6 +32,15 @@ def _check_transfer_events(out, submits, dest):
     requests = {(e["core_id"], e["request_id"]) for e in submits}
     for group in (sent, released):
         assert {(e["core"], e["request_id"]) for e in group} == requests
+    for task, segments in ((2, 1), (3, 4)):
+        # A send consumes its own ticket before issuing another segment or retiring the row.
+        timeline = sorted((e["seq"], e["kind"], e["segment"]) for e in sent + released if e["task"] == task)
+        assert [(kind, index) for _, kind, index in timeline] == [
+            (kind, index) for index in range(segments) for kind in (29, 31)
+        ]
+        (returned,) = [e["seq"] for e in events if e["task"] == task and e["kind"] == 36]
+        (retired,) = [e["seq"] for e in events if e["task"] == task and e["kind"] == 28]
+        assert timeline[-1][0] < returned < retired
     assert all(e["generation"] == 0 for e in sent + ready + released)
     assert sorted((e["transfer_id"], e["core"], e["target"]) for e in ready) == [(2, dest, 2048), (3, dest, 1024)]
 

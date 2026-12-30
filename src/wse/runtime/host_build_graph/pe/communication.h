@@ -57,23 +57,4 @@ inline void validate_comm_row(
     }
 }
 
-// Each PE owns exactly DmaSlotsPerPe tickets. A compute kernel which does not
-// submit its own DMA can run with all managed tickets outstanding.
-struct ManagedDma {
-    struct Ticket {
-        DmaEvent event;
-        uint32_t task, segment, reclaim_before;
-    };
-    DmaPort raw;
-    Ticket tickets[PE_PER_CORE][DmaSlotsPerPe];
-    uint32_t core;
-    WseRun *run;
-    void issue(uint32_t pe, uint32_t task, const WseCommPlan &plan);
-    void reclaim_output(uint32_t writer);
-    void drain(uint32_t pe, uint32_t task = UINT32_MAX);
-    bool reap(uint32_t pe, uint32_t task = UINT32_MAX);
-    bool has_kernel_tickets(uint32_t pe);
-    DmaPort kernel_port();
-};
-static_assert(std::is_trivially_copyable_v<ManagedDma> && std::is_standard_layout_v<ManagedDma>);
 }  // namespace wse

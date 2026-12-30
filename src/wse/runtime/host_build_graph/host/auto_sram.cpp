@@ -607,8 +607,7 @@ void AutoSram::plan_output_ring(
         return roots_.at(a).users.front().task < roots_.at(b).users.front().task;
     });
 
-    // Keep enough positions to avoid a wrap before an earlier send can
-    // even be submitted. Allow two outstanding sends when the pool permits.
+    // Each send releases its source before the next local row can start.
     size_t head = 0, depth = 1;
     for (size_t i = 0; i < outputs.size(); ++i) {
         const auto first = roots_.at(outputs[i]).users.front().task;
@@ -617,7 +616,6 @@ void AutoSram::plan_output_ring(
         depth = std::max(depth, i + 1 - head);
     }
     if (depth > slots) return;
-    depth = std::max<size_t>(depth, std::min<uint64_t>(slots, DmaSlotsPerPe));
     peak = start + (depth - 1) * stride + width;
     for (size_t i = 0; i < outputs.size(); ++i) {
         auto &root = roots_.at(outputs[i]);
@@ -626,7 +624,7 @@ void AutoSram::plan_output_ring(
         if (i < depth) continue;
         const auto old = outputs[i - depth];
         const auto send = roots_.at(old).users.back().task;
-        records.ordinary.at(send).comm.reclaim_before = root.users.front().task;
+        records.ordinary.at(send).comm.next_writer = root.users.front().task;
         records.local_order.emplace_back(send, root.users.front().task);
     }
 }
@@ -753,7 +751,7 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
         }
         if (peak > capacity && !records.tensor_waits.empty() && !shared_group) {
             // Under pressure, let the packer use a fixed order of local kernels.
-            // A push may outlive its row and cannot participate in this chain.
+            // The output ring orders single sends separately from the kernel packing order.
             std::set<uint32_t> local;
             for (const auto &buffer : buffers) {
                 if (buffer.pinned) continue;
