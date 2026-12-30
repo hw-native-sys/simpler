@@ -80,6 +80,52 @@ class FixedDeviceMemory:
     _worker: Worker
     _worker_id: int
 
+    @property
+    def worker_id(self) -> int:
+        """Logical chip selector on the owning Worker, not a native dispatch slot."""
+        return self._worker._next_level_id(self._worker_id)
+
+    @property
+    def device_id(self) -> int:
+        """Physical Device selected by this chip, independent of its logical ID."""
+        return self._worker._fixed_memory_source_device(self._worker_id, -1)
+
+    def local_allocations(self) -> dict[CanonicalIdentity, tuple[FixedMemoryAddress, CanonicalIdentity, int, int]]:
+        """Snapshot local SRAM by identity: address, window identity, byte offset and reserved bytes.
+
+        Includes alignment padding in the reservation. The snapshot does not pin allocations.
+        """
+        from .buffer import FixedMemoryAddress  # noqa: PLC0415
+
+        worker = self._worker
+        source = self.device_id
+        with worker._fixed_memory_lock:
+            origins = {
+                window.identity: worker._fixed_global_windows.get((source, core))
+                for (device, core), window in worker._fixed_sram_windows.items()
+                if device == source
+            }
+            snapshot = {}
+            for key, (buffer, origin, offset, size) in worker._fixed_allocations.items():
+                if origin not in origins:
+                    continue
+                # The allocation buffer already includes the native offset; only the logical base needs it.
+                base = origins[origin]
+                address = FixedMemoryAddress(buffer, _global_base=None if base is None else base + offset)
+                snapshot[key] = (address, origin, offset, size)
+            return snapshot
+
+    def largest_local_block(self, coreid: int) -> int:
+        """Largest aligned byte count currently available to alloc_local, including input reservations."""
+        window = self.get_base_addr(coreid=coreid)
+        with self._worker._fixed_memory_lock:
+            occupied = self._worker._fixed_intervals(window)
+        cursor = largest = 0
+        for start, end in occupied:
+            largest = max(largest, start - cursor)
+            cursor = (max(cursor, end) + 127) // 128 * 128
+        return max(largest, window.nbytes - cursor) // 128 * 128
+
     def get_base_addr(
         self, memory: str | None = None, *, coreid: int | None = None, deviceid: int | None = None
     ) -> FixedMemoryAddress:

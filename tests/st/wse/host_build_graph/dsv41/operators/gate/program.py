@@ -36,7 +36,8 @@ class Program:
     def register(self, worker, args=None):
         signature = [D.INOUT] * 120 + [D.SCALAR] * 123
         if args is not None:
-            blocks = args.scalar_count() - 3
+            # EP2 appends six endpoint scalars without adding any frame tensors.
+            blocks = 120
             signature = [D.INOUT] * blocks + [D.IN] * (args.tensor_count() - blocks) + [D.SCALAR] * args.scalar_count()
         return worker.register(
             ChipCallable.build(
@@ -118,7 +119,10 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None):
 def _header(binding, *, group_ids):
     if len(group_ids) != 2 or len(set(group_ids)) != 2 or any(g not in range(8) for g in group_ids):
         raise ValueError("Gate requires two distinct groups")
-    return (group_ids[0] + 8 * group_ids[1], binding["capacity"], binding["external_rows"])
+    # The low word remains the single-rank external row count, even for peer rank zero.
+    config = binding.get("ep2_config")
+    control = binding["external_rows"] | ((config.peer_rank << 32) if config is not None else 0)
+    return (group_ids[0] + 8 * group_ids[1], binding["capacity"], control)
 
 
 def stage_views(binding, *, group_ids):

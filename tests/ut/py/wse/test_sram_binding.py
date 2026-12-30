@@ -70,6 +70,35 @@ def test_sram_view_keeps_original_allocation_and_strides():
         memory.free_local([allocation])
 
 
+def test_child_plans_keep_real_worker_ids_and_reject_sibling_views():
+    spec = WorkerSpec(3, children=[WorkerSpec(2, worker_id=25, device_id=0), WorkerSpec(2, worker_id=7, device_id=1)])
+    with Worker(spec, platform="wsesim", runtime="host_build_graph") as worker:
+        worker.init()
+        with SramBinding(worker) as binding:
+            plans = {node.worker_id: binding.for_child(node) for node in worker.topology.workers}
+            memory = plans[7].worker.device_memory()
+            available = memory.largest_local_block(2)
+            prefix = allocate(memory, 1)
+            binding.callback(memory.free_local, [prefix])
+            address = allocate(memory, 128)
+            binding.callback(memory.free_local, [address])
+            assert memory.largest_local_block(2) == available - 256
+            restored, origin, offset, reserved = memory.local_allocations()[address.identity]
+            assert (origin, offset, reserved) == (memory.get_base_addr(coreid=2).identity, 128, 128)
+            assert (restored.identity, restored.base) == (address.identity, address.base)
+            assert restored.global_addr == address.global_addr == memory.get_global_addr(coreid=2) + offset
+            assert (restored + 12).l2_addr == address.l2_addr + 12
+            assert address.identity not in worker.device_memory(worker_id=25).local_allocations()
+            view = writable(plans[7], restored, 128)
+            assert (view.worker_id, view.device) == (7, 1)
+            with pytest.raises(ValueError, match="another chip"):
+                plans[25].workspace(view, data=0)
+            plans[7].workspace(view, data=0)
+        binding.launch(lambda *_: None).wait(timeout=30)
+        binding.close()
+        assert memory.largest_local_block(2) == available
+
+
 def test_stale_tensor_rejected_after_address_reuse(worker):
     memory = worker.device_memory(worker_id=0)
     allocation = allocate(memory, 64)

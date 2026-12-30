@@ -24,7 +24,7 @@ def _usage(ranges, capacity, reserve):
     return used
 
 
-def _resident(model):
+def _resident(model, allocations):
     for shards in model.features.values():
         for ep in shards:
             yield "hidden", ep, 1024
@@ -58,7 +58,7 @@ def _resident(model):
             roots = scan.output_addresses["selected_positions"]
             assert len(roots) == 8
             for ep in roots.values():
-                frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
+                frame, origin, _, _ = allocations[ep.address.identity]
                 assert origin == model.windows[model.core_index[ep.core]].identity
                 assert ep.nbytes == 513 * 4 and 0 <= ep.address.base - frame.base <= frame.nbytes - ep.nbytes
         headers = {}
@@ -68,7 +68,7 @@ def _resident(model):
             for ep in outputs.values():
                 if layer < 20:
                     # C2 replicas are Scan frame slices. Check ownership and bounds, but charge the frame once.
-                    frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
+                    frame, origin, _, _ = allocations[ep.address.identity]
                     assert origin == model.windows[model.core_index[ep.core]].identity
                     assert 0 <= ep.address.base - frame.base <= frame.nbytes - ep.nbytes
                     continue
@@ -92,7 +92,8 @@ def audit_sram(model, config=None):
         reserve = 0
     assert len(windows) == 120 and all(w.nbytes + reserve == capacity for w in windows.values())
     spans = {key: [(model.application_bytes, model.receiver_bytes, "receivers")] for key in windows}
-    for buffer, origin, offset, size in model.worker._fixed_allocations.values():
+    allocations = model.worker.device_memory().local_allocations()
+    for buffer, origin, offset, size in allocations.values():
         assert buffer.base == windows[origin].base + offset and 0 < buffer.nbytes <= size
         spans[origin].append((offset, size, "allocation"))
     # Operator slices can share an allocation. Check them for aliases without charging them twice.
@@ -104,12 +105,12 @@ def audit_sram(model, config=None):
             for (_, core), view in workspace.items():
                 key = model.windows[model.core_index[core]].identity
                 assert view.window.identity == key and view.nbytes == 64 << 10
-                _, origin, start, size = model.worker._fixed_allocations[view.address.identity]
+                _, origin, start, size = allocations[view.address.identity]
                 assert origin == key and start <= view.offset <= start + size - view.nbytes
                 slices[key].append((view.offset, view.nbytes, name))
-    for name, ep, size in _resident(model):
+    for name, ep, size in _resident(model, allocations):
         window = model.windows[model.core_index[ep.core]]
-        frame, origin, _, _ = model.worker._fixed_allocations[ep.address.identity]
+        frame, origin, _, _ = allocations[ep.address.identity]
         assert origin == window.identity and ep.nbytes == size, name
         assert frame.base == ep.address.base and frame.nbytes == size, name
         slices[origin].append((ep.address.base - window.base, size, name))

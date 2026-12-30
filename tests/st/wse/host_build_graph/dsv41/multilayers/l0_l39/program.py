@@ -11,6 +11,7 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+from itertools import zip_longest
 from pathlib import Path
 from typing import NamedTuple
 
@@ -47,6 +48,15 @@ class Step(NamedTuple):
 def schedule():
     """Resolve the cache and selection producers independently of the residual edge."""
     return tuple(Step(i, *layer_sources(i)) for i in range(40))
+
+
+def layer_samples(steps, samples):
+    """Stream exactly one sample per step, including when samples is a generator."""
+    missing = object()
+    for step, sample in zip_longest(steps, samples, fillvalue=missing):
+        if step is missing or sample is missing:
+            raise ValueError("expected exactly one sample per backbone step")
+        yield step, sample
 
 
 def _placements(i):
@@ -148,7 +158,7 @@ class Backbone:
     def _check_sram(self):
         # Cache replicas and Scan outputs are included in the allocator high-water mark.
         high = {}
-        for _, origin, start, size in self.worker._fixed_allocations.values():
+        for _, origin, start, size in self.worker.device_memory().local_allocations().values():
             high[origin] = max(high.get(origin, 0), start + size)
         for core, window in zip(self.cores, self.windows, strict=True):
             end = high.get(window.identity, 0)
@@ -235,7 +245,7 @@ def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundar
     batch = None
     try:
         with SramBinding(worker) as batch:
-            for step, (inputs, remote) in zip(model.steps, samples, strict=True):
+            for step, (inputs, remote) in layer_samples(model.steps, samples):
                 if step.layer == 0 and boundary is not None:
                     x, pre_mix = boundary
                     if x.shape != (8, 4, 5120) or pre_mix.shape != (8, 4):

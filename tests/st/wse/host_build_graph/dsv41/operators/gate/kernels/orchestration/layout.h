@@ -111,4 +111,9 @@ static_assert(
     64u
 );
 static_assert(PermOff + 128u <= BaseWsBytes);
+
+// Nonzero role bits [42:47] encode layer + 1 on EP2 routed roots only.
+constexpr unsigned PacketBytes = 8 * (5120 + 160 + 8);
+constexpr unsigned ReadyOffset = 2 * PacketBytes;
+constexpr unsigned ExchangeBytes = ReadyOffset + sizeof(uint32_t);
 }  // namespace dsv41::gate

@@ -17,6 +17,7 @@ from ..task_interface import DataType, Tensor, get_element_size
 
 if TYPE_CHECKING:
     from ..worker import Worker
+    from .sram_init import SramDevice
 
 
 OperandRole = Literal["input", "output", "workspace"]
@@ -24,7 +25,7 @@ OperandRole = Literal["input", "output", "workspace"]
 
 @dataclass(frozen=True, eq=False)
 class SramOperand:
-    """One native operand and its byte range in the physical Core window."""
+    """One operand. child indexes the plan; worker_id routes it on the owning Worker."""
 
     tensor: Tensor
     address: FixedMemoryAddress | None
@@ -35,6 +36,7 @@ class SramOperand:
     offset: int
     nbytes: int
     span: int
+    worker_id: int
 
     @property
     def base(self) -> int:
@@ -50,12 +52,14 @@ class SramOperand:
         return True
 
 
-def resolve(worker: Worker, tensor: Tensor, child: int, core: int, address: FixedMemoryAddress | None) -> SramOperand:
+def resolve(
+    worker: Worker | SramDevice, tensor: Tensor, child: int, core: int, address: FixedMemoryAddress | None
+) -> SramOperand:
     if not isinstance(tensor, Tensor):
         raise TypeError("SRAM view requires a native Tensor")
     memory = worker.device_memory(worker_id=child)
     window = memory.get_base_addr(memory="local", coreid=core)
-    device = worker._fixed_memory_source_device(memory._worker_id, -1)
+    device = memory.device_id
     desc = tensor.buffer
     if desc.backend_kind != BackendKind.VMM_WINDOW or len(desc.body) != 8:
         raise ValueError("expected a fixed SRAM allocation")
@@ -83,17 +87,16 @@ def resolve(worker: Worker, tensor: Tensor, child: int, core: int, address: Fixe
         memory.bind_input(tensor, shape=shape, dtype=dtype, strides=strides)
     elif desc != window.tensor((1,), DataType.UINT8).buffer:
         raise ValueError("SRAM descriptor differs from the selected window")
-    return SramOperand(tensor, address, child, device, core, window, offset, width * prod(shape), span)
+    return SramOperand(
+        tensor, address, child, device, core, window, offset, width * prod(shape), span, memory.worker_id
+    )
 
 
 def revalidate(worker: Worker, view: SramOperand) -> None:
     """Tensor descriptors and layouts are immutable. Suballocations can be revoked independently."""
-    memory = worker.device_memory(worker_id=view.child)
+    memory = worker.device_memory(worker_id=view.worker_id)
     window = memory.get_base_addr(memory="local", coreid=view.core)
-    if (
-        window.identity != view.window.identity
-        or worker._fixed_memory_source_device(memory._worker_id, -1) != view.device
-    ):
+    if window.identity != view.window.identity or memory.device_id != view.device:
         raise ValueError("SRAM window or physical Device changed")
     if view.address is not None and view.address.base != view.base:
         raise ValueError("SRAM write address changed")

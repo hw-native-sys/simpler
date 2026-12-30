@@ -200,7 +200,8 @@ def prepare(worker, inputs, *, capacity=None, device_ids=None, placement=None, b
 def _header(binding, *, group_ids):
     if len(group_ids) != 1 or group_ids[0] not in range(8):
         raise ValueError("FFN requires one group")
-    return (group_ids[0], binding["capacity"], int(binding["keep_down_shards"]))
+    packing = int(binding["keep_down_shards"]) | (int(binding.get("ep2", False)) << 1)
+    return (group_ids[0], binding["capacity"], packing)
 
 
 def stage_views(binding, *, group_ids):
@@ -252,10 +253,20 @@ def _down_shards(binding, field):
 
 
 def combine_inputs(binding):
-    """Return the eight local tokens in ascending logical column order."""
+    """Return local tokens followed by EP2 peer tokens, in logical column order."""
     if not binding["keep_down_shards"]:
         raise ValueError("FFN combine requires keep_down_shards and canonical Gate origins")
-    return _down_shards(binding, "packed")
+
+    def packed(rank, slot):
+        if binding["ep2"] and slot < 3:
+            # Gate dispatches both origins in canonical order, even when capacity exceeds 16.
+            return _field(binding, rank, f"{slot}_local").slice(0, 2 * LOCAL_TOKENS * WIDTH * 2)
+        return _field(binding, rank, f"{slot}_packed")
+
+    return {
+        f"slot{slot}_result": tuple(packed(rank, slot) for rank in sorted(members))
+        for slot, members in enumerate(DOWN_GROUPS)
+    }
 
 
 def resident_outputs(binding):
@@ -283,7 +294,7 @@ def build_combine_core(platform="wsesim", *, build_dir, pto_isa_root=None):
 
 
 def prepare_combine(batch, experts, routes, mixed, remote, *, device_ids, group_id):
-    """Use the layer's pending Down, Gate and HC fields and the caller's EP returns."""
+    """Use precomputed EP returns or exchange them with an Ep2Config."""
     if isinstance(remote, np.ndarray):
         if remote.shape != (LOCAL_TOKENS, 3, HIDDEN_OWNERS * WIDTH):
             raise ValueError("Combine requires remote expert outputs [8,3,5120]")

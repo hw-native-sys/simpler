@@ -91,19 +91,20 @@ struct Layout {
 static_assert(sizeof(Layout) == 42 * 4);
 
 struct CombineSources {
-    peer::Endpoint packed[4], selection[8], post_z, coefficients, remote;
+    peer::Endpoint packed[4], selection[8], post_z, coefficients;
 };
 static_assert(std::is_standard_layout_v<CombineSources> && std::is_trivially_copyable_v<CombineSources>);
-static_assert(sizeof(CombineSources) == 15 * sizeof(peer::Endpoint));
+static_assert(sizeof(CombineSources) == 14 * sizeof(peer::Endpoint));
 // C++ orchestration resolves the physical inputs once. K136 only consumes local rows.
 struct CombineInputs {
-    uint64_t packed[3], post_z, coefficients, remote;
+    uint64_t packed[3], post_z, coefficients, remote, shared;
 };
 inline constexpr unsigned PlanOffset = 128;
 inline constexpr unsigned ExtInfoOffset = 11456;
 inline constexpr unsigned ExtNotifyOffset = 11968;
 inline constexpr unsigned SharedStageOffset = 12288;
-inline constexpr unsigned BroadcastOffset = 24576, GatherOffset = 28672, SelectionOffset = 29056;
+inline constexpr unsigned LandingOffset = SharedStageOffset + 2048;
+inline constexpr unsigned BroadcastOffset = 25344, GatherOffset = 28672, SelectionOffset = 29056;
 inline constexpr unsigned SelectionBytes = 8 * 48;
 inline constexpr unsigned SelectionNotify = SelectionOffset + SelectionBytes;
 inline constexpr unsigned SelGatherTblOff = 29504;
@@ -129,10 +130,20 @@ struct SelGatherHeader {
 static_assert(sizeof(CombineInputs) <= PlanOffset);
 static_assert(ExtInfoOffset + sizeof(ExtRecvTable) <= ExtNotifyOffset);
 static_assert(ExtNotifyOffset + MaxExtRecvs * 8 <= SharedStageOffset);
-static_assert(SharedStageOffset + 2048 <= 16384);
 static_assert(SelGatherTblOff + sizeof(Table<9>) <= SelGatherNotifyOff);
 static_assert(SelGatherHdrOff + sizeof(SelGatherHeader) <= 32768);
+// The legacy table appends a caller-provided EP return endpoint.
+inline constexpr unsigned table_bytes(bool ep2) { return sizeof(CombineSources) + (ep2 ? 0 : sizeof(peer::Endpoint)); }
+inline constexpr unsigned epoch(uint64_t control) { return (control >> 3) & 63; }
+inline constexpr unsigned peer_rank(uint64_t control) { return control >> 9; }
+inline constexpr unsigned ReturnBytes = 8 * 3 * 64 * 2;
+inline constexpr unsigned ReadyOffset = ReturnBytes * 2;
+inline constexpr unsigned AckOffset = ReadyOffset + sizeof(uint32_t);
+inline constexpr unsigned AckSinkOffset = AckOffset + sizeof(uint32_t);
+inline constexpr unsigned ExchangeBytes = AckSinkOffset + sizeof(uint32_t);
 inline constexpr unsigned XBytes = 8 * 4 * 64 * 2;
+// Either six routed half-shards or three local half-shards and a precomputed peer return.
+static_assert(LandingOffset + 2 * ReturnBytes + XBytes + 8 * 24 * sizeof(float) <= BroadcastOffset);
 inline constexpr unsigned OutputBytes = XBytes + 8 * 4 * sizeof(float);
 inline constexpr unsigned CoefficientScratch = 4 * 24 * sizeof(float);
 inline constexpr unsigned SharedScratch = 8 * 64 * 2;

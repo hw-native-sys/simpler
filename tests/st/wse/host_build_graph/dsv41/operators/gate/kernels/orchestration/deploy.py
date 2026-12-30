@@ -13,6 +13,7 @@ import numpy as np
 from simpler.task_interface import DataType
 
 from .....common.deployment import EXPERT_UP, expert_owners
+from .....common.ep2 import Ep2Config
 from .....common.role_frames import Frame, reserve
 from .....common.topology import device_id
 
@@ -37,6 +38,7 @@ FIELDS = (
     "workspace",
 )
 ROLES = {rank: (slot, lane) for slot, members in enumerate(EXPERT_UP) for lane, rank in enumerate(members)}
+PACKET_BYTES = 8 * (5120 + 160 + 8)
 
 
 def _score_blocks(owners, sources):
@@ -50,7 +52,7 @@ def _score_blocks(owners, sources):
     return tuple(rank if rank is not None else next(fallback) for rank in blocks)
 
 
-def _dispatch(plan, slot, lane, cap, routes, q, s):
+def _dispatch(plan, slot, lane, cap, routes, q, s, ep2_layer):
     role = (slot + 1) << 16 | lane << 19
     plan.output("dispatch", 8 + cap * 5288)
     if slot == 3 or not lane:
@@ -72,6 +74,11 @@ def _dispatch(plan, slot, lane, cap, routes, q, s):
         return role
     plan.output("selected", 384)
     plan.output("pair", cap * 8)
+    if ep2_layer is not None:
+        # Layer-private TX, RX, then Ready. Initialize before either peer can send.
+        plan.sizes["ep2"] = 2 * PACKET_BYTES + 4
+        plan.initialize_range("ep2", 2 * PACKET_BYTES, bytes(4))
+        return role | ((ep2_layer + 1) << 42)
     if rows:
         plan.put("requests", np.asarray(rows, "<u4").tobytes())
     remote = [(r, t) for r, t in rows if r]
@@ -109,7 +116,23 @@ def prepare(batch, inputs, device_ids, placement, pending):
     if len(routes) != 4 or sorted(map(tuple, routes[3])) != [(0, t) for t in range(8)]:
         raise ValueError("expected three routed slots and all eight shared tokens")
     cap = 8 * ((max(map(len, routes[:3])) + 15) // 8)
-    q, s = inputs["external_mx"]
+    config = inputs.get("ep2_config")
+    layer = None
+    if config is not None:
+        if not isinstance(config, Ep2Config) or config.peer == devices[0]:
+            raise ValueError("Gate EP2 requires a distinct peer device ID")
+        layer = config.layer
+        expected = [(r, t) for r in range(2) for t in range(8)]
+        if inputs["external_mx"] is not None or any(list(map(tuple, rows)) != expected for rows in routes[:3]):
+            raise ValueError("Gate EP2 requires external_mx=None and ordered local then peer tokens")
+        # Unlike the variable route path, both origins are already included.
+        # Do not reserve another eight rows in every resident collective frame.
+        cap = len(expected)
+        q = s = None
+        external_rows = 0
+    else:
+        q, s = inputs["external_mx"]
+        external_rows = len(q)
     local = inputs["xffn"]
     sources = _sources(local, batch, devices, pending)
     scores = _score_blocks(owners, sources)
@@ -142,16 +165,19 @@ def prepare(batch, inputs, device_ids, placement, pending):
                 plan.sizes["scratch"] = 6464
                 plan.output("selection", 48)
         if rank in ROLES:
-            words[rank] |= _dispatch(plan, *ROLES[rank], cap, routes, q, s)
+            words[rank] |= _dispatch(plan, *ROLES[rank], cap, routes, q, s, layer)
     result, static = reserve(batch, devices, owners, plans)
     for i, source in enumerate(sources):
         plans[scores[i]].peers("source", [source])
+    if config is not None:
+        config.workspace["gate", config.layer] = tuple(plans[members[0]].endpoint("ep2") for members in EXPERT_UP[:3])
     static.retain(result["cleanup"])
     result.update(
         capacity=cap,
         words=words,
         scores=scores,
-        external_rows=len(q),
+        external_rows=external_rows,
+        ep2_config=config,
         sources=sources,
     )
     return result

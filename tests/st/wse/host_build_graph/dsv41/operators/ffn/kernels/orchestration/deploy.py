@@ -17,6 +17,7 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from .....common import fixed_global_regions as storage
 from .....common.deployment import EXPERT_UP, allocate_frames, expert_owners
+from .....common.ep2 import Ep2Config
 from .....common.peer_binding import ENDPOINT_BYTES, prepare_sram_peers
 from .....common.role_frames import Frame, reserve
 from .....common.tensor_transfer import Endpoint
@@ -91,7 +92,7 @@ def _activation(plan, slot, inputs, cap, role, owner, owner_set, sources, pendin
         plan.sizes[name] = size
 
 
-def _reserve_down(plan, slot, capacity, keep):
+def _reserve_down(plan, slot, capacity, keep, ep2):
     width = DOWN_WIDTHS[slot]
     plan.output(f"{slot}_q", capacity * 2304)
     plan.output(f"{slot}_s", capacity * 72)
@@ -99,7 +100,7 @@ def _reserve_down(plan, slot, capacity, keep):
         plan.output(f"{slot}_local", capacity * width * 2)
     else:
         plan.sizes[f"{slot}_local"] = capacity * width * 2
-    if keep:
+    if keep and not (ep2 and slot < 3):
         plan.output(f"{slot}_packed", LOCAL_TOKENS * width * 2)
 
 
@@ -112,6 +113,10 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
     owners = expert_owners(placement=placement, remapped=inputs.get("options", {}).get("remapped", False))
     owner_set = set(owners)
     keep = bool(inputs.get("keep_down_shards", False))
+    gate = inputs.get("gate")
+    ep2 = keep and gate is not None and gate.get("ep2_config") is not None
+    if ep2 and capacity < 2 * LOCAL_TOKENS:
+        raise ValueError("EP2 requires room for both origins")
     matrices = weight_matrices(payload)
     plans = tuple(Frame(FIELDS) for _ in owners)
     sources = [{} for _ in owners]
@@ -147,7 +152,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
                 first = down.index(rank) * width
                 plan.put(f"{slot}_w", dw[:, first // pack : (first + width) // pack].tobytes())
                 plan.put(f"{slot}_ws", ds[first : first + width].tobytes())
-                _reserve_down(plan, slot, capacity, keep)
+                _reserve_down(plan, slot, capacity, keep, ep2)
         plans[group[0]].output(f"{slot}_output", capacity * 10240)
         # Only routed slots supplied by Gate can change valid length during execution.
         if inputs.get("gate") is None or slot == 3:
@@ -164,7 +169,7 @@ def prepare(batch, inputs, payload, capacity, device_ids, placement, pending):
         for slot, view in views.items():
             plan.peers(f"{slot}_source", [view])
     static.retain(result["cleanup"])
-    result.update(capacity=capacity, keep_down_shards=keep, words=words, sources=sources)
+    result.update(capacity=capacity, keep_down_shards=keep, ep2=ep2, words=words, sources=sources)
     return result
 
 
@@ -173,6 +178,7 @@ WIDTH = 64
 X_BYTES = LOCAL_TOKENS * 4 * WIDTH * 2
 MIX_BYTES = LOCAL_TOKENS * 4 * 4
 REMOTE_BYTES = LOCAL_TOKENS * 3 * WIDTH * 2
+EP2_BYTES = 2 * REMOTE_BYTES + 12  # TX, RX, ready and ACK byte counters, ACK sink
 COEFFICIENT_SCRATCH = 4 * 24 * 4
 SHARED_SCRATCH = LOCAL_TOKENS * WIDTH * 2
 COMBINE_FRAME_BYTES = X_BYTES + MIX_BYTES + SHARED_SCRATCH
@@ -188,6 +194,7 @@ class CombineBinding:
     image: storage.Image
     writes: tuple
     participants: tuple
+    graph_workspace_ids: frozenset = frozenset()
     original: tuple = field(init=False, repr=False)
 
     def _signature(self):
@@ -198,6 +205,7 @@ class CombineBinding:
             self.image,
             self.writes,
             self.participants,
+            self.graph_workspace_ids,
         )
 
     def __post_init__(self):
@@ -210,7 +218,7 @@ class CombineBinding:
         storage.preflight(self.batch.worker, self.writes)
 
 
-def _combine_sources(experts, routes, mixed, devices, sites):
+def _combine_sources(experts, routes, mixed, devices, sites, ep2):
     def checked(name, endpoints, count, size):
         if len(endpoints) != count or any(
             not isinstance(ep, Endpoint) or ep.nbytes != size or ep.device_id != devices[ep.child] for ep in endpoints
@@ -220,7 +228,10 @@ def _combine_sources(experts, routes, mixed, devices, sites):
 
     packed = [
         checked(
-            f"packed slot {i}", experts[f"slot{i}_result"], HIDDEN_OWNERS * WIDTH // stride, LOCAL_TOKENS * stride * 2
+            f"packed slot {i}",
+            experts[f"slot{i}_result"],
+            HIDDEN_OWNERS * WIDTH // stride,
+            LOCAL_TOKENS * stride * 2 * (2 if ep2 and i < 3 else 1),
         )
         for i, stride in enumerate(DOWN_WIDTHS)
     ]
@@ -256,7 +267,7 @@ def _view(batch, ep, shape=None, dtype=DataType.UINT8, *, borrowed=False):
 
 def _source_views(batch, sources):
     for ep, width in zip(sources[:4], DOWN_WIDTHS, strict=True):
-        yield _view(batch, ep, (LOCAL_TOKENS, width), DataType.BFLOAT16)
+        yield _view(batch, ep, (ep.nbytes // (2 * width), width), DataType.BFLOAT16)
     for ep in sources[4 : 4 + LOCAL_TOKENS]:
         yield _view(batch, ep)
     yield _view(batch, sources[-2], (LOCAL_TOKENS, 4, WIDTH), DataType.BFLOAT16)
@@ -279,18 +290,56 @@ def _ep_inputs(batch, remote, devices):
     return views
 
 
+def _combine_workspace(batch, config, sites, device):
+    """Keep exchange buffers alive across layers in the graph batch."""
+    state = config.workspace
+    if config.layer == 0:
+        if "combine" in state:
+            raise ValueError("Combine workspace already bound")
+        size = SHARED_SCRATCH + EP2_BYTES
+        addresses, _ = allocate_frames(batch, tuple(core for _, core in sites), size)
+        if len(addresses) != len(sites):
+            raise ValueError("expected one Combine workspace per owner")
+        buffers = tuple(
+            Endpoint(address, size, child, core, device) for address, (child, core) in zip(addresses, sites)
+        )
+        for ep in buffers:
+            batch.workspace(_view(batch, ep), data=0)
+        state["rx"] = tuple(ep.slice(SHARED_SCRATCH + REMOTE_BYTES, REMOTE_BYTES) for ep in buffers)
+        batch.callback(state.pop, "rx", None)
+        batch.callback(state.pop, "combine", None)
+    else:
+        owner, peer, previous, buffers = state.get("combine", (None, None, None, None))
+        if owner is not batch or peer != config.peer or previous != config.layer - 1:
+            raise ValueError("Combine requires consecutive EP2 layers in one rank batch")
+    state["combine"] = (batch, config.peer, config.layer, buffers)
+    return buffers
+
+
 def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
     if type(group_id) is not int or group_id not in range(8):
         raise ValueError("Combine requires the dense HC QA Group")
     devices = (device_id(batch.worker, device_ids),)
     sites = [(0, physical_core_id(interleaved_owner(r))) for r in range(HIDDEN_OWNERS)]
-    sources = _combine_sources(experts, routes, mixed, devices, sites)
-    ep_inputs = _ep_inputs(batch, remote, devices)
+    ep2 = isinstance(remote, Ep2Config)
+    control = group_id
+    if ep2:
+        peer, layer = remote.peer, remote.layer
+        if peer == devices[0]:
+            raise ValueError("invalid Combine EP2 peer")
+        control |= ((layer + 1) << 3) | (remote.peer_rank << 9)
+    sources = _combine_sources(experts, routes, mixed, devices, sites, ep2)
+    ep_inputs = () if ep2 else _ep_inputs(batch, remote, devices)
+    frame_bytes = COMBINE_FRAME_BYTES
+    if ep2:
+        buffers = _combine_workspace(batch, remote, sites, devices[0])
+        frame_bytes -= SHARED_SCRATCH
     lengths = [
-        COMBINE_FRAME_BYTES + (0 if (fields[-1].child, fields[-1].core) == site else COEFFICIENT_SCRATCH)
+        frame_bytes + (0 if (fields[-1].child, fields[-1].core) == site else COEFFICIENT_SCRATCH)
         for fields, site in zip(sources, sites, strict=True)
     ]
-    sizes = [n + TABLE_BYTES + (REMOTE_BYTES if ep_inputs is None else 0) for n in lengths]
+    table_bytes = TABLE_BYTES - (ENDPOINT_BYTES if ep2 else 0)
+    sizes = [n + table_bytes + (REMOTE_BYTES if ep_inputs is None else 0) for n in lengths]
     addresses, cleanup = allocate_frames(batch, tuple(core for _, core in sites), sizes)
     stage = TaskArgs()
     outputs = {"x": [], "pre_mix": []}
@@ -304,19 +353,23 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
         writes.append(storage.region("Combine frame", address, frame.nbytes))
         outputs["x"].append(arena.slice(0, X_BYTES))
         outputs["pre_mix"].append(arena.slice(X_BYTES, MIX_BYTES))
+        operands = list(_source_views(batch, fields))
         if ep_inputs is None:
             ep = arena.slice(frame.nbytes, REMOTE_BYTES)
             expert = _view(batch, ep, (LOCAL_TOKENS, 3, WIDTH), DataType.BFLOAT16)
             batch.input(expert, data=remote[rank])
-        else:
-            expert = ep_inputs[rank]
-        table = _view(batch, arena.slice(arena.nbytes - TABLE_BYTES, TABLE_BYTES))
-        peers = prepare_sram_peers(
-            batch, name="Combine", sources=(*_source_views(batch, fields), expert), targets=(table,)
-        )
+            operands.append(expert)
+        elif not ep2:
+            operands.append(ep_inputs[rank])
+        table = _view(batch, arena.slice(arena.nbytes - table_bytes, table_bytes))
+        peers = prepare_sram_peers(batch, name="Combine", sources=operands, targets=(table,))
         stable.append(storage.region("Combine static", address + frame.nbytes, arena.nbytes - frame.nbytes))
         stage.add_tensor(frame.tensor, TensorArgType.INOUT)
         stage.add_tensor(peers.endpoints[0], TensorArgType.INPUT)
+        if ep2:
+            workspace = buffers[rank]
+            writes.append(storage.region("Combine workspace", workspace.address, workspace.nbytes))
+            stage.add_tensor(workspace.tensor(), TensorArgType.INOUT)
     # Keep output views stable; only the 80 hidden owners hold Combine arenas.
     participants = tuple(core for _, core in sites)
     arenas, release = allocate_frames(batch, participants, (32768,) * len(participants))
@@ -325,9 +378,17 @@ def bind_combine(batch, experts, routes, mixed, remote, device_ids, group_id):
         view = _view(batch, Endpoint(base, 32768, 0, core, devices[0]))
         batch.workspace(view)
         stage.add_tensor(view.tensor, TensorArgType.INOUT)
-    stage.add_scalar(group_id)
+    stage.add_scalar(control)
     image = storage.Image(batch.worker, stable, batch=batch)
     storage.activate_batch(batch, (image,))
+    workspace_ids = frozenset(ep.address.identity for ep in buffers) if ep2 else frozenset()
     return CombineBinding(
-        batch, stage, {k: tuple(v) for k, v in outputs.items()}, cleanup, image, tuple(writes), participants
+        batch,
+        stage,
+        {k: tuple(v) for k, v in outputs.items()},
+        cleanup,
+        image,
+        tuple(writes),
+        participants,
+        workspace_ids,
     )

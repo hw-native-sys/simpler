@@ -43,11 +43,15 @@ inline void write_gate_table(
 }
 
 inline void deploy(const ChipTaskArgs &root) {
-    constexpr unsigned Header = 3, Blocks = 120;
-    if (unsigned(root.tensor_count()) < Blocks || unsigned(root.scalar_count()) != Header + Blocks)
+    constexpr unsigned Blocks = 120, Header = 3, TxBase = Header + Blocks;
+    const bool ep2 = unsigned(root.scalar_count()) == TxBase + 6;
+    if (unsigned(root.tensor_count()) < Blocks || (!ep2 && unsigned(root.scalar_count()) != TxBase))
         throw std::invalid_argument("invalid gate root arguments");
     const auto device = rt_wse_device_id(), groups = root.scalar<unsigned>(0);
-    const unsigned capacity = root.scalar<unsigned>(1), extra = root.scalar<unsigned>(2);
+    const unsigned capacity = root.scalar<unsigned>(1);
+    const auto control = root.scalar<uint64_t>(2);
+    const unsigned peer_rank = control >> 32;
+    unsigned routed_slots = 0;
     const unsigned score_group = groups & 7, dispatch_group = groups >> 3;
     if (!capacity || capacity % 8 || score_group >= WSE_GROUP_COUNT || dispatch_group >= WSE_GROUP_COUNT ||
         score_group == dispatch_group)
@@ -86,7 +90,7 @@ inline void deploy(const ChipTaskArgs &root) {
         const uint64_t word = root.scalar<uint64_t>(Header + rank);
         const unsigned slot = static_cast<unsigned>((word >> 16) & 7u);
         if (slot > 4) throw std::invalid_argument("invalid gate role slot");
-        if (word >> 42) throw std::invalid_argument("invalid gate role word");
+        const auto layer_tag = word >> 42;
         const unsigned core = static_cast<unsigned>(word & 255u);
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid gate owner");
         seen[core] = true;
@@ -110,8 +114,14 @@ inline void deploy(const ChipTaskArgs &root) {
         const bool is_root = slot && !((word >> 19) & 127);
         const uint64_t need_ws =
             is_root ? (DispBcastSrcOff + (slot == 4 ? HiddenFullBytes : 8u + capacity * 5288u)) : BaseWsBytes;
-        if (l->workspace < sizeof(Layout) || l->workspace + need_ws > v.nbytes())
+        if (l->workspace < sizeof(Layout) || l->workspace + need_ws + (layer_tag ? ExchangeBytes : 0) > v.nbytes())
             throw std::invalid_argument("invalid Gate exchange workspace");
+        if (layer_tag) {
+            if (!ep2 || layer_tag > 40 || !slot || slot > 3 || ((word >> 19) & 0x7fffff) || peer_rank > 1 ||
+                capacity != 16 || (routed_slots & (1u << slot)))
+                throw std::invalid_argument("invalid gate EP2 root");
+            routed_slots |= 1u << slot;
+        }
         const auto win = rt_wse_local_sram(core);
         ws_ptrs[rank] = reinterpret_cast<uint8_t *>(arena);
         ws_offs[rank] = orchestration::frame_offset(win.base, win.bytes, arena, v.nbytes() - l->workspace, need_ws, 64);
@@ -142,6 +152,7 @@ inline void deploy(const ChipTaskArgs &root) {
             }
         }
     }
+    if (ep2 && routed_slots != 0b1110) throw std::invalid_argument("missing gate EP2 root");
     if (scoring.size() != 80 * 4) throw std::invalid_argument("invalid Gate scoring members");
 
     for (unsigned rank = 0; rank < Blocks; ++rank) {
@@ -435,8 +446,16 @@ inline void deploy(const ChipTaskArgs &root) {
         const uint64_t word = root.scalar<uint64_t>(Header + rank);
         auto &block = blocks[rank];
         block.add_inout(views[rank]);
-        block.add_scalar(capacity, extra, device, word, groups);
-        block.add_scalar(0ull, 0ull, 0ull, 0ull);
+        block.add_scalar(capacity, control, device, word, groups);
+        // EP2 roots reuse the first two external-send scalar slots for TX addresses.
+        if (word >> 42) {
+            const unsigned slot = (word >> 16) & 7u;
+            const unsigned pair = TxBase + 2 * (slot - 1);
+            block.add_scalar(root.scalar<uint64_t>(pair), root.scalar<uint64_t>(pair + 1));
+        } else {
+            block.add_scalar(0ull, 0ull);
+        }
+        block.add_scalar(0ull, 0ull);
         launch.placement.emplace_back(cores[rank]);
         launch.block_args.push_back(&block);
     }
@@ -474,7 +493,7 @@ inline void deploy(const ChipTaskArgs &root) {
         sender.add_inout(src_view);
         const unsigned count = static_cast<unsigned>(ext_sends[sc].size());
         sender.add_scalar(
-            capacity, extra, device, uint64_t(127u << 8) | (uint64_t(sc & 0xffu) << 40) | (uint64_t(count) << 48),
+            capacity, control, device, uint64_t(127u << 8) | (uint64_t(sc & 0xffu) << 40) | (uint64_t(count) << 48),
             groups
         );
         for (unsigned i = 0; i < MaxExtSends; ++i) {

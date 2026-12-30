@@ -12,6 +12,7 @@
 #include "intrinsic.h"
 #include <wse/collective.h>
 #include <wse/pipe_sync.h>
+#include "../../../../common/ep2_exchange.h"
 
 #include "../../../../common/peer.h"
 #include "../../../../common/linx_core_context.h"
@@ -191,6 +192,55 @@ void pack_shared_input(
 #include "../orchestration/layout.h"
 static_assert(sizeof(gate_math::RadixScratch) == 6464);
 
+namespace {
+struct Packet {
+    uint8_t q[8 * 5120], s[8 * 160];
+    Pair routes[8];
+};
+static_assert(sizeof(Packet) == dsv41::gate::PacketBytes);
+
+void dispatch_ep2(
+    int64_t *args, unsigned pe, unsigned slot, Packet *tx, Selection *selected, __bf16 *full, uint8_t *q, uint8_t *s,
+    Origin *map, Pair *pairs, uint64_t *count
+) {
+    auto block = wse::init_block_group(args);
+    for (unsigned t = pe; t < 8; t += 4) {
+        const auto &row = selected[t];
+        const int local = choice(row, slot), other = choice(row, slot + 3);
+        if (local < 0 || other < 0) throw std::invalid_argument("Gate EP2 requires experts 0..5");
+        map[t] = {0, t};
+        map[t + 8] = {1, t};
+        pairs[t] = {local, row.weights[local]};
+        tx->routes[t] = {other, row.weights[other]};
+    }
+    // Same group striping and rounding as pack_routed_input; quantize only once.
+    for (unsigned t = 0; t < 8; ++t)
+        for (unsigned g = 40 * pe; g < 40 * (pe + 1); g += gate_math::QuantGroups)
+            gate_math::quantize_mx32<true>(full + 5120 * t + 32 * g, tx->q + 5120 * t + 32 * g, tx->s + 160 * t + g);
+    pipe_sync();
+    block.sync();
+    if (!pe) {
+        const unsigned peer_rank = uint64_t(args[2]) >> 32;
+        const uint64_t local_tx = args[6], remote_tx = args[7];
+        // Each layer owns a fresh counter and receives exactly one packet per routed root.
+        dsv41::ep2::exchange(
+            args, peer_rank, local_tx, remote_tx, sizeof(Packet), sizeof(Packet), dsv41::gate::ReadyOffset, 1
+        );
+    }
+    block.sync();
+    for (unsigned r = pe; r < 16; r += 4) {
+        const auto &packet = tx[r / 8];
+        peer::copy_bytes(q + 5120 * r, packet.q + 5120 * (r % 8), 5120);
+        peer::copy_bytes(s + 160 * r, packet.s + 160 * (r % 8), 160);
+        if (r >= 8) pairs[r] = packet.routes[r - 8];
+    }
+    pipe_sync();
+    // Unlike Combine, this receive buffer is never overwritten within the invocation.
+    if (!pe) *count = 16;
+    block.sync();
+}
+}  // namespace
+
 extern "C" void kernel_entry(int64_t *args) {
     const unsigned cap = args[1], external = args[2], ids = args[5], pe = get_pe_id();
     const uint32_t device = static_cast<uint32_t>(args[3]);
@@ -219,7 +269,8 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     auto *a = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
     const auto &l = *reinterpret_cast<const dsv41::gate::Layout *>(a);
-    uint32_t meta[] = {unsigned(word >> 16) & 7, unsigned(word >> 19) & 127, unsigned(word >> 26), external};
+    const unsigned layer_tag = word >> 42;
+    uint32_t meta[] = {unsigned(word >> 16) & 7, unsigned(word >> 19) & 127, unsigned(word >> 26) & 65535, external};
     struct PeerSend {
         uint32_t dst_core, src_off, dst_off, bytes, notify_off;
     };
@@ -376,16 +427,19 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *full = reinterpret_cast<__bf16 *>(a + l.full);
         transfer_collect();
         if (meta[0] && meta[0] != 4 && !meta[1]) {
-            if (!pe)
-                gate_route(
-                    cap, meta, reinterpret_cast<Selection *>(a + l.selected), map, reinterpret_cast<Pair *>(a + l.pair),
-                    reinterpret_cast<Origin *>(a + l.requests), count
-                );
-            pipe_sync();
-            wse::init_block_group(args).sync();
+            auto *selected = reinterpret_cast<Selection *>(a + l.selected);
+            auto *pairs = reinterpret_cast<Pair *>(a + l.pair);
+            if (layer_tag) {
+                auto *tx = reinterpret_cast<Packet *>(a + frame.nbytes() - dsv41::gate::ExchangeBytes);
+                dispatch_ep2(args, pe, meta[0] - 1, tx, selected, full, q, s, map, pairs, count);
+            } else {
+                if (!pe) gate_route(cap, meta, selected, map, pairs, reinterpret_cast<Origin *>(a + l.requests), count);
+                pipe_sync();
+                wse::init_block_group(args).sync();
+                pack_routed_input(pe, meta, count, map, q, s, a + l.external_q, a + l.external_s, full);
+            }
             peer::zero_bytes(map + *count, (cap - *count) * 8, pe);
             peer::zero_bytes(a + l.pair + *count * 8, (cap - *count) * 8, pe);
-            pack_routed_input(pe, meta, count, map, q, s, a + l.external_q, a + l.external_s, full);
             peer::zero_bytes(q + *count * 5120, (cap - *count) * 5120, pe);
             peer::zero_bytes(s + *count * 160, (cap - *count) * 160, pe);
         }

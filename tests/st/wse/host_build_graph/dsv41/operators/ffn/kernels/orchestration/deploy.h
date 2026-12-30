@@ -89,20 +89,32 @@ inline void write_ffn_table(
 }
 
 inline void bind_combine_block(
-    const ChipTaskArgs &args, unsigned index, unsigned rank, uint64_t dev_core, unsigned group, CoreTaskArgs &block,
-    Tensor &frame, Tensor &table
+    const ChipTaskArgs &args, unsigned index, unsigned rank, uint64_t dev_core, uint64_t control, CoreTaskArgs &block,
+    Tensor &frame, Tensor &table, Tensor &workspace
 ) {
     frame = args.tensor(index).ref();
     table = args.tensor(index + 1).ref();
+    const unsigned round = epoch(control);
+    const auto bytes = round ? OutputBytes : CombineFrameBytes;
     if (args.tag(index) != TensorArgType::INOUT || args.tag(index + 1) != TensorArgType::INPUT || frame.ndims != 1 ||
         table.ndims != 1 || !frame.is_contiguous || !table.is_contiguous || frame.dtype != DataType::UINT8 ||
-        table.dtype != DataType::UINT8 || table.nbytes() != sizeof(CombineSources) ||
-        (frame.nbytes() != CombineFrameBytes && frame.nbytes() != CombineFrameBytes + CoefficientScratch))
+        table.dtype != DataType::UINT8 || table.nbytes() != table_bytes(round != 0) ||
+        (frame.nbytes() != bytes && frame.nbytes() != bytes + CoefficientScratch))
         throw std::invalid_argument("Combine frame or source table");
+    if (round) {
+        workspace = args.tensor(index + 2).ref();
+        if (args.tag(index + 2) != TensorArgType::INOUT || workspace.ndims != 1 || !workspace.is_contiguous ||
+            workspace.dtype != DataType::UINT8 || workspace.nbytes() != SharedScratch + ExchangeBytes)
+            throw std::invalid_argument("invalid EP2 Combine workspace");
+    } else {
+        // Preserve the single-rank stage ABI; its shared scratch is the frame's suffix.
+        const unsigned split = frame.nbytes() - SharedScratch;
+        workspace = frame.slice(0, split, frame.nbytes());
+    }
     frame.manual_dep = table.manual_dep = true;
     block.add_inout(frame);
     block.add_input(table);
-    block.add_scalar(uint64_t(rank), dev_core, uint64_t(group));
+    block.add_scalar(uint64_t(rank), dev_core, control);
 }
 
 inline void prepare_transfers(
@@ -170,7 +182,7 @@ inline void prepare_transfers(
             local_inputs[slot] = base + part.input;
             if (!part.source) continue;
             const auto &ep = *reinterpret_cast<const peer::Endpoint *>(base + part.source);
-            const unsigned bytes = (projects ? capacity * 5280 : 0) + 8 + (part.packed ? capacity * 8 : 0);
+            const unsigned bytes = (projects ? capacity * 5280 : 0) + 8 + (keep && part.local ? capacity * 8 : 0);
             if (ep.device_id != device || !ep.sram_visible || ep.extent != bytes)
                 throw std::invalid_argument("invalid Gate dispatch span");
             if (c == ep.core_id) local_inputs[slot] = ep.sram;
@@ -191,7 +203,7 @@ inline void prepare_transfers(
             if (c == ep.core_id) continue;
             const bool projects =
                 slot == 3 ? r >= 90 || r % 30 == 24 || r % 30 == 25 : r >= 30 * slot && r < 30 * slot + 24;
-            const unsigned bytes = (projects ? capacity * 5280 : 0) + 8 + (part.packed ? capacity * 8 : 0);
+            const unsigned bytes = (projects ? capacity * 5280 : 0) + 8 + (keep && part.local ? capacity * 8 : 0);
             const uint32_t dst_off = sram_off(r, bases[r] + part.input, bytes);
             if (core_to_rank[ep.core_id] >= 0) {
                 const auto src_rank = static_cast<unsigned>(core_to_rank[ep.core_id]);
@@ -506,14 +518,18 @@ inline void deploy(const ChipTaskArgs &root) {
 
 inline void deploy_combine(const ChipTaskArgs &args) {
     constexpr unsigned Blocks = 80;
-    if (args.tensor_count() != 3 * Blocks || args.scalar_count() != 1)
-        throw std::invalid_argument("invalid Combine arguments");
+    if (!args.scalar_count()) throw std::invalid_argument("missing Combine control");
     const auto device = rt_wse_device_id();
-    const auto group = args.scalar<unsigned>(0);
-    if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid Combine Group");
+    const auto control = args.scalar<uint64_t>(0);
+    const unsigned group = control & 7, round = epoch(control);
+    if (group >= WSE_GROUP_COUNT || control >> 41 || round > 40 || (!round && peer_rank(control)) ||
+        unsigned(args.scalar_count()) != (round ? 1 + 2 * Blocks : 1))
+        throw std::invalid_argument("invalid Combine Group or EP2 configuration");
+    const unsigned stride = round ? 3 : 2;
+    if (unsigned(args.tensor_count()) != (stride + 1) * Blocks) throw std::invalid_argument("invalid Combine tensors");
     std::vector<CoreTaskArgs> tasks(144);
     unsigned next_task = Blocks;
-    std::vector<std::array<Tensor, 2>> views(Blocks);
+    std::vector<std::array<Tensor, 3>> views(Blocks);
     std::vector<wse::GroupEndpoint> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -544,7 +560,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
     unsigned root = 0;
 
     for (unsigned rank = 0; rank < Blocks; ++rank) {
-        auto arena = args.tensor(2 * Blocks + rank).ref();
+        auto arena = args.tensor(stride * Blocks + rank).ref();
         const auto base = arena.buffer.addr + arena.start_offset;
         const unsigned core = physical_core_id(interleaved_owner(rank));
         const auto win = rt_wse_local_sram(core);
@@ -553,7 +569,7 @@ inline void deploy_combine(const ChipTaskArgs &args) {
         core_to_rank[core] = static_cast<int>(rank);
         arena_bases[rank] = base;
         arena_ptrs[rank] = reinterpret_cast<uint8_t *>(base);
-        cursors[rank] = base + 16384;
+        cursors[rank] = base + LandingOffset;
         receivers[rank] = {
             device, core, orchestration::frame_offset(win.base, win.bytes, base, arena.nbytes(), 32768, 64)
         };
@@ -570,10 +586,12 @@ inline void deploy_combine(const ChipTaskArgs &args) {
         auto &task = tasks[rank];
         auto &v = views[rank];
         bind_combine_block(
-            args, 2 * rank, rank, uint64_t(device) | (uint64_t(core & 0xffu) << 32), group, task, v[0], v[1]
+            args, stride * rank, rank, uint64_t(device) | (uint64_t(core & 0xffu) << 32), control, task, v[0], v[1],
+            v[2]
         );
         srcs[rank] = reinterpret_cast<const CombineSources *>(v[1].buffer.addr + v[1].start_offset);
-        landing_addrs[rank] = v[0].buffer.addr + v[0].start_offset + v[0].nbytes() - SharedScratch;
+        landing_addrs[rank] = v[2].buffer.addr + v[2].start_offset;
+        sram_off(core, landing_addrs[rank], v[2].nbytes());
         if (!selection && srcs[rank]->selection[0].core_id == core) {
             bool replica = true;
             for (unsigned i = 0; i < 8; ++i) {
@@ -620,10 +638,16 @@ inline void deploy_combine(const ChipTaskArgs &args) {
             return dst;
         };
         for (unsigned slot = 0; slot < 3; ++slot)
-            local.packed[slot] = deliver(src.packed[slot], 1024);
+            local.packed[slot] = deliver(src.packed[slot], round ? 2048 : 1024);
         local.post_z = deliver(src.post_z, XBytes);
         local.coefficients = deliver(src.coefficients, 768);
-        local.remote = deliver(src.remote, 3072);
+        local.shared = landing_addrs[rank];
+        if (round) {
+            local.remote = local.shared + SharedScratch + ReturnBytes;
+        } else {
+            const auto *remote = reinterpret_cast<const peer::Endpoint *>(srcs[rank] + 1);
+            local.remote = deliver(*remote, ReturnBytes);
+        }
         const auto &shared = src.packed[3];
         if (shared.extent != 2048 || shared.device_id != device || !shared.sram_visible)
             throw std::invalid_argument("invalid shared Down shard");
@@ -805,7 +829,11 @@ inline void deploy_combine(const ChipTaskArgs &args) {
             reinterpret_cast<uint64_t>(arena_ptrs[rank] + PlanOffset + 64u),
             reinterpret_cast<uint64_t>(arena_ptrs[rank])
         );
-        for (unsigned i = 0; i < 11; ++i)
+        // URMA endpoints are TX addresses, not the local pointers used by the collectives.
+        task.add_scalar(
+            round ? args.scalar<uint64_t>(1 + 2 * rank) : 0ull, round ? args.scalar<uint64_t>(2 + 2 * rank) : 0ull
+        );
+        for (unsigned i = 0; i < 9; ++i)
             task.add_scalar(0ull);
         launch.block_args.push_back(&task);
     }
