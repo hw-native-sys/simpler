@@ -48,7 +48,7 @@ inline void preflight(
     const HiddenShards &h, const HiddenShards &z, const VocabShards &logits, const VocabShards &workspace,
     const Cores &cores, const VocabShards *replicas = nullptr
 ) {
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned rank = 0; rank < vocab::Ranks; ++rank) {
         const auto core = cores[rank];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid output head placement");

@@ -30,8 +30,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const auto spec = signature(root);
     auto fields = std::make_unique<Fields>();
     decode_layer(root, *fields, spec);
-    std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups;
-    const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupEndpoint> &members, bool canonical) {
+    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
+    const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupMember> &members, bool canonical) {
         c1::define_group(groups, id, members, canonical);
     };
     orchestrate(graph, *fields);
@@ -72,8 +72,8 @@ void decode_layer(const ChipTaskArgs &root, Fields &fields, Signature spec) {
     std::array<bool, 120> used{};
     for (unsigned b = 0; b < 120; ++b) {
         const auto core = ffn::expert_core(b);
-        const unsigned o = 30 * (core / 36) + core % 36;
-        if (o >= 120 || core % 36 >= 30 || used[o]) throw std::invalid_argument("invalid C1 expert placement");
+        const unsigned o = 30 * (core / 30) + core % 30;
+        if (o >= 120 || used[o]) throw std::invalid_argument("invalid C1 expert placement");
         used[o] = true;
         CoreSegments model(root.tensor(Models + o).ref(), core);
         CoreSegments ws(root.tensor(Workspace + o).ref(), core);

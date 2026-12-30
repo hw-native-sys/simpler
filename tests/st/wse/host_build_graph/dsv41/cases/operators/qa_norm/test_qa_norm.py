@@ -51,7 +51,7 @@ def test_qa_norm(case, remapped, tmp_path, st_platform, st_device_ids):
     cores = None
     if remapped:
         cores = [physical_core_id(owner) for owner in range(CORES)]
-        cores[109] = 143
+        cores[109], cores[119] = cores[119], cores[109]
     with Worker(
         WorkerSpec(2, device_id=st_device_ids[0]),
         platform=st_platform,

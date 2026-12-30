@@ -24,12 +24,12 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto flags = root.scalar<unsigned>(0);
     if (!flags || flags > 31 || (flags & 16 && flags != 16)) throw std::invalid_argument("invalid K stages");
     unsigned tensor = 0, scalar = 1;
-    auto group = [](unsigned id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    auto group = [](unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
         if (canonical)
             std::sort(members.begin(), members.end(), [](auto a, auto b) {
-                return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
+                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
             });
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("K group definition failed");
     };
     k::orchestrate(group, root, tensor, scalar, flags & 4, flags & 2, flags & 1, flags & 8);

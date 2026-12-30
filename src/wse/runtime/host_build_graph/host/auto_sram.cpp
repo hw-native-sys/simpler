@@ -120,8 +120,7 @@ SramView AutoSram::resolve(const View &v) const {
         v.buffer.addr < HEAP_VIRTUAL_BASE && v.buffer.size <= HEAP_VIRTUAL_BASE - v.buffer.addr, "unbound WSE SRAM root"
     );
     for (const auto &window : windows_) {
-        if (window.device_id == device_ && start >= window.base && bytes <= window.bytes &&
-            start - window.base <= window.bytes - bytes)
+        if (start >= window.base && bytes <= window.bytes && start - window.base <= window.bytes - bytes)
             return {start, bytes, window.owner};
     }
     throw std::invalid_argument("WSE SRAM view must be in an application window on the executing Device");

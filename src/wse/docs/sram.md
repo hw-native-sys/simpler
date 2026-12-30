@@ -13,33 +13,23 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-Each of the 144 Cores can address all application SRAM windows on its Device.
-The default `hardware.devices_per_gm_domain` is 1. Each L3 child owns
-an independent 64 GiB GM window. Equal offsets on different Devices name
-different storage. An explicit read-only grant imports a page from another
-Device without a second capacity charge.
+Each of the 120 Cores can address all application SRAM windows on its Device.
+Each L3 child owns an independent 64 GiB GM window. Equal offsets on different
+Devices name different storage. An explicit read-only grant imports a page from
+another Device without a second capacity charge.
 
-The [shared-domain test model](../../../tests/st/wse/configs/README.md)
-groups four consecutive physical Device IDs into one GM domain.
-An L3 Worker may start any subset in any order. Each domain belongs to that
-Worker. Its lowest participating Device ID accounts for the full GM capacity
-in `committed_device_memory`. The spec sets the capacity of **one domain** with
-`hardware.global_memory_bytes`. Zero disables its window. Each standalone L2
-Worker and each new L3 Worker initializes its own storage.
+The spec sets the capacity of each Device's GM with `hardware.global_memory_bytes`.
+Zero disables its window. Each standalone L2 Worker and each new L3 Worker
+initializes its own storage.
 
 During local L3 startup the parent creates a private directory and passes its
-path and the physical Device list to each child. After fork, the WSE runtime
-uses its compiled spec to reserve one agreed address space for the participating
-domains. A child maps only its home GM and same-domain application SRAM/Kernel Sync;
-foreign domains remain inaccessible reservation holes. GM domains occupy distinct
-offsets in the group's sparse backing file. An `address-space` agreement records
-the common base, extent and model/topology fingerprint. An occupied address or
-incompatible model fails attachment without replacing unrelated mappings.
-The parent retains the directory through
-Worker execution for lazily created collective control and failure records,
-then removes it after child teardown. Startup rollback also removes it after
-reaping the children. Their GM mappings remain valid
-until their native contexts are destroyed, including across device
+path and the physical Device list to each child. After fork, each child maps
+only its own slice of the group's sparse GM backing file; local SRAM and sync
+SRAM remain private anonymous mappings per Device.
+The parent retains the directory through Worker execution for GM grants and
+multi-Device submission admission, then removes it after child teardown.
+Startup rollback also removes it after reaping the children. Their GM mappings
+remain valid until their native contexts are destroyed, including across device
 finalization and reinitialization on the same context. A child that cannot
 attach fails Worker initialization and reports its Device and the reason.
 
@@ -53,9 +43,6 @@ words from the start of the calendar region. Its tail holds one DMA completion
 word per submission slot, separately from application notification words. The platform initializes the memory when
 creating the Worker. Kernel words persist between submissions until their owners
 reset them at a safe synchronization point.
-
-See [same-domain SRAM addressing](sram-domain.md) for active Device mappings and reserved slots,
-physical Device selectors, allocation, input binding and lifetime rules.
 
 ## Worker usage
 
@@ -502,36 +489,13 @@ a producer with both ordinary and data-driven outputs.
 
 ### Initialize local SRAM before submission
 
-A local L2 or L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
+A local L2 `wsesim` Worker running `host_build_graph` can prepare static inputs
 in `simpler.wse.SramBinding`. Enter the context inside program preparation.
 Exiting it validates the entire batch and performs synchronous Host copies.
 The resulting binding is ready for one native `submit` per launch.
 
-This L3 example uses an existing allocation on child 0, Core 3 and a registered
-reader. Its native argument and the upload name the same four bytes.
-
-```python
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
-from simpler.wse import SramBinding
-
-with SramBinding(worker) as binding:
-    address = allocation + 12
-    field = binding.input(address.tensor((4,), DataType.UINT8), child=0, core=3, address=address, data=b"data")
-
-
-def root(orch, _args, _config):
-    args = TaskArgs()
-    args.add_tensor(field.tensor, TensorArgType.INPUT)
-    orch.submit_next_level(read_handle, args, worker=field.child)
-
-
-run = binding.launch(root)
-run.wait()
-binding.close()
-```
-
-On an L2 Worker, use child 0 for the local Device. Pass the registered
-Chip handle and arguments directly.
+This L2 example uses an existing allocation on Core 3 and a registered reader.
+Use child 0 for the local Device. Pass the registered Chip handle and arguments directly.
 Use `binding.wait(run)` so the binding can confirm reclamation before reuse.
 
 ```python
@@ -545,6 +509,9 @@ run = binding.launch(read_handle, args)
 binding.wait(run)
 binding.close()
 ```
+
+L3 joint submission remains supported. Fixed SRAM preparation is an L2 operation;
+complete it on each participating L2 Worker before the joint submission.
 
 The optional L2 `before_submit` callback runs after the Worker reserves
 the callable, arguments and graph pools, outside the registration lock.
@@ -575,9 +542,8 @@ an `SramOperand` that preserves the original Tensor.
   logical bytes and `span` includes stride gaps. Protection covers that
   entire span, so initialization in a gap between rows is rejected.
   Declare separate row views if those gaps must remain available.
-- On L3, `indirect_input(operand)` pins an indirectly referenced operand
-  before the root callback without adding a graph argument. On L2, the
-  arguments must retain the operand's allocation or its root window.
+- `indirect_input(operand)` pins an indirectly referenced operand. The
+  submitted arguments must retain the operand's allocation or its root window.
   For a root view with an explicit `address`, the submitted views must
   cover its entire byte span, including stride gaps. A disjoint slice
   of the same window does not protect those bytes.
@@ -621,11 +587,6 @@ exclusive operation after confirmed cleanup retires the old binding.
   fresh preparation even if cleanup succeeded. A replay attempt reports
   the previous failure and closes the binding.
 - On timeout, wait again on the same handle. `done` alone does not authorize reuse.
-- On L3, if `launch` is interrupted after submission but before returning the
-  handle, including during cancellation, the binding retains the outstanding
-  Run and blocks handoff. Call
-  `binding.close()` to finish waiting and release resources. This can block
-  until the Run drains. Retry `close()` if the wait is interrupted again.
 - If the completion callback receives `RunReclamationUnconfirmed`, the
   caller may see only the original error. If cleanup or the next WSE
   operation reports unconfirmed reclamation, keep resources alive and
@@ -650,11 +611,11 @@ directions. The runtime resolves both addresses against the admitted windows.
 | Consumer | Peer SRAM | Local SRAM | Pull |
 | Consumer | Home GM | Local SRAM | Prefetch |
 
-Push and pull can access active peer Cores on any Device in the issuing
-Device's GM domain. One SRAM endpoint must belong to the issuing Core.
+Push and pull can access active peer Cores on the issuing Device.
+One SRAM endpoint must belong to the issuing Core.
 A raw counter must reside in the destination Core's application SRAM.
 A sender can also use an SA key registered by a receiver on the same Device.
-Mapped foreign GM remains
+Kernel sync SRAM, runtime reserves and SRAM on other Devices are excluded. Mapped foreign GM remains
 accessible to direct `TLOAD` only. Trace records identify the issuer and both
 endpoints, with offsets relative to their respective windows. Export Push
 recordings with the matching simulator tools. A reader that assumes every
@@ -744,8 +705,9 @@ and then 384, even if some writes arrived before subscription.
 The nonblocking subscription holds a local counter address and an absolute
 threshold. `dma_test(args, ready)` uses an acquire load and returns true at
 `counter >= threshold`. `dma_wait_notify` checks the same condition before sleeping,
-so late subscribers also observe completion. Linux uses a process-shared
-futex so a remote Device process can wake the receiver. Waiters recheck
+so late subscribers also observe completion. Linux uses a process-private
+futex (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`) because all participating
+Cores share one Device process. Waiters recheck
 cancellation periodically. Other hosts yield between checks. Collective waits and waits in tasks bound
 to a Group fail after 15 seconds if the threshold remains unmet. The deadline
 starts at the wait and leaves nonblocking subscriptions and tests unaffected.

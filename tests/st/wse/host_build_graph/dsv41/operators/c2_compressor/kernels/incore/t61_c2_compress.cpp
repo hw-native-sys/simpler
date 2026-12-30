@@ -220,17 +220,16 @@ void compress(int64_t *args) {
         uint32_t device, local_core;
         uint32_t has_recv, recv_bytes, recv_src_core, recv_notify_off, send_count;
     };
-    auto push_strided = [&](uint32_t device, uint32_t local_core, const StridedSend &s) {
+    auto push_strided = [&](uint32_t local_core, const StridedSend &s) {
         wse::AllToAllVSend entries[8];
         for (uint32_t j = 0; j < s.count; ++j)
             entries[j] = {1u, s.src_off + j * s.stride, s.dst_off + j * s.bytes, s.bytes, s.notify_off};
-        wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, s.dst_core}}}};
+        wse::CollectiveGroup<2> pair{0u, {{{local_core}, {s.dst_core}}}};
         wse::alltoallv(args, pair, entries, s.count, {});
     };
     if (args[3] == 80) {
         if (!get_pe_id()) {
             const uint64_t dev_core = static_cast<uint64_t>(args[4]);
-            const uint32_t device = static_cast<uint32_t>(dev_core);
             const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
             const unsigned count = static_cast<unsigned>(args[5]);
             // The receive notification immediately precedes the input plan by InputPlanOff bytes.
@@ -247,7 +246,7 @@ void compress(int64_t *args) {
                     static_cast<uint32_t>(w1 >> 40),           static_cast<uint32_t>(w2),
                     static_cast<uint32_t>(w2 >> 32),
                 };
-                push_strided(device, local_core, s);
+                push_strided(local_core, s);
             }
         }
         return;
@@ -275,9 +274,9 @@ void compress(int64_t *args) {
             const auto &in = *reinterpret_cast<const InputPhase *>(plan);
             const auto *sends = reinterpret_cast<const StridedSend *>(plan + sizeof(InputPhase));
             for (unsigned i = 0; i < in.send_count; ++i)
-                push_strided(in.device, in.local_core, sends[i]);
+                push_strided(in.local_core, sends[i]);
             if (in.has_recv) {
-                wse::CollectiveGroup<2> pair{1u, {{{in.device, in.recv_src_core}, {in.device, in.local_core}}}};
+                wse::CollectiveGroup<2> pair{1u, {{{in.recv_src_core}, {in.local_core}}}};
                 wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
             }
         }

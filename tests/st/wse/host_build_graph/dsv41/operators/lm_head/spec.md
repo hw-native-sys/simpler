@@ -18,7 +18,7 @@ The 121 boundaries cover token IDs 0 through 129279 exactly. The width d is
 1072 on 80 cores and 1088 on 40. Rank r uses owner 30 × (r mod 4) + floor(r / 4).
 The default physical core is 36 × (r mod 4) + floor(r / 4). A placement
 override supplies all 120 distinct physical cores in owner order, including
-the case with owner 0 on core 143. The rank, weights and results move together.
+the case with owner 0 on core 119. The rank, weights and results move together.
 
 | Standalone slot | View | Direction | Local storage |
 | --------------- | ---- | --------- | ------------- |

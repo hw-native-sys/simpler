@@ -42,7 +42,7 @@ Projection decode(const ChipTaskArgs &root) {
 
     // Physical ids arrive in rank order. All three local operands must follow the same remapping.
     Projection plan{};
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned rank = 0; rank < ranks; ++rank) {
         const unsigned core = (root.scalar<uint64_t>(rank / 8) >> (8 * (rank % 8))) & 255u;
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid LM projection core");

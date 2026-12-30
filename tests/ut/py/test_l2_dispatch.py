@@ -490,10 +490,10 @@ def _leftover_session(items, on_run=None):
     return session, hook
 
 
-def _device_session(devices, aligned):
+def _device_session(devices):
     items = [
         _Item("t.py::test_single", markers=[_Marker("device_count", 1)]),
-        _Item("t.py::test_four", markers=[_Marker("device_count", 4, aligned=aligned)]),
+        _Item("t.py::test_four", markers=[_Marker("device_count", 4)]),
     ]
     session, _ = _leftover_session(items)
     base = session.config.getoption
@@ -501,10 +501,9 @@ def _device_session(devices, aligned):
     return session
 
 
-@pytest.mark.parametrize(("aligned", "expected"), [(True, "4-7"), (False, "5-8")])
-def test_resource_dispatch_waits_for_a_complete_block_only_when_aligned(monkeypatch, aligned, expected):
+def test_resource_dispatch_allocates_first_free_devices(monkeypatch):
     cf = _load_root_conftest()
-    session = _device_session("4-8", aligned)
+    session = _device_session("4-8")
     devices = []
     popen = cf.subprocess.Popen
 
@@ -515,17 +514,17 @@ def test_resource_dispatch_waits_for_a_complete_block_only_when_aligned(monkeypa
     monkeypatch.setattr(cf.subprocess, "Popen", launch)
     assert cf.pytest_runtestloop(session) is True
     assert session.testsfailed == 0
-    assert devices == ["4", expected]
+    assert devices == ["4", "5-8"]
 
 
-def test_resource_dispatch_rejects_an_impossible_block_before_launch(monkeypatch, capsys):
+def test_resource_dispatch_rejects_an_insufficient_pool_before_launch(monkeypatch, capsys):
     cf = _load_root_conftest()
-    session = _device_session("0,5,6,9", aligned=True)
+    session = _device_session("0,5,6")
     monkeypatch.setattr(cf.subprocess, "Popen", lambda *a, **k: pytest.fail("dispatched an impossible batch"))
 
     assert cf.pytest_runtestloop(session) is True
     assert session.testsfailed == 1
-    assert "aligned block of 4" in capsys.readouterr().out
+    assert "needs 4 devices" in capsys.readouterr().out
 
 
 def test_the_leftover_phase_runs_each_unclaimed_item_once_in_order():

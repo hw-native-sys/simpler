@@ -36,7 +36,6 @@ struct Window {
     int32_t core;
     uintptr_t app_bytes, dma_bytes;
     bool peer_gm{false};
-    bool peer_device{false};
     uint64_t mapping_id{};
 };
 enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
@@ -232,16 +231,6 @@ void window(void *wrap, void **) {
     if (w.core == -2) emit(",\"app_bytes\":%llu", w.app_bytes);
     emit("}\n");
 }
-void peer_window(void *wrap, void **) {
-    Lock lock;
-    const auto core = static_cast<int32_t>(arg(wrap, 2));
-    const auto bytes = arg(wrap, 4);
-    Window window{arg(wrap, 0), arg(wrap, 3), bytes, core, bytes, 0, false, true};
-    register_window(window);
-    emit(",\"source_device_id\":%u", static_cast<uint32_t>(arg(wrap, 1)));
-    if (core == -2) emit(",\"app_bytes\":%llu", bytes);
-    emit("}\n");
-}
 void gm_window(void *wrap, void **) {
     Lock lock;
     const auto domain = static_cast<uint32_t>(arg(wrap, 1));
@@ -254,7 +243,7 @@ void gm_grant(void *wrap, void **) {
     const auto domain = static_cast<uint32_t>(arg(wrap, 1));
     const auto bytes = arg(wrap, 3), token = arg(wrap, 5);
     if (!token) fail("GM grant requires a mapping identity");
-    register_window({arg(wrap, 0), arg(wrap, 2), bytes, -1, bytes, 0, domain != session->home_domain, false, token});
+    register_window({arg(wrap, 0), arg(wrap, 2), bytes, -1, bytes, 0, domain != session->home_domain, token});
     emit(
         ",\"gm_domain_id\":%u,\"backing_offset\":%llu,\"mapping_id\":%llu,"
         "\"source_byte_origin\":%llu,\"source_capacity\":%llu,\"read_only\":1,\"monotonic_ns\":%llu}\n",
@@ -420,8 +409,8 @@ void end_execution(void *wrap, void *data) {
     dr_thread_free(drwrap_get_drcontext(wrap), state, sizeof(Lane));
 }
 bool selected(const Window &w, const Lane &who) {
-    return w.core != -2 && (!session->remote_only || w.peer_gm || w.peer_device ||
-                            (w.core >= 0 && static_cast<uintptr_t>(w.core) != who.core));
+    return w.core != -2 &&
+           (!session->remote_only || w.peer_gm || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who.core));
 }
 void emit_ranges(Lane &who, const std::map<uintptr_t, uintptr_t> &ranges) {
     bool first = true;
@@ -694,11 +683,11 @@ void module_load(void *, const module_data_t *module, bool) {
     };
     for (auto probe :
          {Probe{"wse_memory_open", open_capture, nullptr}, Probe{"wse_memory_window", window, nullptr},
-          Probe{"wse_memory_gm_window", gm_window, nullptr}, Probe{"wse_memory_peer_window", peer_window, nullptr},
-          Probe{"wse_memory_gm_grant", gm_grant, nullptr}, Probe{"wse_memory_gm_unmap", gm_unmap, nullptr},
-          Probe{"wse_memory_close", close_window, nullptr}, Probe{"wse_memory_copy", copy, nullptr},
-          Probe{"wse_memory_dma", dma_complete, nullptr}, Probe{"wse_memory_register_kernel", register_kernel, nullptr},
-          Probe{"wse_memory_deploy", deploy, nullptr}, Probe{"wse_execute_pe", begin_execution, end_execution},
+          Probe{"wse_memory_gm_window", gm_window, nullptr}, Probe{"wse_memory_gm_grant", gm_grant, nullptr},
+          Probe{"wse_memory_gm_unmap", gm_unmap, nullptr}, Probe{"wse_memory_close", close_window, nullptr},
+          Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_memory_dma", dma_complete, nullptr},
+          Probe{"wse_memory_register_kernel", register_kernel, nullptr}, Probe{"wse_memory_deploy", deploy, nullptr},
+          Probe{"wse_execute_pe", begin_execution, end_execution},
           Probe{"wse_execute_core", begin_core_execution, end_execution}, Probe{"wse_invoke_pe_kernel", enter, leave},
           Probe{"wse_copy_local_rows", begin_copy, finish_copy},
           Probe{"wse_memory_dispatch", dispatch_complete, nullptr}}) {

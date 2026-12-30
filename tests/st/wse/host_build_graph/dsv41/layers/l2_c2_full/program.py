@@ -40,8 +40,8 @@ SOURCE_REVISION = "1e53e700343148eaa3e2558e289881e531afcf97"
 LI_GROUPS = retrieval.LI_GROUPS
 FA_GROUPS = tuple(g[h : h + 5] for g in LI_GROUPS for h in (0, 5))
 EXPERT_UP = ffn.EXPERT_UP
-_CORES = tuple(36 * (o // 30) + o % 30 for o in range(120))
-_DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
+_CORES = tuple(30 * (o // 30) + o % 30 for o in range(120))
+_DENSE = tuple(30 * (r % 4) + r // 4 for r in range(80))
 _FA = tuple(_CORES[o] for group in FA_GROUPS for o in group)
 _WINDOW = tuple(sorted(_FA))
 _ROOTS = tuple(_CORES[group[0]] for group in LI_GROUPS)
@@ -157,10 +157,6 @@ def check_pool(worker, inputs, *, replacing=False):
     offset = inputs["attention"].get("pool_offset", inputs["options"].get("compressed_pool_offset", 2 << 30))
     memory = worker.device_memory()
     window = memory.get_base_addr(memory="global")
-    device = worker._config.get("device_id", 0)
-    home = memory.get_base_addr(memory="global", deviceid=device)
-    if (home.identity, home.base, home.nbytes) != (window.identity, window.base, window.nbytes):
-        raise ValueError("C2 pool mapping differs from the executing Device")
     size = np.asarray(inputs["attention"]["pool"]).nbytes
     if type(offset) is not int or offset < 0 or offset + size > window.nbytes:
         raise ValueError("invalid C2 main pool interval")
@@ -292,7 +288,7 @@ def plan(batch, binding, inputs, placement):
     binding.placement = placement
     long_context = placement.start != 1
     if placement.remapped:
-        remap = (143, *_CORES[1:])
+        remap = (113, *_CORES[1:113], 0, *_CORES[114:])
         if long_context or inputs["stage_placements"] != dict(q=remap, attention=remap, gate=remap):
             raise ValueError("unsupported C2 placement")
     active = inputs["options"]["layer"] == 14 and engram.active(inputs["engram"])
@@ -345,8 +341,6 @@ def plan(batch, binding, inputs, placement):
         att["args"],
         scan["args"],
     ]
-    if placement.remapped:
-        parts.extend((_column(workspace[120:], TensorArgType.INOUT), _column(weights[120:], TensorArgType.INPUT)))
     if active:
         parts.append(stages["engram"]["args"])
     tasks = binding.tasks = _assemble(binding, parts, long_context, active, query, kv, scan["args"].tensor_count())
@@ -796,7 +790,7 @@ def _placement(core_ids):
     if core_ids is None:
         return None
     cores = tuple(core_ids)
-    if len(cores) != 120 or len(set(cores)) != 120 or any(type(c) is not int or not 0 <= c < 144 for c in cores):
+    if len(cores) != 120 or len(set(cores)) != 120 or any(type(c) is not int or not 0 <= c < 120 for c in cores):
         raise ValueError("invalid C2 placement")
     return cores
 
@@ -833,8 +827,8 @@ def _projection(placement, pack=()):
         zip(
             *(
                 _projection_rows(
-                    {i for i in range(30) if 36 * region + i in active},
-                    {core % 36 for core in pack if core // 36 == region},
+                    {i for i in range(30) if 30 * region + i in active},
+                    {core % 30 for core in pack if core // 30 == region},
                 )
                 for region in range(4)
             ),
@@ -866,7 +860,7 @@ def _segments(plans, core, kind):
 def _allocate_columns(batch, plans, stages, kind):
     """Reserve one continuous column per Core before registering any stage writes."""
     layout = {}
-    cores = (*_CORES, 143) if any(143 in plan[kind] for plan in plans.values()) else _CORES
+    cores = _CORES
     for name, plan in plans.items():
         if set(plan[kind]).difference(cores):
             raise ValueError(f"{name}: unbound Core in C2 layout")
@@ -904,12 +898,12 @@ def _entry_columns(long_context, query, kv, *, cross=False, remapped=False):
     """Order the public roots independently of the Blocks that consume them."""
     i, m, o = TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING
     u8, u32, f32, bf = DataType.UINT8, DataType.UINT32, DataType.FLOAT32, DataType.BFLOAT16
-    queries = tuple(sorted(36 * r + c for r, row in enumerate(query) for c in row))
-    shards = tuple(sorted(36 * r + c for r, row in enumerate(kv) for c in row[:8]))
-    hidden = tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
+    queries = tuple(sorted(30 * r + c for r, row in enumerate(query) for c in row))
+    shards = tuple(sorted(30 * r + c for r, row in enumerate(kv) for c in row[:8]))
+    hidden = tuple(30 * (k % 4) + 20 + k // 4 for k in range(40))
     yield "Window", m, u8, (256, 544), _WINDOW
     yield "layer_workspace", m, u8, None, _CORES
-    # K134 has a separate Core 0 sender only when the first FA lane runs on Core 143.
+    # K134 has a separate Core 0 sender only when the first FA lane runs on Core 113.
     yield "compact", o, u8 if remapped else bf, (32768,) if remapped else (32, 512), _WINDOW
     yield "slot_storage", i, u32, (8,), _WINDOW
     yield "L2.compressed_pool", m, u8, (640 if cross else 65536 if long_context else 256, 320), (None,)
@@ -939,7 +933,7 @@ def _entry_columns(long_context, query, kv, *, cross=False, remapped=False):
     )
     yield "ModelWeights", i, u8, None, _CORES
     experts = ffn.expert_owners()
-    mapping = (143, *_CORES[1:]) if remapped else _CORES
+    mapping = (113, *_CORES[1:113], 0, *_CORES[114:]) if remapped else _CORES
     dispatch = ffn.expert_owners(placement=mapping)
     for slot, rows in enumerate((2, 2, 1)):
         core = (dispatch[slot * 30],)
@@ -953,7 +947,7 @@ def _entry_columns(long_context, query, kv, *, cross=False, remapped=False):
     yield "Gate.dispatch.shared", m, u8, (84616,), tuple(dispatch[r] for r in EXPERT_UP[3])
     yield "FFN.output.routed", o, u8, (163840,), experts[:90:30]
     yield "FFN.output.shared", m, u8, (163840,), (experts[90],)
-    post = tuple(36 * r + c for r in range(4) for c in (26, 29)) if remapped else _CORES if long_context else _ROOTS
+    post = tuple(30 * r + c for r in range(4) for c in (26, 29)) if remapped else _CORES if long_context else _ROOTS
     yield "Indexer.Post.angles", i, u8, (512,), post
     yield "Indexer.Post.record", o, u8, (2176,), post
     yield "Indexer.W.result", o, u8, (512,), (0,)
@@ -988,9 +982,6 @@ def _entry_columns(long_context, query, kv, *, cross=False, remapped=False):
     yield "Scan.pages.C2", i, u8, None, tuple(c for c in post if c >= 8)
     yield "C2.root", o if long_context else m, u8, (2052,), tuple(sorted(mapping[g[0]] for g in LI_GROUPS))
     yield "C2.fa", o if long_context else m, u8, (2052,), tuple(sorted(fa))
-    if remapped:
-        yield "extra_workspace", m, u8, None, (143,)
-        yield "extra_model", i, u8, None, (143,)
 
 
 def _engram_columns():
@@ -1023,7 +1014,7 @@ def _validate_ranges(binding, args, large, engram, query, kv, scan_count):
     if (
         (large and engram)
         or args.scalar_count()
-        or args.tensor_count() != scan_first + scan_count + 104 * engram + 2 * remapped
+        or args.tensor_count() != scan_first + scan_count + 104 * engram
     ):
         raise ValueError("unexpected C2 Full entry signature")
     columns = list(_entry_columns(large, query, kv, cross=cross, remapped=remapped))

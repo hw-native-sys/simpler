@@ -34,9 +34,9 @@ def _coverage(ranges, start, end):
     return cursor >= end
 
 
-def _app_capacity(capture, source_device=None):
+def _app_capacity(capture):
     for w in capture["windows"]:
-        if w["memory"] == "sync" and w.get("source_device_id") == source_device:
+        if w["memory"] == "sync":
             capacity = w.get("app_bytes")
             if type(capacity) is not int or not 0 <= capacity <= w["bytes"]:
                 raise ValueError("invalid application synchronization SRAM extent")
@@ -60,7 +60,7 @@ def _competing_publication(capture, store, load):
 def _data_window(stream, row):
     if row["memory"] == "global":
         return "global", row.get("gm_domain_id", stream["gm_domain_id"])
-    return "local", row.get("source_device_id", stream["device_id"]), row["core_id"]
+    return "local", stream["device_id"], row["core_id"]
 
 
 def protocol_writes(streams):
@@ -140,7 +140,7 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
     data_capacity = next((w["bytes"] for w in capture["windows"] if window_key(w) == key), 0)
     if key == "sync" or not 0 <= start < end <= data_capacity:
         raise ValueError(f"invalid protected data interval: {data!r}")
-    touching = [(i, r) for i, r in enumerate(synced) if "source_device_id" not in r and _overlaps(r, offset, width)]
+    touching = [(i, r) for i, r in enumerate(synced) if _overlaps(r, offset, width)]
     exact = [(i, r) for i, r in touching if (r["offset"], r["bytes"]) == (offset, width)]
     hits = [(i, r) for i, r in exact if _identity(r) == consumer and r.get("observed") == target]
     protected = []
@@ -259,7 +259,7 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
 def kernel_sync_evidence(capture, annotations, accesses, origin, indexed, scopes, window_key, complete):
     records = capture.get("sync_accesses", [])
     for r in records:
-        capacity = _app_capacity(capture, r.get("source_device_id"))
+        capacity = _app_capacity(capture)
         if r.get("memory") != "sync" or not 0 <= r["offset"] < r["offset"] + r["bytes"] <= capacity:
             raise ValueError("application access overlaps private calendar synchronization SRAM")
     for r in records:
@@ -297,7 +297,7 @@ def sync_write_words(streams, device):
     words = defaultdict(list)
     for stream in streams:
         for row in stream.get("sync_accesses", ()):
-            if row.get("source_device_id", stream["device_id"]) != device:
+            if stream["device_id"] != device:
                 continue
             if row["op"] != "read" and row.get("success") is not False:
                 for word in range(row["offset"] & ~3, row["offset"] + row["bytes"], 4):
@@ -332,7 +332,6 @@ def append_kernel_sync(trace, joined):
             r["op"],
             r["order"],
             r["offset"],
-            r.get("source_device_id"),
             r["bytes"],
             r.get("observed"),
         )
@@ -357,8 +356,7 @@ def append_kernel_sync(trace, joined):
                     "ph": "X",
                     "dur": (r["end_ns"] - r["monotonic_ns"]) / 1000,
                     "cat": "wse.sync.kernel",
-                    "name": (f"Device {r['source_device_id']} / " if "source_device_id" in r else "")
-                    + f"Sync {r['op']} · +{r['offset']:#x}",
+                    "name": f"Sync {r['op']} · +{r['offset']:#x}",
                     "args": args,
                 }
             )

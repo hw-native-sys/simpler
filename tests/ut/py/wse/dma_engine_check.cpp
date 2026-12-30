@@ -57,7 +57,7 @@ void check_byte_progress() {
             assert(std::string_view(error.what()) == "WSE SA wait timed out");
         }
     };
-    DmaEngine engine(0, {{from, bytes, 0, 0}, {to, sizeof(dst), 1, 0}}, {}, 1);
+    DmaEngine engine(0, {{from, bytes, 0}, {to, sizeof(dst), 1}}, {});
     DmaDescriptor slots[DmaSlotsPerCore]{};
     DmaCompletionWord done[DmaSlotsPerCore]{};
     std::promise<void> started, admitted, overtaken, resume;
@@ -117,11 +117,11 @@ void check_shared_counter() {
     dst.counter = initial;
     const uint64_t counter = reinterpret_cast<uint64_t>(&dst.counter);
     const std::vector<SramAllocation> windows{
-        {reinterpret_cast<uint64_t>(a.data()), bytes, 0, 0},
-        {reinterpret_cast<uint64_t>(b.data()), bytes, 1, 0},
-        {reinterpret_cast<uint64_t>(&dst), sizeof(dst), 2, 0}
+        {reinterpret_cast<uint64_t>(a.data()), bytes, 0},
+        {reinterpret_cast<uint64_t>(b.data()), bytes, 1},
+        {reinterpret_cast<uint64_t>(&dst), sizeof(dst), 2}
     };
-    DmaEngine first(0, windows, {}, 4), second(1, windows, {}, 4);
+    DmaEngine first(0, windows, {}), second(1, windows, {});
     DmaDescriptor slots[2][DmaSlotsPerCore]{};
     DmaCompletionWord done[2][DmaSlotsPerCore]{};
     must_reject([&] {
@@ -167,7 +167,7 @@ int main() {
     check_byte_progress();
     check_shared_counter();
     using namespace wse;
-    std::array<uint8_t, 32> src{}, foreign{};
+    std::array<uint8_t, 32> src{}, unmapped{};
     alignas(uint32_t) std::array<uint8_t, 32> peer{};
     struct {
         std::array<uint8_t, 32> payload;
@@ -183,15 +183,15 @@ int main() {
         gm[i] = 100 + i;
     const uint64_t from = reinterpret_cast<uint64_t>(src.data());
     const uint64_t to = reinterpret_cast<uint64_t>(dst.data());
+    const uint64_t outside = reinterpret_cast<uint64_t>(unmapped.data());
     const std::vector<SramAllocation> windows{
-        {from, src.size(), 0, 8},
-        {to, sizeof(receiver), 1, 8},
-        {reinterpret_cast<uint64_t>(peer.data()), peer.size(), 3, 11},
-        {reinterpret_cast<uint64_t>(foreign.data()), foreign.size(), 4, 12}
+        {from, src.size(), 0},
+        {to, sizeof(receiver), 1},
+        {reinterpret_cast<uint64_t>(peer.data()), peer.size(), 2},
     };
     // Adjacent 32-byte home and peer domains share one host mapping.
     const MemoryWindow home_gm{reinterpret_cast<uint64_t>(gm.data()), gm.size() / 2};
-    DmaEngine engine(1, windows, home_gm, 4);
+    DmaEngine engine(1, windows, home_gm, 8);
     auto port = engine.port();
     DmaDescriptor slots[DmaSlotsPerCore]{};
     DmaCompletionWord done[DmaSlotsPerCore]{};
@@ -291,7 +291,7 @@ int main() {
     must_reject([&] {
         port.test(port.engine, first);
     });
-    DmaEngine other(1, windows, {}, 4);
+    DmaEngine other(1, windows, {}, 8);
     auto other_port = other.port();
     must_reject([&] {
         other_port.test(other_port.engine, reused);
@@ -310,10 +310,10 @@ int main() {
     assert(dst[0] == 91 && notices[0] == 28);
 
     must_reject([&] {
-        port.submit(port.engine, 0, {to, windows[3].base, 1, 4, 0, 0});
+        port.submit(port.engine, 0, {to, outside, 1, 4, 0, 0});
     });
     must_reject([&] {
-        port.submit(port.engine, 0, {to, windows[3].base, 1, 4, 0, 0, notify});
+        port.submit(port.engine, 0, {to, outside, 1, 4, 0, 0, notify});
     });
     assert(notices[0] == 28);
     DmaTransfer edge{to + 28, from + src.size() - 4, 1, 4, 4, 4};
@@ -334,7 +334,7 @@ int main() {
         assert(dst[i] == src[src.size() - 32 + i]);
 
     // The same descriptor used for the pull above now runs on its producer.
-    DmaEngine producer(0, windows, home_gm, 4);
+    DmaEngine producer(0, windows, home_gm, 8);
     auto sender = producer.port();
     dst.fill(0xff);
     notices[0] = 0;
@@ -352,7 +352,7 @@ int main() {
     reject({home_gm.base, from, 1, 4, 0, 0});
     reject({to, windows[2].base, 1, 4, 0, 0});
     reject({windows[2].base, from, 1, 4, 0, 0, notify});
-    reject({windows[3].base, from, 1, 4, 0, 0});
+    reject({outside, from, 1, 4, 0, 0});
     reject({to + sizeof(receiver) - 9, from, 2, 4, 8, 6});
     reject({to, from, 2, 4, 8, 3});
     reject({windows[2].base, from, 1, 4, 0, 0, windows[2].base + 32});
@@ -434,7 +434,7 @@ int main() {
     producer.unbind();
 
     producer.bind(slots, done, {}, [&](const DmaTraceEntry &e) {
-        assert(e.src_device == 8 && e.src_core == 0 && e.dst_device == 11 && e.dst_core == 1);
+        assert(e.src_device == 8 && e.src_core == 0 && e.dst_device == 8 && e.dst_core == 2);
     });
     auto remote = sender.submit(sender.engine, 0, {windows[2].base, from, 2, 4, 8, 8, windows[2].base + 16});
     sender.wait_source(sender.engine, remote);

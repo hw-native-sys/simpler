@@ -28,7 +28,7 @@
 namespace dsv41::wo_projection {
 constexpr unsigned kernel_id(bool compensated) { return compensated ? 247 : 101; }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 #include "layout.h"
 namespace stage {
@@ -73,9 +73,9 @@ class ProjectionTask {
 public:
     explicit ProjectionTask(const Inputs &inputs) :
         in(inputs),
-        blocks(144),
+        blocks(120),
         views(Slots),
-        sender_views(144) {}
+        sender_views(120) {}
 
     void submit(const Groups &graph) {
         launch.thread_num = 4;
@@ -111,19 +111,19 @@ private:
     };
     static constexpr unsigned MaxInSends = 2;
 
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks;
     unsigned next_block = Slots;
     std::vector<std::array<Tensor, 6>> views;
     std::array<Tensor, Slots> arenas, attention = in.attention;
     std::vector<std::array<Tensor, 8>> sender_views;
-    std::array<std::vector<Tensor>, 144> sender_sources;
+    std::array<std::vector<Tensor>, 120> sender_sources;
     std::array<unsigned, Slots> cores{};
     std::array<unsigned, Slots> proj_by_slot{};
     std::array<uint64_t, Slots> ws{};
     std::array<uint32_t, Slots> ws_offs{};
-    std::array<bool, 144> active{};
-    std::array<std::vector<ScalarSend>, 144> in_sends;
+    std::array<bool, 120> active{};
+    std::array<std::vector<ScalarSend>, 120> in_sends;
     std::array<std::array<uint32_t, 2>, Slots> in_src_cores{};
     std::array<uint32_t, Slots> in_src_counts{};
     std::array<uint32_t, Slots> in_expected{};
@@ -135,10 +135,10 @@ private:
     void bind_arenas(wse::CollectiveGroup<Slots> &out_group) {
         for (unsigned i = 0; i < Slots; ++i) {
             const unsigned core = in.cores[i];
-            if (core >= 144 || active[core]) throw std::invalid_argument("duplicate WO projection Core");
+            if (core >= 120 || active[core]) throw std::invalid_argument("duplicate WO projection Core");
             cores[i] = core;
             active[core] = true;
-            out_group.members[i] = {device, core};
+            out_group.members[i] = {core};
             const auto &v = in.arenas[i];
             if (v.dtype != DataType::UINT8 || v.ndims != 1 || !v.is_contiguous || v.nbytes() < layout::Workspace)
                 throw std::invalid_argument("missing WO workspace");
@@ -167,7 +167,7 @@ private:
         for (unsigned slot = 0; slot < Slots; ++slot) {
             const unsigned core = cores[slot];
             for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({device, core, pe});
+                members.push_back({core, pe});
             arenas[slot] = in.arenas[slot];
 
             const auto base = arenas[slot].buffer.addr + arenas[slot].start_offset;
@@ -325,7 +325,7 @@ private:
     }
 
     void bind_senders() {
-        for (unsigned sc = 0; sc < 144; ++sc) {
+        for (unsigned sc = 0; sc < 120; ++sc) {
             if (active[sc] || in_sends[sc].empty()) continue;
             if (next_block >= blocks.size()) throw std::invalid_argument("too many WO blocks");
             auto &sender = blocks[next_block++];
@@ -344,7 +344,7 @@ private:
 
     static unsigned source_core(const Tensor &t) {
         const auto addr = t.buffer.addr + t.start_offset * get_element_size(t.dtype);
-        for (unsigned c = 0; c < 144; ++c) {
+        for (unsigned c = 0; c < 120; ++c) {
             const auto win = rt_wse_local_sram(c);
             if (addr >= win.base && addr - win.base < win.bytes) return c;
         }

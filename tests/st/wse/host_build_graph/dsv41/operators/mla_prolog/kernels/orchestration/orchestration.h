@@ -29,7 +29,7 @@ using window_cache::interleaved_owner;
 using window_cache::PhysicalCoreCount;
 using window_cache::region_owner;
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 // The layer supplies the first tensor slot of each column in its own entry signature.
 struct Columns {
@@ -255,8 +255,8 @@ inline void bind_graph(MlaInputs &f, const Row &row, const Residual *previous) {
     f.w.compensated = row.variant.compensated_query();
     auto &d = f.w.deployment;
     auto owner = [](unsigned core) {
-        if (core >= 144 || core % 36 >= 30) throw std::invalid_argument("invalid graph core");
-        return 30 * (core / 36) + core % 36;
+        if (core >= 120) throw std::invalid_argument("invalid graph core");
+        return 30 * (core / 30) + core % 30;
     };
     for (unsigned o = 0; o < 120; ++o) {
         auto c = d.cores[o];
@@ -391,7 +391,7 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
     constexpr unsigned Targets = 40, Sources = 80;
     constexpr unsigned group = 4;
     const auto device = rt_wse_device_id();
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(N);
     std::vector<Tensor> frames(N);
     std::array<uint8_t *, N> plan_ptrs{};
@@ -404,13 +404,13 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
     std::array<unsigned, N> cores{};
     for (unsigned i = 0; i < N; ++i) {
         cores[i] = f.w.deployment.cores[i];
-        cgroup.members[i] = {device, cores[i]};
+        cgroup.members[i] = {cores[i]};
     }
     // Reserve the last 4096 bytes for notification state and the per-source send plan.
     for (unsigned i = 0; i < N; ++i) {
         const auto core = cores[i];
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &ws = frames[i];
 
         const auto end = workspace_bytes(i);
@@ -536,7 +536,7 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
     constexpr auto N = Plan::N;
     const auto group = f.hc.group;
     const auto device = rt_wse_device_id();
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(N);
     std::array<Tensor, N> headers;
     std::array<Tensor, N> frames;
@@ -560,7 +560,7 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
         if (core >= PhysicalCoreCount || core_to_rank[core] >= 0) throw std::invalid_argument("duplicate MLA QR Core");
         core_to_rank[core] = static_cast<int>(i);
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         frames[i] = query_workspace(f, owner);
         frames[i].manual_dep = true;
         if (frames[i].nbytes() < Plan::MinWs) throw std::invalid_argument("short MLA QR workspace");
@@ -639,7 +639,7 @@ inline void detail::QrPlan::gather(uint32_t device) {
     for (unsigned r = 0; r < N; ++r) {
         const unsigned i = gather_order[r];
         if (!has_src[i]) throw std::invalid_argument("missing MLA QR source");
-        g_group.members[r] = {device, cores[i]};
+        g_group.members[r] = {cores[i]};
         const auto req = wse::gather_requirements(N, r, GatherPayload);
         g_bufs[r] = {
             src_offs[i],
@@ -670,7 +670,7 @@ inline void detail::QrPlan::broadcast(uint32_t device) {
     std::array<wse::CollectiveBuffer, Targets> b_bufs{};
     for (unsigned q = 0; q < Targets; ++q) {
         const unsigned i = q_ranks[q];
-        b_group.members[q] = {device, cores[i]};
+        b_group.members[q] = {cores[i]};
         const auto req = wse::broadcast_requirements(Targets, q, BcastPayload);
         b_bufs[q] = {
             q ? 0u : ws_offs[i] + RootReorderedOff,
@@ -741,7 +741,7 @@ inline TaskId gather_query(const Groups &graph, const MlaInputs &f, std::initial
     constexpr auto N = Plan::N;
     constexpr auto group = Plan::group;
     const auto device = rt_wse_device_id();
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(N);
     std::array<Tensor, N> headers;
     std::array<Tensor, N> frames;
@@ -758,7 +758,7 @@ inline TaskId gather_query(const Groups &graph, const MlaInputs &f, std::initial
             throw std::invalid_argument("duplicate MLA query Core");
         core_to_rank[core] = static_cast<int>(i);
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         frames[i] = query_workspace(f, i);
         frames[i].manual_dep = true;
         if (frames[i].nbytes() < Plan::MinWs) throw std::invalid_argument("short MLA query workspace");
@@ -841,7 +841,7 @@ inline void detail::QueryPlan::gather(uint32_t device, unsigned domain, Represen
             const unsigned head = 4 * (4 * h + m) + d;
             const unsigned s_idx = 32 * domain + head;
             const unsigned r = members_r[m] = src_ranks[s_idx];
-            g_grp.members[m] = {device, cores[r]};
+            g_grp.members[m] = {cores[r]};
             const auto req = wse::gather_requirements(4, m, GatherPayload);
             g_bufs[m] = {
                 src_offs[s_idx],
@@ -871,7 +871,7 @@ inline void detail::QueryPlan::exchange(uint32_t device, const Representatives &
     std::array<wse::CollectiveBuffer, 8> a_bufs{};
     for (unsigned s = 0; s < 8; ++s) {
         const unsigned r = rep_ranks[s];
-        a_grp.members[s] = {device, cores[r]};
+        a_grp.members[s] = {cores[r]};
         const auto req = wse::alltoall_requirements(8, s, A2APayload);
         a_bufs[s] = {ws_offs[r] + Buf1Off,      8u * A2APayload,  ws_offs[r] + Buf2Off, 8u * A2APayload, 0u, 0u,
                      ws_offs[r] + A2ANotifyOff, req.counter_count};
@@ -910,7 +910,7 @@ inline void detail::QueryPlan::broadcast(uint32_t device, unsigned domain, const
             std::array<wse::CollectiveBuffer, K> b_bufs{};
             for (size_t k = 0; k < K; ++k) {
                 const unsigned r = order[k];
-                b_grp.members[k] = {device, cores[r]};
+                b_grp.members[k] = {cores[r]};
                 const auto req =
                     wse::broadcast_requirements(static_cast<uint32_t>(K), static_cast<uint32_t>(k), BcastPayload);
                 b_bufs[k] = {
@@ -984,7 +984,7 @@ inline void deliver_context(
         return static_cast<uint32_t>(view.buffer.addr + view.start_offset - rt_wse_local_sram(placement[r]).base);
     };
     for (unsigned r = 0; r < 120; ++r)
-        group.members[r] = {rt_wse_device_id(), placement[r]};
+        group.members[r] = {placement[r]};
     for (unsigned r = 0; r < 120; ++r) {
         auto &state = *reinterpret_cast<HistoryScratch *>(workspace[r].buffer.addr + workspace[r].start_offset);
         group.local_rank = r;

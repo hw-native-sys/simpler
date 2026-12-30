@@ -39,17 +39,17 @@ python -m pytest tests/st/wse/host_build_graph/sync_memory/test_exchange.py \
 The runner prints each case’s output directory. Opening its `merged_swimlane.json` shows memory and
 synchronization from that same execution. With only `--enable-sync-trace`, PE track observations
 show synchronization-word accesses as well as runtime-start, Block and explicit
-Device and same-domain cross-Device Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
+Device-local Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
 `wse_barriers.*.jsonl` files preserve exact run/task/Device/Core/PE bindings.
 The simulator creates an exclusive file per recording. Each PE capture lists its
 own files in `metadata.barrier_files`, so repeated submissions with the same
 dispatch fields can share a directory. The barrier's `epoch` counts rounds
 within the group. Version-2 records also carry the root Device and participating
-Device count. The reader reports older versions as mismatched because they
-lack the evidence needed to identify a shared round. Recapture with the
-current runtime to obtain version 2. A shared Group round joins across its parent submission; local
-Groups, startup and Block rounds keep their exact dispatch scope. The merged
-export reports shared-round completeness in `metadata.domain_barrier_evidence`.
+Device count (1 for single-Device Groups). The reader reports older versions as mismatched because they
+lack the required version-2 fields. Recapture with the
+current runtime to obtain version 2. Local Groups, startup and Block rounds keep
+their exact dispatch scope, and the merged export reports their completeness in
+`metadata.barrier_evidence`.
 The merged trace marks the last arrival, separates startup from in-kernel waits and
 reports incomplete or mismatched evidence. Protected-data ordering needs data evidence as well.
 The workload declares its producer, consumer and protected region in `memory_annotations.json`.

@@ -114,7 +114,7 @@ def positions(worker, device_ids=None, placement=None):
         if len(selected) != 1 or int(selected[0]) != device:
             raise ValueError("expected only the executing Device")
     if placement is None:
-        cores = tuple(36 * (r % 4) + r // 4 for r in range(CORES))
+        cores = tuple(30 * (r % 4) + r // 4 for r in range(CORES))
     else:
         owners = tuple(placement)
         _check_cores(owners)
@@ -235,7 +235,7 @@ def run(binding, chip, config):
 
 
 def read_partials(binding):
-    """Preserve rank order within each width even when owner 0 moves to core 143."""
+    """Preserve rank order within each width even when owner 0 moves to core 119."""
     partials = {1072: [], 1088: []}
     for rank, width in enumerate(WIDTHS):
         ep = binding.fields[rank, "partial"]
@@ -284,8 +284,8 @@ def _compile_projection(platform, build_dir, pto_isa_root, *flags):
 
 
 def _check_cores(cores):
-    if len(cores) != CORES or len(set(cores)) != CORES or any(type(c) is not int or not 0 <= c < 144 for c in cores):
-        raise ValueError("expected 120 distinct physical Core IDs in [0, 143]")
+    if len(cores) != CORES or len(set(cores)) != CORES or any(type(c) is not int or not 0 <= c < 120 for c in cores):
+        raise ValueError("expected 120 distinct physical Core IDs in [0, 119]")
 
 
 def _weight_source(worker, weights, sites):
@@ -357,8 +357,8 @@ def physical_core_words(cores, *, capacity=None, distinct=True):
     values = tuple(cores)
     if capacity is not None and len(values) > capacity:
         raise ValueError("physical Core list exceeds its logical capacity")
-    if any(type(core) is not int or not 0 <= core < 144 for core in values):
-        raise ValueError("physical Core IDs must be distinct values in [0, 143]")
+    if any(type(core) is not int or not 0 <= core < 120 for core in values):
+        raise ValueError("physical Core IDs must be distinct values in [0, 119]")
     if distinct and len(set(values)) != len(values):
         raise ValueError("physical Core IDs must be distinct")
     if capacity is None:

@@ -36,7 +36,7 @@ def test_q(case, remap, tmp_path, st_platform, st_device_ids):
     expected = q_reference.golden(inputs, count)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
-        placement = (143, *(physical_core_id(owner) for owner in range(1, CORES))) if remap else None
+        placement = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0) if remap else None
         binding = q.prepare(worker, inputs, placement=placement)
         try:
             calendar = run_indexer_binding(worker, q, binding, tmp_path)
@@ -51,7 +51,7 @@ def test_q(case, remap, tmp_path, st_platform, st_device_ids):
             expected_cores = {core for _, core, _ in binding.placement}
             assert {core for core, row in enumerate(calendar["cores"]) if row} <= expected_cores
             if remap:
-                assert calendar["cores"][143]
+                assert calendar["cores"][119]
         finally:
             if getattr(worker, "_dsv41_pending", None) is None:
                 binding.batch.close()

@@ -24,7 +24,7 @@ namespace dsv41::hc_qa {
 
 inline constexpr unsigned ReticleCount = 4;
 inline constexpr unsigned LogicalCoresPerRegion = 30;
-inline constexpr unsigned PhysicalCoresPerRegion = 36;
+inline constexpr unsigned PhysicalCoresPerRegion = 30;
 
 constexpr unsigned region_owner(unsigned region, unsigned local) { return region * LogicalCoresPerRegion + local; }
 
@@ -36,7 +36,7 @@ constexpr unsigned physical_core_id(unsigned owner) {
 }
 
 inline constexpr unsigned PhysicalCoreBits = 8;
-inline constexpr unsigned PhysicalCoreCount = 144;
+inline constexpr unsigned PhysicalCoreCount = 120;
 inline constexpr unsigned CoresPerWord = sizeof(uint64_t);
 constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1) / CoresPerWord; }
 
@@ -87,7 +87,7 @@ struct Placement {
     auto key() const { return std::tie(device, core); }
 };
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     std::array<Tensor, 80> frame, weights, x, pre_mix;
@@ -158,7 +158,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
     std::array<bool, PhysicalCoreCount> seen{};
     std::vector<CoreTaskArgs> blocks(Owners);
     RankViews views(Owners);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     Communication comm;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -170,7 +170,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid HC QA core");
         seen[core] = true;
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[rank];
         v[0] = fields.frame[rank];
 
@@ -264,7 +264,7 @@ inline void write_hc_table(
     wse::CollectiveGroup<compact::RANKS> group{};
     std::array<wse::CollectiveBuffer, compact::RANKS> bufs{};
     for (size_t r = 0; r < compact::RANKS; ++r) {
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
         bufs[r] = buffer_at(r, places[r]);
         if (!wse::detail::valid_buffers(bufs[r], uint64_t(places[r].offset) + compact::FRAME_BYTES, false))
             throw std::invalid_argument("invalid HC QA collective buffer");
@@ -348,7 +348,7 @@ inline void write_hc_inputs(
     }
     wse::CollectiveGroup<compact::RANKS> group{};
     for (size_t r = 0; r < compact::RANKS; ++r)
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
     for (size_t r = 0; r < compact::RANKS; ++r) {
         if (!dests[r]) continue;
         const uint64_t needed =
@@ -427,7 +427,7 @@ inline void deploy(
         const uint32_t start = frame.buffer.addr + frame.start_offset - window.base;
         const uint32_t scatter = start + sizeof(Statistics);
         const uint32_t source = rank < HiddenRanks ? z[rank].buffer.addr + z[rank].start_offset - window.base : 0;
-        replica.group.members[rank] = {rt_wse_device_id(), core};
+        replica.group.members[rank] = {core};
         replica.buffers[rank] = {
             source,
             Hidden[rank].bytes,

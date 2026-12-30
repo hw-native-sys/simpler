@@ -424,7 +424,7 @@ extern "C" void kernel_entry(int64_t *args) {
             const uint32_t notify_off = static_cast<uint32_t>(w1);
             const uint32_t dst_core = static_cast<uint32_t>((w1 >> 32) & 0xffu);
             const uint32_t bytes = static_cast<uint32_t>(w1 >> 40);
-            wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+            wse::CollectiveGroup<2> pair{0u, {{{local_core}, {dst_core}}}};
             const wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
             wse::alltoallv(args, pair, &send, 1u, {});
         }
@@ -450,7 +450,7 @@ extern "C" void kernel_entry(int64_t *args) {
                 const auto *notify_offs = reinterpret_cast<const uint32_t *>(arena + layout::EXCHANGE + 48);
                 for (unsigned field = 0; field < 3; ++field) {
                     if (!(mask & (1u << field))) continue;
-                    wse::CollectiveGroup<2> pair{1u, {{{device, src_cores[field]}, {device, meta_core}}}};
+                    wse::CollectiveGroup<2> pair{1u, {{{src_cores[field]}, {meta_core}}}};
                     wse::alltoallv(args, pair, nullptr, 0u, {notify_offs[field], layout::ACTIVATION_BYTES[field]});
                 }
             }

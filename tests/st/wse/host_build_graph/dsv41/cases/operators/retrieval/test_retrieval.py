@@ -60,7 +60,7 @@ def _scan_inputs(case, variant):
             for index in range(LOGICAL_OWNERS_PER_REGION)
         )
     if variant == "delivery":
-        inputs["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        inputs["core_ids"] = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)
         inputs["candidate_offset"] = 6 << 20
     return inputs
 
@@ -156,7 +156,7 @@ def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     inputs = samples.make_inputs(case, ratio=2)
     if variant == "remapped":
-        inputs["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        inputs["core_ids"] = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         if variant == "bound-cache":

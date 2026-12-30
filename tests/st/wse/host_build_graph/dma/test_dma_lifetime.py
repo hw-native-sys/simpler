@@ -23,12 +23,20 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.shared_gm import program
 from tests.st.wse.host_build_graph.shared_gm.test_gm_grants import read
-from tests.st.wse.host_build_graph.shared_sram.program import upload
 
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
 ]
+
+
+def upload(worker, address, data):
+    buffer = worker.create_buffer(data.nbytes)
+    try:
+        buffer.host_view()[:] = data.tobytes()
+        worker.copy_to(address, buffer)
+    finally:
+        worker.release_buffer(buffer)
 
 
 def verify_lifetime(platform, devices):

@@ -35,7 +35,7 @@ struct Signature {
     unsigned lanes() const { return start == 1 ? 1 : 4; }
     unsigned scan_count() const { return start == 1 ? (remapped ? 96 : 94) : 200; }
     unsigned scan_end() const { return scan() + scan_count(); }
-    int tensors() const { return static_cast<int>(scan_end() + (engram ? 104 : 0) + 2 * remapped); }
+    int tensors() const { return static_cast<int>(scan_end() + (engram ? 104 : 0)); }
 };
 
 inline Signature signature(const ChipTaskArgs &root) {
@@ -47,7 +47,7 @@ inline Signature signature(const ChipTaskArgs &root) {
         home.strides[1] != 1)
         throw std::invalid_argument("invalid C2 Full pool");
     const unsigned start = home.shapes[0] == 65536 ? 131064 : home.shapes[0] == 640 ? 1023 : 1;
-    const Signature s{start, root.tensor_count() == 2261, root.tensor_count() == 2162};
+    const Signature s{start, root.tensor_count() == 2261, root.tensor_count() == 2160};
     if ((s.start != 1 && (s.engram || s.remapped)) || root.tensor_count() != s.tensors())
         throw std::invalid_argument("unexpected C2 Full field count");
     return s;

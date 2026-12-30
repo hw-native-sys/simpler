@@ -31,7 +31,7 @@ placement. K216 computes the address using the actual element size,
 so the start offset counts bytes for these roots and BF16 elements for
 the default roots. The remapped sender also uses U8[2048] for rotation.
 K216 and K221 keep the original compact and Window endpoints on core 0
-when the corresponding attention reader moves to core 143.
+when the corresponding attention reader moves to core 113.
 
 The layer holds 120 read-only ModelWeights roots and 120 writable Workspace
 roots. On each participating core the HC QA record occupies 193920 bytes

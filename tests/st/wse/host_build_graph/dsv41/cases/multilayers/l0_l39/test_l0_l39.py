@@ -68,7 +68,7 @@ def _backbone_worker(st_platform, st_device_ids, wse_backbone_profile):
         RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
         worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
         worker.init()
-        assert worker.device_memory().get_base_addr(coreid=143).nbytes == (160 << 20) - (2 << 20)
+        assert worker.device_memory().get_base_addr(coreid=119).nbytes == (160 << 20) - (2 << 20)
         yield worker
     finally:
         try:
@@ -151,7 +151,7 @@ def audit_sram(model, directory):
     reserve = profile["runtime"]["sram_reserve_bytes_per_core"]
     used = []
     layout = sorted(trace["hbg_layout"], key=lambda x: x["core"])
-    assert [p["core"] for p in layout] == [36 * r + c for r in range(4) for c in range(30)]
+    assert [p["core"] for p in layout] == [30 * r + c for r in range(4) for c in range(30)]
     for p in layout:
         assert p["application_bytes"] + reserve == capacity
         assert p["pool_reserved"] == p["pool_bytes"] == 43392
@@ -176,7 +176,7 @@ def audit_receivers(directory, model):
     for query, kv, _ in model.projections.values():
         expected.update((c, 2048) for c in kv)
         expected.update((c, 10560) for c in query)
-        expected.update((c, 32768) for c in range(144) if c % 36 < 30 and c % 3 != 2)
+        expected.update((c, 32768) for c in range(120) if c % 30 < 30 and c % 3 != 2)
     assert len(values) == 184 * len(model.steps)
     assert Counter((v["core"], v["bytes"]) for v in values) == expected
     for v in values:
@@ -206,7 +206,7 @@ def _check_mla_targets(model, values, calendar):
                     accesses[view["base"]].append((task["task"], block["core"], rank, slot, view))
 
     # The same physical address can hold successive layers' results.
-    compact = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+    compact = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
     for size in (2048, 10560, 32768):
         writers = sorted({v["first_task"] for v in values if v["bytes"] == size})
         for step, writer in zip(model.steps, writers, strict=True):
@@ -291,7 +291,7 @@ def _check_bindings(model, calendar):
             name = "C2.fa" if n < 20 else "C1.fa"
             for t in range(8):
                 for lane in range(1, 5 if model.long_history and n >= 20 else 2):
-                    c = 36 * (t // 2) + 3 * (t % 2) + 6 * lane
+                    c = 30 * (t // 2) + 3 * (t % 2) + 6 * lane
                     assert model.rows[step.selection, name, c].address.base in all_views
         previous, last = n, combine
     for tap in captures:

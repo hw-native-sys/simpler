@@ -1,0 +1,8 @@
+{
+  "hardware": {
+    "sram_bytes_per_core": 167772160
+  },
+  "runtime": {
+    "sram_reserve_bytes_per_core": 2097152
+  }
+}

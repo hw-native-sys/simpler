@@ -36,9 +36,7 @@ inline const SramAllocation &rank_window(const int64_t *args, const CollectiveGr
     const auto *windows = reinterpret_cast<const SramAllocation *>(global->sram_base + access.allocations_offset);
     const SramAllocation *window = nullptr;
     for (uint32_t i = 0; i < access.allocation_count; ++i) {
-        if (windows[i].device_id != endpoint.device_id ||
-            windows[i].owner % access.cores_per_device != endpoint.core_id)
-            continue;
+        if (windows[i].owner != endpoint.core_id) continue;
         if (window) throw std::invalid_argument("Collective requires one SRAM window per core");
         window = windows + i;
     }

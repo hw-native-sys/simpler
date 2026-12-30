@@ -23,7 +23,7 @@
 // ── Business Types ────────────────────
 
 namespace dsv41::hc_ffn {
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 #include "layout.h"
 namespace stage {
@@ -45,7 +45,7 @@ inline void submit_hc(const Groups &graph, const Inputs &in);
 }  // namespace stage
 
 struct WoHcInputs {
-    std::array<Tensor, 144> models, workspace;
+    std::array<Tensor, 120> models, workspace;
     std::array<unsigned, 64> pack_cores;
     std::array<Tensor, 64> pack, local, rotation;
     std::array<Tensor, 16> reduce, fa;
@@ -59,21 +59,17 @@ struct WoHcInputs {
     std::array<unsigned, 120> placement = [] {
         std::array<unsigned, 120> result{};
         for (unsigned i = 0; i < result.size(); ++i)
-            result[i] = 36 * (i / 30) + i % 30;
+            result[i] = 30 * (i / 30) + i % 30;
         return result;
     }();
 
     std::array<unsigned, 120> projection_sites = placement, hc_sites = placement;
-    unsigned core(unsigned o) const {
-        if (o < 120) return placement[o];
-        return 36 * ((o - 120) / 6) + 30 + (o - 120) % 6;
-    }
+    unsigned core(unsigned o) const { return placement[o]; }
     unsigned column(unsigned c) const {
-        if (c >= 144) throw std::invalid_argument("invalid WO physical core");
+        if (c >= 120) throw std::invalid_argument("invalid WO physical core");
         auto it = std::find(placement.begin(), placement.end(), c);
         if (it != placement.end()) return it - placement.begin();
-        if (c % 36 < 30) throw std::invalid_argument("missing WO physical core");
-        return 120 + 6 * (c / 36) + c % 36 - 30;
+        throw std::invalid_argument("missing WO physical core");
     }
     unsigned reduction_owner(unsigned rank) const {
         const unsigned local = rank / 4;
@@ -181,7 +177,7 @@ inline void bind_private_wo(WoHcInputs &f, const Row &row) {
     constexpr unsigned scratch = wo_projection::layout::Workspace;
     constexpr unsigned attention_bytes = 8 * 64 * sizeof(uint16_t);
     const auto assigned = f.assignment();
-    std::array<int, 144> ranks;
+    std::array<int, 120> ranks;
     ranks.fill(-1);
     for (unsigned r = 0; r < assigned.size(); ++r) {
         const auto core = f.core(f.reduction_owner(r));
@@ -227,7 +223,7 @@ inline void bind_graph(WoHcInputs &f, const Row &row) {
         f.projection_sites = row.wo_projection;
         f.hc_sites = row.hc_ffn;
     }
-    for (unsigned o = 0; o < 144; ++o) {
+    for (unsigned o = 0; o < 120; ++o) {
         const unsigned c = f.core(o);
         if (weight_bytes(f, o)) f.models[o] = row.model("wo", c);
         if (workspace_bytes(f, o)) f.workspace[o] = row.workspace("wo", c);
@@ -256,21 +252,21 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f) {
     projection.attention = f.attention;
     hc.group = f.hc_group;
     hc.results = {f.post_z, f.xffn, f.ffn_coeff};
-    std::array<int, 144> block;
+    std::array<int, 120> block;
     block.fill(-1);
     for (unsigned i = 0; i < 64; ++i) {
         unsigned core = f.pack_cores[i];
-        if (core >= 144 || block[core] >= 0) throw std::invalid_argument("invalid K26 owner");
+        if (core >= 120 || block[core] >= 0) throw std::invalid_argument("invalid K26 owner");
         block[core] = i;
     }
     auto assigned = f.assignment();
-    std::array<unsigned, 144> column{};
+    std::array<unsigned, 120> column{};
     unsigned local = 0, reduce = 0, packed = 0;
-    for (unsigned core = 0; core < 144; ++core) {
+    for (unsigned core = 0; core < 120; ++core) {
         if (block[core] >= 0) {
             const unsigned i = block[core];
             pack.io[i] = f.pack.at(packed++);
-            const auto &scratch = f.remapped_swa && core == 143 ? f.extra_workspace : f.workspace[f.column(core)];
+            const auto &scratch = f.workspace[f.column(core)];
             pack.workspace[i] = scratch.slice(0, 0, 65536);
         }
         for (unsigned r = 0; r < 80; ++r)
@@ -334,9 +330,9 @@ struct HcTask {
         in(inputs),
         device(chip),
         id(group),
-        blocks(144),
+        blocks(120),
         views(Owners),
-        ext_views(144) {}
+        ext_views(120) {}
 
     const Inputs &in;
     const unsigned device, id;
@@ -345,18 +341,18 @@ struct HcTask {
     };
     static constexpr unsigned MaxSends = 3;
 
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks;
     unsigned next_block = Owners;
     std::vector<std::array<Tensor, 8>> views;
     std::vector<std::array<Tensor, 8>> ext_views;
-    std::array<std::vector<Tensor>, 144> sender_sources;
-    std::array<bool, 144> owner_seen{};
-    std::array<int, 144> core_to_block;
+    std::array<std::vector<Tensor>, 120> sender_sources;
+    std::array<bool, 120> owner_seen{};
+    std::array<int, 120> core_to_block;
 
     std::array<dsv41::wo_input::Placement, layout::RANKS> placement{};
     std::array<uint8_t *, layout::RANKS> frames{};
-    std::array<std::vector<ScalarSend>, 144> outgoing;
+    std::array<std::vector<ScalarSend>, 120> outgoing;
     std::array<std::array<uint32_t, 3>, Owners> src_cores{};
     std::array<unsigned, Owners> masks{};
     WseLaunchSpec launch;
@@ -412,7 +408,7 @@ inline void HcTask::bind_owners() {
         masks[rank] = mask;
         if (mask) any_remote = true;
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[rank];
         v[0] = in.weights[rank];
         v[1] = in.workspace[rank];
@@ -501,7 +497,7 @@ inline void HcTask::bind_blocks() {
 }
 
 inline void HcTask::bind_senders() {
-    for (unsigned core = 0; core < 144; ++core) {
+    for (unsigned core = 0; core < 120; ++core) {
         if (owner_seen[core] || outgoing[core].empty()) continue;
         if (next_block >= blocks.size()) throw std::invalid_argument("too many HC FFN blocks");
         auto &sender = blocks[next_block++];
@@ -522,7 +518,7 @@ inline void HcTask::bind_senders() {
 
 inline unsigned HcTask::source_core(const Tensor &source) {
     const auto address = source.buffer.addr + source.start_offset * get_element_size(source.dtype);
-    for (unsigned candidate = 0; candidate < 144; ++candidate) {
+    for (unsigned candidate = 0; candidate < 120; ++candidate) {
         const auto source_window = rt_wse_local_sram(candidate);
         if (address >= source_window.base && address - source_window.base < source_window.bytes) return candidate;
     }

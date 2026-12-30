@@ -1,7 +1,7 @@
 # L3 C2 Reuse
 
 L3 runs on one WSEsim Device with four Regions. Logical owner `o` maps to
-physical Core `36 * (o // 30) + o % 30` by default. A standalone invocation
+physical Core `30 * (o // 30) + o % 30` by default. A standalone invocation
 uses one Run. The caller owns the Worker and closes the returned batch after
 reading its outputs.
 

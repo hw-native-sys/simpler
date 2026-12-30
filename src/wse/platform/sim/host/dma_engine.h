@@ -37,7 +37,7 @@ using DmaObserver = std::function<void(const DmaTraceEntry &)>;
 
 class DmaEngine {
 public:
-    DmaEngine(uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t domain_width);
+    DmaEngine(uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t device_id = 0);
     ~DmaEngine();
     DmaPort port();
     void bind(
@@ -55,7 +55,7 @@ private:
     DmaTraceEntry record(DmaPhase phase, uint32_t slot) const;
     const uint32_t core_;
     const std::vector<SramAllocation> windows_;
-    const uint32_t cores_, domain_width_;
+    const uint32_t device_id_;
     const MemoryWindow home_gm_;
     std::mutex mutex_;
     std::condition_variable changed_;

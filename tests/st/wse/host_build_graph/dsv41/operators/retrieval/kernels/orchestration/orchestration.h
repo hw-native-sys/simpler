@@ -25,7 +25,7 @@
 // ── Business Types ────────────────────
 
 namespace dsv41::retrieval {
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 using simpler::hbg::Tensor;
 
 struct ScanInputs {
@@ -78,9 +78,9 @@ inline void decode_fields(ScanInputs &in, const ChipTaskArgs &root, unsigned fir
             in.pages[c1::owner(t, 14)] = next();
         for (unsigned t = 1; t <= 8; ++t)
             in.roots[t % 8] = next();
-        for (unsigned k = 1; k <= 120; ++k) {
-            unsigned o = k % 120;
-            if (o % 3 == 2) continue;
+        for (unsigned c = 1; c < 120; ++c) {
+            if (c != 113 && c % 3 == 2) continue;
+            const unsigned o = c == 113 ? 0u : c;
             const unsigned t = 2 * (o / 30) + (o % 6) / 3, l = 5 * (o % 3) + o % 30 / 6;
             in.headers[10 * t + l] = next();
         }
@@ -137,7 +137,7 @@ void bind_graph(ScanInputs &in, const Row &row) {
     in.rescan = row.variant.rescan();
     in.borrow_pages = true;
     for (unsigned o = 0; o < 120; ++o) {
-        const auto core = 36 * (o / 30) + o % 30;
+        const auto core = 30 * (o / 30) + o % 30;
         const unsigned t = 2 * (o / 30) + (o % 6) / 3, s = 5 * (o % 3) + (o % 30) / 6;
         in.workspace[o] = row.workspace("scan", core);
         const auto active = in.c1 ? c1::rows(row.start + t + 1, s, in.rescan) > 0 : in.long_context || !s;
@@ -187,7 +187,7 @@ inline void decode_direct(ScanInputs &in, const ChipTaskArgs &root, unsigned &te
             const unsigned slot = (encoded >> 8) & 15;
             const unsigned rank = encoded >> 16;
             const unsigned core = encoded & 255;
-            if (slot >= 15 || core >= 144 || rank >= 8 || (seen & (1u << slot)) || ((encoded >> 12) & 15) >= 15)
+            if (slot >= 15 || core >= 120 || rank >= 8 || (seen & (1u << slot)) || ((encoded >> 12) & 15) >= 15)
                 throw std::invalid_argument("invalid Scan stripe");
             seen |= 1u << slot;
             const auto o = c1::owner(t, slot);
@@ -252,10 +252,10 @@ inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<Ta
     std::vector<Block> blocks(120);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    std::vector<wse::GroupEndpoint> layer;
+    std::vector<wse::GroupMember> layer;
     // Each token group includes all 15 stripes and four PEs per stripe, including idle receivers.
     for (unsigned t = 0; t < 8; ++t) {
-        std::vector<wse::GroupEndpoint> group;
+        std::vector<wse::GroupMember> group;
         launch.group_ids.push_back(8 + t);
         for (unsigned s = 0; s < Stripes; ++s) {
             auto &b = blocks[t * Stripes + s];
@@ -264,7 +264,7 @@ inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<Ta
             launch.placement.emplace_back(b.core);
             launch.block_args.push_back(&b.args);
             for (unsigned pe = 0; pe < 4; ++pe)
-                group.push_back({device, b.core, pe});
+                group.push_back({b.core, pe});
         }
         layer.insert(layer.end(), group.begin(), group.end());
         graph(8 + t, group, false);
@@ -374,9 +374,9 @@ inline Plan make_plan(bool large, unsigned t, unsigned s, unsigned owner, uint64
 inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     const auto slot = b.slot = stripe_slot(in, t, s);
     const auto o = c1::owner(t, slot);
-    b.core = in.direct ? in.cores[o] : in.remapped && !o ? 143 : 36 * (o / 30) + o % 30;
+    b.core = in.direct ? in.cores[o] : in.remapped ? (o == 0 ? 113u : o == 113 ? 0u : o) : o;
     const unsigned ratio = in.direct ? in.ratio : in.c1 ? 1 : 2;
-    const unsigned rank = b.rank = in.direct ? in.ranks[o] : o % 8;
+    const unsigned rank = b.rank = in.direct ? in.ranks[o] : (b.core < 8 ? b.core : o % 8);
     const bool local = b.core == (in.direct ? in.servers[rank] : rank);
     unsigned root = 0;
     while (root < 15 && stripe_slot(in, t, root))
@@ -516,7 +516,7 @@ inline void broadcast(Block *blocks, unsigned device, unsigned slot, unsigned ds
         });
         const auto off = offset(b.views[slot], b.core, bytes, 4);
         const auto req = wse::broadcast_requirements(N, r, bytes);
-        table.group.members[r] = {device, b.core};
+        table.group.members[r] = {b.core};
         table.buffers[r] = {
             r ? 0u : off,     r ? 0u : bytes, r ? off : b.comm_off + dst, bytes, 0u, 0u, r ? b.comm_off + notify : 0u,
             req.counter_count
@@ -545,7 +545,7 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     const unsigned slot = scan_slot(large, t, s), o = scan_owner(large, t, s);
     const auto &ws = in.workspace[o];
     const auto size = workspace_bytes(o, large), frame = frame_bytes(o, large);
-    b.core = 36 * (o / 30) + o % 30;
+    b.core = 30 * (o / 30) + o % 30;
     b.frame_off = offset(ws, b.core, size, 128);
     // Short stripes outside FA store only the participant and communication state.
     const unsigned comm = (!large && slot >= 10 ? 64 : frame - CommLeafBytes);
@@ -637,11 +637,10 @@ inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks, unsi
     std::array<bool, 8> initialized{};
     for (auto &b : blocks) {
         if (!b.plan.rows || (b.plan.member.roles & LocalCache)) continue;
-        const unsigned o = b.core / 36 * 30 + b.core % 36;
-        const unsigned rank = in.direct                 ? b.rank :
-                              in.remapped && o % 8 == 0 ? 1 + o % 7 :
-                              index < idle.size()       ? idle[index++] :
-                                                          o % 8;
+        const unsigned o = b.core;
+        const unsigned rank = in.direct           ? b.rank :
+                              index < idle.size() ? idle[index++] :
+                                                    o % 8;
         const auto server = in.direct ? in.servers[rank] : rank;
         const unsigned start = in.direct ? 0 :
                                in.c1     ? c1::workspace_bytes(server, in.start, in.rescan) - ServerArenaBytes :
@@ -669,7 +668,7 @@ inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks, unsi
         const uint32_t count_notify = srv_off + ServerArena::CountNotifiesOffset + 8 * idx;
         const uint32_t req_notify = srv_off + ServerArena::ReqNotifiesOffset + 8 * idx;
         const uint32_t data_notify = b.comm_off + offsetof(CommArena, cache_notify);
-        wse::CollectiveGroup<2> pair{0u, {{{device, server}, {device, b.core}}}};
+        wse::CollectiveGroup<2> pair{0u, {{{server}, {b.core}}}};
         srv->entries()[idx] = {
             pair, count_notify, req_notify, b.frame_off + b.plan.codes, b.frame_off + b.plan.scales, data_notify
         };
@@ -702,7 +701,7 @@ inline void connect_token(Block *blocks, unsigned device) {
         for (auto *b : {&merge, &root}) {
             auto &cfg = b->comm->config;
             cfg.has_return = 1;
-            cfg.return_pair = {unsigned(b == &root), {{{device, merge.core}, {device, root.core}}}};
+            cfg.return_pair = {unsigned(b == &root), {{{merge.core}, {root.core}}}};
             cfg.return_src_offset = merge.frame_off + merge.plan.header;
             cfg.return_dst_offset = src;
             cfg.return_notify_offset = root.comm_off + offsetof(CommArena, return_notify);
@@ -711,7 +710,7 @@ inline void connect_token(Block *blocks, unsigned device) {
     }
     wse::CollectiveGroup<Stripes> group{};
     for (unsigned s = 0; s < Stripes; ++s)
-        group.members[s] = {device, blocks[s].core};
+        group.members[s] = {blocks[s].core};
     for (unsigned s = 0; s < Stripes; ++s) {
         auto &b = blocks[s];
         // Long scans gather compact IDs and scores at the token root before selection.
@@ -737,7 +736,7 @@ inline void connect_token(Block *blocks, unsigned device) {
         } else {
             auto &recv = b.comm->c2_fa();
             const uint32_t notify = b.comm_off + offsetof(CommArena, fa_notify);
-            wse::CollectiveGroup<2> pair{0u, {{{device, root.core}, {device, b.core}}}};
+            wse::CollectiveGroup<2> pair{0u, {{{root.core}, {b.core}}}};
             out.sends[out.send_count++] = {pair, {1u, src, dst, bytes, notify}};
             pair.local_rank = 1;
             recv.recv_pair = pair;
@@ -752,7 +751,7 @@ inline void external_roles(
     const ScanInputs &in, std::vector<Block> &blocks, WseLaunchSpec &launch, std::vector<Block> &extra, unsigned device
 ) {
     unsigned used = 0;
-    for (unsigned core = 0; core < 144; ++core) {
+    for (unsigned core = 0; core < 120; ++core) {
         if (std::find(in.cores.begin(), in.cores.end(), core) != in.cores.end()) continue;
         auto pos = std::find(in.servers.begin(), in.servers.end(), core);
         unsigned rank = pos - in.servers.begin();
@@ -784,7 +783,7 @@ inline void external_roles(
             const auto notify = offset(state, core, 64, 4);
             auto *data = reinterpret_cast<uint32_t *>(address(state));
             std::memset(data, 0, 64);
-            wse::CollectiveGroup<2> pair{0u, {{{device, root.core}, {device, core}}}};
+            wse::CollectiveGroup<2> pair{0u, {{{root.core}, {core}}}};
             auto &out = root.comm->c2_fa();
             out.sends[out.send_count++] = {pair, {1u, src, dst, bytes, notify}};
             pair.local_rank = 1;

@@ -20,7 +20,7 @@
 #include <string_view>
 
 namespace {
-constexpr uint32_t core_count = 144;
+constexpr uint32_t core_count = 120;
 constexpr uint32_t busy_core = 2, peer_core = 114, busy_pe = 3;
 bool fail, core_fail, cancel, sync_start, predecessor;
 int slow_pe = -1;
@@ -162,8 +162,8 @@ int main(int argc, char **argv) {
         binding.observe = nullptr;
     }
     auto *execution = wse_create_run_with_gm_windows(
-        &d, core_count, memory.regions.data(), core_count, 1, nullptr, 0, &binding, deferred ? 0 : 3, error,
-        sizeof(error), nullptr, nullptr, 0, nullptr, &trace
+        &d, core_count, memory.regions.data(), core_count, nullptr, 0, &binding, deferred ? 0 : 3, error, sizeof(error),
+        nullptr, nullptr, 0, nullptr, &trace
     );
     if (!execution) {
         std::fprintf(stderr, "%s\n", error);

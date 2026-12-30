@@ -97,7 +97,7 @@ void trial(
     char error[256]{};
     auto create = [&] {
         return wse_create_run_with_gm_windows(
-            &wire.descriptor, 2, regions, 2, 1, windows.data(), windows.size(), &binding, 3, error, sizeof(error), ports
+            &wire.descriptor, 2, regions, 2, windows.data(), windows.size(), &binding, 3, error, sizeof(error), ports
         );
     };
     if (success) {
@@ -213,7 +213,7 @@ int main() {
     for (unsigned core = 0; core < 2; ++core) {
         const auto base = reinterpret_cast<uint64_t>(sram[core]);
         regions[core] = {base, 32768, 16384, base + 16384};
-        windows.push_back({base, 16384, core, 0});
+        windows.push_back({base, 16384, core});
     }
     for (uint32_t i = 0; i < total; ++i)
         sram[0][i] = i;
@@ -254,7 +254,7 @@ int main() {
         wire.blocks[i].thread_pes[1] = 1;
         wire.tensors[i] = simpler::hbg::make_tensor_external(sram[i], shape, 1, DataType::UINT8);
     }
-    wse::DmaEngine engine(0, windows, {}, 1);
+    wse::DmaEngine engine(0, windows, {});
     for (auto mode : {Trial::REJECT_SECOND, Trial::CANCEL_FULL, Trial::RETRY})
         trial(mode, engine, windows, regions, wire);
 }

@@ -121,12 +121,12 @@ def build_field_core(platform="wsesim", *, build_dir, pto_isa_root=None, flash_n
 def _owners(inputs, pack_cores, placement=None):
     """Resolve WO reduction slots and HC ranks independently of the K26 producer order."""
     sites = inputs.get("stage_placements", {})
-    base = tuple(36 * (i // 30) + i % 30 for i in range(120)) if placement is None else placement
+    base = tuple(30 * (i // 30) + i % 30 for i in range(120)) if placement is None else placement
     projection = sites.get("wo_projection", base)
     if inputs.get("rotated_wo"):
         layer = inputs["options"]["layer"]
         row = (*range(20, 30), *(10 + (j + 3 * layer) % 10 for j in range(10)), *range(10))
-        projection = tuple(36 * region + core for region in range(4) for core in row)
+        projection = tuple(30 * region + core for region in range(4) for core in row)
     hc = sites.get("hc_ffn", base)
     ranks = _pack_ranks(pack_cores)
     slots = tuple(projection[30 * (r % 4) + r // 4] for r in range(80))
@@ -392,7 +392,7 @@ def _owner_cores():
 
 
 def _pack_ranks(pack_cores):
-    if len(pack_cores) != 64 or len(set(pack_cores)) != 64 or any(not 0 <= c < 144 for c in pack_cores):
+    if len(pack_cores) != 64 or len(set(pack_cores)) != 64 or any(not 0 <= c < 120 for c in pack_cores):
         raise ValueError("K26 requires 64 distinct physical cores")
     return {core: 32 * ((i % 16) // 8) + 8 * (i // 16) + i % 8 for i, core in enumerate(pack_cores)}
 

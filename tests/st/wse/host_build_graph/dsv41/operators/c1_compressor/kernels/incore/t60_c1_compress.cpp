@@ -184,7 +184,7 @@ void compress(int64_t *args) {
                 const uint64_t w0 = static_cast<uint64_t>(args[6 + 2 * i]);
                 const uint64_t w1 = static_cast<uint64_t>(args[7 + 2 * i]);
                 wse::CollectiveGroup<2> pair{
-                    0u, {{{device, local_core}, {device, static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
+                    0u, {{{local_core}, {static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
                 };
                 const wse::AllToAllVSend send{
                     1u, static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w1 >> 40),
@@ -221,12 +221,12 @@ void compress(int64_t *args) {
             const auto &in = *reinterpret_cast<const InputPhase *>(plan);
             const auto *sends = reinterpret_cast<const PeerSend *>(plan + sizeof(InputPhase));
             for (unsigned i = 0; i < in.send_count; ++i) {
-                wse::CollectiveGroup<2> pair{0u, {{{in.device, in.local_core}, {in.device, sends[i].dst_core}}}};
+                wse::CollectiveGroup<2> pair{0u, {{{in.local_core}, {sends[i].dst_core}}}};
                 const wse::AllToAllVSend s{1u, sends[i].src_off, sends[i].dst_off, sends[i].bytes, sends[i].notify_off};
                 wse::alltoallv(args, pair, &s, 1u, {});
             }
             if (in.has_recv) {
-                wse::CollectiveGroup<2> pair{1u, {{{in.device, in.recv_src_core}, {in.device, in.local_core}}}};
+                wse::CollectiveGroup<2> pair{1u, {{{in.recv_src_core}, {in.local_core}}}};
                 wse::alltoallv(args, pair, nullptr, 0u, {in.recv_notify_off, in.recv_bytes});
             }
         }

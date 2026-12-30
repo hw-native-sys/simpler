@@ -46,12 +46,12 @@ def test_indexer_qw(case, remap, tmp_path, st_platform, st_device_ids):
         worker.init()
 
         def run(inputs):
-            placement = (143, *(physical_core_id(owner) for owner in range(1, CORES))) if remap else None
+            placement = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0) if remap else None
             binding = indexer_qw.prepare(worker, inputs, q_placement=placement)
             try:
                 calendar = run_indexer_binding(worker, indexer_qw, binding, tmp_path)
                 if remap:
-                    assert calendar["cores"][143]
+                    assert calendar["cores"][119]
                 return _outputs(worker, binding, inputs)
             finally:
                 if getattr(worker, "_dsv41_pending", None) is None:

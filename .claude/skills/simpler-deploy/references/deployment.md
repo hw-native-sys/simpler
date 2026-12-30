@@ -311,16 +311,14 @@ Simpler algorithm's required transfers and collectives.
 
 Audit each Device's Group leases. Declare ordered `(core_id, pe_id)` pairs
 on the executing Device with `rt_define_wse_group`. Bind logical IDs 0–71
-to launches. Each 36-Core region has 16 local slots. Groups spanning regions
+to launches. Each 30-Core region has 16 local slots. Groups spanning regions
 share eight slots per Device. A Core-local BlockGroup needs no system slot.
 For example, mapping 120 Cores as four sets of 30 within these regions lets
 Retrieval run eight local Groups per region without cross-region slots.
 
 Keep independent Devices concurrent. Express required cross-Device transfers
-and readiness explicitly. Group IDs on separate Devices are independent.
-The shared-domain test profile exercises an internal multi-Device protocol
-with matching endpoint order and slots on all participating Devices.
-Keep that protocol confined to tests of the shared domain.
+and readiness explicitly. Group IDs on separate Devices are independent, and
+Groups only synchronize PEs within the executing Device.
 
 Compatible lanes or independent cohorts may share their original participant union only when
 all members execute identical barrier sequences and payload ownership stays

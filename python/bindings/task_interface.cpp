@@ -2683,7 +2683,6 @@ void add_group_scalar(GroupTaskArgsBuilder &self, nb::handle value) {
 struct ProvenanceEntry {
     BufferDescriptor descriptor;
     int32_t owner_worker_id;
-    std::vector<int32_t> mapped_workers;
     bool domain_member;
 };
 
@@ -2709,9 +2708,7 @@ struct ProvenanceTable {
         auto it = entries.find(d.identity);
         if (it == entries.end()) return PROV_NOT_LIVE;
         const auto &entry = it->second;
-        if (entry.owner_worker_id != target &&
-            std::find(entry.mapped_workers.begin(), entry.mapped_workers.end(), target) == entry.mapped_workers.end())
-            return PROV_NOT_LIVE;
+        if (entry.owner_worker_id != target) return PROV_NOT_LIVE;
         if (d != entry.descriptor) return PROV_DESCRIPTOR_MISMATCH;
         domain_member = entry.domain_member;
         return -1;
@@ -4206,21 +4203,10 @@ NB_MODULE(_task_interface, m) {
         .def(
             "insert",
             [](ProvenanceTable &self, const BufferDescriptor &descriptor, int32_t owner_worker_id, bool domain_member) {
-                self.entries[descriptor.identity] = ProvenanceEntry{descriptor, owner_worker_id, {}, domain_member};
+                self.entries[descriptor.identity] = ProvenanceEntry{descriptor, owner_worker_id, domain_member};
             },
             nb::arg("descriptor"), nb::arg("owner_worker_id"), nb::arg("domain_member") = false,
             "Register one allocation, keyed by its descriptor's identity."
-        )
-
-        .def(
-            "allow_mapped_worker",
-            [](ProvenanceTable &self, const CanonicalIdentity &identity, int32_t worker) {
-                auto &entry = self.entries.at(identity);
-                if (std::find(entry.mapped_workers.begin(), entry.mapped_workers.end(), worker) ==
-                    entry.mapped_workers.end())
-                    entry.mapped_workers.push_back(worker);
-            },
-            nb::arg("identity"), nb::arg("worker")
         )
         .def(
             "erase",
@@ -5580,15 +5566,15 @@ NB_MODULE(_task_interface, m) {
         .def_prop_ro("has_fixed_memory_windows", &ChipWorker::has_fixed_memory_windows)
         .def(
             "get_fixed_memory_window",
-            [](const ChipWorker &self, int32_t core_id, int32_t device_id) {
+            [](const ChipWorker &self, int32_t core_id) {
                 try {
-                    return self.get_fixed_memory_window(core_id, device_id);
+                    return self.get_fixed_memory_window(core_id);
                 } catch (const UnsupportedRuntimeOperation &e) {
                     PyErr_SetString(PyExc_NotImplementedError, e.what());
                     throw nb::python_error();
                 }
             },
-            nb::arg("core_id"), nb::arg("device_id") = -1
+            nb::arg("core_id")
         )
         .def("import_gm_range", &ChipWorker::import_gm_range)
         .def("release_gm_range", &ChipWorker::release_gm_range)

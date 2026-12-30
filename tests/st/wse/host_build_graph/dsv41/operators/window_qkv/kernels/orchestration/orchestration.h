@@ -29,7 +29,7 @@ struct Placement {
     auto key() const { return std::tie(device, core); }
 };
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 namespace L = ::layout;
 // Layer entries supply the first tensor index of each contiguous column.
@@ -151,7 +151,7 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
     constexpr unsigned kv_body = L::CommOffset;
     std::array<Placement, 40> placements{};
     std::array<uint8_t *, 40> frames{};
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
@@ -160,7 +160,7 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
     for (unsigned rank = 0; rank < 40; ++rank) {
         const auto core = f.deployment.cores[f.deployment.kv[rank]];
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[rank];
         v = {
             f.kv[f.deployment.kv_index(rank)], delivered[rank],
@@ -200,7 +200,7 @@ inline void prepare_kv_reduce(
         const auto comm_off = placements[rank].offset;
         const auto base_off = comm_off - kv_body;
         const auto win = rt_wse_local_sram(placements[rank].core);
-        grp.members[rank] = {device, placements[rank].core};
+        grp.members[rank] = {placements[rank].core};
         bufs[rank] = {
             base_off + static_cast<uint32_t>(L::SumOffset),
             L::KV_PAYLOAD,

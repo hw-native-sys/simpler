@@ -11,22 +11,21 @@
 #pragma once
 #include "common/hardware_spec.h"
 #include <cstddef>
+#include <map>
 #include <memory>
 #include <mutex>
-#include <map>
 #include <optional>
 #include <string>
 #include <vector>
 
 namespace wse {
-// Local SRAM belongs to each Core, sync SRAM to the device and global memory to its sharing domain.
+// Local SRAM belongs to each Core, sync SRAM to the device and global memory to its device backing.
 class SramStorage {
 public:
     struct GlobalMemoryBacking {
         uint32_t domain_id;
         uint64_t file_device;
         uint64_t file_inode;
-        bool charge_capacity;
     };
     struct DeviceGroup {
         std::string directory;
@@ -39,10 +38,9 @@ public:
     std::vector<GlobalMemoryWindow> global_memory_windows() const;
     GlobalMemoryBacking global_memory_backing() const;
     void initialize(uint32_t device_id);
-    MemoryWindow window(int32_t core, int32_t device = -1) const;
+    MemoryWindow window(int32_t core) const;
     SramRegion sync_region() const;
-    MemoryWindow kernel_sync_window(int32_t device = -1) const;
-    std::vector<KernelSyncWindow> kernel_sync_windows() const;
+    MemoryWindow kernel_sync_window() const;
     uint32_t core_count() const;
     std::optional<DeviceGroup> device_group() const { return group_; }
     std::vector<uint64_t> configuration() const;
@@ -64,12 +62,7 @@ private:
     };
     mutable std::mutex mutex_;
     using Mapping = std::shared_ptr<std::byte>;
-    static Mapping map(size_t bytes, int shared_fd = -1);
-    static Mapping map_shared(
-        size_t bytes, int fd, const std::string &path, uint64_t layout, uint64_t file_bytes, uint64_t file_offset,
-        uint64_t session_bytes, uint64_t session_offset, uint64_t backing_slot,
-        const std::vector<MemoryWindow> &private_ranges = {}
-    );
+    static Mapping map(size_t bytes);
     struct ImportedGm {
         Mapping mapping;
         GlobalMemoryWindow window;
@@ -80,11 +73,7 @@ private:
     std::optional<GlobalMemoryBacking> global_backing_;
     std::vector<GlobalMemoryWindow> global_windows_;
     size_t home_slot_{0};
-    Mapping local_, global_, sync_, domain_sram_, domain_sync_;
-    uint32_t device_id_{0};
-    uint64_t domain_stride_{0};
-    bool active_device_locked(uint32_t device) const;
-    MemoryWindow device_window_locked(uint32_t device, uint32_t core) const;
+    Mapping local_, global_, sync_;
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
     std::vector<uint64_t> starts_;
     uint64_t total_bytes_{0};

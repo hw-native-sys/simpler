@@ -93,7 +93,7 @@ decode_stage(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsig
     stage.rows.resize(n);
     for (unsigned i = 0; i < n; ++i) {
         const unsigned k = (root.scalar<uint64_t>(scalar + i / 8) >> (8 * (i % 8))) & 255;
-        if (k >= 144 || std::find(stage.cores.begin(), stage.cores.end(), k) != stage.cores.end())
+        if (k >= 120 || std::find(stage.cores.begin(), stage.cores.end(), k) != stage.cores.end())
             throw std::invalid_argument("invalid Q core");
         stage.cores.push_back(k);
         const auto win = rt_wse_local_sram(k);
@@ -195,7 +195,7 @@ inline TaskId project(const IndexInputs &f) {
 }
 
 struct PostPlan {
-    static constexpr unsigned MaxCores = 144;
+    static constexpr unsigned MaxCores = 120;
     const IndexInputs &f;
     const unsigned n = f.count;
     const decltype(rt_wse_device_id()) device = rt_wse_device_id();
@@ -480,7 +480,7 @@ inline void PostPlan::route_external() {
     for (const auto &[pair_key, bytes] : hop_bytes) {
         const auto [dst_r, src_core] = pair_key;
         const uint32_t notify_off = notify_for(dst_r, src_core);
-        wse::CollectiveGroup<2> rpair{1u, {{{device, src_core}, {device, cores[dst_r]}}}};
+        wse::CollectiveGroup<2> rpair{1u, {{{src_core}, {cores[dst_r]}}}};
         hop_recvs[dst_r].push_back({rpair, notify_off, bytes});
     }
 }
@@ -524,8 +524,8 @@ inline void PostPlan::write_pairs() {
             total += it.bytes;
         }
         if (total > UINT32_MAX) throw std::invalid_argument("Q Post pair bytes overflow");
-        wse::CollectiveGroup<2> spair{0u, {{{device, cores[src_r]}, {device, cores[dst_r]}}}};
-        wse::CollectiveGroup<2> rpair{1u, {{{device, cores[src_r]}, {device, cores[dst_r]}}}};
+        wse::CollectiveGroup<2> spair{0u, {{{cores[src_r]}, {cores[dst_r]}}}};
+        wse::CollectiveGroup<2> rpair{1u, {{{cores[src_r]}, {cores[dst_r]}}}};
         send_pairs[src_r].push_back({spair, first, static_cast<uint32_t>(items.size())});
         recv_pairs[dst_r].push_back({rpair, notify_off, static_cast<uint32_t>(total)});
     }

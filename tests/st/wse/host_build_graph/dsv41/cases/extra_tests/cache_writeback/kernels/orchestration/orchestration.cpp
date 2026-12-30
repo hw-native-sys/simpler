@@ -17,8 +17,8 @@
 #include <tuple>
 // ── Entry Contracts ───────────────────
 namespace {
-using Members = std::vector<wse::GroupEndpoint>;
-auto location(const wse::GroupEndpoint &ep) { return std::tie(ep.device_id, ep.core_id, ep.pe_id); }
+using Members = std::vector<wse::GroupMember>;
+auto location(const wse::GroupMember &ep) { return std::tie(ep.core_id, ep.pe_id); }
 }  // namespace
 
 // ── Program Entries ───────────────────
@@ -49,7 +49,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                 }
             ))
             return;
-        if (!rt_is_fatal()) rt_define_wse_domain_group(id, members);
+        if (!rt_is_fatal()) rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("cache group declaration failed");
         groups[id] = std::move(members);
     };
@@ -100,7 +100,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         }
         retrieval::decode_direct(search, root, tensor, scalar);
         // Post stores by its own owner order. Each stripe consumes the publication on its actual core.
-        std::array<unsigned, 144> owners;
+        std::array<unsigned, 120> owners;
         owners.fill(120);
         for (unsigned o = 0; o < 120; ++o)
             owners[index.physical(o)] = o;

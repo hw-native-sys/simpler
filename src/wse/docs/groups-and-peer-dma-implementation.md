@@ -1,17 +1,15 @@
 # Group implementation and peer DMA
 
 The implemented contract is [in-kernel groups](groups-and-peer-dma.md).
-The consumer can pull directly from same-domain peer SRAM. Existing applications
-can still publish to home GM and pull from that GM into Local SRAM.
+Cores on the executing Device can DMA directly between local application SRAM
+windows or pull from home GM into Local SRAM.
 
 ## Feature summary
 
-Each Device has four regions of 16 local slots and eight cross-region slots. The application declares
-`GroupMember{core_id, pe_id}`. The orchestration wrapper adds the executing
-Device ID to form each `GroupEndpoint` in the launch image. Admission and DFX
-retain physical ownership. The kernel receives the complete physical endpoint
-from `member(rank)`. The [shared-domain test model](../../../tests/st/wse/configs/README.md)
-exercises `rt_define_wse_domain_group` on all participating Devices.
+Each Device has four regions of 16 local slots and eight cross-region slots.
+The application declares `GroupMember{core_id, pe_id}` via `rt_define_wse_group`.
+The kernel receives `GroupMember` from `member(rank)`, and barrier state is
+managed in-process per Device.
 
 Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
@@ -29,11 +27,6 @@ arrivals/releases with exact dispatch and kernel identities. Exclusive
 per-dispatch files preserve shared-prefix captures. The merged swimlane uses
 Device/Core/PE tracks, identifies the last arrival and reports incomplete or
 mismatched evidence without implying a successful release.
-
-The four-Device native LINX example publishes to shared GM, completes its
-producer dispatches, and explicitly DMA-loads into each consumer's own Local
-SRAM. It demonstrates this transport protocol, not direct peer-Device SRAM DMA
-or hardware cycle accuracy.
 
 ## Implemented paths
 
@@ -143,11 +136,11 @@ python -m pytest tests/st/wse/host_build_graph/groups --platform wsesim --manual
   --require-pto-isa -q
 ```
 
-Tests cover same-domain cross-Device four-PE barriers, independent IDs, all 72 slots on one Device, one group containing all selected
+Tests cover Device-local barriers, independent IDs, all 72 slots on one Device, one group containing all selected
 PEs, repeated in-kernel epochs, independent PE lanes combined with local Block
-barriers, reversed device ordering and ID reuse across submissions. Negative
+barriers, and ID reuse across submissions. Negative
 checks name duplicate/conflicting membership, an out-of-range ninth ID, missing
-PE placement, cross-domain membership, missing remote bindings, ordered-list conflicts, unknown devices and a real injected member exception. Error checks
+PE placement, unknown cores and a real injected member exception. Error checks
 retain the actual originating diagnostic rather than accepting any exception.
 
 The integer reduction kernels prove publication and reuse with three or ten
@@ -159,12 +152,12 @@ regression coverage. The output bundle records the exact executed checks.
 ## Direct peer DMA checks
 
 The [DMA engine tests](../../../tests/ut/py/wse/dma_engine_check.cpp) cover
-cross-Device pushes and pulls in one GM domain and reject transfers outside it.
+single-Device peer pushes and pulls and reject out-of-window transfers.
 The [lifetime test](../../../tests/st/wse/host_build_graph/dma/test_dma_lifetime.py)
 holds the producer through a delayed copy and a timed-out wait.
 
 In the [single-Device push test](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py),
 Core 0 pushes four rows to Core 29. The receiving PE acquires the notification,
 checks every row and padding element, then acknowledges consumption before
-the sender releases its slots. Imported GM and SRAM outside the issuing Device's GM domain
-are invalid DMA sources. Same-domain peer SRAM is a valid source. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).
+the sender releases its slots. Imported GM and SRAM outside the issuing Device
+are invalid DMA sources. Peer SRAM on the issuing Device is a valid source. See [the SRAM contract](sram.md#asynchronous-dma-pulls-and-pushes).

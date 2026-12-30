@@ -39,10 +39,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     decode_layer(root, *fields, spec);
 
     // Each group is local to this entry. Preserve ordered endpoints unless the stage requests canonical order.
-    std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups;
-    Groups graph = [&](uint32_t id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
+    Groups graph = [&](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
         auto key = [](const auto &p) {
-            return std::make_tuple(p.device_id, p.core_id, p.pe_id);
+            return std::make_tuple(p.core_id, p.pe_id);
         };
         if (canonical)
             std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
@@ -56,7 +56,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                                       }
                                   ))
             return;
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("C2 group declaration failed");
         groups[id] = std::move(members);
     };
@@ -72,8 +72,8 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields) {
     ranks.fill(Cores);
     for (unsigned b = 0; b < Cores; ++b) {
         const auto core = ffn::expert_core(b);
-        const unsigned owner = 30 * (core / 36) + core % 36;
-        if (owner >= Cores || (36 * (owner / 30) + owner % 30) != core || ranks[owner] != Cores)
+        const unsigned owner = 30 * (core / 30) + core % 30;
+        if (owner >= Cores || (30 * (owner / 30) + owner % 30) != core || ranks[owner] != Cores)
             throw std::invalid_argument("invalid C2 Reuse expert placement");
         ranks[owner] = b;
     }
@@ -83,14 +83,14 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields) {
     auto &[wo, experts] = tail;
     for (unsigned o = 0; o < Cores; ++o) {
         const unsigned b = ranks[o];
-        CoreSegments model(root.tensor(Models + o).ref(), (36 * (o / 30) + o % 30));
+        CoreSegments model(root.tensor(Models + o).ref(), (30 * (o / 30) + o % 30));
         model.take(front.models[o], mla_prolog::weight_bytes(o));
         model.take(fa.models[o], sparse_attn::weight_bytes(o));
         model.take(wo.models[o], hc_ffn::weight_bytes(wo, o));
         model.take(experts.models[b], ffn::weight_bytes(experts, b));
         model.finish();
 
-        CoreSegments ws(root.tensor(Workspace + o).ref(), (36 * (o / 30) + o % 30));
+        CoreSegments ws(root.tensor(Workspace + o).ref(), (30 * (o / 30) + o % 30));
         ws.take(front.workspace[o], mla_prolog::workspace_bytes(o));
         ws.take(fa.workspace[o], sparse_attn::workspace_bytes(o));
         ws.take(wo.workspace[o], hc_ffn::workspace_bytes(wo, o));

@@ -36,7 +36,7 @@ By default Scan uses owners 0–7 on child 0. The other cases use owners
 This standalone caller fixes K inputs at Cores 0–7 on child 0 for observation.
 The caller may supply a permutation of all 120 physical owners as
 `scope_owners`. Each replica and reader uses physical Core
-`36 * (owner // 30) + owner % 30`, where `owner = scope_owners[block]`.
+`30 * (owner // 30) + owner % 30`, where `owner = scope_owners[block]`.
 The compressor uses 80 interleaved projection sites. Four pool producers share
 the eight prefix sites. The remapped regression swaps owners 114 and 115,
 0 and 1, and 2 and 34. The latest record lands on Core 133.

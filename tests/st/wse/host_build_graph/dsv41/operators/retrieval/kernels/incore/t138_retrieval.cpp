@@ -20,8 +20,10 @@ inline void run(int64_t *args) {
     const unsigned comm_offset = static_cast<unsigned>(control);
     const auto block = wse::init_block_group(args);
     const auto group = wse::init_group(args, groups & 255);
+    const unsigned layer = groups >> 8;
+    if (layer != DirectLayerGroup) __builtin_trap();
     pipe_sync();
-    wse::init_group(args, groups >> 8).sync();
+    wse::init_group(args, layer).sync();
 
     auto *frame = field<uint8_t>(args, 0);
     const auto roles = active ? reinterpret_cast<Participant *>(frame)->roles : *field<uint32_t>(args, 0);
@@ -87,6 +89,7 @@ inline void run(int64_t *args) {
     auto block = wse::init_block_group(args);
     auto group = wse::init_group(args, groups & 255);
     if (groups >> 8) {
+        if ((groups >> 8) != DirectLayerGroup) __builtin_trap();
         pipe_sync();
         wse::init_group(args, groups >> 8).sync();
     }

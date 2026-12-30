@@ -159,8 +159,8 @@ or implicit alternate algorithms. A compound failure must stay visible.
 
 For a single-submit target, each operator, composite or layer must issue **one L3
 Run and one NEXT_LEVEL computation node**, with exactly one Chip dispatch per
-participating Device. For four Devices the synchronous counts are one root
-submission, one grouped node, four dispatches and one final wait. Async
+participating Device (or one direct L2 dispatch on a single Device). For N Devices in a grouped L3 submission, the synchronous counts are one root
+submission, one grouped node, N dispatches and one final wait. Async
 callers may own the final wait. Keep all runtime stages, children and payload transfers
 in that graph. Count static H2D separately. No intermediate Host wait, intermediate readback for
 resubmission, or fallback to staged execution. Record independent external

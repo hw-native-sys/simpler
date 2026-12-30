@@ -16,6 +16,23 @@
 #include <wse/collective_group.h>
 #include <wse/collective_requirements.h>
 namespace dsv41::ffn {
+// Pure-sender Block scalar: notify offset (low 32 bits), destination Core (8 bits), byte length (high 24 bits).
+struct SenderWord {
+    uint32_t notify_offset, dst_core, bytes;
+
+    static constexpr uint64_t pack(uint32_t notify_offset, uint32_t dst_core, uint32_t bytes) {
+        return uint64_t(notify_offset) | (uint64_t(dst_core) << 32) | (uint64_t(bytes) << 40);
+    }
+
+    static constexpr SenderWord unpack(uint64_t word) {
+        return {
+            static_cast<uint32_t>(word),
+            static_cast<uint32_t>((word >> 32) & 0xffu),
+            static_cast<uint32_t>(word >> 40),
+        };
+    }
+};
+
 template <size_t N>
 struct GroupHeader {
     wse::CollectiveGroup<N> group;
@@ -37,7 +54,7 @@ struct ExtDispatchEntry {
     uint32_t src_core, bytes, notify_offset;
 };
 struct ExtDispatchTable {
-    uint32_t count, device, self_core, has_any_ext;
+    uint32_t count, self_core, has_any_ext;
     ExtDispatchEntry entries[MaxExtGateSenders];
 };
 static_assert(ExtRecvOff + sizeof(ExtDispatchTable) <= DispatchPlan);

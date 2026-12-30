@@ -137,7 +137,7 @@ inline Exchange decode(
     };
     const auto kernel = word(), group = word(), fields = word(), count = word();
     const auto sources = word(), destinations = word(), receivers = word();
-    constexpr unsigned Cores = 144;
+    constexpr unsigned Cores = 120;
     if (kernel > INT32_MAX || group >= WSE_GROUP_COUNT || (fields != 2 && fields != 3) || !count || count > Cores ||
         !sources || !destinations || !receivers || receivers > count || sources > UINT32_MAX ||
         destinations > UINT32_MAX)
@@ -249,7 +249,7 @@ inline bool supported_bcast_size(size_t n) {
 
 template <size_t N>
 inline bool try_write_broadcast(
-    const std::vector<unsigned> &cores, unsigned device, const std::vector<uint8_t *> &plan_ptrs,
+    const std::vector<unsigned> &cores, const std::vector<uint8_t *> &plan_ptrs,
     const std::vector<uint32_t> &notify_base_offs, const std::vector<uint32_t> &ws_offs,
     const std::vector<uint32_t> &caps, const std::vector<unsigned> &order, uint32_t src_off, uint32_t bytes,
     const std::vector<uint32_t> &dst0_offs, const std::vector<std::vector<uint32_t>> &extra_dst_offs
@@ -269,7 +269,7 @@ inline bool try_write_broadcast(
         root_is_recv ? dst0_offs[0] : ws_offs[root_r] + static_cast<uint32_t>((table_bytes + 63u) & ~63u);
     for (size_t i = 0; i < N; ++i) {
         const unsigned r = order[i];
-        grp.members[i] = {device, cores[r]};
+        grp.members[i] = {cores[r]};
         for (size_t j = 0; j < i; ++j)
             if (order[j] == r || cores[order[j]] == cores[r])
                 throw std::invalid_argument("duplicate Indexer broadcast member");
@@ -309,7 +309,7 @@ inline bool try_write_broadcast(
 }
 
 inline void write_pair_plans(
-    const std::vector<unsigned> &cores, unsigned device, const std::vector<uint8_t *> &plan_ptrs,
+    const std::vector<unsigned> &cores, const std::vector<uint8_t *> &plan_ptrs,
     const std::vector<uint32_t> &notify_base_offs, const std::vector<uint32_t> &caps,
     const std::vector<std::array<uint32_t, 5>> &edges, const std::vector<uint32_t> &notify_caps
 ) {
@@ -352,8 +352,8 @@ inline void write_pair_plans(
             total_bytes += it[2];
         }
         if (total_bytes > UINT32_MAX) throw std::invalid_argument("Indexer exchange pair bytes overflow");
-        wse::CollectiveGroup<2> spair{0u, {{{device, cores[src_r]}, {device, cores[dst_r]}}}};
-        wse::CollectiveGroup<2> rpair{1u, {{{device, cores[src_r]}, {device, cores[dst_r]}}}};
+        wse::CollectiveGroup<2> spair{0u, {{{cores[src_r]}, {cores[dst_r]}}}};
+        wse::CollectiveGroup<2> rpair{1u, {{{cores[src_r]}, {cores[dst_r]}}}};
         send_pairs[src_r].push_back({spair, first, static_cast<uint32_t>(items.size())});
         recv_pairs[dst_r].push_back({rpair, notify_off, static_cast<uint32_t>(total_bytes)});
     }
@@ -392,8 +392,7 @@ inline TaskId launch_exchange(Exchange &exchange, const std::vector<TaskId> &rea
     const auto &records = exchange.records;
     auto &frames = exchange.frames;
     const unsigned count = cores.size();
-    const auto device = rt_wse_device_id();
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(count);
     std::vector<uint8_t *> plan_ptrs(count);
     std::vector<uint32_t> notify_base_offs(count), ws_offs(count), caps(count), notify_caps(count, NotifyAreaBytes);
@@ -405,7 +404,7 @@ inline TaskId launch_exchange(Exchange &exchange, const std::vector<TaskId> &rea
     for (unsigned i = 0; i < count; ++i) {
         const auto core = cores[i];
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &ws = frames[i];
         ws.manual_dep = true;
         const auto base = ws.buffer.addr + ws.start_offset;
@@ -456,7 +455,7 @@ inline TaskId launch_exchange(Exchange &exchange, const std::vector<TaskId> &rea
         if (uniform && supported_bcast_size(order.size())) {
             auto dispatch = [&](auto tag) {
                 return try_write_broadcast<decltype(tag)::value>(
-                    cores, device, plan_ptrs, notify_base_offs, ws_offs, caps, order, src_off, bytes, dst0_offs,
+                    cores, plan_ptrs, notify_base_offs, ws_offs, caps, order, src_off, bytes, dst0_offs,
                     extra_dst_offs
                 );
             };
@@ -531,10 +530,10 @@ inline TaskId launch_exchange(Exchange &exchange, const std::vector<TaskId> &rea
         for (const auto &rec : records)
             for (unsigned k = 0; k < fields - 1; ++k)
                 edges.push_back({rec.src_r, rec.src_off, rec.dst_r, rec.dst_offs[k], rec.bytes});
-        write_pair_plans(cores, device, plan_ptrs, notify_base_offs, caps, edges, notify_caps);
+        write_pair_plans(cores, plan_ptrs, notify_base_offs, caps, edges, notify_caps);
     }
 
-    rt_define_wse_domain_group(group, members);
+    rt_define_wse_group(group, members);
     if (rt_is_fatal()) throw std::runtime_error("Indexer group declaration failed");
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);

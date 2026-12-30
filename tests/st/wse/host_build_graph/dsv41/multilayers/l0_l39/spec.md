@@ -103,7 +103,7 @@ that many IDs. The managed query receiver contains 32768 bytes of BF16 data.
 
 ### Placement and lifetime
 
-The single-Device 144-Core profile (`dsv41_l0_l39_144core.json`) provides 160 MiB per Core. The runtime reserves
+The single-Device 120-Core profile (`dsv41_l0_l39.json`) provides 160 MiB per Core. The runtime reserves
 2 MiB for task and tensor descriptors, leaving 158 MiB for application data.
 Weights, private windows, inputs and scratch frames share one SRAM binding.
 The same allocator reserves the cache records, candidates and selection

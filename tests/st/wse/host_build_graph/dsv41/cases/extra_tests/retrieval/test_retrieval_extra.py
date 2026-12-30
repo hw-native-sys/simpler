@@ -110,7 +110,7 @@ def test_c1_uneven_reader_rounds_and_replay(tmp_path, st_platform, st_device_ids
     # Skew candidate pool counts across tokens so server cores serve unequal reader rounds (0, 1, 2, 3+).
     uneven = dict(
         base,
-        core_ids=(143, *(physical_core_id(owner) for owner in range(1, CORES))),
+        core_ids=(119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0),
         cand_pool=[list(range(300)), [], list(range(60)), list(range(500)), [], list(range(15)), list(range(700)), [0]],
     )
     sample = dict(

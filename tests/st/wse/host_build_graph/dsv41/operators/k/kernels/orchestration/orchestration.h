@@ -24,7 +24,7 @@
 
 namespace dsv41::k {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 inline constexpr unsigned Kernel = 132;
 constexpr unsigned kernel_id(bool fused) { return fused ? 250 : Kernel; }
@@ -188,10 +188,10 @@ inline void submit_key(
     const auto record_offset = k::frame_offset(home.base, home.bytes, records, rows * 68, rows * 68, 64);
 
     // All four PEs participate on each of the eight identity-mapped cores.
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, rank, pe});
+            members.push_back({rank, pe});
     graph(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<simpler::hbg::Tensor, 6>, 8> fields;
@@ -301,7 +301,7 @@ inline void KeyFrames::install_collectives(
             const size_t r = order[lr];
             const auto &m = ordered[lr];
             const auto win = rt_wse_local_sram(m.core);
-            group.members[lr] = {m.device, m.core};
+            group.members[lr] = {m.core};
             // Gather partials to core zero using the first notification range.
             const auto greq = wse::gather_requirements(8, lr, payload);
             const uint32_t src_off = m.offset + hdrs[r].partial;
@@ -357,7 +357,7 @@ inline void submit_post(const ChipTaskArgs &args, unsigned &tensor, unsigned &sc
     if (tensor + 10 > args.tensor_count() || scalar + 2 > args.scalar_count())
         throw std::invalid_argument("short K post");
     const auto mode = args.scalar<unsigned>(scalar++), core = args.scalar<unsigned>(scalar++);
-    if (mode > 1 || core >= 144) throw std::invalid_argument("invalid K post placement");
+    if (mode > 1 || core >= 120) throw std::invalid_argument("invalid K post placement");
     CoreTaskArgs block, invocation;
     for (unsigned i = 0; i < 5; ++i)
         block.add_input(args.tensor(tensor++).ref());
@@ -394,13 +394,13 @@ inline TaskId submit_pipeline(
     const auto device = rt_wse_device_id();
     auto core_at_rank = [&](unsigned rank) {
         unsigned core = (args.scalar<uint64_t>(first + 9) >> (rank * 8)) & 255;
-        if (core >= 144) throw std::invalid_argument("invalid K core");
+        if (core >= 120) throw std::invalid_argument("invalid K core");
         return core;
     };
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     for (unsigned rank = 0; rank < 8; ++rank)
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core_at_rank(rank), pe});
+            members.push_back({core_at_rank(rank), pe});
     graph(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<simpler::hbg::Tensor, 3>, 8> fields;

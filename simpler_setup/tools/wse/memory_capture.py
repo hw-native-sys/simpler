@@ -73,8 +73,6 @@ def issuer_pe(row, key="pe_id", *, physical=False):
 
 def _window_id(region):
     storage = region.get("gm_domain_id", region.get("core_id"))
-    if "source_device_id" in region:
-        storage = region["source_device_id"], storage
     if region.get("mapping_id"):
         storage = storage, region["mapping_id"]
     return region["memory"], storage
@@ -142,10 +140,8 @@ class _Windows:
         region: dict[str, str | int] = (
             {"memory": "global" if core == -1 else "sync"} if core < 0 else {"memory": "local", "core_id": core}
         )
-        if "source_device_id" in row:
-            region["source_device_id"] = _uint(row, "source_device_id")
         if "runtime_bytes" in row:
-            if core < 0 or "source_device_id" in row:
+            if core < 0:
                 raise ValueError("only an owned Core window can register Runtime SRAM")
             region["runtime_bytes"] = _uint(row, "runtime_bytes")
         if core == -2:
@@ -172,8 +168,7 @@ class _Windows:
         if any(_window_id(other) == _window_id(region) for other in self.regions):
             raise ValueError(f"duplicate Worker memory window {_window_id(region)}")
         self.owner = owner
-        if "source_device_id" not in region:
-            self.cores.add(core)
+        self.cores.add(core)
         self.bases.insert(at, base)
         stored = {**region, "bytes": length}
         self.regions.insert(at, stored)
@@ -207,8 +202,6 @@ class _Windows:
             if offset + length > region["app_bytes"]:
                 raise ValueError("access overlaps private calendar synchronization SRAM")
         location = {"memory": region["memory"], "offset": offset, "bytes": length}
-        if "source_device_id" in region:
-            location["source_device_id"] = region["source_device_id"]
         if region["memory"] == "local":
             location["core_id"] = region["core_id"]
         elif "gm_domain_id" in region:
@@ -244,9 +237,7 @@ class _Windows:
             address, stride = _uint(row, side), _uint(row, side + "_stride_bytes")
             extent = (rows - 1) * stride + width
             location = self.location(address, extent)
-            remote_core = location["memory"] == "local" and (
-                "source_device_id" in location or location["core_id"] != core
-            )
+            remote_core = location["memory"] == "local" and location["core_id"] != core
             local_core = location["memory"] == "local" and not remote_core
             if local:
                 if not local_core or (rows > 1 and stride < width):
@@ -802,7 +793,7 @@ def _access_locality(access, home_domain):
         return "host"
     if access["memory"] == "global":
         return "remote" if access.get("gm_domain_id", home_domain) != home_domain else "global"
-    return "local" if "source_device_id" not in access and access["core_id"] == access["issuer_core_id"] else "remote"
+    return "local" if access["core_id"] == access["issuer_core_id"] else "remote"
 
 
 def resolve_records(lines, expected_id=None, *, summary=False):

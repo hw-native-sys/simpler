@@ -15,7 +15,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     wse::CollectiveGroup<8> group{};
     const bool reverse = args.scalar<uint32_t>(0);
     for (unsigned i = 0; i < 8; ++i)
-        group.members[reverse ? 7 - i : i] = {rt_wse_device_id(), 2 * i + 1};
+        group.members[reverse ? 7 - i : i] = {2 * i + 1};
     CoreTaskArgs blocks[8], invocation;
     WseLaunchSpec launch;
     for (unsigned i = 0; i < 8; ++i) {

@@ -9,8 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "common/communication/indexer_exchange.h"
+#include "operators/ffn/kernels/orchestration/layout.h"
 #include "operators/hc_ffn/kernels/orchestration/orchestration.h"
 #include "operators/indexer_qw/kernels/orchestration/orchestration.h"
+#include "operators/sparse_attn/kernels/orchestration/layout.h"
 #include <cassert>
 #include <vector>
 
@@ -45,9 +47,8 @@ void check_hc() {
         frame_offset(0, l::REQUIRED, 0, l::REQUIRED - 1, l::REQUIRED, l::ALIGNMENT);
     });
     std::array<Placement, 80> members{};
-    constexpr unsigned devices[] = {3, 0, 2, 1};
     for (unsigned i = 0; i < 80; ++i)
-        members[i] = {devices[i % 4], 29 - i / 4, 128 * (i + 1)};
+        members[i] = {0, 79 - i, 128 * (i + 1)};
     std::array<uint8_t *, 80> frames{};
     std::vector<uint8_t> frame(l::REQUIRED);
     frames[0] = frame.data();
@@ -61,7 +62,7 @@ void check_hc() {
     std::memcpy(&group, table, sizeof(group));
     assert(group.rank() == 0);
     for (unsigned i = 0; i < group.size(); ++i) {
-        assert(group.member(i).device_id == devices[i % 4] && group.member(i).core_id == 29 - i / 4);
+        assert(group.member(i).core_id == 79 - i);
         auto expected = l::buffer(128 * (i + 1));
         assert(std::memcmp(table + sizeof(group) + i * sizeof(expected), &expected, sizeof(expected)) == 0);
     }
@@ -94,7 +95,7 @@ void check_wo() {
         assert(group.rank() == i % 8);
         for (unsigned rank = 0; rank < group.size(); ++rank) {
             unsigned peer = i / 8 * 8 + rank;
-            assert(group.member(rank).device_id == 0 && group.member(rank).core_id == 15 - peer);
+            assert(group.member(rank).core_id == 15 - peer);
             auto expected = l::buffer(128 * peer);
             assert(std::memcmp(table + sizeof(group) + rank * sizeof(expected), &expected, sizeof(expected)) == 0);
         }
@@ -107,7 +108,7 @@ void check_query_owners() {
     constexpr unsigned columns[] = {0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17};
     IndexInputs index{};
     for (unsigned r = 0; r < 64; ++r)
-        index.query_cores[r] = 36 * (r % 4) + columns[r / 4];
+        index.query_cores[r] = 30 * (r % 4) + columns[r / 4];
     for (bool rescan : {false, true}) {
         const unsigned start = rescan ? 8 : 1;
         configure(index, rescan, start, rescan);
@@ -123,15 +124,15 @@ void check_query_owners() {
 
 void check_notifications() {
     using namespace dsv41::indexer_exchange;
-    // Cores 143 and 0 share a receiver. The two sends from 143 use one 509-byte threshold.
-    const std::vector<unsigned> cores{143, 0, 36};
+    // Cores 119 and 0 share a receiver. The two sends from 119 use one 509-byte threshold.
+    const std::vector<unsigned> cores{119, 0, 30};
     std::array<std::array<uint8_t, 576>, 3> storage{};
     std::vector<uint8_t *> plans;
     for (auto &frame : storage)
         plans.push_back(frame.data() + sizeof(PlanHeader));
     const std::vector<std::array<uint32_t, 5>> edges{{0, 7, 2, 1, 1}, {0, 3, 2, 5, 508}, {1, 5, 2, 519, 512}};
     const auto prepare = [&](unsigned capacity) {
-        write_pair_plans(cores, 3, plans, {64, 128, 256}, {512, 512, 512}, edges, {0, 0, capacity});
+        write_pair_plans(cores, plans, {64, 128, 256}, {512, 512, 512}, edges, {0, 0, capacity});
     };
     rejects([&] {
         prepare(15);
@@ -139,8 +140,8 @@ void check_notifications() {
     prepare(16);
     std::array<PairRecv, 2> receives;
     std::memcpy(receives.data(), plans[2], sizeof(receives));
-    assert(receives[0].pair.member(0).core_id == 143 && receives[0].pair.member(1).core_id == 36);
-    assert(receives[1].pair.member(0).core_id == 0 && receives[1].pair.member(1).core_id == 36);
+    assert(receives[0].pair.member(0).core_id == 119 && receives[0].pair.member(1).core_id == 30);
+    assert(receives[1].pair.member(0).core_id == 0 && receives[1].pair.member(1).core_id == 30);
     assert(receives[0].notify_offset == 256 && receives[0].bytes == 509);
     assert(receives[1].notify_offset == 264 && receives[1].bytes == 512);
     std::array<wse::AllToAllVSend, 2> sends;
@@ -154,6 +155,15 @@ void check_notifications() {
 }
 
 int main() {
+    // 0x08000100 exceeds the former 27-bit notify field; Core and length must survive above it.
+    constexpr auto ffn_word = dsv41::ffn::SenderWord::pack(0x08000100u, 90u, 48u);
+    static_assert(ffn_word == 0x305a08000100ull);
+    constexpr auto ffn_sent = dsv41::ffn::SenderWord::unpack(ffn_word);
+    static_assert(ffn_sent.notify_offset == 0x08000100u && ffn_sent.dst_core == 90u && ffn_sent.bytes == 48u);
+    constexpr auto attn_word = sparse_attn_layout::SenderWord::pack(0x08000100u, 90u, 48u);
+    static_assert(attn_word == 0x305a08000100ull);
+    constexpr auto attn_sent = sparse_attn_layout::SenderWord::unpack(attn_word);
+    static_assert(attn_sent.notify_offset == 0x08000100u && attn_sent.dst_core == 90u && attn_sent.bytes == 48u);
     constexpr uint32_t budget = 1024 * 1024;
     assert(frame_offset(0, budget, 0, budget, budget, 64) == 0);
     try {

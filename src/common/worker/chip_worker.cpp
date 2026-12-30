@@ -384,7 +384,6 @@ void ChipWorker::init(
         device_committed_memory_fn_ = module->required<GetCommittedDeviceMemoryFn>("committed_device_memory_ctx");
         device_memory_info_fn_ = module->required<GetDeviceMemoryInfoFn>("device_memory_info_ctx");
         get_fixed_memory_window_fn_ = module->optional<GetFixedMemoryWindowFn>("get_fixed_memory_window_ctx");
-        get_domain_memory_window_fn_ = module->optional<GetDomainMemoryWindowFn>("get_domain_memory_window_ctx");
         import_gm_range_fn_ = module->optional<ImportGmRangeFn>("import_gm_range_ctx");
         release_gm_range_fn_ = module->optional<ReleaseGmRangeFn>("release_gm_range_ctx");
         copy_to_device_ctx_fn_ = module->required<CopyToDeviceCtxFn>("copy_to_device_ctx");
@@ -1054,7 +1053,6 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_committed_memory_fn_ = nullptr;
     device_memory_info_fn_ = nullptr;
     get_fixed_memory_window_fn_ = nullptr;
-    get_domain_memory_window_fn_ = nullptr;
     import_gm_range_fn_ = nullptr;
     release_gm_range_fn_ = nullptr;
     copy_to_device_ctx_fn_ = nullptr;
@@ -2575,15 +2573,12 @@ DeviceMemoryInfo ChipWorker::device_memory_info() const {
     return info;
 }
 
-std::pair<uint64_t, uint64_t> ChipWorker::get_fixed_memory_window(int32_t core_id, int32_t device_id) const {
+std::pair<uint64_t, uint64_t> ChipWorker::get_fixed_memory_window(int32_t core_id) const {
     if (!initialized_) throw std::runtime_error("ChipWorker not initialized; call init() first");
     validate_execution_context();
     if (!has_fixed_memory_windows()) throw UnsupportedRuntimeOperation("platform has no fixed memory windows");
     uint64_t base = 0, bytes = 0;
-    if (device_id != -1 && !get_domain_memory_window_fn_)
-        throw UnsupportedRuntimeOperation("platform has no domain memory windows");
-    const int rc = device_id == -1 ? get_fixed_memory_window_fn_(device_ctx_, core_id, &base, &bytes) :
-                                     get_domain_memory_window_fn_(device_ctx_, device_id, core_id, &base, &bytes);
+    const int rc = get_fixed_memory_window_fn_(device_ctx_, core_id, &base, &bytes);
     if (rc == PTO_RUNTIME_ERR_UNSUPPORTED) throw UnsupportedRuntimeOperation("device has no global memory window");
     if (rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT) throw std::invalid_argument("invalid memory window core ID");
     if (rc != 0 || bytes == 0)

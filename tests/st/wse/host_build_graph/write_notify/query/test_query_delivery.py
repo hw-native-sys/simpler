@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""K216 Query delivery to one or all sparse-attention receivers on a single 144-Core Device."""
+"""K216 Query delivery to one or all sparse-attention receivers on a single 120-Core Device."""
 
 import json
 from pathlib import Path
@@ -41,7 +41,7 @@ RECEIVERS = tuple(DEFAULT_CORE_IDS[owner] for owner in OWNERS)
 
 def _check_dispatch(output, receiver, src_offsets, level):
     calendar = json.loads((output / "calendar.json").read_text())
-    assert len(calendar["cores"]) == 144
+    assert len(calendar["cores"]) == 120
     waits = calendar["waits"]
     assert len(waits) == HEADS + 1
     assert sorted(waits[-1]) == list(range(HEADS))
@@ -97,7 +97,7 @@ def _check_graph(path, sources):
     assert len(remote_tasks) == len(counters) == 2540
     # Each remote head generates a single submit, arrival and release. The 20 local copies issue no DMA.
     header, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
-    assert header["expected_tasks"] == 2640 and header["core_count"] == 144
+    assert header["expected_tasks"] == 2640 and header["core_count"] == 120
     for kind in (29, 30, 31):
         assert sorted(e["task"] for e in events if e["kind"] == kind) == sorted(remote_tasks)
     assert sorted(e["task"] for e in events if e["kind"] == 6) == list(range(2640))

@@ -34,16 +34,16 @@ def test_chain_headers_include_remapped_window(worker):
         graph.Column(
             "QANorm.packet", core, TensorArgType.OUTPUT_EXISTING, DataType.UINT8, (132,), 256, (20, 24, 25), None
         )
-        for core in (0, 143)
+        for core in (0, 119)
     ]
     with SramBinding(worker) as batch:
         graph._allocate(batch, model)
         assert model.args.tensor_count() == 2
         packet = model.args.tensor(1)
-        ep = tensor_endpoint(packet, worker.device_memory(), child=0, core=143, device_id=0)
+        ep = tensor_endpoint(packet, worker.device_memory(), child=0, core=119, device_id=0)
         assert ep is not None
         assert ep.nbytes == 2 * 256 + 132
-        assert model.rows[25, "QANorm.packet", 143].address.base == ep.address.base + 512
+        assert model.rows[25, "QANorm.packet", 119].address.base == ep.address.base + 512
         with pytest.raises(ValueError):
             tensor_endpoint(packet, worker.device_memory(), child=0, core=0, device_id=0)
     batch.close()

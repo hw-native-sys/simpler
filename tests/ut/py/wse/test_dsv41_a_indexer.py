@@ -115,14 +115,14 @@ def test_indexer_exchange_decode_checks_active_receivers():
         physical_core_words,
     )
 
-    cores = (5, 36, 143)
-    sources = (36,)
-    destinations = (5, 143)
+    cores = (5, 30, 119)
+    sources = (30,)
+    destinations = (5, 119)
     placement = (*cores, *sources, *destinations, *destinations)
     scalars = [1, 3, 2, len(cores), 1, 2, 2, *physical_core_words(placement, distinct=False)]
     tensors = [
         *(dict(window=core, tag=2, shapes=[32768]) for core in cores),
-        dict(window=36, tag=0, shapes=[128]),
+        dict(window=30, tag=0, shapes=[128]),
         *(dict(window=core, tag=2, shapes=[128]) for core in destinations),
         *(dict(window=core, tag=0, shapes=[1, 5]) for core in destinations),
     ]

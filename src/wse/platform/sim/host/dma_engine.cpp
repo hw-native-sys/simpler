@@ -38,22 +38,13 @@ bool fits(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t row_byt
 }  // namespace
 
 DmaEngine::DmaEngine(
-    uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t domain_width
+    uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t device_id
 ) :
     core_(core),
     windows_(windows),
-    cores_(
-        std::count_if(
-            windows.begin(), windows.end(),
-            [&](const auto &source) {
-                return source.device_id == windows.front().device_id;
-            }
-        )
-    ),
-    domain_width_(domain_width),
+    device_id_(device_id),
     home_gm_(home_gm) {
-    if (!domain_width) throw std::invalid_argument("WSE DMA requires a positive physical domain width");
-    if (core >= cores_) throw std::invalid_argument("WSE DMA Core has no application SRAM");
+    if (core >= windows_.size()) throw std::invalid_argument("WSE DMA Core has no application SRAM");
     worker_ = std::thread(&DmaEngine::run, this);
 }
 
@@ -140,22 +131,18 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
     const auto sram_window = [&](uint64_t address, uint64_t stride, const char *error) -> int32_t {
         const auto matches = [&](const SramAllocation &window) {
-            return window.device_id / domain_width_ == windows_[core_].device_id / domain_width_ &&
-                   fits({window.base, window.bytes}, address, t.rows, t.row_bytes, stride);
+            return fits({window.base, window.bytes}, address, t.rows, t.row_bytes, stride);
         };
         if (matches(windows_[core_])) return static_cast<int32_t>(core_);
         const auto it = std::find_if(windows_.begin(), windows_.end(), matches);
         if (it == windows_.end()) throw std::out_of_range(error);
         return static_cast<int32_t>(it - windows_.begin());
     };
-    const auto dst_window =
-        sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination must fit in same-domain application SRAM");
+    const auto dst_window = sram_window(t.dst, t.dst_stride_bytes, "WSE DMA destination must fit in application SRAM");
     const int32_t src_window =
         fits(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes) ?
             GLOBAL_MEMORY :
-            sram_window(
-                t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or same-domain application SRAM"
-            );
+            sram_window(t.src, t.src_stride_bytes, "WSE DMA source must fit in home GM or application SRAM");
     // The issuer owns exactly one endpoint. Home GM can only be pulled.
     const auto local = static_cast<int32_t>(core_);
     if ((src_window == local) == (dst_window == local))
@@ -218,10 +205,10 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
         phase,
         core_,
         slot / DmaSlotsPerPe,
-        d.src_window == GLOBAL_MEMORY ? GLOBAL_MEMORY : static_cast<int32_t>(windows_[d.src_window].owner % cores_),
-        d.src_window == GLOBAL_MEMORY ? windows_.front().device_id : windows_[d.src_window].device_id,
-        static_cast<uint32_t>(windows_[d.dst_window].owner % cores_),
-        windows_[d.dst_window].device_id,
+        d.src_window == GLOBAL_MEMORY ? GLOBAL_MEMORY : static_cast<int32_t>(windows_[d.src_window].owner),
+        device_id_,
+        windows_[d.dst_window].owner,
+        device_id_,
         {slot, d.id, reinterpret_cast<uintptr_t>(this)},
         d.transfer,
         d.transfer.src - (d.src_window == GLOBAL_MEMORY ?

@@ -229,10 +229,13 @@ def _group_membership_errors(events, arrivals, membership, key):
     devices = {r["device_id"] for r in arrivals}
     expected = events[0]["group_device_count"], events[0]["group_root_device"]
     consistent = all((r["group_device_count"], r["group_root_device"]) == expected for r in events)
-    if not consistent or expected[0] != len(devices) or len(set(membership)) != len(membership):
-        errors.append({"status": "incomplete", "message": f"incomplete physical Device membership: {key}"})
-    if devices and expected[1] != min(devices):
-        errors.append({"status": "mismatched", "message": f"wrong Group root Device: {key}"})
+    if (
+        not consistent
+        or len(devices) != 1
+        or expected != (1, next(iter(devices)))
+        or len(set(membership)) != len(membership)
+    ):
+        errors.append({"status": "incomplete", "message": f"incomplete single-Device Group membership: {key}"})
     return errors
 
 
@@ -245,7 +248,7 @@ def _binding(row):
     return row["group_id"]
 
 
-def associate(rows, issues, *, observed=None, chip=False, include_domain=True):
+def associate(rows, issues, *, observed=None, chip=False):
     bounds, rounds = defaultdict(dict), defaultdict(list)
     for row in rows:
         if row["kind"] == "kernel":
@@ -255,15 +258,9 @@ def associate(rows, issues, *, observed=None, chip=False, include_domain=True):
             pair[row["phase"]] = row
         elif row["phase"] in {"arrive", "release", "ready"}:
             binding = _binding(row)
-            if row["kind"] == "group" and row["group_device_count"] > 1:
-                if not include_domain:
-                    continue
-                parent = tuple(row[k] for k in ("owner_instance_id", "run_id", "task_slot", "group_size"))
-                key = parent, "group", row["group_root_device"], binding, row["group_generation"], row["epoch"]
-            else:
-                # Only explicit Groups can rendezvous across tasks. Kernel matching still uses the task ID.
-                task = None if row["kind"] == "group" else row["task_id"]
-                key = dispatch(row), row["kind"], task, binding, row["group_generation"], row["epoch"]
+            # Only explicit Groups can rendezvous across tasks. Kernel matching still uses the task ID.
+            task = None if row["kind"] == "group" else row["task_id"]
+            key = dispatch(row), row["kind"], task, binding, row["group_generation"], row["epoch"]
             rounds[key].append(row)
     kernels = {}
     for key, pair in bounds.items():

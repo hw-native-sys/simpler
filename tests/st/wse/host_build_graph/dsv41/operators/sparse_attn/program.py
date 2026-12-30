@@ -25,7 +25,7 @@ from ..k.program import cache_uploads, check_retained_write, region
 
 CORES = 120
 RETICLES = 4
-DEVICE_CORES = 144
+DEVICE_CORES = 120
 REGION_CORES = 36
 LOGICAL_OWNERS_PER_REGION = 30
 LI_GROUPS = tuple(tuple(30 * (t // 2) + 3 * (t % 2) + s // 5 + 6 * (s % 5) for s in range(15)) for t in range(8))
@@ -170,12 +170,12 @@ def bind_fa_fields(batch, inputs, *, scan=None, main=None, swa=False, c1=False):
     result = []
     endpoints = {}
     types = {"fa_meta": DataType.UINT64, "swa_pos": DataType.INT32}
-    if inputs.get("stage_placements", {}).get("attention") is not None and _fa_cores(inputs)[0] == 143:
+    if inputs.get("stage_placements", {}).get("attention") is not None and _fa_cores(inputs)[0] == 113:
         if c1 or swa or inputs["options"]["layer"] != 2 or inputs["options"]["index_start"] != 1:
             raise ValueError("unsupported FA relay placement")
         types.pop("fa_meta")
-        words = columns["fa_meta"][143]
-        positions = columns["page_pos"][143]
+        words = columns["fa_meta"][113]
+        positions = columns["page_pos"][113]
         words[6] = int(words[6]) | 64
         words[7] = len(np.unique(positions[positions >= 0]))
         if words[7] > 2:
@@ -448,10 +448,10 @@ def _group_plan(inputs, mapping, dynamic, c2_reuse_mla, counts):
         roots = tuple(physical_core_id(o, mapping) for o in inputs["roots"])
         if len(set(roots)) != 8 or set(roots).intersection(cores) or min(counts) < 8:
             raise ValueError("external roots require disjoint senders with at least eight live IDs")
-    required = sum(len({c // 36 for c in cores[i : i + 5]}) > 1 for i in range(0, 80, 5))
+    required = sum(len({c // 30 for c in cores[i : i + 5]}) > 1 for i in range(0, 80, 5))
     for t, n in enumerate(counts):
         required += (
-            len({cores[10 * t + h * 5 + lane] // 36 for h in range(2) for lane in range(1, (n + 127) // 128 + 1)}) > 1
+            len({cores[10 * t + h * 5 + lane] // 30 for h in range(2) for lane in range(1, (n + 127) // 128 + 1)}) > 1
         )
     if required > 8:
         raise ValueError(f"K134 needs {required} cross-region Group slots, capacity 8")

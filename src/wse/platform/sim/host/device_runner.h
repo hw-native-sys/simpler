@@ -27,10 +27,8 @@ public:
         return sram_.global_memory_windows();
     }
     std::vector<wse::SramAllocation> sram_allocations() const override { return sram_.allocations(); }
-    std::vector<wse::KernelSyncWindow> kernel_sync_windows() const override { return sram_.kernel_sync_windows(); }
-    wse::MemoryWindow fixed_memory_window(int32_t core, int32_t device = -1) const {
-        return sram_.window(core, device);
-    }
+    wse::MemoryWindow kernel_sync_window() const override { return sram_.kernel_sync_window(); }
+    wse::MemoryWindow fixed_memory_window(int32_t core) const { return sram_.window(core); }
     void *allocate_graph_storage(size_t bytes) override;
     void free_graph_storage(void *ptr) override;
     size_t committed_device_memory() const override;

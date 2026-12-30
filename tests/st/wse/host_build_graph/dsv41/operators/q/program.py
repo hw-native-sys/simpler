@@ -97,7 +97,7 @@ def index_panels(qweights, query_cores):
     for rank in range(64):
         region = rank % 4
         column = query_cores[region][rank // 4]
-        core = 36 * region + column
+        core = 30 * region + column
         if not 0 <= column < 20 or core in panels:
             raise ValueError("Invalid QR rank placement")
         codes, scales = map(np.asarray, qweights[rank // 2])
@@ -1139,7 +1139,7 @@ def validate_source(memories, source, query_count, *, members, device_ids=(0,)):
 
 
 def physical_core_id(owner, placement):
-    return placement[owner] if placement is not None else 36 * (owner // 30) + owner % 30
+    return placement[owner] if placement is not None else 30 * (owner // 30) + owner % 30
 
 
 def region_owner(region, local):

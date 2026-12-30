@@ -115,7 +115,7 @@ def test_physical_rows(n):
         bad[i] |= 1 << bit
         with pytest.raises(AssertionError):
             unpack(bad, n)
-    for bad_core in (row[0], 144, 255):
+    for bad_core in (row[0], 120, 255):
         bad = list(words)
         bad[0] = (bad[0] & ~(0xFF << 8)) | (bad_core << 8)
         with pytest.raises(AssertionError):

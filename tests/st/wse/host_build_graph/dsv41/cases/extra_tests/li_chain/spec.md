@@ -1,7 +1,7 @@
 # LI projection chain
 
 Both cases run four PEs on each of 80 logical Cores. Rank `r` maps to
-physical Core `36 * (r % 4) + r // 4` by default for Q and Weights.
+physical Core `30 * (r % 4) + r // 4` by default for Q and Weights.
 The registration replay case reuses the same Worker and binding after the first Run completes.
 
 - [Q](../../../operators/q/spec.md) uses one E4M3 QR row of 1280 channels with

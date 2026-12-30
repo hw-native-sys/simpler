@@ -221,8 +221,8 @@ def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
     capture = Path(prefix)
     graph = json.loads((capture / "deps.json").read_text())
     calendar = json.loads((capture / "calendar.json").read_text())
-    assert len(calendar["cores"]) == 144
-    assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 144
+    assert len(calendar["cores"]) == 120
+    assert 120 <= sum(bool(steps) for steps in calendar["cores"]) <= 120
     assert sum(stage["kernel_ids"][0] == 138 for stage in graph["tasks"]) == 2
     assert sum(stage["kernel_ids"][0] == 134 for stage in graph["tasks"]) == 3
     assert sum(stage["kernel_ids"][0] == 136 for stage in graph["tasks"]) == 3
@@ -423,7 +423,7 @@ def test_l20_l24_l25(request, wse_chain_worker, st_device_ids, wse_chain_work, s
 
 def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, wse_chain_work):
     cores = tuple(physical_core_id(owner) for owner in range(CORES))
-    remapped = (143, *cores[1:])
+    remapped = (119, *cores[1:-1], cores[0])
     placements = {
         layer: {
             "wo_projection": tuple(remapped[(7 * owner + layer) % CORES] for owner in range(CORES)),
@@ -477,7 +477,7 @@ def check_combine_columns(binding):
 
     model = binding.model
     layers = tuple(model.projections)
-    dense = tuple(36 * (r % 4) + r // 4 for r in range(80))
+    dense = tuple(30 * (r % 4) + r // 4 for r in range(80))
     sizes = {
         "FFN.packed.routed": 3072,
         "FFN.packed.shared": 2048,

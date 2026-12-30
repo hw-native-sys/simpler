@@ -24,7 +24,7 @@ has a 16-byte participant record followed by communication state at byte
 
 The layer passes `decode_fields` the first page slot, the authorized field
 count and the context mode. Short and L14 requests grant 94 fields.
-Cross-page and 128K requests grant 200. Pinned short placement moves logical owner zero to core 143 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
+Cross-page and 128K requests grant 200. Pinned short placement swaps logical owner zero with core 113 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
 the layer. All three variants require UINT8 throughout the Scan range.
 
 Scan binds 6 or 112 independent split page slices, 8 roots and 80 FA heads

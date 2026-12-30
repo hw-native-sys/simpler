@@ -259,10 +259,6 @@ wse_memory_deploy(uint64_t owner, uint64_t address, uint64_t bytes, const char *
     asm volatile("" : : "r"(owner), "r"(address), "r"(bytes), "r"(section) : "memory");
 }
 extern "C" __attribute__((visibility("default"), noinline)) void
-wse_memory_peer_window(uint64_t owner, uint32_t device, int32_t core, uint64_t base, uint64_t bytes) {
-    asm volatile("" : : "r"(owner), "r"(device), "r"(core), "r"(base), "r"(bytes) : "memory");
-}
-extern "C" __attribute__((visibility("default"), noinline)) void
 wse_memory_gm_window(uint64_t owner, uint32_t domain, uint64_t base, uint64_t bytes, uint64_t file_offset) {
     asm volatile("" : : "r"(owner), "r"(domain), "r"(base), "r"(bytes), "r"(file_offset) : "memory");
 }
@@ -351,8 +347,7 @@ void DeviceRunner::bind_group_memory(int32_t id) {
     sram_.bind_group_memory(id);
     const auto group = sram_.device_group();
     group_service_ = std::make_unique<wse::GroupService>(
-        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id,
-        wse::DEVICES_PER_GM_DOMAIN
+        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id
     );
 }
 DeviceRunner::DeviceRunner() = default;
@@ -373,9 +368,7 @@ void DeviceRunner::initialize_fixed_memory() {
         dma_engines_.reserve(cores);
         const auto home_gm = sram_.window(wse::GLOBAL_MEMORY);
         for (uint32_t core = 0; core < cores; ++core)
-            dma_engines_.push_back(
-                std::make_unique<wse::DmaEngine>(core, windows, home_gm, wse::DEVICES_PER_GM_DOMAIN)
-            );
+            dma_engines_.push_back(std::make_unique<wse::DmaEngine>(core, windows, home_gm, uint32_t(device_id_)));
         const auto backing = sram_.global_memory_backing();
         wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
@@ -383,14 +376,6 @@ void DeviceRunner::initialize_fixed_memory() {
             if (window.bytes) caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
             if (core >= 0) wse_memory_window(owner, core, window.base, regions[core].capacity, window.bytes, 0);
         }
-        for (const auto &source : sram_.allocations())
-            if (source.device_id != uint32_t(device_id_))
-                wse_memory_peer_window(owner, source.device_id, source.owner % cores, source.base, source.bytes);
-        for (const auto &source : sram_.kernel_sync_windows())
-            if (source.device_id != uint32_t(device_id_))
-                wse_memory_peer_window(
-                    owner, source.device_id, SYNC_TRACE_WINDOW, source.window.base, source.window.bytes
-                );
         for (const auto &gm : sram_.global_memory_windows()) {
             if (gm.window.bytes)
                 wse_memory_gm_window(owner, gm.domain_id, gm.window.base, gm.window.bytes, gm.file_offset);
@@ -582,9 +567,9 @@ int DeviceRunner::prepare_execution(
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
-        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), wse::DEVICES_PER_GM_DOMAIN,
-        allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port, &sa_port
+        descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), allocations.data(),
+        allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error), ports.data(),
+        global_windows.data(), global_windows.size(), &group_port, &trace_port, &sa_port
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -873,14 +858,6 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
                 first_alias = false;
             }
             memory << "]}";
-        }
-        memory << "],\"sram_domain_windows\":[";
-        bool first_sram = true;
-        for (const auto &allocation : sram_.allocations()) {
-            memory << (first_sram ? "" : ",") << "{\"device_id\":" << allocation.device_id
-                   << ",\"core\":" << allocation.owner % sram_.core_count() << ",\"base\":" << allocation.base
-                   << ",\"bytes\":" << allocation.bytes << "}";
-            first_sram = false;
         }
         const auto global = sram_.window(wse::GLOBAL_MEMORY);
         const auto sync = sram_.sync_region();

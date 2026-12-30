@@ -4,7 +4,7 @@
 
 One direct L2 Worker runs one graph on one Device. Each of four Regions
 uses 30 of its 36 Cores by default. Logical owner `o` maps to Core
-`36 * (o // 30) + o % 30`. An explicit placement indexes physical Cores
+`30 * (o // 30) + o % 30`. An explicit placement indexes physical Cores
 by logical owner. Dense ranks use Region `r % 4` and local Core `r // 4`.
 Gate stores the token outputs in rank order. Expert roots are logical
 owners 0, 30, 60 and 90.
@@ -65,18 +65,17 @@ retains ownership of the Device. No nested stage launches a second Run.
 The short entry has 2157 tensors and the 128K entry has 2622. All variants use
 zero scalars. At start 1023 the index uses all 120 owners while the odd
 cache start retains the carry field, for 2623 tensors. The pinned short
-variant maps owner 0 of Scan, FA and Gate to Core 143. It adds one W
-row, two remote Scan page slices and the separate workspace and read-only
-model columns on Core 143, for 2162 tensors. Core 0 keeps its cache server,
-MLA and local expert responsibilities. Only this pinned variant binds
-slots 1425–1520 as U8[2048]. K26 has a sender on Core 143 with a byte
+variant swaps owner 0 and owner 113 of Scan, FA and Gate. It adds one W
+row and two remote Scan page slices, for 2160 tensors. Core 0 keeps its cache server,
+MLA and local expert responsibilities alongside idle Scan owner 113. Only this pinned variant binds
+slots 1425–1520 as U8[2048]. K26 has a sender on Core 113 with a byte
 operand in slot 2. The main roles read the original 8×32×2 FP32 rotation
 values from that same byte layout. All other standalone variants keep
 the FP32 rotation tensor.
 
 With this placement K216 and K221 still publish on Core 0. K134 appends
 Core 0 as a sender to the 80 FA blocks. The first receiver runs on Core
-143. The three shared slot types below apply only to this short remap.
+113. The three shared slot types below apply only to this short remap.
 
 | Entry slots | Field | Remapped storage | Encoding and alignment |
 | ----------- | ----- | ---------------- | ---------------------- |
@@ -84,13 +83,13 @@ Core 0 as a sender to the 80 FA blocks. The first receiver runs on Core
 | 1880–1959 | fa_meta | U8[64] | UINT64[8], 8 bytes |
 | 1960–2039 | fa_mask | U8[512] | FP32[128], 4 bytes |
 
-Core 0 sends the compact query in one 32768-byte transfer. Core 143
+Core 0 sends the compact query in one 32768-byte transfer. Core 113
 expands it locally before sending four 8192-byte pieces to each of the
 other lanes. Slot 2040 holds the original 128 signed positions in 512
 bytes. The first window uses rows 0 and 1 in order, so the sender reads
 1088 bytes. After rebinding, the prefix is −1, 1, 1. The sender reads
 only row 1 at offset 544 for 544 bytes. The two occurrences use the same
-received row. Both requests have 2162 tensors and no scalars.
+received row. Both requests have 2160 tensors and no scalars.
 
 The short L14 variant appends 104 Engram inputs and runs
 K104 before K201. It binds the 4096-byte residual to the beginning of

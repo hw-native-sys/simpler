@@ -205,7 +205,7 @@ extern "C" void kernel_entry(int64_t *args) {
                 const uint64_t w0 = static_cast<uint64_t>(args[tensors + 5 + 2 * i]);
                 const uint64_t w1 = static_cast<uint64_t>(args[tensors + 6 + 2 * i]);
                 wse::CollectiveGroup<2> pair{
-                    0u, {{{device, local_core}, {device, static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
+                    0u, {{{local_core}, {static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}
                 };
                 const wse::AllToAllVSend send{
                     1u, static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w1 >> 40),
@@ -262,7 +262,7 @@ extern "C" void kernel_entry(int64_t *args) {
     uint32_t meta[] = {slot, lane, unsigned(word >> 26), external};
     auto transfer_input = [&]() {
         if (!pe && controls[0]) {
-            wse::CollectiveGroup<2> pair{1u, {{{device, controls[0] - 1}, {device, hdr.local_core}}}};
+            wse::CollectiveGroup<2> pair{1u, {{{controls[0] - 1}, {hdr.local_core}}}};
             wse::alltoallv(args, pair, nullptr, 0u, {controls[1], HiddenChunkBytes});
         }
         pipe_sync();

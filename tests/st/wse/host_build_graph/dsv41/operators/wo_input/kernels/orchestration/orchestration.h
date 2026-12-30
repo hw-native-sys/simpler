@@ -24,7 +24,7 @@
 // ── Business Types ────────────────────
 
 namespace dsv41::wo_input {
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Placement {
     uint32_t device, core, offset;
@@ -92,7 +92,7 @@ inline void prepare_tables(
                     for (const auto &other : members)
                         if (&member != &other && member.key() == other.key())
                             throw std::invalid_argument("Duplicate collective Core");
-                    group.members[rank] = {member.device, member.core};
+                    group.members[rank] = {member.core};
                     buffers[rank] = buffer(member.offset);
                     if (!wse::detail::valid_buffers(buffers[rank], uint64_t(member.offset) + required, false))
                         throw std::invalid_argument("Invalid collective buffer layout");
@@ -129,8 +129,8 @@ class PackTask {
 public:
     explicit PackTask(const Inputs &inputs) :
         in(inputs),
-        blocks(144),
-        sender_views(144),
+        blocks(120),
+        sender_views(120),
         views(Owners) {}
 
     void submit(const Groups &graph) {
@@ -150,7 +150,7 @@ public:
 
         wse::CollectiveGroup<Owners> base_group{};
         for (unsigned i = 0; i < Owners; ++i)
-            base_group.members[i] = {device, cores[i]};
+            base_group.members[i] = {cores[i]};
 
         // Rotation relays are queued before attention relays on each external source.
         plan_rotation();
@@ -183,7 +183,7 @@ private:
     static constexpr unsigned MaxExtSends = 6;
     static constexpr unsigned Owners = 64;
 
-    std::array<std::vector<wse::GroupEndpoint>, 4> members;
+    std::array<std::vector<wse::GroupMember>, 4> members;
     std::vector<CoreTaskArgs> blocks;
     std::vector<std::array<Tensor, 11>> sender_views;
     unsigned next_block = Owners;
@@ -193,9 +193,9 @@ private:
     std::array<uint32_t, Owners> io_offs{};
     std::array<unsigned, Owners> cores{};
     std::array<unsigned, Owners> ranks{};
-    std::array<int, 144> core_to_idx;
+    std::array<int, 120> core_to_idx;
 
-    std::array<std::vector<ScalarSend>, 144> ext_sends;
+    std::array<std::vector<ScalarSend>, 120> ext_sends;
     std::array<layout::ExchangeHeader, Owners> headers{};
     std::array<std::vector<wse::AllToAllVSend>, Owners> rot_sends, attn_sends;
     std::array<uint32_t, Owners> rot_expected{}, attn_expected{};
@@ -208,12 +208,12 @@ private:
             const unsigned rank = (block / 8) * 32 + reticle * 8 + block % 8;
             const unsigned cohort = local_packets ? reticle : 0;
             const auto core = in.cores[index];
-            if (core >= 144 || core_to_idx[core] >= 0) throw std::invalid_argument("duplicate WO input Core");
+            if (core >= 120 || core_to_idx[core] >= 0) throw std::invalid_argument("duplicate WO input Core");
             core_to_idx[core] = static_cast<int>(index);
             cores[index] = core;
             ranks[index] = rank;
             for (unsigned pe = 0; pe < 4; ++pe)
-                members[cohort].push_back({device, core, pe});
+                members[cohort].push_back({core, pe});
             auto &v = views[index];
             v[0] = in.io[index];
             v[1] = in.workspace[index];
@@ -292,13 +292,13 @@ private:
                 }
                 wse::CollectiveGroup<Owners> bcast_group{};
                 std::array<wse::CollectiveBuffer, Owners> bcast_bufs{};
-                bcast_group.members[0] = {device, cores[root_idx]};
+                bcast_group.members[0] = {cores[root_idx]};
                 unsigned pos = 1;
                 std::array<unsigned, Owners> order{};
                 order[0] = root_idx;
                 for (unsigned i = 0; i < Owners; ++i) {
                     if (i == root_idx) continue;
-                    bcast_group.members[pos] = {device, cores[i]};
+                    bcast_group.members[pos] = {cores[i]};
                     order[pos++] = i;
                 }
                 for (unsigned r = 0; r < Owners; ++r) {
@@ -476,7 +476,7 @@ private:
     }
 
     void bind_senders() {
-        for (unsigned sc = 0; sc < 144; ++sc) {
+        for (unsigned sc = 0; sc < 120; ++sc) {
             if (ext_sends[sc].empty()) continue;
             if (next_block >= blocks.size()) throw std::invalid_argument("too many WO Input blocks");
             auto &sender = blocks[next_block++];
@@ -516,7 +516,7 @@ private:
 
     static unsigned source_core(const Tensor &source) {
         const auto address = source.buffer.addr + source.start_offset * get_element_size(source.dtype);
-        for (unsigned candidate = 0; candidate < 144; ++candidate) {
+        for (unsigned candidate = 0; candidate < 120; ++candidate) {
             const auto source_window = rt_wse_local_sram(candidate);
             if (address >= source_window.base && address - source_window.base < source_window.bytes) return candidate;
         }

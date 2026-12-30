@@ -344,7 +344,7 @@ void ffn_entry(int64_t *args) {
                 const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
                 const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0xffffffffu);
                 const uint32_t dst_core = static_cast<uint32_t>(s1 >> 56);
-                wse::CollectiveGroup<2> pair{0u, {{{device, src_core}, {device, dst_core}}}};
+                wse::CollectiveGroup<2> pair{0u, {{{src_core}, {dst_core}}}};
                 wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
                 wse::alltoallv(args, pair, &send, 1u, {0u, 0u});
             }
@@ -390,7 +390,7 @@ void ffn_entry(int64_t *args) {
             if (!pe) {
                 for (uint32_t i = 0; i < ext.count; ++i) {
                     const auto &e = ext.entries[i];
-                    wse::CollectiveGroup<2> pair{1u, {{{ext.device, e.src_core}, {ext.device, ext.self_core}}}};
+                    wse::CollectiveGroup<2> pair{1u, {{{e.src_core}, {ext.self_core}}}};
                     wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
                 }
             }

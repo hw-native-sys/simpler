@@ -334,7 +334,7 @@ def verify_indexer(binding):
     packets = front["roots"]["QANorm.packet"]
     assert len(packets) == 80
     for rank, ep in enumerate(packets):
-        assert (ep.child, ep.core, ep.nbytes) == (0, 36 * (rank % 4) + rank // 4, 132)
+        assert (ep.child, ep.core, ep.nbytes) == (0, 30 * (rank % 4) + rank // 4, 132)
     qr = front["roots"]["MLA.qr"]
     assert len(qr) == 64
     assert {ep.core for ep in qr} == set(front["pack_cores"])

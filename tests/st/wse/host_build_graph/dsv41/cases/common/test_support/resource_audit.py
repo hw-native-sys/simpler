@@ -401,11 +401,11 @@ def collect(work, *, edge=False):
     upload = Worker.copy_to
 
     @wraps(get_window)
-    def observe_window(self, worker_id, memory, coreid, deviceid=None):
-        address = get_window(self, worker_id, memory, coreid, deviceid)
+    def observe_window(self, worker_id, memory, coreid):
+        address = get_window(self, worker_id, memory, coreid)
         key = None
         if coreid is not None:
-            device = self._fixed_memory_source_device(worker_id, -1 if deviceid is None else deviceid)
+            device = self._fixed_memory_source_device(worker_id)
             key = f"{device}/{coreid}"
             cores.setdefault(key, dict(capacity=address.nbytes, high_water=0))
             _existing_allocations(self, address, key, windows)

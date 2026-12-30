@@ -35,8 +35,8 @@ from .. import VARIANTS, ProgramKernels, require_variants, stage_column, write_v
 C1_VARIANTS = ((20, VARIANTS["c1_full"]), (24, VARIANTS["c1_reindex"]), (25, VARIANTS["c1_reuse"]))
 STAGES = ("wo_input", "wo_projection", "hc_ffn", "gate", "ffn")
 CORES = full.CORES
-DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
-FA = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+DENSE = tuple(30 * (r % 4) + r // 4 for r in range(80))
+FA = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
 
 # ── Program Build ─────────────────────
 
@@ -111,7 +111,7 @@ def validate_stage_placements(stages):
         if name not in STAGES or cores is None:
             raise ValueError(f"unsupported C1 stage placement: {name}")
         cores = tuple(cores)
-        if len(cores) != 120 or any(type(c) is not int or not 0 <= c < 144 for c in cores) or len(set(cores)) != 120:
+        if len(cores) != 120 or any(type(c) is not int or not 0 <= c < 120 for c in cores) or len(set(cores)) != 120:
             raise ValueError("expected 120 distinct physical Core IDs")
         result[name] = cores
     return result
@@ -245,7 +245,7 @@ def _order(name, cores):
         if name.startswith("HCFFN.") and set(cores) != set(order):
             return sorted(cores)
     elif name in ("QKV.kv", "MLA.hidden"):
-        order = tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
+        order = tuple(30 * (k % 4) + 20 + k // 4 for k in range(40))
     elif name.startswith(("fa_", "FA.pages")) or name == "page_pos":
         order = FA
     elif name.startswith(("Gate.", "FFN.")):
@@ -291,7 +291,7 @@ def _layer(batch, values, number, sites):
     if "wo_input" in sites:
         inputs["pack_cores"] = tuple(sites["wo_input"][30 * (i // 16) + i % 16] for i in range(64))
     fields, plans, query, kv = program.prepare_in_graph(batch, inputs)
-    pack = inputs.get("pack_cores", tuple(36 * r + c for r, row in enumerate(query) for c in row))
+    pack = inputs.get("pack_cores", tuple(30 * r + c for r, row in enumerate(query) for c in row))
     if number == 20:
         x, mix = inputs["front"][0][:2]
         fields["first.x"] = {c: _bf16(x[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
@@ -304,7 +304,7 @@ def _layer(batch, values, number, sites):
         fields[name] = dict.fromkeys(DENSE)
 
     def physical(rows):
-        return tuple(36 * q + rows[q][r] for r in range(len(rows[0])) for q in range(4))
+        return tuple(30 * q + rows[q][r] for r in range(len(rows[0])) for q in range(4))
 
     return fields, plans, (physical(query), physical(kv), pack)
 
@@ -410,7 +410,7 @@ def _allocate(batch, model):
                 model.rows[n, col.name, core] = ep
             data = None if col.payload is None else col.payload[j * col.stride : j * col.stride + size]
             if col.name in ("C1.fa", "C1.candidate") and data is not None:
-                t = FA.index(core) // 10 if col.name == "C1.fa" else (core // 36) * 2 + (core % 6) // 3
+                t = FA.index(core) // 10 if col.name == "C1.fa" else (core // 30) * 2 + (core % 6) // 3
                 count = model.start + t + 1
                 live = 4 * (1 + (count if col.name == "C1.fa" else (count + 7) // 8))
                 batch.output(ep.address.tensor((live,), T.UINT8), address=ep.address, core=core, child=0)
@@ -714,7 +714,7 @@ def _results(binding):
             q, w = {}, {}
             for token in range(8):
                 for stripe in range(15):
-                    c = 36 * (token // 2) + 3 * (token % 2) + stripe // 5 + 6 * (stripe % 5)
+                    c = 30 * (token // 2) + 3 * (token % 2) + stripe // 5 + 6 * (stripe % 5)
                     if c in records:
                         q[token, stripe] = records[c]
                         w[token, stripe] = result.slice(token * 64, 64) if c == result.core else rows[c]

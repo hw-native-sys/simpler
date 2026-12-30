@@ -247,7 +247,7 @@ def expert_owners(*, placement=None, remapped=False):
             next_core[region] += 1
         if remapped:
             core = 29 - core
-        result.append(placement[30 * region + core] if placement is not None else 36 * region + core)
+        result.append(placement[30 * region + core] if placement is not None else 30 * region + core)
     return tuple(result)
 
 
@@ -498,7 +498,7 @@ def prepare_experts(batch, inputs):
     # Standalone Gate reads 80 BF16 shards of width 64 from the request.
     for i in range(80):
         shard = encode_bf16(inputs["xffn"][:, 64 * i : 64 * (i + 1)])
-        (ep,) = bind_field_group(batch, (36 * (i % 4) + i // 4,), 1024, TensorArgType.INPUT, shard)
+        (ep,) = bind_field_group(batch, (30 * (i % 4) + i // 4,), 1024, TensorArgType.INPUT, shard)
         args.add_tensor(ep.tensor(), TensorArgType.INPUT)
 
     fields = bind_expert_fields(batch, inputs)

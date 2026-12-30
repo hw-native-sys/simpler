@@ -138,7 +138,7 @@ values at or above 2²⁷ before packing the destination Core field.
 The default root takes token zero from its own Gate selection and tokens
 one through seven from its replica. The eight 48-byte records reach the
 broadcast source in token order before `wse::broadcast(80, 384 B)`.
-In the three-layer remap, Core 143 supplies the first 48-byte record
+In the three-layer remap, Core 119 supplies the first 48-byte record
 and the other seven score owners send their individual records to Core 0.
 Each transfer retains the destination token offset.
 Host EP returns occupy 3072 bytes per Core. The last input is split at

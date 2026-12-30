@@ -54,7 +54,7 @@ def test_root_checks_window_uniqueness_and_direction_order(tensor):
     root = TaskArgs()
     root.add_tensor(tensor, TensorArgType.INOUT)
     root.add_tensor(tensor, TensorArgType.INPUT)
-    assert validate_root_budget(root, physical_windows=(0, 143), check_direction_order=True) == (2, 0)
+    assert validate_root_budget(root, physical_windows=(0, 119), check_direction_order=True) == (2, 0)
     with pytest.raises(ValueError, match="physical SRAM windows"):
         validate_root_budget(root, physical_windows=(0, 0))
     root.add_tensor(tensor, TensorArgType.INOUT)
@@ -63,12 +63,12 @@ def test_root_checks_window_uniqueness_and_direction_order(tensor):
 
 
 def test_physical_core_words_pack_eight_bits():
-    cores = (143, 0, 72, 31, 32, 107, 120, 1, 80)
+    cores = (119, 0, 72, 31, 32, 107, 1, 80)
     words = physical_core_words(cores, capacity=16)
-    assert b"".join(word.to_bytes(8, "little") for word in words) == bytes(cores) + bytes(7)
+    assert b"".join(word.to_bytes(8, "little") for word in words) == bytes(cores) + bytes(8)
 
 
-@pytest.mark.parametrize("cores", [(0, 0), (-1,), (144,)])
+@pytest.mark.parametrize("cores", [(0, 0), (-1,), (120,)])
 def test_physical_core_words_reject_invalid_placement(cores):
     with pytest.raises(ValueError, match="physical Core IDs"):
         physical_core_words(cores)

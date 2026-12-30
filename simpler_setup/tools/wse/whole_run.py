@@ -21,12 +21,11 @@ from . import memory_capture, memory_events
 
 
 def _target(row):
-    prefix = f"Device {row['source_device_id']} / " if "source_device_id" in row else ""
     if row["memory"] == "local":
-        return prefix + f"Core {row['core_id']}"
+        return f"Core {row['core_id']}"
     if row["memory"] == "global":
         return f"GM {row['gm_domain_id']}" if "gm_domain_id" in row else "GM"
-    return prefix + "Sync SRAM"
+    return "Sync SRAM"
 
 
 class _Activity:

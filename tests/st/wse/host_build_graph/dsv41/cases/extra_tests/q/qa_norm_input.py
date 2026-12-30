@@ -52,7 +52,7 @@ def producer_config(worker, inputs, memories, *, device_ids, outside=False):
         owner = 79 - index
         child, core = 0, physical_core_id(interleaved_owner(owner))
         if outside and index == 0:
-            core = 143
+            core = 119
         payload_offset = 0x40000 + 4 * index
         scale_offset = 0x41000 + index
         base = memories[child].get_base_addr(coreid=core)

@@ -83,7 +83,7 @@ void check_notifications() {
     const auto from = reinterpret_cast<uint64_t>(src.data());
     const auto to = reinterpret_cast<uint64_t>(&dst);
     const auto counter = reinterpret_cast<uint64_t>(&dst.counter);
-    DmaEngine engine(0, {{from, src.size(), 0, 0}, {to, sizeof(dst), 1, 0}}, {}, 1);
+    DmaEngine engine(0, {{from, src.size(), 0}, {to, sizeof(dst), 1}}, {});
     DmaDescriptor slots[DmaSlotsPerCore]{};
     DmaCompletionWord words[DmaSlotsPerCore]{};
     engine.bind(slots, words, {});

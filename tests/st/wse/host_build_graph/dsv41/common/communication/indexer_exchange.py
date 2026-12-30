@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from .tensor_transfer import Endpoint, _check_destinations, reject_source_destination_overlaps
 
-DEVICE_CORES = 144
+DEVICE_CORES = 120
 WORKSPACE_BYTES = 32768
 
 # ── Program Build ─────────────────────
