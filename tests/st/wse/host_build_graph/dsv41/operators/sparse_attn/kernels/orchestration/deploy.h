@@ -607,7 +607,10 @@ inline void launch_attention(const ChipTaskArgs &args, const std::vector<Tensor>
             if (i < sends.size()) {
                 const auto &s = sends[i];
                 const uint64_t s0 = uint64_t(s.src_off) | (uint64_t(s.dst_off) << 32);
-                const uint64_t s1 = uint64_t(s.bytes) | (uint64_t(s.notify_off) << 24) | (uint64_t(s.dst_core) << 51);
+                // Keep all 32 offset bits: late backbone layers can start above 128 MiB.
+                if (s.bytes >= (1u << 24) || s.dst_core >= 256)
+                    throw std::invalid_argument("Sparse attention external send exceeds descriptor capacity");
+                const uint64_t s1 = uint64_t(s.bytes) | (uint64_t(s.notify_off) << 24) | (uint64_t(s.dst_core) << 56);
                 sender.add_scalar(s0, s1);
             } else {
                 sender.add_scalar(0ull, 0ull);
