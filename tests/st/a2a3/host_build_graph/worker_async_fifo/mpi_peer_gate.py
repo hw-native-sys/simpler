@@ -15,17 +15,20 @@ import struct
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 
+from simpler.task_interface import RunPreparationRefused
 from simpler.worker import Worker
 
 # One control connection per (slot, rank). Only the observer decodes the
 # endpoint. The kernel gets the gate and FIFO words as local tensors.
 _MARKER = struct.Struct("!4sHB")
+_FAIL_PREPARE = 0x80
 _LAUNCHED = b"L"
 _ENTERED = b"E"
 _RELEASE = b"R"
 _VERIFIED = b"V"
+_REFUSED = b"F"
 _ERROR = b"!"
-_EVENTS = {_LAUNCHED: "launch", _ENTERED: "entry", _VERIFIED: "verification"}
+_EVENTS = {_LAUNCHED: "launch", _ENTERED: "entry", _VERIFIED: "verification", _REFUSED: "Prepare refusal"}
 PEER_COUNT = 16 * 1024
 
 
@@ -42,11 +45,14 @@ class PeerGates(ExitStack):
         self.channels = {}
         self.released = set()
 
-    def marker(self, slot, rank):
+    def marker(self, slot, rank, *, fail_prepare=False):
         host, port = self.listener.getsockname()
-        return int.from_bytes(_MARKER.pack(socket.inet_aton(host), port, 2 * slot + rank), "big")
+        index = 2 * slot + rank
+        if fail_prepare:
+            index |= _FAIL_PREPARE
+        return int.from_bytes(_MARKER.pack(socket.inet_aton(host), port, index), "big")
 
-    def await_launch(self, slot):
+    def await_launch(self, slot, ranks=(0, 1)):
         pending = {0, 1}
         while pending:
             context = f"{self.pair} slot={slot} pending ranks={sorted(pending)} waiting for gate connection"
@@ -64,15 +70,15 @@ class PeerGates(ExitStack):
             key = (slot, rank)
             self.channels[key] = channel
             self.callback(self._unblock, key)
-        self._expect(slot, _LAUNCHED)
+        self._expect(slot, _LAUNCHED, ranks)
 
     def _unblock(self, key):
         if key not in self.released:
             with suppress(OSError):
                 self.channels[key].sendall(_RELEASE)
 
-    def _expect(self, slot, event):
-        for rank in (0, 1):
+    def _expect(self, slot, event, ranks):
+        for rank in ranks:
             channel = self.channels[slot, rank]
             context = f"{self.pair} slot={slot} rank={rank} waiting for {_EVENTS[event]}"
             try:
@@ -86,14 +92,17 @@ class PeerGates(ExitStack):
             if actual != event:
                 raise RuntimeError(f"{context}: received {actual!r}")
 
-    def await_entry(self, slot):
-        self._expect(slot, _ENTERED)
+    def await_entry(self, slot, ranks=(0, 1)):
+        self._expect(slot, _ENTERED, ranks)
 
-    def await_verification(self, slot):
-        self._expect(slot, _VERIFIED)
+    def await_verification(self, slot, ranks=(0, 1)):
+        self._expect(slot, _VERIFIED, ranks)
 
-    def release(self, slot):
-        for rank in (0, 1):
+    def await_refusal(self, slot, rank):
+        self._expect(slot, _REFUSED, (rank,))
+
+    def release(self, slot, ranks=(0, 1)):
+        for rank in ranks:
             try:
                 self.channels[slot, rank].sendall(_RELEASE)
             except OSError as exc:
@@ -126,7 +135,7 @@ class _Observation:
         release = ctypes.c_int64(1)
         chip.copy_to(self.gate + 128, ctypes.addressof(release), 8)
 
-    def poll(self, chip):
+    def poll(self, chip, *, draining):
         if not self.stage:
             self.channel.sendall(_LAUNCHED)
             self.stage = _LAUNCHED
@@ -138,7 +147,9 @@ class _Observation:
         if self.stage != _ENTERED:
             self.channel.sendall(_ENTERED)
             self.stage = _ENTERED
-        if select.select([self.channel], [], [], 0)[0]:
+        # Peer cancellation can replace polling with a final blocking wait.
+        # Finish the bounded release handshake before entering that wait.
+        if draining or select.select([self.channel], [], [], 0)[0]:
             release = self.channel.recv(1)
             if release != _RELEASE:
                 raise ValueError(f"invalid release {release!r}")
@@ -183,22 +194,35 @@ def install():
     submit = Worker._submit_cancellable_l2
     wait = Worker._wait_run_handle
     pending = {}
+    refused = set()
 
     def bind_gate(worker, target, args, config, **kwargs):
         marker = args.scalar(1)
         if not marker:
             return submit(worker, target, args, config, **kwargs)
         host, port, index = _MARKER.unpack(marker.to_bytes(_MARKER.size, "big"))
+        fail_prepare = bool(index & _FAIL_PREPARE)
+        index &= ~_FAIL_PREPARE
         slot, rank = divmod(index, 2)
+        local = args._with_scalar_values([args.scalar(0), 3 if fail_prepare else slot + 1])
+        if marker in refused:
+            # A staged refusal can be retried at ordered activation. Keep the
+            # missing hash without waiting for a second controller release.
+            return submit(worker, target, local, config, **kwargs)
         channel = socket.create_connection((socket.inet_ntoa(host), port), timeout=6)
         try:
             channel.sendall(bytes([index]))
             probe = _bind(worker, args, slot, rank, channel)
-            local = args._with_scalar_values([args.scalar(0), slot + 1])
+            if fail_prepare and channel.recv(1) != _RELEASE:
+                raise ValueError("missing Prepare release")
             run, cancel = submit(worker, target, local, config, **kwargs)
         except BaseException as exc:
-            _report_error(channel, exc)
-            channel.close()
+            with channel:
+                if fail_prepare and isinstance(exc, RunPreparationRefused):
+                    refused.add(marker)
+                    channel.sendall(_REFUSED)
+                else:
+                    _report_error(channel, exc)
             raise
         pending[run._completion] = probe
         return run, cancel
@@ -221,11 +245,18 @@ def install():
                 continue
             try:
                 if native.launched:
-                    probe.poll(chip)
+                    probe.poll(chip, draining=timeout is None and native is task)
             except Exception as exc:
                 abort(chip, probe, exc)
                 break
-        done = wait(worker, task, timeout)
+        try:
+            done = wait(worker, task, timeout)
+        except RunPreparationRefused:
+            # The lane can publish a failed native preparation on its handle.
+            if task in pending:
+                with pending.pop(task).channel as channel:
+                    channel.sendall(_REFUSED)
+            raise
         if done and task in pending:
             probe = pending[task]
             try:

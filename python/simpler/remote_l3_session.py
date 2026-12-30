@@ -940,6 +940,7 @@ class _StagePhase(Enum):
     PREPARED = auto()
     LAUNCH_DEFERRED = auto()
     ACTIVATED = auto()
+    CANCELLING = auto()
 
 
 @dataclass
@@ -1326,6 +1327,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 if not native.launched:
                     native.abandon()
                     run.wait()
+                elif task.phase == _StagePhase.CANCELLING:
+                    run.wait()
                 else:
                     # An ordered successor may already be executing independently.
                     # Give it a bounded drain before signalling peer failure. Never
@@ -1478,6 +1481,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         task.phase = _StagePhase.ACTIVATED
 
     def stage_command(frame: Frame, *, draining: bool = False) -> None:
+        nonlocal deferred_cancel
         check_staging(frame)
         token = frame.header.sequence
         if frame.header.frame_type == FrameType.TASK_IMPORT_FD:
@@ -1489,6 +1493,21 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             settle_drained(frame.header.frame_type, token)
             return
         if frame.header.frame_type == FrameType.TASK_CANCEL:
+            if (
+                draining
+                and isinstance(waiting := staged.get(token), _PreparedTask)
+                and waiting.staged_run is not None
+                and require_staged_native(waiting).launched
+            ):
+                # A launched successor waits behind the front's device event.
+                # Signal it now, but keep polling for PEER_CANCEL on the front.
+                if deferred_cancel is not None:
+                    raise _L2EndpointFailure("duplicate MPI cancellation of a launched successor")
+                _, request_cancel = waiting.staged_run
+                request_cancel()
+                waiting.phase = _StagePhase.CANCELLING
+                deferred_cancel = frame
+                return
             if isinstance(task := take_staged(token), _PreparedTask):
                 retire_staged(task)
             reply_stage(token, StageAck.CANCELLED)
@@ -2338,7 +2357,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 task_args,
                                 task.config,
                                 header.sequence,
-                                **({"stage_command": stage_command} if poll_staging else {}),
+                                **({"stage_command": partial(stage_command, draining=True)} if poll_staging else {}),
                                 **({"report_progress": report_progress} if staging_grant > 1 else {}),
                                 **({"staged_run": prepared.staged_run} if prepared.staged_run is not None else {}),
                                 **(

@@ -240,9 +240,12 @@ predecessor runs. Remaining imports use the ordered path at activation.
 If any group member still needs to import a shared Host FD, the entire
 group waits for normal FIFO dispatch.
 
-As with local workers, the predecessor must have finished submitting.
-Every participating chip must have accepted its task and all successor
-tasks must be natively prepared. A known error prevents early launch.
+The predecessor must have finished submitting and every participating
+chip must have accepted its task without a known error. Each L2 can
+then queue its successor as soon as that L2 confirms native preparation.
+Other chips may still be preparing their tasks, including members of
+the same group. If one member fails, the controller cancels its peers
+and retains their resources until it can confirm their last use.
 This MPI path excludes extra domains, communication workspaces, chunked
 Host staging, diagnostics and unresolved dependencies. Explicit success
 dependencies keep their existing ordering.
@@ -1600,8 +1603,10 @@ whole-operator completion boundary. The kernels run in order on each chip.
 For [ordered activation](#declaring-domains-for-early-enqueue), the
 predecessor must have closed submission, all dispatches must be accepted,
 and no error may be known. Both runs must retain their runtime resources.
-An eligible local Group can receive permission before any member has
-finished native preparation. Local completion cannot fence a remote read.
+Eligible local and Direct MPI tasks can receive FIFO permission before
+any member has finished native preparation. Direct MPI authorizes launch
+on each L2 after that L2's native receipt. Local completion cannot fence
+a remote read.
 Follow the
 [two caller obligations](#caller-responsibilities-for-asynchronous-runs).
 

@@ -503,6 +503,12 @@ route. It retries on exhausted send credit while polling existing receipts.
 This lets the active task retire even when a launched successor waits on
 its device event. A late successful completion confirms retirement without
 publishing cancelled Host writebacks.
+For separate runs, a successor's `TASK_CANCEL` may arrive first. An L2
+still polling the active task signals cancellation to the launched
+successor and keeps polling for `PEER_CANCEL` on the active task.
+When the active task succeeds, the L2 sends its completion before waiting
+for the successor to retire. A cancellation request cannot force a running
+kernel to exit. The L2 must confirm retirement before acknowledging it.
 After posting a cancellation the controller waits
 for its receipt before staging another successor, while continuing to poll
 the active task. Unknown, duplicate and out-of-order tokens fail
@@ -517,9 +523,12 @@ and acknowledges retirement in order.
 
 For [ordered A3 and A5 Direct MPI domain activation](../comm-domain.md#declaring-domains-for-early-enqueue),
 the controller checks that both adjacent runs pin the same domain generation
-and target the same chips. It waits for all predecessor acceptances and
-all successor native preparations before sending `TASK_LAUNCH`. A receipt
-alone proves neither launch nor completion. Each L2 borrows its imported
+and target the same chips. Once the predecessor closes submission and
+all its tasks reach acceptance without a known error, each L2 can receive
+`TASK_LAUNCH` independently. The controller requires that L2's native
+preparation receipt even if FIFO permission predates `TASK_STAGE`.
+Other L2s may still be preparing. A receipt alone proves neither launch
+nor completion. Each L2 borrows its imported
 context and all mapped windows through native retirement. Launch follows
 local device order. Each completion and its output still belong to the
 corresponding command sequence, even while the next task is queued.
