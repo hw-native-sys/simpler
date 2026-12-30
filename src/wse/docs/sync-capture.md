@@ -11,14 +11,20 @@ Group barriers retain per-member epochs separately from address-based sync words
 occupy its tail. Instrumentation rejects a captured kernel access crossing
 into the calendar region.
 
-After each copy, a notified DMA adds the bytes written to a counter in the
-destination Core's application SRAM. The completion timestamp includes the final addition.
-The DMA record carries the counter offset and total payload bytes for the request. A kernel sync access at the
-same numeric offset refers to a different physical word and cannot establish a
-DMA notification flow. The protocol checker includes counter writes when
-checking protected data. A completion-only capture cannot exclude a write to
-the protected window when it lacks the DMA start time and counter address.
-The checker reports a warning in that case.
+A notified DMA credits payload bytes after each copy. The submit record
+reports the request total in `notify_bytes` and identifies the notification target.
+
+- `dst_counter_offset` locates a raw counter in the destination Core's
+  application SRAM. The protocol checker includes writes to that word when
+  checking protected data. The same offset in kernel sync SRAM refers to a
+  different word.
+- `sa_key_offset` is relative to the Device's kernel sync base. The key
+  identifies the [receiving Core's SA counter](collectives.md#combining-dma-and-sa-on-one-counter).
+  DMA updates the counter without writing to the key's address.
+
+The completion timestamp includes the final increment. The checker warns
+when a completion-only capture lacks the timing or address information
+needed to rule out a write to the protected window.
 
 ## Capture one execution
 

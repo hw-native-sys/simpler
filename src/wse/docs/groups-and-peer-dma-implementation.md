@@ -17,7 +17,12 @@ Whole submissions validate every participating Device before releasing any
 kernel, including ordinary SS peers. Runtime start cohorts, Block barriers and
 explicit Groups share a reusable epoch protocol without per-round sync words.
 Sync SRAM remains available for ordinary address-based dependencies.
-Each DMA copy adds the number of payload bytes written to a counter in the destination Core’s application SRAM when notification is enabled.
+
+After each copy, a notified DMA adds the payload bytes written to the
+receiving Core's counter. A raw counter occupies a word in that Core's
+application SRAM. For a destination on the same Device, a registered
+[kernel sync key](collectives.md#combining-dma-and-sa-on-one-counter) can
+select the Core's Sync Agent (SA) counter. DMA leaves the key's memory untouched.
 
 The existing sync-only DFX control records actual startup, Block and Group
 arrivals/releases with exact dispatch and kernel identities. Exclusive

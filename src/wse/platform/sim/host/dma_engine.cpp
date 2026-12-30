@@ -12,6 +12,7 @@
 #include "dma_engine.h"
 #include <algorithm>
 #include "wse/dma_counter.h"
+#include "wse/host/notification_state.h"
 #include <ctime>
 #include <pthread.h>
 #include <string>
@@ -92,7 +93,9 @@ DmaPort DmaEngine::port() {
     };
 }
 
-void DmaEngine::bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer) {
+void DmaEngine::bind(
+    DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer, NotificationState *sa
+) {
     std::lock_guard lock(mutex_);
     if (slots_ || !slots || !words || reinterpret_cast<uintptr_t>(slots) % alignof(DmaDescriptor) ||
         reinterpret_cast<uintptr_t>(words) % alignof(DmaCompletionWord))
@@ -108,6 +111,8 @@ void DmaEngine::bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindo
     slots_ = slots;
     words_ = words;
     observer_ = std::move(observer);
+    app_sync_ = app_sync;
+    sa_ = sa;
     accepting_ = true;
 }
 
@@ -120,6 +125,13 @@ void DmaEngine::unbind() noexcept {
     slots_ = nullptr;
     words_ = nullptr;
     observer_ = {};
+    sa_ = nullptr;
+}
+
+// The kernel sync window stays fixed until all accepted requests have drained.
+// Classify the key without expanding each SRAM descriptor.
+bool DmaEngine::is_sa_key(uint64_t address) const {
+    return sa_ && address && fits(app_sync_, address, 1, sizeof(uint64_t), 0);
 }
 
 DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
@@ -148,10 +160,13 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     const auto local = static_cast<int32_t>(core_);
     if ((src_window == local) == (dst_window == local))
         throw std::invalid_argument("WSE DMA requires exactly one endpoint in the issuing Core's SRAM");
-    if (t.notify_address) {
+    const bool sa_notify = is_sa_key(t.notify_address);
+    if (t.notify_address && t.rows > std::numeric_limits<uint32_t>::max() / t.row_bytes)
+        throw std::overflow_error("WSE DMA byte count exceeds counter capacity");
+    if (sa_notify && windows_[dst_window].device_id != windows_[core_].device_id)
+        throw std::out_of_range("WSE DMA SA key requires a destination on the same Device");
+    if (t.notify_address && !sa_notify) {
         const auto &dst = windows_[dst_window];
-        if (t.rows > std::numeric_limits<uint32_t>::max() / t.row_bytes)
-            throw std::overflow_error("WSE DMA byte count exceeds counter capacity");
         if (t.notify_address % alignof(uint32_t) ||
             !fits({dst.base, dst.bytes}, t.notify_address, 1, sizeof(uint32_t), 0))
             throw std::out_of_range("WSE DMA counter requires aligned destination application SRAM");
@@ -171,6 +186,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
         ++slot;
     if (slot == end) throw std::runtime_error("WSE DMA PE has no free submission slots");
     if (last_id_ == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("WSE DMA event ID exhausted");
+    if (sa_notify) sa_->reserve_dma(windows_[dst_window].owner % cores_, t.notify_address, t.row_bytes * t.rows);
     const DmaEvent event{slot, ++last_id_, reinterpret_cast<uintptr_t>(this)};
     slots_[slot] = {t, event.id, 0, 0, src_window, dst_window};
     __atomic_store_n(words_ + slot, DmaCompletionWord{}, __ATOMIC_RELAXED);
@@ -214,7 +230,9 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
                              .base,
         d.transfer.dst - windows_[d.dst_window].base,
         reinterpret_cast<uintptr_t>(words_ + slot),
-        monotonic_ns()
+        monotonic_ns(),
+        0,
+        is_sa_key(d.transfer.notify_address)
     };
 }
 
@@ -253,7 +271,8 @@ void DmaEngine::run() {
         // A receiver can observe the counter before the source ticket completes.
         const bool last = d.row + 1 == t.rows && d.byte_in_row + bytes == t.row_bytes;
         const auto last_write_ns = observer_ && t.notify_address && last ? monotonic_ns() : 0;
-        if (t.notify_address)
+        if (is_sa_key(t.notify_address)) sa_->arrive_dma(t.notify_address, static_cast<uint32_t>(bytes));
+        else if (t.notify_address)
             detail::add_counter_bytes(reinterpret_cast<uint32_t *>(t.notify_address), static_cast<uint32_t>(bytes));
         lock.lock();
         d.byte_in_row += bytes;
