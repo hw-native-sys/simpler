@@ -22,7 +22,7 @@ import pytest
 from simpler import Worker, WorkerSpec
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
+from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest, profile_digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import owner_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
@@ -51,12 +51,13 @@ def wse_backbone_profile(tmp_path_factory):
     selected = os.environ.get("DSV41_PROFILE")
     if selected:
         profile = json.loads(Path(selected).read_text())
-        if profile.get("config_sha256") == digest(L0_L39_CONFIG):
+        # The manifest records the effective (defaults + overrides) profile, not the override file.
+        if profile.get("config_sha256") == profile_digest(L0_L39_CONFIG):
             for path, sha in profile["binaries"].items():
                 if digest(path) != sha:
                     raise ValueError("selected runtime binary differs from its recorded SHA256: " + path)
             return profile
-    root = tmp_path_factory.mktemp("dsv41-l0-l39-144core")
+    root = tmp_path_factory.mktemp("dsv41-l0-l39-profile")
     return build_profile(L0_L39_CONFIG, root)
 
 
@@ -68,7 +69,7 @@ def _backbone_worker(st_platform, st_device_ids, wse_backbone_profile):
         RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
         worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
         worker.init()
-        assert worker.device_memory().get_base_addr(coreid=143).nbytes == (160 << 20) - (2 << 20)
+        assert worker.device_memory().get_base_addr(coreid=119).nbytes == (160 << 20) - (2 << 20)
         yield worker
     finally:
         try:
@@ -151,7 +152,7 @@ def audit_sram(model, directory):
     reserve = profile["runtime"]["sram_reserve_bytes_per_core"]
     used = []
     layout = sorted(trace["hbg_layout"], key=lambda x: x["core"])
-    assert [p["core"] for p in layout] == [36 * r + c for r in range(4) for c in range(30)]
+    assert [p["core"] for p in layout] == [30 * r + c for r in range(4) for c in range(30)]
     for p in layout:
         assert p["application_bytes"] + reserve == capacity
         assert p["pool_reserved"] == p["pool_bytes"] == 43392
@@ -176,7 +177,7 @@ def audit_receivers(directory, model):
     for query, kv, _ in model.projections.values():
         expected.update((c, 2048) for c in kv)
         expected.update((c, 10560) for c in query)
-        expected.update((c, 32768) for c in range(144) if c % 36 < 30 and c % 3 != 2)
+        expected.update((c, 32768) for c in range(120) if c % 30 < 30 and c % 3 != 2)
     assert len(values) == 184 * len(model.steps)
     assert Counter((v["core"], v["bytes"]) for v in values) == expected
     for v in values:
@@ -206,7 +207,7 @@ def _check_mla_targets(model, values, calendar):
                     accesses[view["base"]].append((task["task"], block["core"], rank, slot, view))
 
     # The same physical address can hold successive layers' results.
-    compact = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+    compact = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
     for size in (2048, 10560, 32768):
         writers = sorted({v["first_task"] for v in values if v["bytes"] == size})
         for step, writer in zip(model.steps, writers, strict=True):
@@ -235,6 +236,17 @@ def _check_mla_targets(model, values, calendar):
                 assert sorted(users.values()) == sorted(expected), (step.layer, core, size, users)
 
 
+def _supplies_routed_rows(model, layer, block):
+    """Match an external sender that reads three ordered 1024-byte rows on its expert owner Core."""
+    row = model.rows.get((layer, "FFN.packed.routed", block["core"]))
+    if row is None:
+        return False
+    base = row.address.base
+    return [(v["base"] + v["offset"], v["bytes"]) for v in block["views"]] == [
+        (base + 1024 * slot + 256 * part, 256) for slot in range(3) for part in range(4)
+    ]
+
+
 def _check_bindings(model, calendar):
     """Match actual task operands to the producer's physical row, including equal-content generations."""
 
@@ -256,12 +268,9 @@ def _check_bindings(model, calendar):
         combine = min(owners[x[0].address.base])
         blocks = bindings[combine]["blocks"]
         assert len(blocks) == 120
-        # Core 128 supplies three ordered 1024-byte rows. Each row has four contiguous argument views.
-        (sender,) = (b for b in blocks[80:] if b["core"] == 128)
-        base = model.rows[n, "FFN.packed.routed", 128].address.base
-        assert [(v["base"] + v["offset"], v["bytes"]) for v in sender["views"]] == [
-            (base + 1024 * slot + 256 * part, 256) for slot in range(3) for part in range(4)
-        ]
+        # The 120-Core die has no spare sender Core: the one external routed sender runs on its expert owner.
+        (sender,) = (b for b in blocks[80:] if _supplies_routed_rows(model, n, b))
+        assert sender["core"] < 120
         for b, ep in zip(blocks[:80], x, strict=True):
             assert b["core"] == ep.core and ep.address.base in addresses(b)
         if previous is not None:
@@ -291,7 +300,7 @@ def _check_bindings(model, calendar):
             name = "C2.fa" if n < 20 else "C1.fa"
             for t in range(8):
                 for lane in range(1, 5 if model.long_history and n >= 20 else 2):
-                    c = 36 * (t // 2) + 3 * (t % 2) + 6 * lane
+                    c = 30 * (t // 2) + 3 * (t % 2) + 6 * lane
                     assert model.rows[step.selection, name, c].address.base in all_views
         previous, last = n, combine
     for tap in captures:
@@ -342,7 +351,7 @@ def _check(step, model, expected, independent, baseline=None):
     choices = np.stack(
         [
             read(model.worker, ep.slice(0, 24), "<i4", (6,))
-            for ep in model.endpoints(step.layer, "Gate.selection", (0, 36, 72, 108, 1, 37, 73, 109))
+            for ep in model.endpoints(step.layer, "Gate.selection", (0, 30, 60, 90, 1, 31, 61, 91))
         ]
     )
     assert x.shape == (80, 32, 64) and pre.shape == (80, 8, 4)

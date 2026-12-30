@@ -248,14 +248,14 @@ def test_default_l3_worker_qualifies_devices_before_routing(monkeypatch, scenari
         assert ("l2_transport", "direct_mpi") in node.user_properties
 
 
-def test_direct_device_fixture_reserves_only_the_marked_block():
+def test_direct_device_fixture_reserves_only_the_marked_count():
     pool = DevicePool([0, 5, 6, 9, 7, 4])
-    values = _direct_fixture_values(pool, device_count=pytest.mark.device_count(4, aligned=True))
+    values = _direct_fixture_values(pool, device_count=pytest.mark.device_count(4))
     with ExitStack() as lifetime:
         ids = _fixture_value(_ROOT_FIXTURES.st_device_ids, values, lifetime)
-        assert ids == [4, 5, 6, 7]
-        assert pool.allocate(2) == [0, 9]
-    assert pool.allocate(4) == [4, 5, 6, 7]
+        assert ids == [0, 5, 6, 9]
+        assert pool.allocate(2) == [7, 4]
+    assert pool.allocate(4) == [0, 5, 6, 9]
 
 
 @pytest.fixture

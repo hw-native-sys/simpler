@@ -707,7 +707,6 @@ struct WseRun {
             c->blocks = image.objects<wse::Work>(core, end - begin, WseSectionKind::BLOCK_QUEUE);
             if (c->blocks) {
                 c->access.region_count = region_count;
-                c->access.cores_per_device = cores;
                 auto *regions = image.objects<wse::SramRegion>(core, region_count, WseSectionKind::REGION_MAP);
                 c->access.regions_offset = reinterpret_cast<uint64_t>(regions) - application_base;
                 std::copy_n(storage, region_count, regions);
@@ -748,24 +747,6 @@ struct WseRun {
                 }))
                 used_allocations.push_back(a);
         };
-        auto publish_peer = [&](uint32_t device, uint32_t core) {
-            bool found = false;
-            for (uint32_t i = 0; i < allocation_count; ++i) {
-                const auto &a = allocations[i];
-                if (a.device_id != device || a.owner % cores != core) continue;
-                publish_window(a);
-                found = true;
-            }
-            return found;
-        };
-        const auto *peers =
-            descriptor_table<wse::CollectiveMember>(*d, d->collective_peers_offset, d->collective_peer_count);
-        for (uint64_t m = 0; m < d->collective_peer_count; ++m) {
-            if (!publish_peer(peers[m].device_id, peers[m].core_id))
-                throw std::invalid_argument("Missing remote collective SRAM window");
-        }
-        const auto *definitions = descriptor_table<WseGroupPlan>(*d, d->groups_offset, d->group_count);
-        std::vector<bool> published(d->group_count);
         auto validate_allocation = [&](uint64_t address, uint64_t bytes, uint32_t owner = UINT32_MAX) {
             for (uint32_t i = 0; i < allocation_count; ++i) {
                 const auto &a = allocations[i];
@@ -857,15 +838,6 @@ struct WseRun {
             for (uint32_t g = 0; g < source.group_count; ++g) {
                 const auto index = group_indices[g];
                 if (index >= d->group_count) throw std::invalid_argument("Invalid WSE group index");
-                if (published[index]) continue;
-                published[index] = true;
-                const auto &def = definitions[index];
-                const auto *members = descriptor_table<wse::GroupEndpoint>(*d, def.members_offset, def.member_count);
-                for (uint32_t m = 0; m < def.member_count; ++m) {
-                    const auto &member = members[m];
-                    if (!allocation_count || member.device_id == allocations[0].device_id) continue;
-                    publish_peer(member.device_id, member.core_id);
-                }
             }
             if (calendar[ref].needs_word || source.sync_start || source.group_count) {
                 const auto target = calendar[ref].multi_core ? source.blocks : 1u;
@@ -1208,14 +1180,13 @@ struct WseRun {
 
 extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, size_t region_count,
-    uint32_t devices_per_gm_domain, const wse::SramAllocation *allocations, uint32_t allocation_count,
-    const WseCalendarBinding *binding, uint32_t swimlane_level, char *error, size_t error_size,
-    const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows, size_t global_window_count,
-    const wse::GroupPort *groups, const wse::BarrierTracePort *trace, const wse::SaPort *sa
+    const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
+    uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports,
+    const wse::GlobalMemoryWindow *global_windows, size_t global_window_count, const wse::GroupPort *groups,
+    const wse::BarrierTracePort *trace, const wse::SaPort *sa
 ) {
     try {
-        if (!d || !cores || cores > wse::MAX_CORE_COUNT || cores > region_count || region_count > UINT32_MAX ||
-            region_count > uint64_t{cores} * devices_per_gm_domain || region_count % cores || !regions)
+        if (!d || !cores || cores > wse::MAX_CORE_COUNT || region_count != cores || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks Core calendar header");

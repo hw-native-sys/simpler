@@ -959,7 +959,7 @@ def _sites(inputs):
     start = options["index_start"]
     if options["index_ratio"] != 2 or start not in (1, 1023, 131064):
         raise ValueError("unsupported full C2 deployment")
-    cores = tuple(36 * (rank % 4) + rank // 4 for rank in range(80))
+    cores = tuple(30 * (rank % 4) + rank // 4 for rank in range(80))
     return cores, (2, 3, 4, 5 if start & 1 else 0)
 
 
@@ -1003,10 +1003,9 @@ def positions(members, rows):
 
 def _frames(worker, memories, devices, sites, sizes, batch, offset, activations):
     for memory, device in zip(memories, devices, strict=True):
-        local = memory.get_base_addr(coreid=0)
-        declared = memory.get_base_addr(coreid=0, deviceid=device)
-        if local.identity != declared.identity or local.base != declared.base:
+        if worker._config.get("device_id", 0) != device:
             raise ValueError("compressor physical Device differs from the selected Device")
+        memory.get_base_addr(coreid=0)
     cores = tuple(site[1] for site in sites)
     if batch is not None:
         allocated, _ = allocate_frames(batch, cores, sizes)

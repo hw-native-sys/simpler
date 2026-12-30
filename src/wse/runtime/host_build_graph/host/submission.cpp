@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <set>
 #include <cstdio>
-#include <tuple>
 #include "wse/group.h"
 #include <memory>
 #include <mutex>
@@ -62,7 +61,7 @@ simpler::hbg::Tensor global_tensor(
     return {};
 }
 
-uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_offset, uint32_t width) {
+uint64_t kernel_sync_address(OrchContext *ctx, uint64_t byte_offset, uint32_t width) {
     const auto &state = launch_state(ctx);
     if (active_graph_recording(ctx->orchestrator) || (width != 1 && width != 2 && width != 4 && width != 8) ||
         byte_offset % width) {
@@ -71,30 +70,26 @@ uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_of
         );
         return 0;
     }
-    for (const auto &mapping : state.sync_windows) {
-        if (mapping.device_id != device) continue;
-        if (byte_offset <= mapping.window.bytes && width <= mapping.window.bytes - byte_offset)
-            return mapping.window.base + byte_offset;
-        break;
-    }
+    if (state.sync_window.base && byte_offset <= state.sync_window.bytes &&
+        width <= state.sync_window.bytes - byte_offset)
+        return state.sync_window.base + byte_offset;
     ctx->orchestrator->report_fatal(
-        SIMPLER_ERROR_INVALID_ARGS, __func__, "Device %u has no application Kernel Sync word covering this binding",
-        device
+        SIMPLER_ERROR_INVALID_ARGS, __func__, "Device has no application Kernel Sync word covering this binding"
     );
     return 0;
 }
 
-void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint> members) {
+void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupMember> members) {
     auto &state = launch_state(ctx);
     try {
         if (active_graph_recording(ctx->orchestrator))
             throw std::invalid_argument("WSE groups cannot be defined during Graph recording");
         if (id >= WSE_GROUP_COUNT || members.empty())
             throw std::invalid_argument("WSE group requires nonempty members and ID in [0,72)");
-        std::set<std::tuple<uint32_t, uint32_t, uint32_t>> unique;
+        std::set<std::pair<uint32_t, uint32_t>> unique;
         for (const auto &m : members) {
             if (m.core_id >= uint32_t(ctx->orchestrator->total_cluster_count) || m.pe_id >= WSE_PE_PER_CORE ||
-                !unique.emplace(m.device_id, m.core_id, m.pe_id).second)
+                !unique.emplace(m.core_id, m.pe_id).second)
                 throw std::invalid_argument("WSE group has duplicate or invalid members");
         }
         std::lock_guard lock(state.launches_mutex);
@@ -179,15 +174,6 @@ TaskOutputTensors submit_impl(OrchContext *ctx, int32_t kernel, const CoreTaskAr
             require_auto(ctx);
             if (args.predicate().op != PredicateOp::NONE || args.allow_early_resolve())
                 throw std::invalid_argument("managed WSE graphs require unconditional tasks with ordinary completion");
-        }
-        if (!launch.collective_peers.empty()) {
-            std::set<std::pair<uint32_t, uint32_t>> unique;
-            for (const auto &peer : launch.collective_peers) {
-                if (peer.device_id == state.launches.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
-                    !unique.emplace(peer.device_id, peer.core_id).second)
-                    throw std::invalid_argument("Invalid or duplicate remote collective Core");
-            }
-            captured.collective_peers = launch.collective_peers;
         }
         captured.mode = launch.mode;
         captured.shared_arguments = !per_block;

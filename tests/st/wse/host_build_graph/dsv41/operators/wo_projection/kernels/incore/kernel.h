@@ -235,7 +235,6 @@ static void wo_entry(int64_t *args) {
     const bool has_exchange = (word & 1u) != 0;
     const unsigned in_send_count = static_cast<unsigned>((word >> 8) & 0xffu);
     const uint32_t local_core = static_cast<uint32_t>((word >> 16) & 0xffu);
-    const uint32_t device = static_cast<uint32_t>(word >> 32);
     auto push_in_sends = [&]() {
         for (unsigned i = 0; i < in_send_count; ++i) {
             const uint64_t w0 = static_cast<uint64_t>(args[12 + 2 * i]);
@@ -245,7 +244,7 @@ static void wo_entry(int64_t *args) {
             const uint32_t notify_off = static_cast<uint32_t>(w1);
             const uint32_t dst_core = static_cast<uint32_t>((w1 >> 32) & 0xffu);
             const uint32_t bytes_len = static_cast<uint32_t>(w1 >> 40);
-            wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+            wse::CollectiveGroup<2> pair{0u, {{{local_core}, {dst_core}}}};
             const wse::AllToAllVSend send{1u, src_off, dst_off, bytes_len, notify_off};
             wse::alltoallv(args, pair, &send, 1u, {});
         }
@@ -270,7 +269,7 @@ static void wo_entry(int64_t *args) {
                 if (expected) {
                     const uint32_t notify_off = in_meta[4];
                     const uint32_t meta_core = in_meta[5];
-                    wse::CollectiveGroup<2> pair{1u, {{{device, in_meta[2]}, {device, meta_core}}}};
+                    wse::CollectiveGroup<2> pair{1u, {{{in_meta[2]}, {meta_core}}}};
                     wse::alltoallv(args, pair, nullptr, 0u, {notify_off, expected});
                 }
             }

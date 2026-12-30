@@ -26,10 +26,10 @@
 
 namespace dsv41::c2_compressor {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 constexpr unsigned interleaved_owner(unsigned rank) { return 30 * (rank % 4) + rank / 4; }
-constexpr unsigned physical_core_id(unsigned owner) { return 36 * (owner / 30) + owner % 30; }
+constexpr unsigned physical_core_id(unsigned owner) { return 30 * (owner / 30) + owner % 30; }
 inline constexpr unsigned Kernel = 61, Blocks = 80;
 
 struct C2Inputs : k::KeyInputs {
@@ -137,7 +137,7 @@ struct StridedSend {
     uint32_t count, stride, bytes;
 };
 struct InputPhase {
-    uint32_t device, local_core;
+    uint32_t local_core;
     uint32_t has_recv, recv_bytes, recv_src_core, recv_notify_off, send_count;
 };
 
@@ -151,8 +151,8 @@ struct Exchange {
 
     const Layout &layout(unsigned rank) const { return *reinterpret_cast<const Layout *>(bases[rank]); }
     void install_reduce() const;
-    void install_gather(unsigned device) const;
-    void install_scatter(unsigned device, std::array<CommHeader, Blocks> &comm_hdrs) const;
+    void install_gather() const;
+    void install_scatter(std::array<CommHeader, Blocks> &comm_hdrs) const;
 };
 }  // namespace stage
 
@@ -160,10 +160,9 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
     constexpr unsigned group = 3;
     const bool large = f.long_context;
     const unsigned start = f.start;
-    const auto device = rt_wse_device_id();
     std::array<std::array<Tensor, 3>, Blocks> fields;
     std::vector<CoreTaskArgs> blocks(Blocks);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
@@ -175,7 +174,7 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
     for (unsigned rank = 0; rank < Blocks; ++rank) {
         const unsigned o = interleaved_owner(rank), core = physical_core_id(o);
         cores[rank] = core;
-        cohort_group.members[rank] = {device, core};
+        cohort_group.members[rank] = {core};
 
         auto &[workspace, input, weights] = fields[rank];
         workspace = f.workspace[o].slice(0, 0, compress_workspace(o, large));
@@ -224,7 +223,7 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
         block.add_input(weights);
         block.add_scalar(rank, group, !large, prefix, home, rank < 8 ? kg[rank] : 0, rotation, carry, 0ull);
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
@@ -240,7 +239,6 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
         std::memset(reinterpret_cast<void *>(ws + ReduceNotifyOff), 0, 128);
         std::memset(reinterpret_cast<void *>(ws + GatherNotifyOff), 0, 64);
         std::memset(reinterpret_cast<void *>(ws + ScatterNotifyOff), 0, 64);
-        comm_hdrs[r].device = device;
         comm_hdrs[r].local_core = cores[r];
         comm_hdrs[r].is_pool0 = (r == pool_owners[0]) ? 1u : 0u;
         comm_hdrs[r].has_latent = (exchange.layout(r).latent != Missing) ? 1u : 0u;
@@ -248,8 +246,8 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
     }
 
     exchange.install_reduce();
-    exchange.install_gather(device);
-    exchange.install_scatter(device, comm_hdrs);
+    exchange.install_gather();
+    exchange.install_scatter(comm_hdrs);
 
     // Scatter positions must be installed before the root can transpose the four gathered rows.
     for (unsigned r = 0; r < Blocks; ++r)
@@ -302,14 +300,14 @@ inline void Exchange::install_reduce() const {
 }
 
 // Pool role zero receives four 1024-byte inputs in role order.
-inline void Exchange::install_gather(unsigned device) const {
+inline void Exchange::install_gather() const {
     wse::CollectiveGroup<4> g_grp{};
     std::array<wse::CollectiveBuffer, 4> g_bufs{};
     for (unsigned p = 0; p < 4; ++p) {
         const unsigned r = pool_owners[p];
         const uint32_t ws_off = addr_off(cores[r], bases[r] + layout(r).exchange, ExchangeBytes);
         const auto req = wse::gather_requirements(4, p, 1024);
-        g_grp.members[p] = {device, cores[r]};
+        g_grp.members[p] = {cores[r]};
         g_bufs[p] = {
             ws_off + PoolPackOff,
             1024u,
@@ -333,7 +331,7 @@ inline void Exchange::install_gather(unsigned device) const {
 }
 
 // The transpose uses root-first scatter positions. Each latent owner receives 512 bytes.
-inline void Exchange::install_scatter(unsigned device, std::array<CommHeader, Blocks> &comm_hdrs) const {
+inline void Exchange::install_scatter(std::array<CommHeader, Blocks> &comm_hdrs) const {
     const unsigned root = pool_owners[0];
     std::vector<unsigned> order;
     order.push_back(root);
@@ -355,7 +353,7 @@ inline void Exchange::install_scatter(unsigned device, std::array<CommHeader, Bl
             const unsigned r = order[i];
             const uint32_t ws_off = addr_off(cores[r], bases[r] + layout(r).exchange, ExchangeBytes);
             const auto req = wse::scatter_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), 512);
-            sc_grp.members[i] = {device, cores[r]};
+            sc_grp.members[i] = {cores[r]};
             sc_bufs[i] = {
                 i ? 0u : ws_off + ScatterSrcOff,
                 i ? 0u : static_cast<uint32_t>(N) * 512u,
@@ -396,7 +394,7 @@ inline TaskId submit_direct(
     const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
     const std::vector<Tensor> &prefix_views = {}
 ) {
-    constexpr unsigned Header = 7, PhysicalCoreCount = 144;
+    constexpr unsigned Header = 7, PhysicalCoreCount = 120;
     if (scalar + Header + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("short compressor header");
     uint64_t home = 0;
     const unsigned first = scalar;
@@ -436,14 +434,13 @@ inline TaskId submit_direct(
         return rank < 64 ? ((lo >> rank) & 1ull) != 0 : ((hi >> (rank - 64)) & 1ull) != 0;
     };
 
-    const auto device = rt_wse_device_id();
     std::array<std::array<Tensor, 3>, Blocks> fields;
     std::vector<CoreTaskArgs> blocks(PhysicalCoreCount);
     unsigned next_block = Blocks;
     std::array<bool, PhysicalCoreCount> seen{};
     std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
@@ -458,7 +455,7 @@ inline TaskId submit_direct(
         if (core >= PhysicalCoreCount || seen[core]) throw std::invalid_argument("repeated C2 Core");
         seen[core] = true;
         core_to_rank[core] = static_cast<int>(rank);
-        cohort_group.members[rank] = {device, core};
+        cohort_group.members[rank] = {core};
         auto &[workspace, input, weights] = fields[rank];
         workspace = args.tensor(begin + 3 * rank).ref();
         input = args.tensor(begin + 3 * rank + 1).ref();
@@ -487,7 +484,7 @@ inline TaskId submit_direct(
             has_prefix && batches == 2 ? destination(prefix_views.at(next_prefix - 1 + prefix_count)) : 0;
         block.add_scalar(rank, group, mode & 1, prefix, writes_pool ? home : 0, following, second, 0ull, batches);
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
@@ -534,7 +531,6 @@ inline TaskId submit_direct(
         std::memset(reinterpret_cast<void *>(ws + ReduceNotifyOff), 0, 128);
         std::memset(reinterpret_cast<void *>(ws + GatherNotifyOff), 0, 64);
         std::memset(reinterpret_cast<void *>(ws + ScatterNotifyOff), 0, 64);
-        comm_hdrs[r].device = device;
         comm_hdrs[r].local_core = cores[r];
         comm_hdrs[r].is_pool0 = (r == pool_owners[0]) ? 1u : 0u;
         comm_hdrs[r].has_latent = (layout(r).latent != Missing) ? 1u : 0u;
@@ -551,8 +547,8 @@ inline TaskId submit_direct(
     for (unsigned r = 0; r < Blocks; ++r)
         exchange.kg[r] = bases[r] + Partial;
     exchange.install_reduce();
-    exchange.install_gather(device);
-    exchange.install_scatter(device, comm_hdrs);
+    exchange.install_gather();
+    exchange.install_scatter(comm_hdrs);
 
     for (unsigned r = 0; r < Blocks; ++r)
         std::memcpy(
@@ -572,7 +568,6 @@ inline TaskId submit_direct(
             const auto base = bases[dst];
             const auto core = cores[dst];
             const auto ws = base + l.exchange + b * InputBatchStride;
-            in_phases[dst].device = device;
             in_phases[dst].local_core = core;
             if (l.flags & (1u << b)) {
                 const auto &x = args.tensor(begin + (b ? 3 * Blocks + dst : 3 * dst + 1)).ref();
@@ -628,7 +623,7 @@ inline TaskId submit_direct(
         sender.add_input(src_view);
         sender.add_input(receive_plans[sc]);
         const unsigned count = static_cast<unsigned>(ext_sends[sc].size());
-        sender.add_scalar(uint64_t(Blocks), uint64_t(device) | (uint64_t(sc & 0xffu) << 32), uint64_t(count));
+        sender.add_scalar(uint64_t(Blocks), uint64_t(sc & 0xffu) << 32, uint64_t(count));
         for (unsigned i = 0; i < MaxExtSends; ++i) {
             if (i < count) {
                 const auto &s = ext_sends[sc][i];

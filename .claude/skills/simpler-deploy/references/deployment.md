@@ -283,22 +283,21 @@ that accepts an injected violation cannot certify the corresponding path.
 
 ## WSE dependencies and communication
 
-For WSE same-domain execution, physical Device IDs and Worker child indices are
-different. Use only the selected runtime's admitted native memory and Group APIs.
+For WSE single-Device execution, use only the selected runtime's admitted native
+memory and Group APIs.
 Address visibility and readiness are separate: drain relevant PTO/DMA operations
 before publishing, synchronize the actual producers/consumers, and acknowledge
 the last read before reuse. Same-Device task order uses set_dependencies;
 TaskIds from another Device cannot be local dependencies.
 
-DMA stays on one Device. Pull from home GM or peer application SRAM into the
-issuing Core's application SRAM, or push from there to a peer Core. For SRAM
-copies exactly one endpoint belongs to the issuing Core. Foreign GM and
-peer-Device SRAM are invalid DMA endpoints. Bind each source Tensor and keep
+DMA stays on one Device. Prefetch from home GM into the issuing Core's
+application SRAM, or push from the issuing Core's SRAM to a peer Core. Peer
+SRAM is never a DMA source. Bind each source Tensor and keep
 its dependencies through the last read. A nonzero `notify_address` points to
 an aligned 32-bit counter in destination application SRAM outside the copied
 rows. Initialize it before submission. DMA adds the payload bytes with release
 ordering. Acquire the cumulative byte count with `dma_subscribe` and
-`dma_wait` before consuming the payload. The issuer owns the DMA event.
+`dma_wait_notify` before consuming the payload. The issuer owns the DMA event.
 
 At each actual remote communication boundary preserve:
 
@@ -311,16 +310,14 @@ Simpler algorithm's required transfers and collectives.
 
 Audit each Device's Group leases. Declare ordered `(core_id, pe_id)` pairs
 on the executing Device with `rt_define_wse_group`. Bind logical IDs 0–71
-to launches. Each 36-Core region has 16 local slots. Groups spanning regions
+to launches. Each 30-Core region has 16 local slots. Groups spanning regions
 share eight slots per Device. A Core-local BlockGroup needs no system slot.
 For example, mapping 120 Cores as four sets of 30 within these regions lets
 Retrieval run eight local Groups per region without cross-region slots.
 
 Keep independent Devices concurrent. Express required cross-Device transfers
-and readiness explicitly. Group IDs on separate Devices are independent.
-The shared-domain test profile exercises an internal multi-Device protocol
-with matching endpoint order and slots on all participating Devices.
-Keep that protocol confined to tests of the shared domain.
+and readiness explicitly. Group IDs on separate Devices are independent, and
+Groups only synchronize PEs within the executing Device.
 
 Compatible lanes or independent cohorts may share their original participant union only when
 all members execute identical barrier sequences and payload ownership stays
@@ -333,8 +330,7 @@ an individual operator's consumed role count need not match; never index a
 shorter role table using the caller's count.
 
 A Device-local ID can be rebound only after all earlier members exit and
-subsequent reuse is ordered. In shared-domain tests, a multi-Device ID keeps
-the same ordered membership for the entire submission. Place tasks rendezvousing in the same
+subsequent reuse is ordered. Place tasks rendezvousing in the same
 round on distinct Cores with no completion path between them. Check implicit
 PE ordering and Core reuse for cycles and unintended serialization. List
 barrier rounds including empty participants.

@@ -42,7 +42,7 @@ inline std::array<char, 80> group_resource_fields(uint32_t resource) noexcept {
 
 class BarrierTrace {
 public:
-    BarrierTrace(const char *directory, const NativeRunDescriptor &run, uint32_t device) noexcept :
+    BarrierTrace(const char *directory, const NativeRunDescriptor &run, uint32_t device, uint32_t cores) noexcept :
         run_id_(run.run_id),
         dispatch_(run.dispatch_id),
         generation_(run.generation),
@@ -73,7 +73,7 @@ public:
                 file_,
                 ",\"group_resources\":{\"cores_per_region\":%u,\"local_slots_per_region\":%u,"
                 "\"local_slots\":%u,\"cross_slots\":%u}",
-                GROUP_REGION_CORES, LOCAL_GROUPS_PER_REGION, LOCAL_GROUP_COUNT, CROSS_GROUP_COUNT
+                group_region_cores(cores), LOCAL_GROUPS_PER_REGION, LOCAL_GROUP_COUNT, CROSS_GROUP_COUNT
             );
             std::fputs("}\n", file_);
             std::fflush(file_);

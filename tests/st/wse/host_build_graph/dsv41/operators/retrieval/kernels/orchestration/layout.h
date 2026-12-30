@@ -19,10 +19,8 @@
 
 namespace dsv41::retrieval {
 inline constexpr unsigned Stripes = 15;
-inline constexpr unsigned Blocks = 2 * Stripes;
 inline constexpr unsigned Fields = 5;
 // Low bit selects the local token group. Higher bits name the optional full-die group.
-inline constexpr unsigned LayerGroup = 4;
 inline constexpr unsigned DirectLayerGroup = 24;
 inline constexpr uint32_t Absent = UINT32_MAX;
 inline constexpr uint32_t ServerArenaBytes = 24576;
@@ -218,7 +216,7 @@ static_assert(
     std::is_trivially_copyable_v<Participant> && std::is_standard_layout_v<Participant> && sizeof(Participant) == 16
 );
 static_assert(sizeof(PanelReq) == 132 && sizeof(PanelReq) <= PanelReqStride);
-static_assert(sizeof(CacheReaderEntry) == 40);
+static_assert(sizeof(CacheReaderEntry) == 32);
 static_assert(sizeof(ServerArena) == 64);
 static_assert(sizeof(C1Arena) <= C1ArenaBytes);
 static_assert(sizeof(C2FaArena) <= C1ArenaBytes);

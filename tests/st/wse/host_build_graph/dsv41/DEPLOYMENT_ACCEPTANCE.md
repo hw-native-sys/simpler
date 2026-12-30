@@ -1,6 +1,6 @@
 # DSv4.1 deployment acceptance
 
-Use the standard 144-Core wsesim profile with four PEs per Core and the
+Use the standard 120-Core wsesim profile with four PEs per Core and the
 [placement and run instructions](README.md). Record the inputs, reference,
 placement, tolerance policy and actual observations for each revision.
 
@@ -15,7 +15,7 @@ graph pools, and 512 Scalar arguments. Both simulation profiles reserve
   on the same L2 Worker. Record actual Task IDs and Block counts.
 - In Layer 2 C2 Full, verify one K138 Task with 120 Blocks and one K134 Task
   with 80 compute Blocks. In the remapped layer, also verify the sender on
-  Core 0, the original Query and visible Window rows delivered to Core 143,
+  Core 0, the original Query and visible Window rows delivered to Core 113,
   and the relay to the other four head lanes. Verify the K138 to K134
   edge and the actual Query and
   Window producers for K134. Trace QA and Query independently of KV in
@@ -26,7 +26,7 @@ graph pools, and 512 Scalar arguments. Both simulation profiles reserve
   token membership, cache-pair and attention rounds, and PE participation.
   Verify that each reused physical Group slot has retired all prior users.
   The default layout selects 120 Cores. The explicit placement tests use
-  noncontiguous Cores, including Core 143.
+  noncontiguous Cores, including Core 119.
 - Before initialization, reject Scan and Attention placements requiring more
   than eight cross-region Group slots. Layer Scan accounts for one Group per
   crossing token and the whole-layer barrier. Full-history Retrieval accounts
@@ -57,7 +57,7 @@ The rebind tests write `rebind-checks.json` with the per-output
 replay, same-Worker rebind and fresh Worker. The report includes weights
 and all four expert outputs, as well as per-owner byte comparison failures
 for first run versus replay and rebind versus fresh. The changed-`x`
-test uses the default placement. The sink-and-visible test uses Core 143
+test uses the default placement. The sink-and-visible test uses Core 113
 for Query, Attention and Gate in the rebind and the default placement in
 the fresh Worker. The remapped whole-layer case reports its original
 reference checks separately in `original-golden.json`.

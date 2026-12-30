@@ -220,7 +220,7 @@ def submit_reuse(binding, tasks, handle):
 
 def _projection(pack=()):
     return tuple(
-        zip(*(full._projection_rows(set(), {c % 36 for c in pack if c // 36 == r}) for r in range(4)), strict=True)
+        zip(*(full._projection_rows(set(), {c % 30 for c in pack if c // 30 == r}) for r in range(4)), strict=True)
     )
 
 

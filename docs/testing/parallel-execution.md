@@ -90,11 +90,8 @@ Every resource job must fit the full `--device` pool. The dispatcher rejects
 the batch before launch if any request is impossible. Jobs that fit the pool
 wait for the required devices to become free.
 
-By default, `@pytest.mark.device_count(n)` accepts any `n` free IDs.
-`@pytest.mark.device_count(n, aligned=True)` requests consecutive IDs starting
-at a multiple of `n`. The WSE DSv4.1 cases use `n=4` to keep all four reticles
-in one GM domain. With `--device 4-8` they wait for IDs 4 through 7 even if
-IDs 5 through 8 are already free.
+By default, `@pytest.mark.device_count(n)` accepts any `n` free IDs from the
+`--device` pool.
 
 ### Device pool size and maximum parallelism
 

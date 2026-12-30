@@ -45,23 +45,15 @@ constexpr unsigned kernel_id(Projection mode) {
     return mode == Projection::Local ? 244 : mode == Projection::Compensated ? 245 : 248;
 }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct ExpertInputs : gate::stage::Fields {
     std::array<Tensor, 4> output;
     std::array<Tensor, 120> local, packed, preset_counts;
     unsigned capacity = 16;
     Projection projection = Projection::Local;
-    Tensor extra_model, extra_workspace;
-    std::map<unsigned, Tensor> model_extra, scratch_extra;
-    const Tensor &model_at(unsigned c) const {
-        const unsigned i = column(c);
-        return i < 120 ? models[i] : (model_extra.count(c) ? model_extra.at(c) : extra_model);
-    }
-    const Tensor &workspace_at(unsigned c) const {
-        const unsigned i = column(c);
-        return i < 120 ? workspace[i] : (scratch_extra.count(c) ? scratch_extra.at(c) : extra_workspace);
-    }
+    const Tensor &model_at(unsigned c) const { return models[column(c)]; }
+    const Tensor &workspace_at(unsigned c) const { return workspace[column(c)]; }
     bool resident = false;
     std::array<unsigned, 120> expert_sites = [] {
         std::array<unsigned, 120> cores{};
@@ -115,24 +107,26 @@ struct Activation : Residual {
 };
 
 inline unsigned weight_bytes(const ExpertInputs &f, unsigned b) {
-    const auto core = b < 120 ? expert_core(b) : 143;
+    const auto core = expert_core(b);
     const auto g = f.gate_rank(core), e = f.expert_rank(core);
     return (g < 120 ? gate::model_size(f.score(g)) : 0) +
            (e < 120 ? up_bytes_for(gate::up_slot(e)) + (e < 80 ? 235008 : 304128) : 0);
 }
 inline unsigned workspace_bytes(const ExpertInputs &f, unsigned b) {
-    const auto core = b < 120 ? expert_core(b) : 143;
+    const auto core = expert_core(b);
     const auto g = f.gate_rank(core), e = f.expert_rank(core);
     return (g < 120 ? f.workspace_size(g) : 0) + (e < 120 ? f.work_for(e).bytes : 0);
 }
 
 inline void remap_gate(ExpertInputs &f) {
     f.remapped = true;
-    for (unsigned b = 0; b < 120; ++b)
-        f.placement[b] = b ? expert_core(b) : 143;
+    for (unsigned b = 0; b < 120; ++b) {
+        const auto c = expert_core(b);
+        f.placement[b] = c == 0 ? 113u : c == 113 ? 0u : c;
+    }
     std::array<unsigned, 80> hc{};
     for (unsigned r = 0; r < 80; ++r)
-        hc[r] = 36 * (r % 4) + r / 4;
+        hc[r] = 30 * (r % 4) + r / 4;
     f.place_scores(hc);
 }
 
@@ -141,7 +135,7 @@ inline void remap_swa(TailInputs &tail) {
     wo.remapped_swa = true;
     std::rotate(wo.projection_sites.begin(), wo.projection_sites.begin() + 1, wo.projection_sites.begin() + 4);
     std::rotate(wo.hc_sites.begin(), wo.hc_sites.begin() + 1, wo.hc_sites.begin() + 8);
-    wo.pack_cores[0] = 143;
+    wo.pack_cores[0] = 119;
     f.remapped = true;
     for (unsigned b = 0; b < 120; ++b) {
         const auto c = expert_core(b);
@@ -210,7 +204,7 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
             f.remapped = true;
             for (unsigned b = 0; b < 120; ++b) {
                 const auto c = expert_core(b);
-                const auto o = 30 * (c / 36) + c % 36;
+                const auto o = 30 * (c / 30) + c % 30;
                 f.placement[b] = row.gate[o];
                 f.expert_sites[b] = row.ffn[o];
             }
@@ -226,19 +220,18 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
     output.post = tail.wo.post_z;
     output.coeff = tail.wo.ffn_coeff;
     for (unsigned r = 0; r < output.x.size(); ++r) {
-        const unsigned core = 36 * (r % 4) + r / 4;
+        const unsigned core = 30 * (r % 4) + r / 4;
         output.remote[r] = row("Combine.remote", core);
         output.x[r] = row("Combine.x", core);
         output.mix[r] = row("Combine.pre_mix", core);
         output.landing[r] = row("Combine.landing", core);
         output.ws[r] = row.workspace("combine", core);
     }
-    for (unsigned c = 0; c < 144; ++c) {
+    for (unsigned c = 0; c < 120; ++c) {
         const unsigned b = f.column(c), g = f.gate_rank(c), e = f.expert_rank(c);
         if (g == 120 && e == 120) continue;
-        if (e < 120 || gate::model_size(f.score(g)))
-            (b < 120 ? f.models[b] : f.model_extra[c]) = row.model("experts", c);
-        (b < 120 ? f.workspace[b] : f.scratch_extra[c]) = row.workspace("experts", c);
+        if (e < 120 || gate::model_size(f.score(g))) f.models[b] = row.model("experts", c);
+        f.workspace[b] = row.workspace("experts", c);
     }
     for (unsigned b = 0; b < 120; ++b) {
         const auto g = f.core(b), e = f.expert_sites[b];
@@ -353,17 +346,7 @@ struct ExpertSlot {
 
 struct ExpertTables {
     const ExpertInputs &f;
-    struct External {
-        uint32_t src_core, src_off, dst_rank, dst_off, bytes;
-    };
-    std::vector<External> external;
-    std::map<unsigned, Tensor> sources;
-    void connect_external(
-        std::vector<TransferEdge> &in_edges, std::vector<CoreTaskArgs> &blocks,
-        std::vector<std::array<Tensor, 6>> &views, WseLaunchSpec &launch
-    );
     const unsigned capacity = f.capacity;
-    const uint32_t device = rt_wse_device_id();
     std::array<uint8_t *, Owners> ws_ptrs{};
     std::array<uint32_t, Owners> ws_offs{};
     std::array<CommHeader, Owners> comm_hdrs{};
@@ -408,10 +391,9 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     const auto keep = f.keep;
 
     ExpertTables tables{f};
-    const auto device = tables.device;
-    std::vector<CoreTaskArgs> blocks(144);
-    std::vector<std::array<Tensor, 6>> views(144);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<CoreTaskArgs> blocks(120);
+    std::vector<std::array<Tensor, 6>> views(120);
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {f.dispatch_group};
@@ -421,7 +403,7 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     // Dispatch metadata and block arguments share the same owner traversal.
     for (unsigned r = 0; r < Owners; ++r) {
         const auto c = tables.core_of(r);
-        places[r] = {device, c, 0u};
+        places[r] = {c, 0u};
         const auto slot = gate::up_slot(r);
         const unsigned g = f.gate_rank(c);
         const auto gw = f.standalone || f.resident || g == 120 ? 0 : f.workspace_size(g);
@@ -440,7 +422,7 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
         tables.prepare_dispatch(r, gw, layout, in_edges);
 
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, c, pe});
+            members.push_back({c, pe});
         launch.placement.emplace_back(c);
         auto &task = blocks[r];
         auto &v = views[r];
@@ -489,7 +471,6 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     }
 
     // PE 0 exchanges counts before any Up projection. Every member waits at the dispatch group barrier.
-    tables.connect_external(in_edges, blocks, views, launch);
     write_group_alltoallv<Owners>(places, tables.in_dests, tables.in_notifies, in_edges, tables.in_caps);
 
     // Slots 0..2 are routed and slot 3 is shared. All three protocols have separate counters per slot.
@@ -543,12 +524,11 @@ inline void ExpertTables::prepare_dispatch(
     ws_ptrs[r] = reinterpret_cast<uint8_t *>(base);
     ws_offs[r] = sram_off(r, base, layout.bytes);
     std::memset(ws_ptrs[r], 0, 8);
-    std::memset(ws_ptrs[r] + ExtNotifyOff, 0, DispatchPlan - ExtNotifyOff);
     std::memset(ws_ptrs[r] + NotifyOff, 0, AgTblOff - NotifyOff);
     std::memset(ws_ptrs[r] + GPermOff, 0, 4 * 80);
     in_notifies[r] = ws_offs[r];
     in_dests[r] = ws_ptrs[r] + 64;
-    in_caps[r] = ExtNotifyOff - 64;
+    in_caps[r] = InNotifyCapOff - 64;
 
     if (f.standalone) return;
     for (unsigned i = 0; i < 4; ++i) {
@@ -562,101 +542,8 @@ inline void ExpertTables::prepare_dispatch(
         const auto addr = address(dispatch) + (up ? 0 : capacity * 5280);
         const unsigned dst = ws_offs[r] + (up ? layout.activation : layout.count[i]);
         const unsigned src = f.expert_rank(core);
-        if (src < Owners) in_edges.push_back({src, sram_off(src, addr, bytes), r, dst, bytes});
-        else {
-            const auto win = rt_wse_local_sram(core);
-            const auto start = wo_input::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
-            external.push_back({core, start, r, dst, bytes});
-            sources[core] = dispatch;
-        }
-    }
-}
-
-inline void ExpertTables::connect_external(
-    std::vector<TransferEdge> &in_edges, std::vector<CoreTaskArgs> &blocks, std::vector<std::array<Tensor, 6>> &views,
-    WseLaunchSpec &launch
-) {
-    if (external.empty()) return;
-    std::sort(external.begin(), external.end(), [](const External &a, const External &b) {
-        return std::tie(a.src_core, b.bytes, a.src_off, a.dst_rank) <
-               std::tie(b.src_core, a.bytes, b.src_off, b.dst_rank);
-    });
-    struct ExtRelay {
-        uint32_t src_off, bytes, relay_rank, relay_dst_off;
-    };
-    struct ExtGateSend {
-        uint32_t src_off, dst_off, bytes, notify_off, dst_core;
-    };
-    std::map<uint32_t, std::vector<ExtRelay>> ext_relays;
-    std::map<uint32_t, std::vector<ExtGateSend>> ext_sends;
-    std::array<ExtDispatchTable, Owners> ext_tables{};
-    std::map<std::pair<uint32_t, uint32_t>, uint32_t> ext_pair_slot;
-    for (const auto &e : external) {
-        auto &relays = ext_relays[e.src_core];
-        bool covered = false;
-        for (const auto &rl : relays) {
-            if (rl.src_off <= e.src_off && uint64_t(e.src_off) + e.bytes <= uint64_t(rl.src_off) + rl.bytes) {
-                in_edges.push_back(
-                    {rl.relay_rank, rl.relay_dst_off + (e.src_off - rl.src_off), e.dst_rank, e.dst_off, e.bytes}
-                );
-                covered = true;
-                break;
-            }
-        }
-        if (covered) continue;
-        relays.push_back({e.src_off, e.bytes, e.dst_rank, e.dst_off});
-        const auto key = std::make_pair(e.src_core, e.dst_rank);
-        uint32_t notify_off = 0;
-        if (auto it = ext_pair_slot.find(key); it != ext_pair_slot.end()) {
-            notify_off = ext_tables[e.dst_rank].entries[it->second].notify_offset;
-            ext_tables[e.dst_rank].entries[it->second].bytes += e.bytes;
-        } else {
-            auto &tbl = ext_tables[e.dst_rank];
-            if (tbl.count >= MaxExtGateSenders) throw std::invalid_argument("too many external Gate senders");
-            const uint32_t slot = tbl.count++;
-            notify_off = ws_offs[e.dst_rank] + ExtNotifyOff + slot * 8u;
-            tbl.entries[slot] = {e.src_core, e.bytes, notify_off};
-            ext_pair_slot[key] = slot;
-        }
-        ext_sends[e.src_core].push_back({e.src_off, e.dst_off, e.bytes, notify_off, core_of(e.dst_rank)});
-    }
-    const uint32_t has_any_ext = ext_sends.empty() ? 0u : 1u;
-    for (unsigned r = 0; r < Owners; ++r) {
-        ext_tables[r].device = device;
-        ext_tables[r].self_core = core_of(r);
-        ext_tables[r].has_any_ext = has_any_ext;
-        std::memcpy(ws_ptrs[r] + ExtRecvOff, &ext_tables[r], sizeof(ExtDispatchTable));
-    }
-    unsigned next = Owners;
-    for (const auto &[core, sends] : ext_sends) {
-        if (sends.size() > MaxExtGateSendsPerCore || next >= blocks.size())
-            throw std::invalid_argument("external Gate sends");
-        auto &task = blocks[next];
-        auto &fields = views[next++];
-        const auto &source = sources.at(core);
-        // The first transfer covers a full activation. Six consecutive fragments authorize its source bytes.
-        const auto first = sends.front();
-        const auto window = rt_wse_local_sram(core);
-        const auto start = window.base + first.src_off - gate::stage::address(source);
-        if (sends.size() != 1 || start + first.bytes > source.nbytes() || first.bytes < 6)
-            throw std::invalid_argument("unexpected external dispatch extent");
-        for (unsigned j = 0; j < 6; ++j) {
-            fields[j] = source.slice(0, start + first.bytes * j / 6, start + first.bytes * (j + 1) / 6);
-            task.add_input(fields[j]);
-        }
-        task.add_scalar(0u, uint64_t(device) | (uint64_t(core) << 8) | (uint64_t(sends.size()) << 16));
-        for (unsigned i = 0; i < MaxExtGateSendsPerCore; ++i) {
-            if (i >= sends.size()) task.add_scalar(0ull, 0ull);
-            else {
-                const auto &send = sends[i];
-                task.add_scalar(
-                    uint64_t(send.src_off) | (uint64_t(send.dst_off) << 32),
-                    uint64_t(send.bytes) | (uint64_t(send.notify_off) << 24) | (uint64_t(send.dst_core) << 56)
-                );
-            }
-        }
-        launch.placement.emplace_back(core);
-        launch.block_args.push_back(&task);
+        if (src >= Owners) throw std::invalid_argument("Gate dispatch source is not an expert owner");
+        in_edges.push_back({src, sram_off(src, addr, bytes), r, dst, bytes});
     }
 }
 
@@ -693,7 +580,7 @@ inline void write_group_alltoallv(
     }
     wse::CollectiveGroup<N> group{};
     for (size_t r = 0; r < N; ++r)
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
     for (size_t r = 0; r < N; ++r) {
         if (!dests[r]) continue;
         const uint64_t needed = sizeof(GroupHeader<N>) + sends[r].size() * sizeof(wse::AllToAllVSend);
@@ -727,7 +614,7 @@ inline void ExpertTables::up_allgather(const ExpertSlot &roles) {
     std::array<wse::CollectiveBuffer, N> bufs{};
     for (size_t i = 0; i < N; ++i) {
         const unsigned r = roles.up_order[i];
-        grp.members[i] = {device, core_of(r)};
+        grp.members[i] = {core_of(r)};
         const auto req =
             wse::allgather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), capacity * pack_stride);
         bufs[i] = {
@@ -771,7 +658,7 @@ inline void ExpertTables::intersection_broadcasts(const ExpertSlot &roles) {
             std::array<wse::CollectiveBuffer, N> bufs{};
             for (size_t i = 0; i < N; ++i) {
                 const unsigned r = g[i];
-                grp.members[i] = {device, core_of(r)};
+                grp.members[i] = {core_of(r)};
                 const auto req = wse::broadcast_requirements(
                     static_cast<uint32_t>(N), static_cast<uint32_t>(i), roles.up_count * capacity * roles.pack_stride
                 );
@@ -833,7 +720,7 @@ inline void ExpertTables::down_gather(const ExpertSlot &roles) {
         const auto req =
             wse::gather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), capacity * out_bytes);
         if (req.scratch_bytes > g_scratch_cap) throw std::invalid_argument("FFN Down gather scratch exceeds budget");
-        grp.members[i] = {device, core_of(r)};
+        grp.members[i] = {core_of(r)};
         bufs[i] = {
             sram_off(
                 r,
@@ -864,7 +751,6 @@ inline void ExpertTables::down_gather(const ExpertSlot &roles) {
 
 struct CombinePlan {
     static constexpr unsigned Blocks = 80;
-    const uint32_t device = rt_wse_device_id();
     const unsigned group;
     std::vector<std::array<Tensor, 12>> reads;
     std::array<dsv41::wo_input::Placement, Blocks> receivers{};
@@ -872,7 +758,7 @@ struct CombinePlan {
     std::array<uint32_t, Blocks> plan_notifies{}, plan_caps{};
     std::array<ExtRecvTable, Blocks> tables{};
     std::vector<TransferEdge> internal_edges;
-    std::array<int, 144> ranks{};
+    std::array<int, 120> ranks{};
     std::array<unsigned, Blocks> counts{};
     std::array<std::array<unsigned, 3>, Blocks> routed{};
     struct Send {
@@ -883,9 +769,9 @@ struct CombinePlan {
 
     explicit CombinePlan(unsigned id) :
         group(id),
-        reads(144) {}
+        reads(120) {}
 
-    void prepare_receivers(const Activation &a, std::vector<wse::GroupEndpoint> &members);
+    void prepare_receivers(const Activation &a, std::vector<wse::GroupMember> &members);
     void route_packed(const ExpertInputs &f, const Activation &a);
     void gather_selection(const ExpertInputs &f);
     void bind_receiver(unsigned r, const Activation &a, CoreTaskArgs &block);
@@ -904,9 +790,9 @@ inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Act
     using gate::stage::address;
 
     // Only the 80 receiver cores participate in the four-PE group. External senders signal by byte count.
-    std::vector<CoreTaskArgs> tasks(144);
+    std::vector<CoreTaskArgs> tasks(120);
     CombinePlan plan(a.group);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {a.group};
@@ -945,12 +831,12 @@ inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Act
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
 }
 
-inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse::GroupEndpoint> &members) {
+inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse::GroupMember> &members) {
     using gate::stage::address;
     using gate::stage::check;
     ranks.fill(-1);
     for (unsigned r = 0; r < Blocks; ++r) {
-        const auto c = 36 * (r % 4) + r / 4;
+        const auto c = 30 * (r % 4) + r / 4;
         check(a.ws[r], c, 32768);
         check(a.post[r], c, 4096);
         check(a.coeff[r], c, 768);
@@ -959,7 +845,7 @@ inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse:
         check(a.mix[r], c, 128);
         check(a.landing[r], c, 1024);
         ranks[c] = r;
-        receivers[r] = {device, c, off(c, a.ws[r])};
+        receivers[r] = {c, off(c, a.ws[r])};
         auto *base = arena_ptrs[r] = reinterpret_cast<uint8_t *>(address(a.ws[r]));
         std::memset(base + PlanOffset, 0, 8);
         std::memset(base + ExtNotifyOffset, 0, MaxExtRecvs * 8);
@@ -968,7 +854,7 @@ inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse:
         plan_notifies[r] = receivers[r].offset + PlanOffset;
         plan_caps[r] = ExtInfoOffset - PlanOffset - 64;
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, c, pe});
+            members.push_back({c, pe});
     }
 }
 
@@ -1060,7 +946,7 @@ inline void CombinePlan::bind_receiver(unsigned r, const Activation &a, CoreTask
     block.add_output(a.landing[r], a.x[r], a.mix[r]);
     for (unsigned i = 0; i < 8; ++i)
         block.add_input(v[i]);
-    block.add_scalar(r, uint64_t(device) | (uint64_t(receivers[r].core) << 32), group);
+    block.add_scalar(r, uint64_t(receivers[r].core), group);
     block.add_scalar(routed[r][0], routed[r][1], routed[r][2], post, post + 1, first_ep);
     for (unsigned pad = 0; pad < 7; ++pad)
         block.add_scalar(0ull);
@@ -1076,7 +962,8 @@ CombinePlan::encode_sender(unsigned index, unsigned core, const std::vector<Send
     if (table.count >= MaxExtRecvs || sends.size() > MaxExtSendsPerCore)
         throw std::invalid_argument("Combine transfer capacity");
     const uint64_t address = uint64_t(receivers[dst].offset) + ExtNotifyOffset + 8u * table.count;
-    if (address >= (uint64_t{1} << 27)) throw std::invalid_argument("Combine notification offset exceeds 27 bits");
+    if (address > UINT32_MAX || receivers[dst].core > 0xffu)
+        throw std::invalid_argument("Combine notification offset or destination Core out of range");
     const auto notify = static_cast<uint32_t>(address);
     auto &entry = table.entries[table.count++];
     entry = {core, 0, notify};
@@ -1099,11 +986,12 @@ CombinePlan::encode_sender(unsigned index, unsigned core, const std::vector<Send
             cursor += width;
         }
         entry.bytes += bytes;
+        if (bytes >= (1u << 24)) throw std::invalid_argument("Combine transfer length exceeds 24 bits");
         words[2 * i] = src | (uint64_t(receivers[dst].offset + send.offset) << 32);
-        words[2 * i + 1] = uint64_t(bytes) | (uint64_t(notify) << 24) | (uint64_t(receivers[dst].core) << 51);
+        words[2 * i + 1] = SenderWord::pack(notify, receivers[dst].core, bytes);
     }
     if (n != 12) throw std::invalid_argument("Combine input coverage");
-    block.add_scalar(Blocks, uint64_t(device) | (uint64_t(core) << 32), group, unsigned(sends.size()));
+    block.add_scalar(Blocks, uint64_t(core), group, unsigned(sends.size()));
     for (auto w : words)
         block.add_scalar(w);
 }
@@ -1130,7 +1018,7 @@ inline void CombinePlan::write_selection_broadcast(unsigned root, uint64_t selec
     wse::CollectiveGroup<Blocks> bcast_group{};
     std::array<wse::CollectiveBuffer, Blocks> bcast_bufs{};
     for (unsigned r = 0; r < Blocks; ++r) {
-        bcast_group.members[r] = {bcast_places[r].device, bcast_places[r].core};
+        bcast_group.members[r] = {bcast_places[r].core};
         const auto req = wse::broadcast_requirements(Blocks, r, SelectionBytes);
         std::memset(
             bcast_ptrs[r] + SelectionNotify - BroadcastOffset, 0, wse::collective_counter_bytes(req.counter_count)
@@ -1182,14 +1070,14 @@ inline void validate(
 ) {
     if (local >= Experts || requests > Tokens - Valid)
         throw std::invalid_argument("Draft MoE EP rank or request capacity");
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     GateTables gate{};
     FfnTables ffn{};
     for (unsigned r = 0; r < Ranks; ++r) {
         const auto core = cores[r];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid Draft MoE placement");
         seen[core] = true;
-        gate.group.members[r] = {rt_wse_device_id(), core};
+        gate.group.members[r] = {core};
         const auto window = rt_wse_local_sram(core);
         std::array<std::pair<uint64_t, uint64_t>, 19> spans{};
         unsigned count = 0;

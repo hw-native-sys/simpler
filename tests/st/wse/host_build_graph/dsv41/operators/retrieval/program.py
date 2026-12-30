@@ -30,8 +30,8 @@ from ..sparse_attn import program as attention
 
 CORES = 120
 RETICLES = 4
-DEVICE_CORES = 144
-REGION_CORES = 36
+DEVICE_CORES = 120
+REGION_CORES = 30
 LOGICAL_OWNERS_PER_REGION = 30
 LI_GROUPS = tuple(tuple(30 * (t // 2) + 3 * (t % 2) + s // 5 + 6 * (s % 5) for s in range(15)) for t in range(8))
 FA_GROUPS = tuple(group[5 * h : 5 * (h + 1)] for group in LI_GROUPS for h in (0, 1))
@@ -69,7 +69,6 @@ def build_program(binding, work_dir, *, platform="wsesim", pto_isa_root=None):
 STRIPES = 15
 SELECTION = 513
 CAND_POOL = 2049
-REGION_CORES = 36
 
 
 def _rescan_rows(visible, stripe):
@@ -867,8 +866,10 @@ def _scan_fields(inputs, placement):
     slices, sizes, roots, receivers = {}, {}, {}, {}
     cache = frozenset((0, i) for i in range(8))
     for t, owners in enumerate(LI_GROUPS):
-        remap = placement.slots[0][0] == (0, 143)
-        slots = tuple((0, 143 if remap and o == 0 else physical_core_id(o)) for o in owners)
+        remap = placement.slots[0][0] == (0, 113)
+        slots = tuple(
+            (0, 113 if remap and o == 0 else 0 if remap and o == 113 else physical_core_id(o)) for o in owners
+        )
         fragments = partition((start + t + 1) // 2)
         sites, merge = choose_sites(slots, fragments, cache, pinned=remap)
         if (
@@ -888,7 +889,6 @@ def _scan_fields(inputs, placement):
             if start == 1023:
                 frame = 70528 if core == merge[1] else 57216
             if remap:
-                sizes[0] = 24576
                 frame = 56960 if s in (0, 14) else 16512
             sizes[core] = frame + (24576 if core < 8 else 0)
         for slot, (_, core) in enumerate(slots[:10]):

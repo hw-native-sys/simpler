@@ -420,7 +420,6 @@ extern "C" void frontend_entry4threads(int64_t *args) {
             if (get_pe_id() == 0) {
                 const uint32_t local_core = static_cast<uint32_t>((tag >> 8) & 0xffu);
                 const uint32_t count = static_cast<uint32_t>((tag >> 16) & 0xffu);
-                const uint32_t device = static_cast<uint32_t>(tag >> 32);
                 for (uint32_t i = 0; i < count; ++i) {
                     const uint32_t p = i / 2u;
                     const uint64_t lo = static_cast<uint64_t>(args[6 + 3 * p + (i % 2u)]);
@@ -431,7 +430,7 @@ extern "C" void frontend_entry4threads(int64_t *args) {
                     const uint32_t dst_core = static_cast<uint32_t>(lo >> 56);
                     const uint32_t notify_off = static_cast<uint32_t>(hi & 0xfffffffu);
                     const uint32_t bytes = decode_bytes(static_cast<uint32_t>((hi >> 28) & 0x3u));
-                    wse::CollectiveGroup<2> pair{0u, {{{device, local_core}, {device, dst_core}}}};
+                    wse::CollectiveGroup<2> pair{0u, {{{local_core}, {dst_core}}}};
                     wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
                     wse::alltoallv(args, pair, &send, 1u, {});
                 }

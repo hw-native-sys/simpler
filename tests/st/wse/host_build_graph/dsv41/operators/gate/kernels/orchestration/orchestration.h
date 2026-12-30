@@ -29,7 +29,7 @@ constexpr unsigned kernel_id(bool c2) { return c2 ? 238 : 252; }
 
 // Standalone supplies local X and explicit placement. FFN borrows HC shards and retains selected rows for Combine
 // only when keep is set. Each dispatch view stays with its owner through the last expert reader.
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 struct Fields {
     std::array<Tensor, 120> models, workspace;
     std::array<Tensor, 80> xffn;
@@ -52,10 +52,10 @@ struct Fields {
         borrowed = true;
         sources = hc;
         scores.fill(127);
-        std::array<bool, 144> seen{};
+        std::array<bool, 120> seen{};
         std::array<bool, 80> local{};
         for (unsigned i = 0; i < 80; ++i) {
-            if (hc[i] >= 144 || seen[hc[i]]) throw std::invalid_argument("invalid Gate X source");
+            if (hc[i] >= 120 || seen[hc[i]]) throw std::invalid_argument("invalid Gate X source");
             seen[hc[i]] = true;
             for (unsigned b = 0; b < 120; ++b)
                 if (core(b) == hc[i]) {
@@ -104,9 +104,8 @@ inline void check_row(const Tensor &v, unsigned core, uint32_t bytes) {
 struct GateTables {
     static constexpr unsigned Blocks = 120, capacity = 16;
     const Fields &f;
-    const unsigned device;
-    std::vector<wse::GroupEndpoint> members, scoring;
-    std::array<int, 144> core_to_rank;
+    std::vector<wse::GroupMember> members, scoring;
+    std::array<int, 120> core_to_rank;
     std::array<unsigned, 5> roots{};
     std::array<unsigned, 80> shards{};
     std::array<std::vector<unsigned>, 5> slot_members;
@@ -117,8 +116,7 @@ struct GateTables {
 
     std::array<CommHeader, Blocks> comm_hdrs{};
     explicit GateTables(const Fields &fields) :
-        f(fields),
-        device(rt_wse_device_id()) {}
+        f(fields) {}
     void bind_owners();
     void hidden_gathers();
     void selection_exchange();
@@ -140,8 +138,8 @@ inline void orchestrate(const Groups &graph, const Fields &f) {
     // One four-PE block per owner. Score ranks without an Up slot still send X to their gather root.
     // Ranks with neither role participate in dispatch barriers.
     GateTables tables(f);
-    std::vector<CoreTaskArgs> blocks(144);
-    std::vector<std::array<Tensor, 10>> views(144);
+    std::vector<CoreTaskArgs> blocks(120);
+    std::vector<std::array<Tensor, 10>> views(120);
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {score_group, dispatch_group};
@@ -172,10 +170,10 @@ inline uint64_t role(const Fields &f, unsigned b) {
 }
 
 inline void GateTables::bind_owners() {
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     core_to_rank.fill(-1);
     for (unsigned rank = 0; rank < Blocks; ++rank) {
-        if (f.core(rank) >= 144) throw std::invalid_argument("invalid Gate core");
+        if (f.core(rank) >= 120) throw std::invalid_argument("invalid Gate core");
         const uint64_t word = role(f, rank);
         const unsigned slot = static_cast<unsigned>((word >> 16) & 7u);
         if (slot > 4) throw std::invalid_argument("invalid gate role slot");
@@ -185,10 +183,9 @@ inline void GateTables::bind_owners() {
         seen[core] = true;
         core_to_rank[core] = static_cast<int>(rank);
         cores[rank] = core;
-        comm_hdrs[rank].device = device;
         comm_hdrs[rank].local_core = core;
         for (unsigned pe = 0; pe < 4; ++pe) {
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
             if (((word >> 8) & 127) < 80) scoring.push_back(members.back());
         }
 
@@ -292,7 +289,7 @@ inline void GateTables::hidden_gathers() {
             std::array<wse::CollectiveBuffer, N> bufs{};
             for (size_t i = 0; i < N; ++i) {
                 const unsigned r = order[i];
-                grp.members[i] = {device, cores[r]};
+                grp.members[i] = {cores[r]};
                 const auto req =
                     wse::gather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), HiddenChunkBytes);
                 bufs[i] = {
@@ -326,7 +323,7 @@ inline void GateTables::hidden_gathers() {
         std::array<wse::CollectiveBuffer, 4> ag_bufs{};
         for (size_t g = 0; g < 4; ++g) {
             const unsigned rep = roots[1 + g];
-            ag_grp.members[g] = {device, cores[rep]};
+            ag_grp.members[g] = {cores[rep]};
             const auto req = wse::allgather_requirements(4, static_cast<uint32_t>(g), HiddenRetBytes);
             ag_bufs[g] = {
                 ws_offs[rep] + HiddenRetSrcOff,
@@ -382,7 +379,7 @@ inline void GateTables::selection_exchange() {
         std::array<wse::CollectiveBuffer, N> bufs{};
         for (size_t i = 0; i < N; ++i) {
             const unsigned r = order[i];
-            grp.members[i] = {device, cores[r]};
+            grp.members[i] = {cores[r]};
             const auto req = wse::gather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), SelBytes);
             bufs[i] = {
                 src_offs[i],
@@ -412,7 +409,7 @@ inline void GateTables::selection_exchange() {
     const unsigned targets[3] = {roots[1], roots[2], roots[3]};
     for (size_t i = 0; i < 3; ++i) {
         const unsigned r = targets[i];
-        sb_grp.members[i] = {device, cores[r]};
+        sb_grp.members[i] = {cores[r]};
         const auto req = wse::broadcast_requirements(3, static_cast<uint32_t>(i), SelFullBytes);
         sb_bufs[i] = {
             i ? 0u : ws_offs[r] + SelBcastSrcOff,
@@ -451,7 +448,7 @@ inline void GateTables::slot_broadcasts() {
         std::array<wse::CollectiveBuffer, N> b_bufs{};
         for (size_t i = 0; i < N; ++i) {
             const unsigned r = order[i];
-            b_grp.members[i] = {device, cores[r]};
+            b_grp.members[i] = {cores[r]};
             const auto req = wse::broadcast_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), bytes);
             const uint64_t field = shared ? bases[r] + f.layout(r).full : address(f.dispatch[dispatch_index(r)]);
             b_bufs[i] = {
@@ -515,7 +512,7 @@ inline void GateTables::score_reduction() {
 
         const auto off = ws_offs[owner];
         const auto l = f.layout(owner);
-        score_group_tbl.members[r] = {device, core};
+        score_group_tbl.members[r] = {core};
         const auto ws = off + l.collective;
         std::memset(reinterpret_cast<uint8_t *>(win.base + ws + scratch), 0, wse::collective_counter_bytes(counters));
         score_bufs[r] = {off + l.scores, payload, off + l.reduced, payload, ws, scratch, ws + scratch, counters};
@@ -586,38 +583,10 @@ inline void GateTables::bind_blocks(
                 input(ws.slice(0, pos + 2, pos + 4));
             } else input(ws.slice(0, pos, pos + 4));
         }
-        block.add_scalar(capacity, extra, device, word, groups);
-        block.add_scalar(0ull, 0ull, 0ull, 0ull);
+        block.add_scalar(capacity, extra, 0u, word, groups);
         launch.placement.emplace_back(cores[rank]);
         launch.block_args.push_back(&block);
     }
-    // Each missing source owns one complete shard and sends once, in ascending physical core order.
-    if (!f.borrowed) return;
-    for (unsigned src = 0; src < 144; ++src) {
-        auto pos = std::find(f.sources.begin(), f.sources.end(), src);
-        if (pos == f.sources.end() || core_to_rank[src] >= 0) continue;
-        unsigned score = pos - f.sources.begin(), rank = shards[score];
-        unsigned index = launch.placement.size();
-        auto &block = blocks[index];
-        const auto &x = f.xffn[score];
-        // Contiguous row pieces cover the exact 1024-byte DMA source in either leaf signature.
-        unsigned parts = 9 + f.keep;
-        for (unsigned i = 0; i < parts; ++i) {
-            auto &view = views[index][i];
-            view = x.slice(0, 64 * i, i + 1 == parts ? HiddenChunkBytes : 64 * (i + 1));
-            block.add_input(view);
-        }
-        const uint64_t src_off = addr_off(src, address(x), HiddenChunkBytes);
-        const uint64_t dst_off = ws_offs[rank] + f.layout(rank).bytes;
-        block.add_scalar(capacity, extra, device, (1ull << 48) | (uint64_t(src) << 40), groups);
-        block.add_scalar(
-            src_off | (dst_off << 32),
-            uint64_t(ws_offs[rank] + InputNotifyOff) | (uint64_t(cores[rank]) << 32) |
-                (uint64_t(HiddenChunkBytes) << 40),
-            0ull, 0ull
-        );
-        launch.placement.emplace_back(src);
-        launch.block_args.push_back(&block);
-    }
+    // Every legal source Core is one of the 120 owners, so no extra sender Block is needed.
 }
 }  // namespace dsv41::gate::stage

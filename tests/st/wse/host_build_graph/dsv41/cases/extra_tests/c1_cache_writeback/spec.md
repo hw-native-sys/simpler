@@ -2,7 +2,7 @@
 
 One single-Device invocation composes K60 compression, K132 projection and K62 writeback with a real probe.
 The 80 compression Cores use Group 3. Each of eight row owners supplies one complete normalized
-row. Eight K receivers on child 0 own the final 8-row prefixes and 120 zero tail rows.
+row. Eight K receivers on the Device own the final 8-row prefixes and 120 zero tail rows.
 Logical K owner 3 uses physical Core 11, shared with replica 44. Group 4 covers the full
 120-Core cache publication and immediate read. The second K projection waits for the previous
 probe to finish. Both sets of K inputs, source rows, records and probe results remain live through

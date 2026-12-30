@@ -51,7 +51,6 @@ class Job:
     nodeid: str | None = None  # pytest nodeid, when the caller has one
     isolated_process_group: bool = False
     output_path: str | None = None  # Optional live stdout/stderr log, independent of completion callbacks.
-    aligned_devices: bool = False  # Require one aligned block of device_count consecutive IDs.
 
     def validate_pool(self, device_ids: list[int]) -> None:
         if self.device_count <= 0:
@@ -60,10 +59,6 @@ class Job:
             raise ValueError(
                 f"job {self.label!r} needs {self.device_count} devices but pool has "
                 f"{len(device_ids)}; widen --device range or shrink the case's device_count"
-            )
-        if self.aligned_devices and not _aligned_block(device_ids, self.device_count):
-            raise ValueError(
-                f"job {self.label!r} needs an aligned block of {self.device_count} devices in {device_ids}"
             )
 
 
@@ -174,30 +169,13 @@ def _device_range_str(ids: list[int]) -> str:
     return ",".join(str(i) for i in s)
 
 
-def _aligned_block(available: list[int], count: int) -> list[int]:
-    # Jobs return IDs in completion order. An aligned block may span the free list.
-    free = set(available)
-    for start in available:
-        if start % count == 0:
-            block = range(start, start + count)
-            if free.issuperset(block):
-                return list(block)
-    return []
-
-
-def allocate_devices(available: list[int], count: int, *, aligned: bool = False) -> list[int]:
+def allocate_devices(available: list[int], count: int) -> list[int]:
     """Take a full allocation or return [] without changing the pool."""
     if count <= 0 or len(available) < count:
         return []
-    if not aligned:
-        allocated = available[:count]
-        del available[:count]
-        return allocated
-
-    block = _aligned_block(available, count)
-    for device in block:
-        available.remove(device)
-    return block
+    allocated = available[:count]
+    del available[:count]
+    return allocated
 
 
 def _release_devices(state: _RunState, ids: list[int]) -> None:
@@ -357,7 +335,7 @@ def run_jobs(
         if max_parallel is not None and len(state.running) >= max_parallel:
             return False
         head = queue[0]
-        allocated = allocate_devices(state.free_devices, head.device_count, aligned=head.aligned_devices)
+        allocated = allocate_devices(state.free_devices, head.device_count)
         if not allocated:
             return False
         queue.pop(0)

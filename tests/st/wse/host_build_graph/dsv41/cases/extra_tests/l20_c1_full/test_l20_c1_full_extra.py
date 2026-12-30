@@ -135,7 +135,7 @@ def _check_hadamard(binding, layer, mode):
     args = binding.args
     base = 2364 if layer == 20 else 2315
     assert args.scalar_count() == 1 and args.scalar(0) == mode
-    readers = (13, 16, 26, 29, 49, 52, 62, 65, 85, 88, 98, 101, 121, 124, 134, 137)
+    readers = (13, 16, 26, 29, 43, 46, 56, 59, 73, 76, 86, 89, 103, 106, 116, 119)
     cores = ((0, *readers) if layer == 20 else readers) if mode == 2 else ()
     assert args.tensor_count() == base + len(cores)
     for slot, core in enumerate(cores, base):

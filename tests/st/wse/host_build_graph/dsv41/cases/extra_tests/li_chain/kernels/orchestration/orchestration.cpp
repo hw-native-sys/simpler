@@ -19,8 +19,8 @@
 
 // ── Entry Contracts ───────────────────
 namespace {
-using Members = std::vector<wse::GroupEndpoint>;
-auto location(const wse::GroupEndpoint &ep) { return std::tie(ep.device_id, ep.core_id, ep.pe_id); }
+using Members = std::vector<wse::GroupMember>;
+auto location(const wse::GroupMember &ep) { return std::tie(ep.core_id, ep.pe_id); }
 }  // namespace
 
 // ── Program Entries ───────────────────
@@ -49,7 +49,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                 }
             ))
             return;
-        if (!rt_is_fatal()) rt_define_wse_domain_group(id, members);
+        if (!rt_is_fatal()) rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("LI group declaration failed");
         groups[id] = std::move(members);
     };

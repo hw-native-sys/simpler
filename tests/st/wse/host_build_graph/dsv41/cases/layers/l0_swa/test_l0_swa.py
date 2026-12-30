@@ -62,7 +62,7 @@ def test_whole_layer(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     if remapped:
         cores = tuple(physical_core_id(i) for i in range(CORES))
         stage_placements = {
-            "wo_input": (143, *cores[1:]),
+            "wo_input": (119, *cores[1:-1], cores[0]),
             "wo_projection": (*cores[1:4], cores[0], *cores[4:]),
             "hc_ffn": (*cores[1:8], cores[0], *cores[8:]),
             "gate": (*cores[1:2], cores[0], *cores[2:]),
@@ -81,9 +81,9 @@ def test_whole_layer(case, tmp_path, st_platform, st_device_ids, monkeypatch):
                 name: result for name, result in checks.items() if not result["passed"]
             }
             calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
-            assert sum(bool(row) for row in calendar["cores"]) == 120 + remapped
+            assert sum(bool(row) for row in calendar["cores"]) == 120
             if remapped:
-                assert calendar["cores"][143]
+                assert calendar["cores"][119]
             check_graphs(tmp_path, engram=case == "with_engram")
         finally:
             binding.batch.close()

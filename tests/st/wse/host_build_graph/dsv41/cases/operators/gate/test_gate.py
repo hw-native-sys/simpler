@@ -71,7 +71,7 @@ def test_gate(worker, case, tmp_path):
     inputs = samples.make_inputs(case)
     handle = worker.register(gate.build_fields(build_dir=tmp_path))
     try:
-        for placement in (None, (143, *(physical_core_id(owner) for owner in range(1, CORES)))):
+        for placement in (None, (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)):
             with SramBinding(worker) as batch:
                 args, fields = gate.prepare_fields(batch, inputs, placement)
                 assert args.scalar_count() == 16 and args.scalar(15) == 8

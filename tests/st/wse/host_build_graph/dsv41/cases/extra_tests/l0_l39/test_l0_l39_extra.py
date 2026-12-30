@@ -96,7 +96,7 @@ def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
             assert not np.array_equal(latest, records(24, group[0]))
             for half in range(2):
                 for lane, expected in enumerate(np.split(latest, 4), start=1):
-                    ep = model.rows[37, "fa_records", 36 * (token // 2) + 3 * (token % 2) + half + 6 * lane]
+                    ep = model.rows[37, "fa_records", 30 * (token // 2) + 3 * (token % 2) + half + 6 * lane]
                     np.testing.assert_array_equal(read(worker, ep, "u1", expected.shape), expected)
 
 
@@ -163,7 +163,7 @@ def test_graph_target_order(tmp_path):
     """Use the production result reader with different values for each layer and each rank."""
     worker = SimpleNamespace(level=2, _config={})
     model = program.Backbone(worker, None, tmp_path, True)
-    cores = tuple(36 * (r % 4) + r // 4 for r in range(80))
+    cores = tuple(30 * (r % 4) + r // 4 for r in range(80))
     for rank, c in enumerate(cores):
         model.rows[39, "Combine.x", c] = program._bf16(np.full((8, 4, 64), rank, dtype="<f4"))
         model.rows[39, "Combine.pre_mix", c] = np.ones((8, 4), dtype="<f4").tobytes()

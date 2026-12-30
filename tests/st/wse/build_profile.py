@@ -20,12 +20,23 @@ from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.platform_info import load_build_config
 from simpler_setup.runtime_builder import RuntimeBuilder
 
-L25_CONFIG = Path(__file__).parent / "configs/l25_c1_reuse_30core.json"
-L0_L39_CONFIG = Path(__file__).parent / "configs/dsv41_l0_l39_144core.json"
+L0_L39_CONFIG = Path(__file__).parent / "configs/dsv41_l0_l39.json"
+DEFAULT_CONFIG = PROJECT_ROOT / "src/wse/platform/config/default_simulation.json"
+
+
+def load_profile(config):
+    base = json.loads(DEFAULT_CONFIG.read_text())
+    overrides = json.loads(Path(config).read_text())
+    return {section: {**base.get(section, {}), **overrides.get(section, {})} for section in (*base, *overrides)}
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def profile_digest(config):
+    spec = load_profile(config)
+    return hashlib.sha256(json.dumps(spec, indent=2).encode()).hexdigest()
 
 
 def build_profile(config, build_root, *, cache_dir=None):
@@ -39,6 +50,9 @@ def build_profile(config, build_root, *, cache_dir=None):
     if output == base.host_path.resolve().parent or context == base.sim_context_path.resolve():
         raise ValueError("A test model requires an independent build directory")
     output.mkdir(parents=True, exist_ok=True)
+    spec = load_profile(config)
+    resolved_config = build_root / "resolved_config.json"
+    resolved_config.write_text(json.dumps(spec, indent=2) + "\n")
     shutil.copy2(base.sim_context_path, context)
     shutil.copy2(base.aicore_path, output / base.aicore_path.name)
     runtime_dir = PROJECT_ROOT / "src/wse/runtime/host_build_graph"
@@ -51,7 +65,7 @@ def build_profile(config, build_root, *, cache_dir=None):
         build_dir=str(cache_dir if cache_dir is not None else build_root / "cache"),
         output_dir=output,
         cmake_defines={
-            "SIMPLER_WSE_CONFIG_FILE": str(config),
+            "SIMPLER_WSE_CONFIG_FILE": str(resolved_config),
             "SIMPLER_RUNTIME_NAME": "host_build_graph",
             "SIMPLER_PTO_ISA_BUILD_COMMIT": (PROJECT_ROOT / "pto_isa.pin").read_text().strip(),
             "SIMPLER_DFX": "1",
@@ -63,8 +77,8 @@ def build_profile(config, build_root, *, cache_dir=None):
     assert all(digest(Path(p)) == h for p, h in canonical_hashes.items())
     manifest = {
         "config": str(config),
-        "config_sha256": digest(config),
-        "hardware": json.loads(config.read_text())["hardware"],
+        "config_sha256": profile_digest(config),
+        "hardware": spec["hardware"],
         "lib_dir": str(build_root / "lib"),
         "binaries": {str(p): digest(p) for p in (host, output / base.aicore_path.name, context)},
         "canonical_binaries_unchanged": canonical_hashes,
@@ -77,7 +91,7 @@ def probe(config, lib_dir=None, device_id=0):
     import torch  # noqa: PLC0415
     from simpler import Worker, WorkerSpec  # noqa: PLC0415
 
-    spec = json.loads(Path(config).read_text())
+    spec = load_profile(config)
     count = spec["hardware"]["core_count"]
     previous = RuntimeBuilder._LIB_DIR
     if lib_dir is not None:
@@ -105,6 +119,7 @@ def probe(config, lib_dir=None, device_id=0):
             "core_count": count,
             "last_Core_roundtrip": count - 1,
             "first_invalid_Core_rejected": count,
+            "last_Core_bytes": memory.get_base_addr(coreid=count - 1).nbytes,
         }
     finally:
         worker.close()

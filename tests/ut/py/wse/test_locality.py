@@ -104,7 +104,8 @@ def test_resolve_root_and_direct_views_without_allocator_padding():
     allocation = SimpleNamespace(identity=21, nbytes=2176, closed=False)
     worker = SimpleNamespace(
         _fixed_memory_lock=Lock(),
-        _fixed_sram_windows={LOCAL: window},
+        _fixed_windows={(0, LOCAL[1]): window},
+        _fixed_memory_source_device=lambda _worker_id: LOCAL[0],
         _fixed_allocations={21: (allocation, 88, 512, 2304)},
     )
     ledger = SramLedger(worker)
@@ -127,7 +128,8 @@ def test_fixed_borrow_requires_exact_protection_and_excludes_frame_padding():
     buffer = SimpleNamespace(identity=22, nbytes=100, closed=False)
     worker = SimpleNamespace(
         _fixed_memory_lock=Lock(),
-        _fixed_sram_windows={LOCAL: window},
+        _fixed_windows={(0, LOCAL[1]): window},
+        _fixed_memory_source_device=lambda _worker_id: LOCAL[0],
         _fixed_allocations={22: (buffer, 11, 0, 128)},
         _fixed_input_ranges={(11, 104, 4), (11, 128, 4)},
     )

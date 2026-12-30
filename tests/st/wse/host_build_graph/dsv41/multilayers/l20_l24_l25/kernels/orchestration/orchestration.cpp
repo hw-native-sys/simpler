@@ -47,8 +47,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         throw std::invalid_argument("invalid C1 chain signature");
     auto chain = std::make_unique<Chain>();
     decode(root, *chain);
-    std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups;
-    const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupEndpoint> &members, bool canonical) {
+    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
+    const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupMember> &members, bool canonical) {
         c1::define_group(groups, id, members, canonical);
     };
     orchestrate(graph, *chain);

@@ -128,7 +128,7 @@ def query_ranks(columns):
         for j, k in enumerate(row):
             if type(k) is not int or not 0 <= k < 20 or (k % 3 != 2 if j % 8 == 7 else k != 3 * (j % 8) + j // 8):
                 raise ValueError("QR ranks must follow the MLA projection order")
-    return tuple(36 * (r % 4) + columns[r % 4][r // 4] for r in range(64))
+    return tuple(30 * (r % 4) + columns[r % 4][r // 4] for r in range(64))
 
 
 def index_plan(inputs, scan_plan, query_cores):
@@ -156,7 +156,7 @@ def index_plan(inputs, scan_plan, query_cores):
 
 def graph_fields(inputs, scan_plan, query_cores=None):
     rows = _rows(inputs, scan_plan)
-    home = next((k for r in range(80) if (k := 36 * (r % 4) + r // 4) in rows), 0)
+    home = next((k for r in range(80) if (k := 30 * (r % 4) + r // 4) in rows), 0)
     cs = np.asarray(inputs["index"]["operands"][-1], dtype="<f4").reshape(8, 32, 2)
     mode = transform_mode(inputs["options"])
     columns = {}
@@ -224,14 +224,14 @@ def prepare_host(
 ):
     """Independent QW supplies all stripes. K131 keeps its original 80 cores and rank 37."""
     owners = tuple(scope_owners)
-    placement = tuple(36 * (o // 30) + o % 30 for o in range(120)) if q_placement is None else tuple(q_placement)
+    placement = tuple(30 * (o // 30) + o % 30 for o in range(120)) if q_placement is None else tuple(q_placement)
     if (
         len(owners) != 120
         or set(owners) != set(range(120))
         or tuple(group_ids) != (3, 4)
         or len(placement) != 120
         or len(set(placement)) != 120
-        or any(type(k) is not int or not 0 <= k < 144 for k in placement)
+        or any(type(k) is not int or not 0 <= k < 120 for k in placement)
     ):
         raise ValueError("Expected 120 distinct Scan sites and groups 3,4")
     x = bf16(query["x"])
@@ -393,9 +393,9 @@ def _rows(inputs, plan):
                     (0, 1, 2, 3, 4, 5, 7, 10, 8, 9, 14, 11, 12, 13, 6),
                     (0, 1, 2, 3, 4, 7, 6, 5, 8, 9, 14, 11, 12, 13, 10),
                 )[t][s]
-            core = 36 * (t // 2) + 3 * (t % 2) + slot // 5 + 6 * (slot % 5)
-            if ratio == 2 and getattr(plan, "q_placement", None) is not None and core == 0:
-                core = 143
+            core = 30 * (t // 2) + 3 * (t % 2) + slot // 5 + 6 * (slot % 5)
+            if ratio == 2 and getattr(plan, "q_placement", None) is not None:
+                core = plan.q_placement[core]
             if count != expected or tuple(site) != (0, core):
                 raise ValueError("Indexer and Scan differ on fragment or physical receiver")
             if count:

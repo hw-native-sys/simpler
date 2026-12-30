@@ -25,14 +25,13 @@ struct WseBlockArguments {
 };
 struct WseGroupDefinition {
     uint32_t id;
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
 };
 struct WseKernelLaunch {
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
     bool shared_arguments{};
     std::vector<uint32_t> groups;
     std::vector<WseBlockArguments> blocks;
-    std::vector<wse::CollectiveMember> collective_peers;
 };
 struct WseLaunchRecords {
     uint32_t device_id{};
@@ -50,18 +49,18 @@ struct WseLaunchRecords {
 };
 struct WseLaunchState {
     explicit WseLaunchState(
-        const std::vector<wse::GlobalMemoryWindow> &windows, const std::vector<wse::KernelSyncWindow> &sync,
+        const std::vector<wse::GlobalMemoryWindow> &windows, wse::MemoryWindow sync,
         const std::vector<wse::SramAllocation> &local_windows, uint32_t device, const ChipTaskArgs &boundary,
         const PlatformChipArgs &accepted, int32_t pool_count, const std::vector<WseKernelMode> &modes
     ) :
         global_windows(windows),
-        sync_windows(sync),
-        sram(local_windows, device, boundary, accepted, pool_count),
+        sync_window(sync),
+        sram(local_windows, boundary, accepted, pool_count),
         registered_modes(modes) {
         launches.device_id = device;
     }
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
-    const std::vector<wse::KernelSyncWindow> &sync_windows;
+    wse::MemoryWindow sync_window;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
     wse::AutoSram sram;

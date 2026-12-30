@@ -25,7 +25,7 @@ namespace dsv41::window_cache {
 
 inline constexpr unsigned ReticleCount = 4;
 inline constexpr unsigned LogicalCoresPerRegion = 30;
-inline constexpr unsigned PhysicalCoresPerRegion = 36;
+inline constexpr unsigned PhysicalCoresPerRegion = 30;
 
 constexpr unsigned region_owner(unsigned region, unsigned local) { return region * LogicalCoresPerRegion + local; }
 
@@ -37,7 +37,7 @@ constexpr unsigned physical_core_id(unsigned owner) {
 }
 
 inline constexpr unsigned PhysicalCoreBits = 8;
-inline constexpr unsigned PhysicalCoreCount = 144;
+inline constexpr unsigned PhysicalCoreCount = 120;
 inline constexpr unsigned CoresPerWord = sizeof(uint64_t);
 constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1) / CoresPerWord; }
 
@@ -63,7 +63,7 @@ inline uint32_t frame_offset(
     return static_cast<uint32_t>(address - window);
 }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 inline bool receiver(unsigned core) { return core % 3 != 2; }
 struct Deployment {
@@ -153,12 +153,11 @@ inline void prepare_exchange(const Fields &args, std::array<Span, 120> &spans);
 inline void replicate(const Groups &graph, const Fields &args, TaskId shards) {
     std::array<Span, 120> spans{};
     prepare_exchange(args, spans);
-    const auto device = rt_wse_device_id();
     const auto group = args.replica_group;
     const auto valid_rows = args.valid_rows;
     std::vector<CoreTaskArgs> replicas(120);
     std::vector<std::array<Tensor, 3>> views(120);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
@@ -167,7 +166,7 @@ inline void replicate(const Groups &graph, const Fields &args, TaskId shards) {
         const auto core = args.deployment.cores[slot];
         const unsigned receiver_idx = reticle * 20 + 2 * (local / 3) + (local % 3 == 1);
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[slot];
         auto &op = replicas[slot];
         const auto &ws = args.workspace[slot];
@@ -216,12 +215,11 @@ namespace detail {
 namespace L = layout;
 
 struct Exchange {
-    const unsigned device = rt_wse_device_id();
     std::array<unsigned, 120> cores{};
     std::array<uint8_t *, 120> ws_ptrs{};
     std::array<uint32_t, 120> ws_offs{};
     std::array<L::Header, 120> headers{};
-    std::array<int, 144> core_to_slot;
+    std::array<int, 120> core_to_slot;
 
     void bind_workspace(const Fields &args);
     void plan_gathers(const Fields &args, std::array<Span, 120> &spans, std::array<unsigned, 4> &rep_slots);
@@ -248,7 +246,7 @@ inline void Exchange::bind_workspace(const Fields &args) {
     core_to_slot.fill(-1);
     for (unsigned slot = 0; slot < 120; ++slot) {
         const auto core = cores[slot] = args.deployment.cores[slot];
-        if (core >= 144 || core_to_slot[core] >= 0) throw std::invalid_argument("duplicate Window Cache Core");
+        if (core >= 120 || core_to_slot[core] >= 0) throw std::invalid_argument("duplicate Window Cache Core");
         core_to_slot[core] = static_cast<int>(slot);
         const auto &ws_t = args.workspace[slot];
         if (ws_t.dtype != DataType::UINT8 || !ws_t.is_contiguous || ws_t.nbytes() < L::WorkspaceBytes)
@@ -286,7 +284,7 @@ Exchange::plan_gathers(const Fields &args, std::array<Span, 120> &spans, std::ar
         std::array<uint32_t, 8> shard_offs{};
         for (unsigned local = 0; local < 8; ++local) {
             const auto src = args.deployment.cores[args.deployment.kv[4 * local + ret]];
-            const int src_slot = src < 144 ? core_to_slot[src] : -1;
+            const int src_slot = src < 120 ? core_to_slot[src] : -1;
             if (src_slot < 0) throw std::invalid_argument("Window Cache sender outside 120 owners");
             const auto &shard = args.shard[args.deployment.shard_index(4 * local + ret)];
             if (shard.dtype != DataType::UINT8 || !shard.is_contiguous || shard.nbytes() != L::ShardBytes)
@@ -353,7 +351,7 @@ Exchange::plan_gathers(const Fields &args, std::array<Span, 120> &spans, std::ar
             std::array<wse::CollectiveBuffer, N> bufs{};
             for (size_t i = 0; i < N; ++i) {
                 const unsigned s = order[i];
-                grp.members[i] = {device, cores[s]};
+                grp.members[i] = {cores[s]};
                 const auto req =
                     wse::gather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), L::ShardBytes);
                 if (!receiver(s % 30)) {
@@ -396,7 +394,7 @@ inline void Exchange::plan_allgather(const std::array<unsigned, 4> &rep_slots) {
     std::array<wse::CollectiveBuffer, 4> ag_bufs{};
     for (size_t r = 0; r < 4; ++r) {
         const unsigned s = rep_slots[r];
-        ag_grp.members[r] = {device, cores[s]};
+        ag_grp.members[r] = {cores[s]};
         const auto req = wse::allgather_requirements(4, static_cast<uint32_t>(r), L::ReticleBytes);
         ag_bufs[r] = {
             ws_offs[s] + L::RetBufOff,
@@ -430,7 +428,7 @@ inline void Exchange::plan_broadcasts(const std::array<unsigned, 4> &rep_slots) 
         std::array<wse::CollectiveBuffer, 20> b_bufs{};
         for (size_t i = 0; i < 20; ++i) {
             const unsigned s = b_order[i];
-            b_grp.members[i] = {device, cores[s]};
+            b_grp.members[i] = {cores[s]};
             const auto req = wse::broadcast_requirements(20, static_cast<uint32_t>(i), L::FullBytes);
             b_bufs[i] = {
                 i ? 0u : ws_offs[s] + L::BcastSrcOff,

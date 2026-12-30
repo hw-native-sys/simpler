@@ -26,11 +26,11 @@ constexpr unsigned PresetTensors = 440;
 constexpr unsigned PresetScalars = Owners / 8 + 2;
 
 auto entry_groups() {
-    return [groups = std::map<uint32_t, std::vector<wse::GroupEndpoint>>{}](
-               uint32_t id, std::vector<wse::GroupEndpoint> members, bool canonical
+    return [groups = std::map<uint32_t, std::vector<wse::GroupMember>>{}](
+               uint32_t id, std::vector<wse::GroupMember> members, bool canonical
            ) mutable {
         auto key = [](const auto &e) {
-            return std::tie(e.device_id, e.core_id, e.pe_id);
+            return std::tie(e.core_id, e.pe_id);
         };
         if (canonical)
             std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
@@ -43,7 +43,7 @@ auto entry_groups() {
                 }
             ))
             return;
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("FFN group declaration failed");
         previous = std::move(members);
     };
@@ -138,10 +138,10 @@ extern "C" void resident_experts_entry(const ChipTaskArgs &root) {
     f.resident = true;
     f.dispatch_group = root.scalar<unsigned>(root.scalar_count() - 1);
     if (f.dispatch_group >= 8) throw std::invalid_argument("FFN requires one group in 0..7");
-    std::array<bool, 144> used{};
+    std::array<bool, 120> used{};
     for (unsigned r = 0; r < 120; ++r) {
         const unsigned core = (root.scalar<uint64_t>(r / 8) >> (8 * (r % 8))) & 255;
-        if (core >= 144 || used[core]) throw std::invalid_argument("invalid resident expert owner");
+        if (core >= 120 || used[core]) throw std::invalid_argument("invalid resident expert owner");
         used[core] = true;
         f.expert_sites[r] = core;
         f.models[r] = root.tensor(r).ref();
@@ -241,7 +241,7 @@ void decode_combine(const ChipTaskArgs &root, unsigned first, Activation &a) {
 }
 
 void decode_preset(const ChipTaskArgs &root, ExpertInputs &f) {
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     // The 108 dispatch inputs precede the sparse count column and four writable results.
     constexpr unsigned DispatchStart = 2 * Owners;
     unsigned pos = DispatchStart + f.dispatch.size();

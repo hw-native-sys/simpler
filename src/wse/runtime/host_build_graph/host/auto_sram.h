@@ -27,11 +27,10 @@ struct CoreCalendar;
 class AutoSram {
 public:
     AutoSram(
-        const std::vector<SramAllocation> &windows, uint32_t device, const ChipTaskArgs &boundary,
-        const PlatformChipArgs &accepted, int32_t pool_count
+        const std::vector<SramAllocation> &windows, const ChipTaskArgs &boundary, const PlatformChipArgs &accepted,
+        int32_t pool_count
     ) :
         windows_(windows),
-        device_(device),
         boundary_(boundary),
         accepted_(accepted),
         pool_count_(pool_count) {}
@@ -99,7 +98,6 @@ private:
         uint64_t begin, end;
     };
     const std::vector<SramAllocation> &windows_;
-    uint32_t device_;
     const ChipTaskArgs &boundary_;
     const PlatformChipArgs &accepted_;
     int32_t pool_count_;

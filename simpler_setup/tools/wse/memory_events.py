@@ -30,14 +30,13 @@ def _integer(row, key, minimum=0):
 
 
 def _window(row, home_domain=None):
-    prefix = f"Device {_integer(row, 'source_device_id')} / " if "source_device_id" in row else ""
     if row["memory"] == "global" and row.get("core_id") is None:
         domain = _integer(row, "gm_domain_id") if "gm_domain_id" in row else home_domain
         return f"GM {domain}" if domain is not None else "global"
     if row["memory"] == "sync" and row.get("core_id") is None:
-        return prefix + row["memory"]
+        return row["memory"]
     if row["memory"] == "local":
-        return prefix + f"core-{_integer(row, 'core_id')}"
+        return f"core-{_integer(row, 'core_id')}"
     raise ValueError(f"invalid memory window: {row}")
 
 
@@ -311,12 +310,6 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
         access["src_core"] = _integer(args, "src_core")
         source = f"core-{access['src_core']}"
     endpoint = source if side == "src" else f"core-{args.get('dst_core', core)}"
-    if "source_device_id" in row:
-        device = _integer(row, "source_device_id")
-        if args.get(side + "_device_id") != device:
-            raise ValueError("DMA endpoint Device differs from its measured completion")
-        access[side + "_device_id"] = device
-        endpoint = f"Device {device} / {endpoint}"
     if (
         (begin_ns is not None and begin_ns > access["stamp"])
         or round(event["ts"] * 1000) != access["stamp"]

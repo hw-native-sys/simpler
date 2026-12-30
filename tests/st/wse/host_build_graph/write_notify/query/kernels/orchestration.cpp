@@ -19,7 +19,7 @@ void deliver(const ChipTaskArgs &args, uint32_t receiver, uint32_t token, int fi
     const auto first_rank = args.scalar_count() ? (args.scalar<uint32_t>(0) % 3) * Heads : first_head;
     const auto source_core = [first_rank](uint32_t head) {
         const auto rank = first_rank + head;
-        return (rank % 4) * 36 + rank / 4;
+        return (rank % 4) * 30 + rank / 4;
     };
     // A local memcpy cannot contribute to a remote notification counter.
     auto mode = DepMode::DATA_DRIVEN;
@@ -64,7 +64,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     // Each token uses two head columns, with five receivers per column.
     for (int index = 0; index < Receivers; ++index) {
         const auto token = index / 10, half = index / 5 % 2, lane = index % 5;
-        const auto receiver = 36 * (token / 2) + 6 * lane + 3 * (token % 2) + half;
+        const auto receiver = 30 * (token / 2) + 6 * lane + 3 * (token % 2) + half;
         deliver(args, receiver, token, half * Heads, Sources + index);
         if (rt_is_fatal()) return;
     }

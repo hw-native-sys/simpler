@@ -130,7 +130,7 @@ def reject_overwrite(worker, regions):
     """Check both boundaries through the public writer without permitting an actual H2D."""
     # Test the half-open bounds through both the allocation and the physical home window.
     memory = worker.device_memory()
-    windows = [memory.get_base_addr(memory="global"), *(memory.get_base_addr(coreid=core) for core in range(144))]
+    windows = [memory.get_base_addr(memory="global"), *(memory.get_base_addr(coreid=core) for core in range(120))]
     with patch.object(worker, "copy_to", side_effect=AssertionError("write reached retained pair data")):
         for address, size in regions:
             window = next(w for w in windows if 0 <= address.base - w.base <= w.nbytes - size)

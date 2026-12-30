@@ -75,7 +75,7 @@ def _bind(requirements, tensors, scalars, run, args, config):
         with worker._fixed_memory_lock:
             layout = _snapshot_layout(worker, pools.values())
         path = Path(config.output_prefix) / "wse_sram.json"
-        run.on_success = partial(_record_layout, path, worker._fixed_memory_source_device(0, -1), layout)
+        run.on_success = partial(_record_layout, path, worker._fixed_memory_source_device(0), layout)
     return bound
 
 

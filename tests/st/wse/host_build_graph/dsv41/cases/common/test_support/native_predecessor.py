@@ -309,8 +309,8 @@ def direct_profile(worker, device_id):
             device_id=device_id,
             core_count=DEVICE_CORES,
             pe_per_core=4,
-            core143_accessible=accessible,
-            core144_rejected=rejected,
+            core119_accessible=accessible,
+            core120_rejected=rejected,
         )
     ]
     return profile, topology

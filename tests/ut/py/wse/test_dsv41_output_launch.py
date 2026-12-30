@@ -48,7 +48,7 @@ def test_invalid_group_rejected_during_argument_binding(operator, options, reaso
 def test_layer_checks_layout_and_build_options_for_rebind():
     worker = Mock(spec=Worker)
     batch = Mock(worker=worker)
-    original = swa.Binding(worker, (b"binary", ()), batch, {}, {"ModelWeights": (0, 143)}, TaskArgs(), {}, 0)
+    original = swa.Binding(worker, (b"binary", ()), batch, {}, {"ModelWeights": (0, 119)}, TaskArgs(), {}, 0)
     handle = object()
     rebound = replace(original, args=TaskArgs())
     with patch.object(swa, "validate_fields") as validate, patch.object(swa, "_outputs"):
@@ -57,8 +57,8 @@ def test_layer_checks_layout_and_build_options_for_rebind():
         batch.wait.assert_called_once_with(batch.launch.return_value, timeout=1200)
         batch.launch.reset_mock()
         for changed in (
-            replace(rebound, layout={"ModelWeights": (143, 0)}),
-            replace(rebound, placements={"wo_input": (143, 0)}),
+            replace(rebound, layout={"ModelWeights": (119, 0)}),
+            replace(rebound, placements={"wo_input": (119, 0)}),
             replace(rebound, built=(b"other", ())),
             replace(rebound, worker=Mock(spec=Worker)),
         ):

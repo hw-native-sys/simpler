@@ -36,9 +36,8 @@ workspaces, 108 read-only Gate records and four result buffers. The last
 of 16 Scalars selects the Group. The producer retains all dispatch
 allocations until the reader completes. Each expert first uses an eligible
 replica on its own Core, then the first eligible replica in the expert group.
-For a disjoint slot the first external source sends to a relay, which
-forwards covered intervals inside the group. The external sender binds
-six disjoint slices of its actual source. All receivers wait for their
+The 120 expert owners cover the whole die, so every dispatch source is an
+owner and transfers stay inside the group. All receivers wait for their
 byte counters before the internal exchange.
 
 `expert_fields_entry` runs Gate and the standard or compensated experts
@@ -133,12 +132,13 @@ W + 17408 and W + 18432. A sender and receiver share one byte counter
 at W + 11968 + 8 × slot, where slot is the receiver's notification index.
 The receiver waits for the accumulated 3072 bytes before the internal
 exchange. The entry computes the notification offset in 64 bits and rejects
-values at or above 2²⁷ before packing the destination Core field.
+values at or above 2³² before packing the destination Core field; the
+offset must also lie inside the receiver's SRAM window.
 
 The default root takes token zero from its own Gate selection and tokens
 one through seven from its replica. The eight 48-byte records reach the
 broadcast source in token order before `wse::broadcast(80, 384 B)`.
-In the three-layer remap, Core 143 supplies the first 48-byte record
+In the three-layer remap, Core 119 supplies the first 48-byte record
 and the other seven score owners send their individual records to Core 0.
 Each transfer retains the destination token offset.
 Host EP returns occupy 3072 bytes per Core. The last input is split at

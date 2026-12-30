@@ -23,7 +23,7 @@ using Cores = std::array<unsigned, 80>;
 // ── Business Orchestration ────────────
 
 inline void preflight(const Shards &x, const Shards &features, const Cores &cores) {
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     for (unsigned r = 0; r < 80; ++r) {
         const auto core = cores[r];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid target_hidden placement");

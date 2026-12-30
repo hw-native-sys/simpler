@@ -25,7 +25,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 
 
 def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=True):
-    devices = list(range(4 if mode == 4 else 2))
+    devices = list(range(2))
     if reverse:
         devices.reverse()
     worker = Worker(
@@ -88,7 +88,7 @@ def run_case(output, st_platform, mode=0, reverse=False, repeats=1, diagnostics=
 
 
 @pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize("mode", [0, 1, 4, 13], ids=["two-devices", "eight-ids", "four-devices", "all-pes-one-id"])
+@pytest.mark.parametrize("mode", [0, 1, 13], ids=["two-devices", "eight-ids", "all-pes-one-id"])
 def test_group_exchange(tmp_path, mode, st_platform):
     run_case(tmp_path, st_platform, mode)
     if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") != "1":
@@ -96,8 +96,8 @@ def test_group_exchange(tmp_path, mode, st_platform):
         return
     trace = generate_group_trace(tmp_path)
     assert trace["metadata"]["status"] == "complete"
-    assert trace["metadata"]["barrier_rounds"] == ((27 if mode == 1 else 6) * (4 if mode == 4 else 2))
-    assert trace["metadata"]["kernel_intervals"] == (8 if mode in (4, 13) else 4)
+    assert trace["metadata"]["barrier_rounds"] == ((27 if mode == 1 else 6) * 2)
+    assert trace["metadata"]["kernel_intervals"] == (8 if mode == 13 else 4)
     (tmp_path / "groups.perfetto.json").write_text(json.dumps(trace))
 
 
@@ -110,24 +110,20 @@ def group_errors(output, capfd):
     "mode",
     [
         pytest.param(2, marks=pytest.mark.manual(["wsesim"])),
-        3,
         pytest.param(5, marks=pytest.mark.manual(["wsesim"])),
         6,
         pytest.param(9, marks=pytest.mark.manual(["wsesim"])),
-        pytest.param(10, marks=pytest.mark.manual(["wsesim"])),
     ],
-    ids=["duplicate", "cross-device", "out-of-range-id", "member-failure", "wrong-pe", "unknown-device"],
+    ids=["duplicate", "out-of-range-id", "member-failure", "wrong-pe"],
 )
 def test_group_rejects_invalid(tmp_path, mode, capfd, st_platform):
     with pytest.raises((RuntimeError, ValueError)):
         run_case(tmp_path, st_platform, mode)
     expected = {
         2: "duplicate",
-        3: "WSE Group members cross a GM domain",
         5: "ID in [0,72)",
         6: "injected group member failure",
         9: "concurrently resident",
-        10: "outside this Worker system",
     }
     assert expected[mode] in group_errors(tmp_path, capfd)
 
@@ -137,7 +133,9 @@ def test_group_reordered_devices_and_reuse(tmp_path, st_platform):
 
 
 @pytest.mark.device_count(1)
-@pytest.mark.parametrize("mode", [0, 1, 2, 3], ids=["full", "local-overflow", "cross-overflow", "unordered-rebind"])
+@pytest.mark.parametrize(
+    "mode", [0, 1, 2, 3, 4], ids=["full", "local-overflow", "cross-overflow", "unordered-rebind", "region-boundaries"]
+)
 def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mode):
     built = build_callable(
         st_platform,
@@ -150,15 +148,21 @@ def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mo
         handle = worker.register(built)
         worker.init()
         markers = worker.device_memory().get_base_addr(memory="global")
-        expected = array("I", [0xFFFFFFFF]) * 144
-        actual = array("I", [0]) * 144
+        expected = array("I", [0xFFFFFFFF]) * 120
+        actual = array("I", [0]) * 120
         worker.copy_to(markers, expected)
         args = TaskArgs()
-        args.add_tensor(markers.tensor(shapes=(144,), dtype=DataType.UINT32), TensorArgType.INOUT)
+        args.add_tensor(markers.tensor(shapes=(120,), dtype=DataType.UINT32), TensorArgType.INOUT)
         args.add_scalar(mode)
         config = CallConfig()
         config.output_prefix = str(tmp_path)
         config.enable_chip_swimlane = requested_chip_level(request)
+        if mode == 4:
+            worker.submit(handle, args, config).wait(timeout=90)
+            worker.copy_from(actual, markers)
+            for pair, expected_value in zip(((29, 30), (59, 60), (89, 90)), (65, 66, 67), strict=True):
+                assert actual[pair[0]] == actual[pair[1]] == expected_value
+            return
         if mode:
             with pytest.raises(RuntimeError):
                 worker.submit(handle, args, config).wait(timeout=90)
@@ -181,14 +185,14 @@ def test_group_capacity(tmp_path, st_platform, st_device_ids, request, capfd, mo
         ((0, 1), range(16)),
         ((37, 38), range(16, 32)),
         ((72, 73), range(32, 48)),
-        ((142, 143), range(48, 64)),
-        ((35, 36), range(64, 72)),
+        ((112, 113), range(48, 64)),
+        ((59, 60), range(64, 72)),
         ((2, 3), [0]),
-        ((71, 74), [71]),
+        ((89, 90), [71]),
     ]
     for task, ((a, b), ids) in enumerate(tasks):
         expected[a] = expected[b] = sum(i + 1 for i in ids)
-        region = a // 36 if a // 36 == b // 36 else None
+        region = a // 30 if a // 30 == b // 30 else None
         scope = "local" if region is not None else "cross"
         rows = [r for r in calendar["groups"] if r["task"] == task]
         assert sorted(r["group_id"] for r in rows) == list(ids)
@@ -281,7 +285,7 @@ def run_lanes(tmp_path, devices, st_platform, chip_level=2):
 
 
 @pytest.mark.manual(["wsesim"])
-@pytest.mark.parametrize("devices", [[0], [1, 0], [0, 1, 2, 3]], ids=["one-device", "two-devices", "four-devices"])
+@pytest.mark.parametrize("devices", [[0], [1, 0]], ids=["one-device", "two-devices"])
 def test_block_and_independent_lanes(tmp_path, devices, st_platform):
     run_lanes(tmp_path, devices, st_platform)
 

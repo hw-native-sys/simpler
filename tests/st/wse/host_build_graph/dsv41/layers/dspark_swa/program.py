@@ -30,7 +30,7 @@ from ...operators.sparse_attn import program as sparse
 from ...operators.window_cache.program import bf16_rotation
 
 ROWS, QUERIES, SHARDS, HIDDEN = 8, 7, 80, 5120
-OWNERS = tuple(36 * (o // 30) + o % 30 for o in range(120))
+OWNERS = tuple(30 * (o // 30) + o % 30 for o in range(120))
 RECEIVERS = tuple(o for o in range(120) if o % 3 != 2)
 INPUT, INOUT, OUTPUT = TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.OUTPUT_EXISTING
 
@@ -255,7 +255,7 @@ def bind_attention(c, plans):
         for key, size in (("x", 4096), ("mix", 128), ("c", 1024)):
             field(key, d, INPUT, size)
         field("slots", a, INPUT, (16,), lambda i, j: plans[i]["slots"], DataType.UINT32)
-    field("hc", d, INOUT, 215040, lambda i, j: plans[i]["hc"][36 * (j % 4) + j // 4])
+    field("hc", d, INOUT, 215040, lambda i, j: plans[i]["hc"][30 * (j % 4) + j // 4])
     field("qa", d, OUTPUT, 132)
     field("kv_h", v, INOUT, 70720, 0)
     field("kv_q", v, INOUT, 70720, 0)

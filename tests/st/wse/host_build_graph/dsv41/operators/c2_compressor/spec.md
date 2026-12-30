@@ -27,7 +27,7 @@ Two live batches retain separate frame stacks until the compressor has finished 
 | Projection | BF16 X[8,5120] feeds BF16 WK and WG[512,5120]. Each Core loads its BF16[8,64] input once through Shared. Each PE computes eight N16 tiles for both branches at its contiguous N128. | Host inputs are partitioned at deployment. A compatible resident shard is read in place. Displaced shards use paired AllToAllV transfers. All PEs drain FP32 partials before the first Group barrier. |
 | Ordered FP32 sum | All 80 projection Cores reduce both K and G FP32 partials (32,768 B total) in place via `wse::allreduce<float>(80, SUM)` into `ArDstOff` (offset `23296` within `ExchangeBytes = 155648`). | Each Core holds a `Table<80>` reduction entry. The second Group barrier retires the reduction before pool owners and state owners read `ArDstOff` locally (eliminating the separate reducer-to-pool fetch stage). |
 | Pooling and normalization | Each of the four pool owners reads its pair of K/G slices locally from `ArDstOff`. PE-local gated pooling rounds to BF16 RNE. Masked TMOV shares the four N128 squared sums. RMSNorm adds in PE order with epsilon `1e-6`. | Each pool owner writes its own N64 row (`1,024 B`) and participates in `wse::gather(4, 1,024 B)` onto pool owner 0, which transposes the four rows and distributes missing rows via `wse::scatter(8/9, 512 B)` to the final eight receivers. The last barrier fences all reads. |
-| Main cache | Each pool owner writes one mapped 320-byte row per batch at the logical position `start//2 + row`. Each PE writes eight quantized groups. PE3 rotates the final 64 components using its row's cosine and sine pairs. | The four writers select their own local home view of shared GM. Only those writers receive rotation and 128 bytes of scratch. The layer colocates all four on child 0 and grants only their exact update rows. |
+| Main cache | Each pool owner writes one mapped 320-byte row per batch at the logical position `start//2 + row`. Each PE writes eight quantized groups. PE3 rotates the final 64 components using its row's cosine and sine pairs. | The four writers select their own local home view of shared GM. Only those writers receive rotation and 128 bytes of scratch. The layer colocates all four on the Device and grants only their exact update rows. |
 | Carry and state | An odd start reads the original FP32[2,512] carry for row zero. The next batch uses the previous projected token 7. The final state uses token 7 at odd starts and token 6 at even starts. | The initial carry remains immutable for replay. A second batch has its own carry workspace when required. Eight state owners copy contiguous K and G values locally from `ArDstOff` into consumed partial storage. |
 
 ## Outputs
@@ -35,7 +35,7 @@ Two live batches retain separate frame stacks until the compressor has finished 
 | Tensor | Effective shape per owner | dtype | Placement |
 | ------ | ------------------------- | ----- | --------- |
 | `c2_state` | [2,64] | FP32 | Projection ranks 0–7, each holding 64 contiguous channels of K/G |
-| `latent_k64` | [4,64] | BF16 | Standalone ranks 0–7 expose four live rows in an [8,64] allocation. In L2 each prefix belongs to the corresponding K input allocation on child 0. |
+| `latent_k64` | [4,64] | BF16 | Standalone ranks 0–7 expose four live rows in an [8,64] allocation. In L2 each prefix belongs to the corresponding K input allocation on the Device. |
 
 `fixed_batch` starts at position 11, `two_batches` starts at positions 11 and 19, and `even_start` starts at position 10.
 Each case compares 3,072 state and latent elements across the eight logical outputs.
@@ -52,7 +52,7 @@ Each image covers the eight live 512-byte outputs of one field.
 The unused half of each standalone latent allocation is outside the published data.
 A replay issues fresh images, even when the contents are identical.
 An application write to any live byte invalidates that image.
-For a composed writeback, the four valid rows go directly to the K receiver on child 0.
+For a composed writeback, the four valid rows go directly to the K receiver on the Device.
 K61 receives separate first and second prefix addresses from the actual K input tensors. The first set of normalized rows drains before a second pooling pass
 reuses the private seven-shard storage. The paired writeback uses fourteen Group barriers in total.
 Independent calls retain their single final latent and the 1024-byte backing contract.

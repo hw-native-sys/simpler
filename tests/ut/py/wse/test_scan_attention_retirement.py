@@ -13,7 +13,7 @@ from unittest.mock import Mock, call, patch
 
 import pytest
 from simpler import Worker, WorkerSpec
-from simpler.task_interface import CallConfig, RunPreparationRefused, TensorArgType
+from simpler.task_interface import CallConfig, ChipCallable, RunPreparationRefused, TensorArgType
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 from simpler.wse import SramBinding, exclusive
 
@@ -357,10 +357,21 @@ def test_delayed_input_retires_only_after_reader(worker, samples, built, tmp_pat
     "outcome",
     ["success", "wait-confirmed", "timeout-success", "timeout-unconfirmed", "submit-confirmed", "submit-unconfirmed"],
 )
-def test_delayed_input_retires_only_after_real_callback(outcome):
-    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0)])
+def test_delayed_input_retires_only_after_real_callback(outcome, built):
+    spec = WorkerSpec(2, device_id=0)
     with Worker(spec, platform="wsesim", runtime="host_build_graph") as worker:
         worker.init()
+        binary, children = built
+        entry = worker.register(
+            ChipCallable.build(
+                platform="wsesim",
+                signature=[],
+                func_name="aicpu_orchestration_entry",
+                config_name="aicpu_orchestration_config",
+                binary=binary,
+                children=children,
+            )
+        )
         address = worker.device_memory(worker_id=0).get_base_addr(memory="global")
         field = region("WK", address + 64, 128)
         image = CacheGeneration(worker, [field])
@@ -368,18 +379,19 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
             image.retain(worker, batch)
 
         run = Mock(spec=RunHandle, finalized=False)
+        # A confirmed L2 fence has published cleanup and not abandoned finalization.
+        run._cleanup_published = True
+        run._finalization_abandoned = False
         error = ValueError("original execution error")
         pending = outcome.endswith("unconfirmed")
 
-        def submit(entry, *, completion_callback):
+        def submit(entry, args, config, *, before_l2_launch):
             def finish():
                 assert not run.finalized
                 run.finalized = True
                 if outcome.endswith("success"):
-                    completion_callback(None)
                     return
-                completion_callback(RunReclamationUnconfirmed(error) if pending else error)
-                raise error
+                raise RunReclamationUnconfirmed(error) if pending else error
 
             def wait(timeout):
                 if outcome.startswith("timeout") and run.wait.call_count == 1:
@@ -387,12 +399,14 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
                 finish()
 
             run.wait.side_effect = wait
+            # The L2 path reserves the bound views before the Worker accepts the Run.
+            before_l2_launch(set(args.identities()) if args else set(), {})
             if outcome.startswith("submit"):
                 finish()
             return run
 
         def read():
-            assert batch.launch(lambda *_: None) is run
+            assert batch.launch(entry) is run
             if outcome.startswith("timeout"):
                 with pytest.raises(TimeoutError):
                     batch.wait(run, timeout=1200)
@@ -402,16 +416,18 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
                 image.begin(worker, 0, [field])
             batch.wait(run, timeout=1200)
 
-        with patch.object(worker, "submit", side_effect=submit) as issue:
+        with patch.object(worker, "_submit_locked", side_effect=submit) as issue:
             if outcome.endswith("success"):
                 read()
             else:
-                with pytest.raises(ValueError, match="original execution") as caught:
+                # An unconfirmed L2 fence wraps the original error and quarantines the Worker.
+                with pytest.raises(RunReclamationUnconfirmed if pending else ValueError) as caught:
                     read()
-                assert caught.value is error
+                assert (caught.value.__cause__ if pending else caught.value) is error
             issue.assert_called_once()
         assert run.finalized
-        if pending:
+        # An unconfirmed fence or a failure after L2 reservation leaves teardown to Worker.close().
+        if pending or outcome.startswith("submit"):
             with pytest.raises(RuntimeError, match="teardown"):
                 batch.close()
             with pytest.raises(RuntimeError, match="teardown"), exclusive(worker):
@@ -423,6 +439,7 @@ def test_delayed_input_retires_only_after_real_callback(outcome):
             image.require(worker, 0)
             image.check(worker, 0, [field])
             assert image.readers == 0
+            worker.unregister(entry)
 
 
 # ── Results ───────────────────────────

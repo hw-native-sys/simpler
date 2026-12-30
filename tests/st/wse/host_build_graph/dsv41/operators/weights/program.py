@@ -82,7 +82,7 @@ def index_weights(ww):
         bits = np.asarray(values, dtype="<f4").view("<u4")
         values = (bits + np.uint32(0x7FFF) + ((bits >> 16) & 1)) >> 16
     values = np.ascontiguousarray(values, dtype="<u2")
-    return {36 * (r % 4) + r // 4: values[:, 64 * r : 64 * (r + 1)].tobytes() for r in range(80)}
+    return {30 * (r % 4) + r // 4: values[:, 64 * r : 64 * (r + 1)].tobytes() for r in range(80)}
 
 
 # ── Request Preparation ───────────────
@@ -241,11 +241,11 @@ def _placement(inputs, placement, norm):
     ):
         raise ValueError("Invalid W rank or owner")
     if placement is None:
-        placement = tuple(36 * (o // 30) + o % 30 for o in range(120))
+        placement = tuple(30 * (o // 30) + o % 30 for o in range(120))
     if (
         len(placement) != 120
         or len(set(placement)) != 120
-        or any(type(k) is not int or not 0 <= k < 144 for k in placement)
+        or any(type(k) is not int or not 0 <= k < 120 for k in placement)
     ):
         raise ValueError("Invalid W placement")
     cores = tuple(placement[30 * (r % 4) + r // 4] for r in members)

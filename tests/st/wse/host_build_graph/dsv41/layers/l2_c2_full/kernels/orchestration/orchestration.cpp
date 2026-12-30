@@ -39,10 +39,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     decode_layer(root, *fields, spec);
 
     // Each group is local to this entry. Preserve ordered endpoints unless the stage requests canonical order.
-    std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups;
-    Groups graph = [&](uint32_t id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
+    Groups graph = [&](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
         auto key = [](const auto &p) {
-            return std::make_tuple(p.device_id, p.core_id, p.pe_id);
+            return std::make_tuple(p.core_id, p.pe_id);
         };
         if (canonical)
             std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
@@ -56,7 +56,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                                       }
                                   ))
             return;
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("C2 group declaration failed");
         groups[id] = std::move(members);
     };
@@ -73,8 +73,8 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields, Signature spec) {
     std::array<bool, Cores> used{};
     for (unsigned b = 0; b < Cores; ++b) {
         const auto core = ffn::expert_core(b);
-        const unsigned o = 30 * (core / 36) + core % 36;
-        if (o >= Cores || (36 * (o / 30) + o % 30) != core || used[o])
+        const unsigned o = 30 * (core / 30) + core % 30;
+        if (o >= Cores || (30 * (o / 30) + o % 30) != core || used[o])
             throw std::invalid_argument("invalid C2 expert placement");
         used[o] = true;
         CoreSegments model(root.tensor(Models + o).ref(), core);
@@ -85,9 +85,15 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields, Signature spec) {
         ws.take(cache.workspace[o], c2_compressor::workspace_bytes(o, spec.large()));
         model.take(index.models[o], indexer_qw::weight_bytes(index, o));
         ws.take(index.workspace[o], indexer_qw::workspace_bytes(index, o));
-        // On a pinned stripe the cache server remains on Core 0. Scan and FA execute on Core 143.
+        // On a pinned stripe Core 0 keeps the cache server and runs idle Scan owner 113;
+        // Scan owner 0 and FA owner 0 execute on Core 113.
         if (spec.remapped && o == 0) {
+            ws.take(scan.workspace[113], retrieval::remap_workspace_bytes(113));
             ws.take(scan.server0, 24576);
+        } else if (spec.remapped && o == 113) {
+            ws.take(scan.workspace[0], retrieval::remap_workspace_bytes(0));
+            model.take(fa.models[0], sparse_attn::weight_bytes(0));
+            ws.take(fa.workspace[0], sparse_attn::workspace_bytes(0));
         } else {
             ws.take(
                 scan.workspace[o],
@@ -108,17 +114,6 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields, Signature spec) {
         model.finish();
         ws.finish();
     }
-    if (spec.remapped) {
-        CoreSegments ws(root.tensor(spec.scan_end()).ref(), 143);
-        CoreSegments model(root.tensor(spec.scan_end() + 1).ref(), 143);
-        ws.take(scan.workspace[0], retrieval::remap_workspace_bytes(0));
-        model.take(fa.models[0], sparse_attn::weight_bytes(0));
-        ws.take(fa.workspace[0], sparse_attn::workspace_bytes(0));
-        model.take(experts.extra_model, ffn::weight_bytes(experts, 120));
-        ws.take(experts.extra_workspace, ffn::workspace_bytes(experts, 120));
-        model.finish();
-        ws.finish();
-    }
 }
 
 void decode_layer(const ChipTaskArgs &root, Fields &fields, Signature spec) {
@@ -135,7 +130,7 @@ void decode_layer(const ChipTaskArgs &root, Fields &fields, Signature spec) {
     scan.remapped = spec.remapped;
     if (spec.remapped) {
         fa.remapped = true;
-        fa.cores[0] = 143;
+        fa.cores[0] = 113;
         ffn::remap_gate(tail.experts);
     }
     retrieval::decode_fields(scan, root, spec.scan(), spec.scan_count(), spec.start != 1);

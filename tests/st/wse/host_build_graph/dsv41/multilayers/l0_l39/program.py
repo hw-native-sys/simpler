@@ -45,9 +45,9 @@ from ...operators.retrieval import program as scan
 from ...operators.sparse_attn import program as fa
 from .. import VARIANTS, ProgramKernels, require_variants, stage_column, write_variants
 
-CORES = tuple(36 * q + i for q in range(4) for i in range(30))
-DENSE = tuple(36 * (r % 4) + r // 4 for r in range(80))
-FA = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+CORES = tuple(30 * q + i for q in range(4) for i in range(30))
+DENSE = tuple(30 * (r % 4) + r // 4 for r in range(80))
+FA = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
 POOL_BYTES = 43392
 
 # ── Program Build ─────────────────────
@@ -99,7 +99,7 @@ def schedule():
 def _pack(layer):
     # WO rotates the last six pack ranks in each reticle. Query and KV follow the scan placement.
     row = (*range(20, 30), *(10 + (j + 3 * layer) % 10 for j in range(6)))
-    return tuple(36 * q + c for q in range(4) for c in row)
+    return tuple(30 * q + c for q in range(4) for c in row)
 
 
 @dataclass
@@ -222,7 +222,7 @@ def _order(name):
     ) or name.startswith(("HCFFN.", "Combine.")):
         return DENSE
     if name == "QKV.kv":
-        return tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
+        return tuple(30 * (k % 4) + 20 + k // 4 for k in range(40))
     if name.startswith(("fa_", "FA.pages")) or name in ("swa_pos", "page_pos"):
         return FA
     if name.startswith(("Gate.", "FFN.")):
@@ -239,7 +239,7 @@ def _column(name, core, tag, dtype, shape, rows, long_history, pitch=None):
         pitch = (prod(shape) + 127) // 128 * 128
     if name == "swa_pos":
         shape = (26 if FA.index(core) % 5 <= 2 else 25,)
-    if name == "Scan.pages.C1" and long_history and core % 36 in (26, 29):
+    if name == "Scan.pages.C1" and long_history and core % 30 in (26, 29):
         shape = (8,)
     if name.startswith("Cache.main_pages") and core == 6:
         dtype, shape = T.UINT8, (4 * shape[0],)
@@ -307,7 +307,7 @@ def _layer(batch, step, sample, remote, table, capture):
     def physical(rows, count):
         if len(rows) != 4 or any(len(row) != count for row in rows):
             raise ValueError(f"invalid L{n} projection")
-        return tuple(36 * q + rows[q][r] for r in range(count) for q in range(4))
+        return tuple(30 * q + rows[q][r] for r in range(count) for q in range(4))
 
     return fields, plans, (physical(query, 16), physical(kv, 10), inputs["pack_cores"])
 
@@ -436,9 +436,9 @@ def _allocate(batch, model):
         if (
             col.name == "layer_workspace"
             and core in DENSE
-            and offset + ffn.COMBINE_WORKSPACE_BYTES * len(model.steps) > 1 << 27
+            and offset + ffn.COMBINE_WORKSPACE_BYTES * len(model.steps) > 1 << 32
         ):
-            raise MemoryError("Combine notification offsets exceed 27 bits")
+            raise MemoryError("Combine notification offsets exceed the 32-bit notification field")
         spans[core].append((offset, offset + (col.size + 127) // 128 * 128))
         register = {Tag.INPUT: batch.input, Tag.OUTPUT_EXISTING: batch.output, Tag.INOUT: batch.workspace}[col.tag]
         register(address.tensor((col.size,), T.UINT8), address=address, core=core, child=0, data=col.payload)

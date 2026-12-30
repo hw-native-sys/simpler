@@ -451,20 +451,17 @@ def core_placement(layout, abi, hw, reserve):
     return cores
 
 
-def global_kv_window(kv, sram, hw):
+def global_kv_window(kv, sram):
     home = sram["global_memory"]
     window = (kv["base"], kv["window_bytes"])
     require(kv["base"] > 0 and (home["base"], home["bytes"]) == window, "Decode global window")
     result = {"bytes": kv["bytes"], "capacity": kv["window_bytes"], "axes": kv["axes"]}
-    if "device_id" in sram or "gm_domain_id" in home or "global_memory_windows" in sram:
-        device, domain = sram["device_id"], home["gm_domain_id"]
-        require(device >= 0 and domain >= 0, "Invalid decode GM domain")
-        if "devices_per_gm_domain" in hw:
-            require(domain == device // hw["devices_per_gm_domain"], "Decode GM home domain")
-        if "global_memory_windows" in sram:
-            mapped = [(w["base"], w["bytes"]) for w in sram["global_memory_windows"] if w["gm_domain_id"] == domain]
-            require(mapped == [window], "Decode KV must use the device's mapped home GM window")
-        result.update(device_id=device, gm_domain_id=domain)
+    device, domain = sram["device_id"], home["gm_domain_id"]
+    require(device >= 0 and domain == device, "Invalid decode GM home domain")
+    require("global_memory_windows" in sram, "Decode KV requires the local-device GM window list")
+    mapped = [(w["base"], w["bytes"]) for w in sram["global_memory_windows"] if w["gm_domain_id"] == device]
+    require(mapped == [window], "Decode KV must use the unique local-device home GM window")
+    result.update(device_id=device, gm_domain_id=domain)
     return result
 
 
@@ -586,7 +583,7 @@ def audit(run, model, reference, spec):
     resident = manifest.get("resident_decoder", False)
     tail = manifest.get("resident_tail", False)
     sram = read(run / "wse_sram.json")
-    kv_window = global_kv_window(kv, sram, hw)
+    kv_window = global_kv_window(kv, sram)
     calendar = calendars(run, cores, layout, sram, hw, reserve, resident, tail)
     kernel_sync_bytes = sram["sync_memory"]["kernel_bytes"]
     require(abi["sync_bytes"] <= kernel_sync_bytes, "Application and calendar sync overlap")

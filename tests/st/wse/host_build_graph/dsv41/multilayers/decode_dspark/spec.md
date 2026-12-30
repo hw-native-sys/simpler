@@ -1,7 +1,7 @@
 # DSpark single-round decode
 
 Use a level-2 Worker on one WSEsim Device with 120 logical owners mapped
-into the 144 physical Cores of the L0–L39 profile. Every invocation starts
+into the 120 physical Cores of the L0–L39 profile. Every invocation starts
 from fresh synthetic state. This case measures correctness with one EP128
 rank. It does not perform Prefill, sample a Draft token, persist a prefix
 or run the next decode round.

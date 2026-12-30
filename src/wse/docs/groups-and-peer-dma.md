@@ -1,28 +1,26 @@
 # In-kernel groups and peer SRAM DMA
 
-The default Device has 144 Cores. An explicit Group can span active Devices in
-one GM domain. A Block group covers the selected PEs of one Block. DMA can
-use home GM and peer application SRAM in that domain. Group synchronization does not
-move payload data or bind peer SRAM addresses.
+The default Device has 120 Cores. An explicit Group spans selected PEs within
+one Device. A Block group covers the selected PEs of one Block. DMA can use
+home GM and local application SRAM across Cores on the executing Device. Group
+synchronization does not move payload data or bind peer SRAM addresses.
 
 ## Logical IDs and physical synchronization resources
 
 Orchestration binds a logical Group ID (0–71) to an ordered list of
-`(core_id, pe_id)` pairs on the executing Device. For a domain group use
-`rt_define_wse_domain_group(id, members)` with an ordered vector of
-`GroupEndpoint{device_id, core_id, pe_id}` on each participating child.
-Both forms return physical endpoints from `member(rank)`. Declaration order determines
-`rank()`, `member(rank)` and `size()`. Each member executes the same sequence
-of barriers. A `BlockGroup` uses only the selected PEs on its Core and consumes
-no explicit Group slot.
+`GroupMember{core_id, pe_id}` pairs on the executing Device via
+`rt_define_wse_group(id, members)`. `member(rank)` returns `GroupMember`.
+Declaration order determines `rank()`, `member(rank)` and `size()`. Each member
+executes the same sequence of barriers. A `BlockGroup` uses only the selected
+PEs on its Core and consumes no explicit Group slot.
 
 The Host chooses a physical slot from the actual membership. A region contains
-36 consecutive Cores. It changes synchronization capacity only. All 144 Cores
+30 consecutive Cores. It changes synchronization capacity only. All 120 Cores
 remain in one Device with one GM and one calendar per Core.
 
 | Members | Slots available |
 | ------- | --------------- |
-| All members in the same region (Core ID divided by 36) | 16 in each of 0–35, 36–71, 72–107 and 108–143 |
+| All members in the same region (Core ID divided by 30) | 16 in each of 0–29, 30–59, 60–89 and 90–119 |
 | Members span two or more regions | 8 shared across the Device |
 
 Four independent PE lanes across 15 Cores consume four slots. Retrieval
@@ -75,9 +73,9 @@ launch.thread_num = 4;
 launch.group_ids = {0, 1, 2, 3};
 ```
 
-This binds sixteen Cores on the executing Device. Operators split
-logical owners between Devices first, then define local member order. Host
-dependencies coordinate inter-Device publication, consumption and buffer reuse.
+This binds sixteen Cores on the executing Device. Operators map logical owners
+to physical Cores on the Device, then define local member order. Host
+dependencies coordinate separate task phases, consumption and buffer reuse.
 
 At L3 submit participating chip calls together through the existing
 `submit_next_level_group`. Its provenance supplies one invocation identity to
@@ -123,7 +121,7 @@ have reached it. Monotonic epochs permit a fast member to enter the next barrier
 while a slow member is leaving the preceding one. Member state is reset only for
 a new drained invocation. The backend uses the same reusable epoch primitive
 for explicit Groups, Block barriers and runtime `sync_start`. Explicit Groups
-retain process-shared control storage; local barriers use selected-PE state.
+and local barriers use in-process per-Device state over their selected PEs.
 The runtime start cohort includes every selected PE of every placed Block in
 the task and consumes no public Group ID. The calendar lock is released before
 blocking, so a late PE can finish earlier work and join that cohort. The runtime
@@ -141,9 +139,7 @@ The final barrier protecting a producer buffer must follow all relevant reads.
 Every Device in a grouped submission, including ordinary SS calls with no Group
 bindings, registers before Host orchestration and must finish validation, PE-image
 admission and input staging before any submitted kernel launches. An invalid placement or local member list
-aborts that whole submission. Before releasing any peer, including ordinary SS
-calls, admission also verifies that every physical Device named by each Group has
-prepared the matching ordered binding. Same-domain SRAM payloads may be accessed
+aborts that whole submission. Local peer SRAM payloads on the Device may be accessed
 directly; a Group does not bind those data operands or replace reuse dependencies.
 The backend carries services in GlobalContext and current task/Block/PE
 bindings in LocalContext. It verifies actual placements rather than assuming all
@@ -177,8 +173,8 @@ still reject predicates and Graph recording.
 A member exception aborts the invocation's groups and wakes peer waiters. A member
 returning before a required later round wakes peers waiting for that member.
 Explicit in-kernel barriers retain a 15-second diagnostic for divergent calls.
-Host preparation and runtime startup can wait longer for a live participant. Process-shared control-mutex owner death is
-reported on supported Linux hosts. Incomplete local prepare never publishes ready.
+Host preparation and runtime startup can wait longer for a live participant.
+Incomplete local prepare never publishes ready.
 
 `wse_group_error.txt` records local admission errors when an output prefix is set;
 member errors also remain in the original process error output. Group error paths
@@ -216,11 +212,9 @@ rounds on each Core.
 With `--enable-sync-trace`, each dispatch creates an exclusive
 `wse_barriers.*.jsonl` file. The PE recording lists its files in
 `metadata.barrier_files` so repeated descriptors can share a directory. Records retain Worker owner, run, dispatch, pipeline generation, task,
-Group binding/generation, root Device, participating Device count, barrier round,
-logical rank and physical Device/Core/PE. Cross-Device records join by common parent
-invocation and barrier instance, while each member retains its own dispatch/kernel
-identity. The merged export validates member kernels before adding shared-round
-flows; `metadata.domain_barrier_evidence` reports their completeness.
+Group binding/generation, barrier round, logical rank and physical Core/PE.
+The merged export validates member kernels before adding barrier
+flows; `metadata.barrier_evidence` reports their completeness.
 In an L2 capture that reuses one output directory, each dispatch retains its
 chip recording and the usual `chip_swimlane_records.json` points to the most
 recent one. The exporter joins the dispatches from that capture.
@@ -272,12 +266,6 @@ completed stores before scalar consumption or publication with a sequentially
 consistent CPU fence. Peer rendezvous and payload lifetime still use the
 explicit WSE Group/BlockGroup and DMA source and notification waits.
 
-`groups/test_linx_collective.py` checks actual private LINX matrix/vector
-operations on four Devices, Cores 2/6 and PEs 1/3, with remapped child indices,
-three invocations through the same buffers and empty PE work. A producer
-publishes a matrix to shared GM in a producer dispatch. Host completion orders
-the consumer dispatch, which prefetches the data from home GM into local SRAM.
-Device-local Groups synchronize local PEs; Host completion gates buffer reuse.
 `memory_access/test_masked_access.py` checks disabled invalid indices and
 repeated active gather/scatter lanes. Logical traffic includes each repeat.
 The unique footprint retains its holes.

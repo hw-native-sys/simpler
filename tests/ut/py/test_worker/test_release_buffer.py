@@ -102,7 +102,7 @@ class TestTouchedIdentityTracking:
             if binding == "gm":
                 w._gm_source_references[operand.identity] = (window.identity, 1, 64, 256)
             else:
-                w._fixed_windows[1, 0, -1] = window
+                w._fixed_windows[1, 0] = window
                 if binding == "allocation":
                     w._fixed_allocations[operand.identity] = (operand, window.identity, 64, 64)
 

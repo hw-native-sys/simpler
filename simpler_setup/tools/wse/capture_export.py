@@ -57,8 +57,6 @@ def _native_trace(capture):
                 target[side + "_core"] = operand["core_id"]
             else:
                 target["src_gm_domain_id"] = operand["gm_domain_id"]
-            if "source_device_id" in operand:
-                target[side + "_device_id"] = operand["source_device_id"]
             target[side + "_offset"] = operand["offset"]
             target[side + "_stride_bytes"] = operand["stride_bytes"]
         if "read" not in operands and capture.get("mode") == "remote":

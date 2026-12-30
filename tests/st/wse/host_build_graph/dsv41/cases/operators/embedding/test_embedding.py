@@ -27,7 +27,7 @@ def test_embedding(tmp_path, st_platform, st_device_ids):
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         chip = program.build(tmp_path)
-        for n, placement in ((8, None), (7, (143, *DEFAULT_CORE_IDS[1:]))):
+        for n, placement in ((8, None), (7, (119, *DEFAULT_CORE_IDS[1:-1], 0))):
             if n == 7:
                 ids[-1] = -1
             actual = program.embed(worker, ids, table, valid_rows=n, chip=chip, placement=placement)

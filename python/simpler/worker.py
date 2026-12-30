@@ -985,7 +985,7 @@ _CTRL_OP_NAMES[_CTRL_WSE_GM_RANGE] = "wse_gm_range"
 _WSE_GM_FRAME = struct.Struct("<QIIQQQQ")
 assert _WSE_GM_FRAME.size == 48
 _CTRL_OP_NAMES[_CTRL_FIXED_MEMORY_WINDOW] = "fixed_memory_window"
-_FIXED_WINDOW_FRAME = struct.Struct("<qqQQ")  # request: core, device, 0, 0; reply: status, 0, base, size
+_FIXED_WINDOW_FRAME = struct.Struct("<qQQ")  # request: core, 0, 0; reply: status, base, size
 _FIXED_WINDOW_UNAVAILABLE = 1
 _FIXED_WINDOW_INVALID_CORE = 2
 _CTRL_OP_NAMES[_CTRL_DFX_FLUSH] = "flush_diagnostics"
@@ -3698,15 +3698,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 with _ctrl_payload(buf, what="fixed memory window") as payload:
                     if len(payload) != _FIXED_WINDOW_FRAME.size:
                         raise ValueError("invalid fixed memory window request size")
-                    core_id, memory_device_id, _, _ = _FIXED_WINDOW_FRAME.unpack_from(payload)
+                    core_id, _, _ = _FIXED_WINDOW_FRAME.unpack_from(payload)
                     try:
-                        _FIXED_WINDOW_FRAME.pack_into(
-                            payload, 0, 0, 0, *cw.get_fixed_memory_window(core_id, memory_device_id)
-                        )
+                        _FIXED_WINDOW_FRAME.pack_into(payload, 0, 0, *cw.get_fixed_memory_window(core_id))
                     except NotImplementedError:
-                        _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_UNAVAILABLE, 0, 0, 0)
+                        _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_UNAVAILABLE, 0, 0)
                     except ValueError:
-                        _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_INVALID_CORE, 0, 0, 0)
+                        _FIXED_WINDOW_FRAME.pack_into(payload, 0, _FIXED_WINDOW_INVALID_CORE, 0, 0)
             elif sub_cmd == _CTRL_WSE_GM_RANGE:
                 with _ctrl_payload(buf, what="WSE GM grant") as payload:
                     if len(payload) != _WSE_GM_FRAME.size:
@@ -6730,9 +6728,6 @@ class _DeviceAllocations:
     def values(self) -> Iterable[Buffer]:
         """Every registered snapshot."""
         return self._snapshots.values()
-
-    def allow_mapped_worker(self, identity: CanonicalIdentity, worker: int) -> None:
-        self._table.allow_mapped_worker(identity, worker)
 
     def prepare_group_template(self, plan, workers, contexts, token, chip, touched: _RunBufferUses, orch):
         return plan._local_group(workers, contexts, token, chip, self._table, touched, orch)
@@ -13884,8 +13879,7 @@ class Worker:
         # revoked BEFORE the native free (and before a domain's backend release), so an interrupted
         # op never leaves an identity resolving to memory that is already gone. Cleared on close().
         self._child_alloc = _DeviceAllocations()
-        self._fixed_windows: dict[tuple[int, int, int], Buffer] = {}
-        self._fixed_sram_windows: dict[tuple[int, int], Buffer] = {}
+        self._fixed_windows: dict[tuple[int, int], Buffer] = {}
         self._fixed_memory_lock = threading.RLock()
         self._bound_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
         self._fixed_input_leases = weakref.WeakKeyDictionary()
@@ -14781,7 +14775,6 @@ class Worker:
             for window in self._fixed_windows.values():
                 window.closed = True
             self._fixed_windows.clear()
-            self._fixed_sram_windows.clear()
             for allocation, *_ in self._fixed_allocations.values():
                 allocation.closed = True
             self._fixed_allocations.clear()
@@ -14849,31 +14842,29 @@ class Worker:
             return getattr(self._chip_worker, "has_fixed_memory_windows", False) is True
         return worker_id in self._fixed_memory_chips
 
-    def _query_fixed_memory_window(self, worker_id: int, core: int, device: int = -1) -> tuple[int, int]:
+    def _query_fixed_memory_window(self, worker_id: int, core: int) -> tuple[int, int]:
         if self.level == 2:
             assert self._chip_worker is not None
-            return self._chip_worker.get_fixed_memory_window(core, device)
+            return self._chip_worker.get_fixed_memory_window(core)
         assert self._worker is not None
         reply = self._worker.control_payload(
             WorkerType.NEXT_LEVEL,
             worker_id,
             _CTRL_FIXED_MEMORY_WINDOW,
-            _FIXED_WINDOW_FRAME.pack(core, device, 0, 0),
+            _FIXED_WINDOW_FRAME.pack(core, 0, 0),
             self._py_control_timeout_s,
         )
-        status, _, base, nbytes = _FIXED_WINDOW_FRAME.unpack(reply)
+        status, base, nbytes = _FIXED_WINDOW_FRAME.unpack(reply)
         if status == _FIXED_WINDOW_UNAVAILABLE:
             raise NotImplementedError("device has no requested memory window")
         if status == _FIXED_WINDOW_INVALID_CORE:
-            raise ValueError(f"invalid memory window Device/Core selector: deviceid={device}, coreid={core}")
+            raise ValueError(f"invalid memory window Core selector: coreid={core}")
         if status:
             raise RuntimeError(f"unknown fixed memory window query status {status}")
         return base, nbytes
 
-    def _get_fixed_memory_address(
-        self, worker_id: int, memory: str | None, coreid: int | None, deviceid: int | None = None
-    ) -> FixedMemoryAddress:
-        memory, core, device = _fixed_window_request(memory, coreid, deviceid)
+    def _get_fixed_memory_address(self, worker_id: int, memory: str | None, coreid: int | None) -> FixedMemoryAddress:
+        memory, core = _fixed_window_request(memory, coreid)
         worker_id = operator.index(worker_id)
         api = "device_memory().get_base_addr"
         with self._operation_lease(api), self._device_control_admission(api):
@@ -14883,40 +14874,13 @@ class Worker:
             if not self._has_fixed_memory_windows(worker_id):
                 raise NotImplementedError("chip runtime does not expose fixed memory windows")
             with self._fixed_memory_lock, self._child_prov_worker_lock(worker_id):
-                key = (worker_id, core, device)
+                key = (worker_id, core)
                 with self._child_prov_lock:
                     window = self._fixed_windows.get(key)
                 if window is None:
-                    base, nbytes = self._query_fixed_memory_window(worker_id, core, device)
+                    base, nbytes = self._query_fixed_memory_window(worker_id, core)
                     if not base or not nbytes:
                         raise ValueError(f"{memory} memory window is unavailable")
-                    source = self._fixed_memory_source_device(worker_id, device)
-                    if core >= 0:
-                        with self._child_prov_lock:
-                            window = self._fixed_sram_windows.get((source, core))
-                    else:
-                        # Native visibility decides domain membership; equal virtual
-                        # addresses in unrelated domains do not establish an alias.
-                        with self._child_prov_lock:
-                            candidates = [
-                                (target, candidate)
-                                for (target, candidate_core, _), candidate in self._fixed_windows.items()
-                                if candidate_core < 0
-                            ]
-                        for target, candidate in candidates:
-                            try:
-                                mapped = self._query_fixed_memory_window(target, core, source)
-                            except (ValueError, NotImplementedError):
-                                continue
-                            if mapped == (base, nbytes):
-                                window = candidate
-                                break
-                    if window is not None:
-                        if (window.base, window.nbytes) != (base, nbytes):
-                            raise RuntimeError("same source storage has inconsistent virtual addresses")
-                        with self._child_prov_lock:
-                            self._fixed_windows[key] = window
-                        return FixedMemoryAddress(window)
                     identity = self._burn_buffer_identity()
                     window = wrap_vmm_window(
                         base,
@@ -14930,38 +14894,17 @@ class Worker:
                     try:
                         with self._child_prov_lock:
                             self._record_device_alloc(window)
-                        self._grant_fixed_mapping(window, worker_id, core, device)
-                        with self._child_prov_lock:
                             self._fixed_windows[key] = window
-                            if core >= 0:
-                                self._fixed_sram_windows[(source, core)] = window
                     except BaseException:
                         with self._child_prov_lock:
                             self._drop_device_alloc(window.identity)
                             self._fixed_windows.pop(key, None)
-                            if core >= 0 and self._fixed_sram_windows.get((source, core)) is window:
-                                self._fixed_sram_windows.pop((source, core))
                         window.closed = True
                         raise
         return FixedMemoryAddress(window)
 
-    def _fixed_memory_source_device(self, worker_id: int, device: int) -> int:
-        if device != -1:
-            return device
+    def _fixed_memory_source_device(self, worker_id: int) -> int:
         return self._config.get("device_id", 0) if self.level == 2 else self._config["device_ids"][worker_id]
-
-    def _grant_fixed_mapping(self, buffer: Buffer, worker_id: int, core: int, device: int) -> None:
-        source = self._fixed_memory_source_device(worker_id, device)
-        if self.level == 3:
-            for target in range(len(self._config.get("device_ids", ()))):
-                try:
-                    base, nbytes = self._query_fixed_memory_window(target, core, source)
-                except (ValueError, NotImplementedError):
-                    continue
-                if buffer.base < base or buffer.nbytes > nbytes - (buffer.base - base):
-                    raise RuntimeError("same-domain SRAM has inconsistent virtual addresses")
-                with self._child_prov_lock:
-                    self._child_alloc.allow_mapped_worker(buffer.identity, target)
 
     @property
     def _fixed_input_ranges(self):
@@ -15009,7 +14952,6 @@ class Worker:
         self,
         worker_id: int,
         cores,
-        deviceid,
         shape,
         dtype,
         *,
@@ -15035,7 +14977,7 @@ class Worker:
         with self._operation_lease(api), self._device_control_admission(api), self._fixed_memory_lock:
             plans = []
             for core in cores:
-                window = self._get_fixed_memory_address(worker_id, "local", core, deviceid)
+                window = self._get_fixed_memory_address(worker_id, "local", core)
                 cursor = 0
                 for begin, end in self._fixed_intervals(window, owner=owner):
                     if cursor + reserved <= begin:
@@ -15045,10 +14987,10 @@ class Worker:
                     raise MemoryError(f"Core {core}: WSE application SRAM capacity exhausted, need {reserved} bytes")
                 plans.append(_FixedPlacement(core, window, cursor, nbytes, reserved))
             if owner is None:
-                return self._commit_fixed_allocations(plans, worker_id, deviceid)
+                return self._commit_fixed_allocations(plans)
             with self._child_prov_worker_lock(worker_id):
                 self._check_live_window_ranges(plans)
-                return self._commit_fixed_allocations(plans, worker_id, deviceid, owner=owner)
+                return self._commit_fixed_allocations(plans, owner=owner)
 
     def _check_live_window_ranges(self, plans: list[_FixedPlacement]) -> None:
         """A live slice of a root window protects its byte span, including stride gaps."""
@@ -15105,8 +15047,6 @@ class Worker:
     def _commit_fixed_allocations(
         self,
         plans: list[_FixedPlacement],
-        worker_id: int,
-        deviceid: int | None,
         *,
         owner: _RunLocalMemory | None = None,
     ) -> tuple[FixedMemoryAddress, ...]:
@@ -15132,7 +15072,6 @@ class Worker:
                 created.append(buffer)
                 with self._child_prov_lock:
                     self._record_device_alloc(buffer)
-                self._grant_fixed_mapping(buffer, worker_id, plan.core, -1 if deviceid is None else deviceid)
             # A run on another Core can fail during mapping. Publish under the same
             # registry lock as the failure transition, in L2 submission lock order.
             with self._child_prov_lock, self._registry_lock:

@@ -83,10 +83,13 @@ def _run_resident_dispatch(worker, tmp_path, *, disjoint):
         gate_cores = tuple(expert_owners())
         assert tuple(ep.core for ep in dispatch) == tuple(gate_cores[r] for group in EXPERT_UP for r in group)
         slot0 = {gate_cores[r] for r in EXPERT_UP[0]}
-        placement = tuple(core for core in range(144) if core not in slot0) if disjoint else None
+        # Rotate by 40 Cores so the rebound owners of EXPERT_UP[0] avoid the
+        # 24 Cores that still hold the first dispatch slot. A 30-Core rotation
+        # no longer separates them on the single 120-Core die.
+        placement = (*range(40, 120), *range(40)) if disjoint else None
         owners = expert_owners(placement=placement)
         if disjoint:
-            assert len(placement) == CORES and slot0.isdisjoint(owners)
+            assert len(placement) == CORES and slot0.isdisjoint({owners[r] for r in EXPERT_UP[0]})
 
         # K244 consumes the original dispatch records, including nonlocal row counts.
         with preparation(worker, None, dict(batch=producer, cleanup=cleanup)) as batch:
@@ -167,7 +170,8 @@ def test_routed_transfer_boundaries():
         with pytest.raises(ValueError, match=f"slot 1 {field}"):
             verify_routed_sends(changed, **pair)
     with pytest.raises(ValueError, match="notification offset"):
-        verify_routed_sends(sends, **dict(pair, workspace=132927616 + 39 * 32768, notify_slot=31))
+        # The notification field is 32 bits: a workspace ending exactly at 2**32 is rejected.
+        verify_routed_sends(sends, **dict(pair, workspace=(1 << 32) - 11968, notify_slot=0))
 
 
 def test_draft_fields(worker, tmp_path):

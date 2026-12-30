@@ -6,7 +6,7 @@ default C2 layer and resident L2 to L3 pair have no Engram arguments or task.
 
 ## Request and model
 
-For rank r in 0 through 79 the physical core is `36 * (r % 4) + r // 4`.
+For rank r in 0 through 79 the physical core is `30 * (r % 4) + r // 4`.
 The layer appends 104 independent UINT8 inputs in column order. Each column
 lists ranks in ascending order. Every field has unit byte stride.
 

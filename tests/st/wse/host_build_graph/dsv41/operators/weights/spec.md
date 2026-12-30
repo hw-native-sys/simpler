@@ -1,7 +1,7 @@
 # Indexer head weights
 
 K131 runs 80 synchronous Blocks of four PEs in Group 3. The default
-physical Core of rank r is 36 × (r mod 4) + floor(r / 4). Projection
+physical Core of rank r is 30 × (r mod 4) + floor(r / 4). Projection
 reads a BF16[8,64] normalized shard and a separate read-only
 BF16[32,64] model panel. Standalone reduction can instead consume
 FP32[8,32] partials directly.

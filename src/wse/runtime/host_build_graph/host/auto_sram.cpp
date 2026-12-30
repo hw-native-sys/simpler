@@ -54,7 +54,6 @@ LocalOrder local_order(const WseLaunchRecords &records, const CalendarTask &task
     auto order = LocalOrder::CHAIN;
     for (auto index : launch.groups) {
         for (const auto &member : records.groups.at(index).members) {
-            if (member.device_id != records.device_id) return LocalOrder::EXCLUDED;
             if (member.core_id != core || std::find(block.thread_pes, end, member.pe_id) == end)
                 order = LocalOrder::GROUP;
         }
@@ -278,8 +277,7 @@ SramView AutoSram::resolve_pool(const View &v) const {
         v.buffer.addr < HEAP_VIRTUAL_BASE && v.buffer.size <= HEAP_VIRTUAL_BASE - v.buffer.addr, "unbound WSE SRAM root"
     );
     for (const auto &window : windows_) {
-        if (window.device_id == device_ && start >= window.base && bytes <= window.bytes &&
-            start - window.base <= window.bytes - bytes)
+        if (start >= window.base && bytes <= window.bytes && start - window.base <= window.bytes - bytes)
             return {start, bytes, window.owner};
     }
     throw std::invalid_argument("WSE SRAM view must be in an application window on the executing Device");

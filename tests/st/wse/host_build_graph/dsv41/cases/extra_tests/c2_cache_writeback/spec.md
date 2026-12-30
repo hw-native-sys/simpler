@@ -2,7 +2,7 @@
 
 One single-Device root composes the Compressor, K and the original latest-record probe.
 The Compressor writes four main-cache rows and supplies eight BF16 K64 shards directly in
-the K input allocations. Each shard has four valid rows and an initialized 124-row zero tail. K 132 uses eight Cores on child 0 and one record owner.
+the K input allocations. Each shard has four valid rows and an initialized 124-row zero tail. K 132 uses eight Cores on the Device and one record owner.
 Fused K keeps the rotation angles in FP32 and selects the smaller
 magnitude at E2M1 midpoints. The scan uses the same fused Q and K
 formats as [C2 Full](../../../layers/l2_c2_full/spec.md).
@@ -28,18 +28,18 @@ batch writes the shared index pages.
 
 The three page maps are independent. Let `R` be 640 for `scan_top512`
 and 384 otherwise. All history and untouched slots compare exactly.
-By default Scan uses owners 0–7 on child 0. The other cases use owners
+By default Scan uses owners 0–7 on the Device. The other cases use owners
 2, 5, 18, 26, 44, 65, 89 and 110 across the four regions.
 
 ## Owner placement
 
-This standalone caller fixes K inputs at Cores 0–7 on child 0 for observation.
+This standalone caller fixes K inputs at Cores 0–7 on the Device for observation.
 The caller may supply a permutation of all 120 physical owners as
 `scope_owners`. Each replica and reader uses physical Core
-`36 * (owner // 30) + owner % 30`, where `owner = scope_owners[block]`.
+`30 * (owner // 30) + owner % 30`, where `owner = scope_owners[block]`.
 The compressor uses 80 interleaved projection sites. Four pool producers share
 the eight prefix sites. The remapped regression swaps owners 114 and 115,
-0 and 1, and 2 and 34. The latest record lands on Core 133.
+0 and 1, and 2 and 34. The latest record lands on Core 115.
 The distributed path calls the shared K record writer inside K62. It delivers each
 68-byte source once per receiver to the two local formats and drains before the probe.
 When the eight replica sites match the K132 Cores, each K132 writer binds the

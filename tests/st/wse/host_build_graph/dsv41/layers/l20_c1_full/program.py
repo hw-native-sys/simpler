@@ -58,7 +58,7 @@ def build(*, build_dir):
 
 # ── Resource Planning ─────────────────
 
-CORES = tuple(36 * r + c for r in range(4) for c in range(30))
+CORES = tuple(30 * r + c for r in range(4) for c in range(30))
 
 
 @dataclass(frozen=True)
@@ -81,7 +81,7 @@ def positions(inputs, *, rescan=False):
     if opts["index_ratio"] != 1 or type(start) is not int or not 0 <= start <= 131064:
         raise ValueError("invalid C1 history position")
     sites = tuple(
-        tuple((0, 36 * (t // 2) + 3 * (t % 2) + col + 6 * lane) for col in range(3) for lane in range(5))
+        tuple((0, 30 * (t // 2) + 3 * (t % 2) + col + 6 * lane) for col in range(3) for lane in range(5))
         for t in range(8)
     )
     rows = tuple(tuple(f.rows for f in retrieval.partition(start + t + 1, rescan=rescan)) for t in range(8))
@@ -101,8 +101,8 @@ def projection(placement, inputs):
     heads = set(inputs.get("pack_cores", ()))
 
     def region(r):
-        local = {c - 36 * r for c in active if c // 36 == r}
-        target = {c - 36 * r for c in heads if c // 36 == r}
+        local = {c - 30 * r for c in active if c // 30 == r}
+        target = {c - 30 * r for c in heads if c // 30 == r}
 
         def candidates():
             for a, b in combinations(range(2, 20, 3), 2):

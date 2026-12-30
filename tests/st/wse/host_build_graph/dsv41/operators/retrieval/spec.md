@@ -24,7 +24,7 @@ has a 16-byte participant record followed by communication state at byte
 
 The layer passes `decode_fields` the first page slot, the authorized field
 count and the context mode. Short and L14 requests grant 94 fields.
-Cross-page and 128K requests grant 200. Pinned short placement moves logical owner zero to core 143 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
+Cross-page and 128K requests grant 200. Pinned short placement swaps logical owner zero with core 113 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
 the layer. All three variants require UINT8 throughout the Scan range.
 
 Scan binds 6 or 112 independent split page slices, 8 roots and 80 FA heads
@@ -102,9 +102,9 @@ The standalone entry consumes separate split K/S roots, eight server
 workspaces, per-stripe work and active inputs, selection roots and FA
 receivers. The explicit placement describes each stripe's core, token-local
 slot, merge stripe and server rank. Shared server workspaces place the
-24576-byte server after the compute frame. A non-stripe server and an
-external FA receiver on one core share one block. External notification
-storage is private to that receiver. A separate rescan invocation may
+24576-byte server after the compute frame. Eight tokens with fifteen
+stripes each cover all 120 Cores, so every server and FA receiver is a
+stripe block; no extra role block is needed. A separate rescan invocation may
 include K134 in the same graph. The attention inputs follow the scan fields
 and K134 receives the local selection views from the producer.
 

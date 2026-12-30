@@ -28,13 +28,13 @@
 namespace dsv41::sparse_attn {
 constexpr unsigned kernel_id(bool reuse) { return reuse ? 251 : 134; }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 using simpler::hbg::Tensor;
 
 // ── Business Types ────────────────────
 
 struct Lane {
-    unsigned device, core, offset;
+    unsigned core, offset;
 };
 using LaneGroup = std::array<Lane, 5>;
 using sparse_attn_layout::GroupTable;
@@ -69,7 +69,7 @@ struct FaInputs {
     std::array<unsigned, 120> cores = [] {
         std::array<unsigned, 120> ids{};
         for (unsigned o = 0; o < 120; ++o)
-            ids[o] = 36 * (o / 30) + o % 30;
+            ids[o] = 30 * (o / 30) + o % 30;
         return ids;
     }();
 };
@@ -100,7 +100,7 @@ orchestrate(const Groups &graph, const FaInputs &fields, std::optional<TaskId> q
 inline void decode_fields(FaInputs &f, const ChipTaskArgs &root, FaRange range) {
     const bool cpu = range.source == Source::Cpu;
     f.roots = range.source == Source::Roots;
-    if (f.remapped && (range.source != Source::Scan || range.lanes != 1 || f.cores[0] != 143 || f.start != 1))
+    if (f.remapped && (range.source != Source::Scan || range.lanes != 1 || f.cores[0] != 113 || f.start != 1))
         throw std::invalid_argument("invalid FA relay placement");
     const unsigned prefix = 16 + 80 + 80 + 16 + (cpu ? 16 * range.lanes : 0);
     const unsigned readers_count = 8 * range.lanes;
@@ -255,7 +255,7 @@ inline void decode_direct(FaInputs &f, const ChipTaskArgs &root, unsigned &tenso
     for (unsigned b = 0; b < 80; ++b) {
         const auto o = owner(b);
         f.cores[o] = (root.scalar<uint64_t>(scalar + b / 8) >> (8 * (b % 8))) & 255;
-        if (f.cores[o] >= 144) throw std::invalid_argument("invalid FA core");
+        if (f.cores[o] >= 120) throw std::invalid_argument("invalid FA core");
         f.workspace[o] = root.tensor(tensor++).ref();
         f.models[o] = root.tensor(tensor++).ref();
         f.compact[b] = root.tensor(tensor++).ref();
@@ -290,7 +290,7 @@ inline void decode_paged(
     for (unsigned b = 0; b < 80; ++b) {
         const auto o = owner(b), l = b % 5;
         f.cores[o] = (root.scalar<uint64_t>(scalar + b / 8) >> (8 * (b % 8))) & 255;
-        if (f.cores[o] >= 144) throw std::invalid_argument("invalid FA core");
+        if (f.cores[o] >= 120) throw std::invalid_argument("invalid FA core");
         bool active = l && 128 * (l - 1) < f.counts[b / 10];
         f.workspace[o] = root.tensor(tensor++).ref();
         f.models[o] = root.tensor(tensor++).ref();
@@ -326,11 +326,11 @@ inline uint64_t address(const Tensor &v);
 inline uint32_t
 local_offset(unsigned b, const Tensor &v, uint64_t bytes, DataType type = DataType::UINT8, unsigned align = 4);
 
-// The first head keeps its K216 and K221 producers on core 0 when its reduction root moves to 143.
+// The first head keeps its K216 and K221 producers on core 0 when its reduction root moves to core 113.
 // The window DMA reads exactly the distinct physical rows in first-use order.
 inline void bind_relay(
-    const FaInputs &f, unsigned device, const std::array<uint32_t, 80> &offsets, CoreTaskArgs &sender,
-    std::array<Tensor, 9> &pieces, WseLaunchSpec &launch
+    const FaInputs &f, const std::array<uint32_t, 80> &offsets, CoreTaskArgs &sender, std::array<Tensor, 9> &pieces,
+    WseLaunchSpec &launch
 ) {
     using namespace sparse_attn_layout;
     const auto &query = f.compact[0], &window = f.window[0];
@@ -346,7 +346,6 @@ inline void bind_relay(
     }
     if (unique.size() != meta[7] || unique.size() > 2) throw std::invalid_argument("wrong remote window row count");
     const uint32_t notify = offsets[0] + DELIVERY_EXT_NOTIFY;
-    if (notify >= (1u << 27)) throw std::invalid_argument("invalid relay notification");
     std::vector<wse::AllToAllVSend> sends;
     sends.push_back({1, q, uint32_t(offsets[0] + QUERY), 32768, notify});
     for (unsigned i = 0; i < unique.size(); ++i) {
@@ -364,7 +363,7 @@ inline void bind_relay(
     for (auto &piece : pieces) {
         sender.add_input(piece);
     }
-    sender.add_scalar(0ull, 0ull, 34ull | (uint64_t(sends.size()) << 8) | (uint64_t(device) << 32));
+    sender.add_scalar(0ull, 0ull, 34ull | (uint64_t(sends.size()) << 8));
     for (unsigned i = 0; i < MAX_EXT_SENDS_PER_CORE; ++i) {
         if (i >= sends.size()) {
             sender.add_scalar(0ull, 0ull);
@@ -372,8 +371,7 @@ inline void bind_relay(
         }
         const auto &s = sends[i];
         sender.add_scalar(
-            uint64_t(s.src_offset) | (uint64_t(s.dst_offset) << 32),
-            uint64_t(s.bytes) | (uint64_t(notify) << 24) | (143ull << 51)
+            uint64_t(s.src_offset) | (uint64_t(s.dst_offset) << 32), SenderWord::pack(notify, f.cores[0], s.bytes)
         );
     }
     launch.placement.emplace_back(0u);
@@ -381,8 +379,7 @@ inline void bind_relay(
     auto *base = reinterpret_cast<uint8_t *>(address(f.workspace[0]));
     auto *receiver = reinterpret_cast<ExtRecvTable *>(base + DELIVERY_EXT_INFO);
     receiver->count = 1;
-    receiver->device = device;
-    receiver->local_core = 143;
+    receiver->local_core = f.cores[0];
     receiver->entries[0] = {0u, uint32_t(32768 + 544 * unique.size()), notify};
 
     // Expand four parts in place, then fan each part out in destination lane order.
@@ -404,7 +401,6 @@ inline void bind_relay(
 
 inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<TaskId> query_publication) {
     using namespace sparse_attn_layout;
-    const auto device = rt_wse_device_id();
     const unsigned publication = f.publication, pair_base = 16;
     const bool dynamic = f.c1 && !f.cpu;
     const bool separate = f.c1 || f.cpu;
@@ -413,9 +409,9 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
         throw std::invalid_argument("invalid FA pool");
     std::vector<CoreTaskArgs> blocks(f.external ? 88 : f.remapped ? 81 : 80);
     std::vector<std::array<Tensor, 9>> views(blocks.size());
-    std::vector<wse::GroupEndpoint> members;
-    std::array<std::vector<wse::GroupEndpoint>, 16> heads;
-    std::array<std::vector<wse::GroupEndpoint>, 8> pairs;
+    std::vector<wse::GroupMember> members;
+    std::array<std::vector<wse::GroupMember>, 16> heads;
+    std::array<std::vector<wse::GroupMember>, 8> pairs;
     std::array<StatsTable *, 80> tables{};
     std::array<uint32_t, 80> offsets{}, records{};
     WseLaunchSpec launch;
@@ -423,7 +419,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
     if (f.publish) launch.group_ids.push_back(publication);
     wse::CollectiveGroup<80> group{};
     for (unsigned b = 0; b < 80; ++b)
-        group.members[b] = {device, f.cores[owner(b)]};
+        group.members[b] = {f.cores[owner(b)]};
 
     // Each token has two five-lane halves. Only active compressed lanes of the first half read GM.
     for (unsigned b = 0; b < 80; ++b) {
@@ -494,7 +490,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
         const wse::AllToAllVReceive receive{offsets[b] + uint32_t(DELIVERY), 0};
         std::memcpy(plan + sizeof(group) + 4, &receive, sizeof(receive));
         for (unsigned pe = 0; pe < 4; ++pe) {
-            wse::GroupEndpoint ep{device, core, pe};
+            wse::GroupMember ep{core, pe};
             members.push_back(ep);
             heads[head].push_back(ep);
             if (active) pairs[t].push_back(ep);
@@ -607,7 +603,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
                 (f.roots    ? 8ull :
                  f.external ? 16ull :
                               0ull) |
-                (uint64_t(core) << 16) | (uint64_t(device) << 32)
+                (uint64_t(core) << 16)
         );
         for (unsigned i = 0; i < 12; ++i)
             block.add_scalar(0ull);
@@ -615,7 +611,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
         launch.block_args.push_back(&block);
     }
 
-    if (f.remapped) bind_relay(f, device, offsets, blocks[80], views[80], launch);
+    if (f.remapped) bind_relay(f, offsets, blocks[80], views[80], launch);
 
     // Each external core supplies the Count and eight disjoint live ID slices. In token order,
     // the first lane receives Count with its IDs and every later lane receives only its own IDs.
@@ -623,7 +619,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
         std::map<unsigned, unsigned> senders;
         for (unsigned t = 0; t < 8; ++t) {
             const unsigned core = f.source_cores[t];
-            if (core >= 144 || f.counts[t] < 8 || !senders.emplace(core, t).second)
+            if (core >= 120 || f.counts[t] < 8 || !senders.emplace(core, t).second)
                 throw std::invalid_argument("invalid external attention root");
             for (unsigned b = 0; b < 80; ++b)
                 if (f.cores[owner(b)] == core) throw std::invalid_argument("attention sender aliases a reader");
@@ -642,9 +638,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
             for (auto &v : pieces)
                 block.add_input(v);
             const unsigned sends = (f.counts[t] + 127) / 128;
-            block.add_scalar(
-                0ull, 0ull, 2ull | (uint64_t(sends) << 8) | (uint64_t(core) << 16) | (uint64_t(device) << 32)
-            );
+            block.add_scalar(0ull, 0ull, 2ull | (uint64_t(sends) << 8) | (uint64_t(core) << 16));
             for (unsigned i = 0; i < MAX_EXT_SENDS_PER_CORE; ++i) {
                 if (i >= sends) {
                     block.add_scalar(0ull, 0ull);
@@ -654,16 +648,13 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
                 const auto n = std::min(128u, f.counts[t] - 128 * i);
                 const uint32_t bytes = 4 * (n + unsigned(!i)), start = src + (i ? 4 * (128 * i + 1) : 0);
                 const uint32_t landing = offsets[b] + PARTIAL_O, notify = offsets[b] + DELIVERY_EXT_NOTIFY;
-                if (notify >= (1u << 27)) throw std::invalid_argument("FA notification offset overflow");
+                if (bytes >= (1u << 24) || dst > 0xffu)
+                    throw std::invalid_argument("FA transfer length or destination Core out of range");
                 auto *table = reinterpret_cast<ExtRecvTable *>(address(f.workspace[owner(b)]) + DELIVERY_EXT_INFO);
                 table->count = 1;
-                table->device = device;
                 table->local_core = dst;
                 table->entries[0] = {core, bytes, notify};
-                block.add_scalar(
-                    uint64_t(start) | (uint64_t(landing) << 32),
-                    uint64_t(bytes) | (uint64_t(notify) << 24) | (uint64_t(dst) << 51)
-                );
+                block.add_scalar(uint64_t(start) | (uint64_t(landing) << 32), SenderWord::pack(notify, dst, bytes));
             }
             launch.placement.emplace_back(core);
             launch.block_args.push_back(&block);
@@ -699,7 +690,7 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
         std::array<StatsTable *, 5> stats{};
         for (unsigned l = 0; l < 5; ++l) {
             const unsigned b = 5 * h + l;
-            lanes[l] = {device, f.cores[owner(b)], offsets[b]};
+            lanes[l] = {f.cores[owner(b)], offsets[b]};
             stats[l] = tables[b];
         }
         prepare_group(lanes, stats, 0);
@@ -755,7 +746,7 @@ inline void write_lane_table(const LaneGroup &places, const std::array<GroupTabl
     wse::CollectiveGroup<5> group{};
     std::array<wse::CollectiveBuffer, 5> bufs{};
     for (size_t r = 0; r < 5; ++r) {
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
         bufs[r] = buffer_at(static_cast<uint32_t>(r), places[r].offset);
         const auto win = rt_wse_local_sram(places[r].core);
         if (!wse::detail::valid_buffers(bufs[r], win.bytes, false))

@@ -44,8 +44,8 @@ void submit_attention(const ChipTaskArgs &root, Request request) {
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("unexpected FA fields");
     orchestrate(
-        [](uint32_t group, const std::vector<wse::GroupEndpoint> &members, bool) {
-            rt_define_wse_domain_group(group, members);
+        [](uint32_t group, const std::vector<wse::GroupMember> &members, bool) {
+            rt_define_wse_group(group, members);
             if (rt_is_fatal()) throw std::runtime_error("failed to define FA head");
         },
         f

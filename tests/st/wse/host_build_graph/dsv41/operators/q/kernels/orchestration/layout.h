@@ -18,7 +18,7 @@ struct QbOffsets {
     uint32_t channel;
 };
 inline constexpr uint32_t PostCommBytes = 24576u;
-inline constexpr uint32_t NotifyAreaBytes = 1152u;
+inline constexpr uint32_t NotifyAreaBytes = 960u;
 
 struct alignas(64) PostPlanHeader {
     uint32_t hop_recv_count;
