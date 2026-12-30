@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace wse {
+class NotificationState;
 enum class DmaPhase { Submit, Begin, Complete };
 struct DmaTraceEntry {
     DmaPhase phase;
@@ -29,6 +30,7 @@ struct DmaTraceEntry {
     DmaTransfer transfer;
     uint64_t src_offset, dst_offset, completion_address, timestamp_ns;
     uint64_t last_write_ns{};
+    bool sa_notify{};
 };
 // Observers handle their own capture failures and must not throw from either thread.
 using DmaObserver = std::function<void(const DmaTraceEntry &)>;
@@ -38,12 +40,16 @@ public:
     DmaEngine(uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t domain_width);
     ~DmaEngine();
     DmaPort port();
-    void bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer = {});
+    void bind(
+        DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer = {},
+        NotificationState *sa = nullptr
+    );
     void unbind() noexcept;
 
 private:
     DmaEvent submit(uint32_t pe, const DmaTransfer &transfer);
     bool completed(DmaEvent event) const;
+    bool is_sa_key(uint64_t address) const;
     void wait_source(DmaEvent event);
     void run();
     DmaTraceEntry record(DmaPhase phase, uint32_t slot) const;
@@ -59,6 +65,8 @@ private:
     DmaDescriptor *slots_ = nullptr;
     DmaCompletionWord *words_ = nullptr;
     DmaObserver observer_;
+    MemoryWindow app_sync_{};
+    NotificationState *sa_{};
     std::thread worker_;
 };
 }  // namespace wse

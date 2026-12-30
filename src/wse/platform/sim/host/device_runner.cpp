@@ -623,7 +623,7 @@ int DeviceRunner::prepare_execution(
                     &trace = run->dma_trace](const wse::DmaTraceEntry &entry) {
             // Complete is delivered outside the engine lock. The receiver must
             // progress even when every PE on its Core is inside a kernel.
-            if (visible && entry.phase == wse::DmaPhase::Complete && entry.transfer.notify_address)
+            if (visible && entry.phase == wse::DmaPhase::Complete && entry.transfer.notify_address && !entry.sa_notify)
                 visible(state, entry.dst_core);
             if (capture) trace.observe(entry);
         };
@@ -637,7 +637,7 @@ int DeviceRunner::prepare_execution(
         dma_engines_.at(section.owner)
             ->bind(
                 reinterpret_cast<wse::DmaDescriptor *>(section.address), words,
-                {sync.base, sync.capacity - sync.reserve}, observer
+                {sync.base, sync.capacity - sync.reserve}, observer, &run->sa.notifications()
             );
     }
     std::vector<uint64_t> used;

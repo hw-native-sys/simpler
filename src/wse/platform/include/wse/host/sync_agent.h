@@ -22,6 +22,8 @@ public:
         notifications_.configure_core(core, capacity, reserved);
     }
 
+    NotificationState &notifications() { return notifications_; }
+
     SaPort port() {
         return {
             &notifications_,

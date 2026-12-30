@@ -11,6 +11,8 @@
 
 #include "dma_engine.h"
 #include "wse/dma_counter.h"
+#include "wse/host/notification_state.h"
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <cassert>
@@ -35,36 +37,68 @@ void check_byte_progress() {
     src.fill(17);
     struct {
         std::array<uint8_t, bytes + 1> payload;
+        std::array<uint8_t, bytes> keyed;
         uint32_t counter;
     } dst{};
     const auto counter = reinterpret_cast<uint64_t>(&dst.counter);
     const auto from = reinterpret_cast<uint64_t>(src.data()), to = reinterpret_cast<uint64_t>(&dst);
+    alignas(8) uint64_t keys[2]{};
+    const auto key = reinterpret_cast<uintptr_t>(keys);
+    NotificationState sa;
+    sa.init(1, key);
+    sa.init(1, key + 8);
+    // A timed-out wait retains its key and event until teardown.
+    const auto expect_pending = [&](uintptr_t address, uint32_t target, uint32_t event) {
+        sa.subscribe(0, 1, address, target, event);
+        try {
+            sa.wait(0, 1, event, std::chrono::milliseconds(0));
+            assert(false && "pending DMA bytes satisfied an SA wait");
+        } catch (const std::runtime_error &error) {
+            assert(std::string_view(error.what()) == "WSE SA wait timed out");
+        }
+    };
     DmaEngine engine(0, {{from, bytes, 0, 0}, {to, sizeof(dst), 1, 0}}, {}, 1);
     DmaDescriptor slots[DmaSlotsPerCore]{};
     DmaCompletionWord done[DmaSlotsPerCore]{};
-    std::promise<void> started, admitted;
-    auto gate = admitted.get_future();
-    engine.bind(slots, done, {}, [&](const DmaTraceEntry &e) {
+    std::promise<void> started, admitted, overtaken, resume;
+    const auto observe = [&](const DmaTraceEntry &e) {
         if (e.pe == 0 && e.phase == DmaPhase::Begin) {
             started.set_value();
-            gate.wait();
+            admitted.get_future().wait();
         }
-        if (e.pe == 1 && e.phase == DmaPhase::Complete) {
-            // The shorter request overtakes the first after one partial copy.
-            const auto copied = __atomic_load_n(&dst.counter, __ATOMIC_ACQUIRE);
-            assert(copied > 0 && copied < bytes);
-            assert(dst.payload[copied - 1] == 17 && dst.payload[copied] == 0);
-            assert(dst.payload[bytes] == 17);
+        if (e.pe == 2 && e.phase == DmaPhase::Complete) {
+            overtaken.set_value();
+            resume.get_future().wait();
         }
-    });
+    };
+    engine.bind(slots, done, {key, sizeof(keys)}, observe, &sa);
     const auto port = engine.port();
     auto large = port.submit(port.engine, 0, {to, from, 1, bytes, 0, 0, counter});
     started.get_future().wait();
-    auto small = port.submit(port.engine, 1, {to + bytes, from, 1, 1, 0, 0});
+    const auto keyed_dst = reinterpret_cast<uint64_t>(dst.keyed.data());
+    auto keyed = port.submit(port.engine, 1, {keyed_dst, from, 1, bytes, 0, 0, key});
+    auto small = port.submit(port.engine, 2, {to + bytes, from, 1, 1, 0, 0, key + 8});
+    expect_pending(key + 8, 1, 5);
     admitted.set_value();
+
+    // The short request overtakes both long requests after one copy each.
+    overtaken.get_future().wait();
+    const auto copied = __atomic_load_n(&dst.counter, __ATOMIC_ACQUIRE);
+    assert(copied > 0 && copied < bytes);
+    assert(dst.payload[copied - 1] == 17 && dst.payload[copied] == 0);
+    assert(dst.payload[bytes] == 17);
+    sa.subscribe(0, 1, key, copied, 6);
+    sa.wait(0, 1, 6, std::chrono::milliseconds(0));
+    std::array<uint8_t, bytes> expected{};
+    std::copy_n(src.begin(), copied, expected.begin());
+    assert(dst.keyed == expected);
+    expect_pending(key, bytes, 6);
+    resume.set_value();
     port.wait_source(port.engine, large);
+    port.wait_source(port.engine, keyed);
     port.wait_source(port.engine, small);
     assert(dst.counter == bytes && dst.payload[bytes - 1] == 17);
+    assert(dst.keyed == src);
     engine.unbind();
 }
 
@@ -339,6 +373,66 @@ int main() {
     sender.wait_source(sender.engine, reused_push);
     assert(notices[0] == 24);
     producer.unbind();
+
+    // A key in the kernel sync region names a local counter. The key memory
+    // itself is untouched, and an invalid destination consumes no ticket.
+    alignas(8) uint64_t keys[3]{};
+    const auto key = reinterpret_cast<uintptr_t>(keys);
+    NotificationState sa;
+    sa.init(1, key, UINT32_MAX - 16);
+    sa.init(0, key + 8);
+    std::promise<void> started, proceed;
+    producer.bind(
+        slots, done, {key, sizeof(keys)},
+        [&](const DmaTraceEntry &entry) {
+            assert(entry.sa_notify);
+            if (entry.phase == DmaPhase::Begin) {
+                started.set_value();
+                proceed.get_future().wait();
+            }
+        },
+        &sa
+    );
+    reject({to, from, 1, 4, 0, 0, key + 8});
+    reject({to, from, 1, 4, 0, 0, key + 16});
+    reject({windows[2].base, from, 1, 4, 0, 0, key});
+    assert(!sender.has_tickets(sender.engine, 0));
+    auto keyed = a;
+    keyed.notify_address = key;
+    const auto ticket = sender.submit(sender.engine, 0, keyed);
+    started.get_future().wait();
+    must_reject([&] {
+        sa.init(1, key);
+    });
+    sa.publish(key, 4);
+    try {
+        sa.publish(key, 1);
+        assert(false);
+    } catch (const std::overflow_error &) {}
+    sa.subscribe(0, 1, key, UINT32_MAX, 6);
+    proceed.set_value();
+    sa.wait(0, 1, 6, std::chrono::seconds(3));
+    sender.wait_source(sender.engine, ticket);
+    // A late subscriber still sees the exact sum. A second DMA cannot wrap it.
+    sa.subscribe(1, 1, key, UINT32_MAX, 6);
+    sa.wait(1, 1, 6, std::chrono::milliseconds(0));
+    try {
+        sender.submit(sender.engine, 0, keyed);
+        assert(false);
+    } catch (const std::overflow_error &) {}
+    assert(!sender.has_tickets(sender.engine, 0));
+    producer.unbind();
+
+    // Reverse the order. Only the 12 payload bytes count from the pitched DMA.
+    sa.init(1, key);
+    producer.bind(slots, done, {key, sizeof(keys)}, {}, &sa);
+    sender.wait_source(sender.engine, sender.submit(sender.engine, 0, keyed));
+    sa.subscribe(2, 1, key, 16, 6);
+    sa.publish(key, 4);
+    sa.wait(2, 1, 6, std::chrono::milliseconds(0));
+    assert(keys[0] == 0);
+    producer.unbind();
+
     producer.bind(slots, done, {}, [&](const DmaTraceEntry &e) {
         assert(e.src_device == 8 && e.src_core == 0 && e.dst_device == 11 && e.dst_core == 1);
     });

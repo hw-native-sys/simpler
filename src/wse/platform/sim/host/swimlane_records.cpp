@@ -137,9 +137,11 @@ bool DmaTrace::write(std::ostream &out) const {
             out << ",\"src_offset\":" << e.src_offset << ",\"dst_offset\":" << e.dst_offset << ",\"rows\":" << t.rows
                 << ",\"row_bytes\":" << t.row_bytes << ",\"src_stride_bytes\":" << t.src_stride_bytes
                 << ",\"dst_stride_bytes\":" << t.dst_stride_bytes;
-            if (t.notify_address)
-                out << ",\"dst_counter_offset\":" << t.notify_address - (t.dst - e.dst_offset)
-                    << ",\"notify_op\":\"add_bytes\",\"notify_bytes\":" << t.rows * t.row_bytes;
+            if (t.notify_address) {
+                if (e.sa_notify) out << ",\"sa_key_offset\":" << t.notify_address - sync_base;
+                else out << ",\"dst_counter_offset\":" << t.notify_address - (t.dst - e.dst_offset);
+                out << ",\"notify_op\":\"add_bytes\",\"notify_bytes\":" << t.rows * t.row_bytes;
+            }
         }
         out << '}';
         first = false;

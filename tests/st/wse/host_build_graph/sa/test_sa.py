@@ -39,6 +39,11 @@ def test_sa_collectives(tmp_path, st_platform, st_device_ids, default_dtype, mon
     finally:
         torch.set_default_dtype(previous)
 
+    capture = json.loads((tmp_path / "two_producers" / "chip_swimlane_records.json").read_text())
+    (dma,) = [record for record in capture["dma_records"] if record["phase"] == "submit"]
+    assert (dma["src_core"], dma["dst_core"], dma["notify_bytes"]) == (0, 2, 4096)
+    assert dma["sa_key_offset"] == 16 and "dst_counter_offset" not in dma
+
     for case in ("two_producers", "all_gather", "reduce_sum", "all_to_all"):
         records, _, issues = read_records(tmp_path / case)
         assert not issues

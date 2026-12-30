@@ -232,10 +232,30 @@ separate key and four SRAM slots per round. Both rounds wait for 12,288
 bytes each. An early second-round write cannot overwrite first-round
 data or count toward the first wait.
 
-A notifying DMA updates its destination SRAM counter. Use
-`dma_wait_notify` to wait on that counter. An `sa.wait` observes only
-SA publications. If a consumer uses SA for a DMA result, publish the
-valid bytes to its SA key once the copy has completed.
+### Combining DMA and SA on one counter
+
+In the two-producer example, Core 2 initializes one key in the Device's
+kernel sync region. Core 0 pushes 4,096 bytes from its local SRAM using
+that key. Core 1 writes a separate tile directly from registers and calls
+`sa.publish(key, 4096)` after the store. Only Core 2 subscribes. Its
+8,192-byte wait covers both contributions in either order.
+
+```cpp
+// Core 0 uses <wse/dma.h>. The DMA credits each completed copy.
+auto ticket = wse::dma_submit(args, {dst, src, 1, bytes, 0, 0, key});
+wse::dma_wait_source(args, ticket);
+```
+
+The key identifies the receiving Core's SA counter. The engine checks
+the owner and reserves the payload bytes before accepting the request.
+Pending DMA prevents a reset and counts toward the uint32 limit.
+Only bytes already copied count toward the wait. Publishing the same
+DMA bytes again would double count them. The sender must still consume
+its source ticket.
+
+A [raw DMA counter](sram.md#write-with-notify-and-receiver-subscriptions)
+uses a word in the destination SRAM and a `dma_wait_notify` wait.
+Use that path for transfers across Devices. SA keys belong to one Device Run.
 
 Run the examples from the repository root after building `wsesim`.
 

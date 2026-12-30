@@ -44,13 +44,15 @@ public:
             require_local(core, it->second);
             for (const auto &entry : events_)
                 if (entry.second.address == address) throw std::logic_error("WSE SA counter still has subscribers");
-            cores_.at(core).value(it->second.id) = initial;
+            auto &value = cores_.at(core).value(it->second.id);
+            if (value.pending) throw std::logic_error("WSE SA counter still has pending DMA");
+            value.bytes = initial;
             return;
         }
         auto &home = cores_[core];
         const auto id = home.first + static_cast<uint32_t>(home.arrivals.size());
         if (id >= home.capacity) throw std::length_error("WSE SA counter IDs exhausted");
-        home.arrivals.push_back(initial);
+        home.arrivals.push_back({initial, 0});
         bindings_.emplace(address, WseCounterRef{core, id});
     }
 
@@ -60,8 +62,8 @@ public:
         const auto ref = counter(address);
         auto &home = cores_.at(ref.core);
         auto &value = home.value(ref.id);
-        if (bytes > UINT32_MAX - value) throw std::overflow_error("WSE SA arrival count overflow");
-        value += bytes;
+        value.check(bytes);
+        value.bytes += bytes;
         home.changed.notify_all();
     }
 
@@ -88,7 +90,7 @@ public:
         auto &home = cores_.at(ref.core);
         // Other keys may grow this Core's vector while the mutex is released. The ID stays stable.
         if (!home.changed.wait_for(lock, timeout, [&] {
-                return aborted_ || home.value(ref.id) >= sub.target;
+                return aborted_ || home.value(ref.id).bytes >= sub.target;
             }))
             throw std::runtime_error("WSE SA wait timed out");
         if (aborted_) throw std::runtime_error("WSE SA wait cancelled");
@@ -113,6 +115,29 @@ public:
     }
 
 private:
+    friend class DmaEngine;
+
+    // Reserve only after every fallible DMA submission check. A store cannot
+    // consume the remaining range of a DMA in flight or reset its counter.
+    void reserve_dma(uint32_t destination, uintptr_t address, uint32_t bytes) {
+        std::lock_guard lock(mutex_);
+        const auto ref = counter(address);
+        require_local(destination, ref);
+        auto &value = cores_.at(destination).value(ref.id);
+        value.check(bytes);
+        value.pending += bytes;
+    }
+
+    void arrive_dma(uintptr_t address, uint32_t bytes) {
+        std::lock_guard lock(mutex_);
+        const auto ref = counter(address);
+        auto &home = cores_.at(ref.core);
+        auto &value = home.value(ref.id);
+        value.pending -= bytes;
+        value.bytes += bytes;
+        home.changed.notify_all();
+    }
+
     using EventKey = std::pair<uint32_t, uint32_t>;  // Physical Core and local event.
     struct Subscription {
         uint64_t owner;
@@ -120,11 +145,17 @@ private:
         uint32_t target;
         bool waiting = false;
     };
+    struct Counter {
+        uint32_t bytes, pending;
+        void check(uint32_t increment) const {
+            if (increment > UINT32_MAX - bytes - pending) throw std::overflow_error("WSE SA arrival count overflow");
+        }
+    };
     struct CoreCounters {
         std::condition_variable changed;
         uint32_t first = 0, capacity = MAX_NOTIFY_COUNTERS_PER_CORE;
-        std::vector<uint32_t> arrivals;
-        uint32_t &value(uint32_t id) { return arrivals[id - first]; }
+        std::vector<Counter> arrivals;
+        Counter &value(uint32_t id) { return arrivals[id - first]; }
     };
 
     static void require_local(uint32_t core, WseCounterRef ref) {

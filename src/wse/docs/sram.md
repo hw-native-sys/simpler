@@ -652,8 +652,9 @@ directions. The runtime resolves both addresses against the admitted windows.
 
 Push and pull can access active peer Cores on any Device in the issuing
 Device's GM domain. One SRAM endpoint must belong to the issuing Core.
-The optional counter must reside in the destination Core's application SRAM.
-Kernel sync SRAM, runtime reserves and SRAM in other domains are excluded. Mapped foreign GM remains
+A raw counter must reside in the destination Core's application SRAM.
+A sender can also use an SA key registered by a receiver on the same Device.
+Mapped foreign GM remains
 accessible to direct `TLOAD` only. Trace records identify the issuer and both
 endpoints, with offsets relative to their respective windows. Export Push
 recordings with the matching simulator tools. A reader that assumes every
@@ -690,9 +691,15 @@ Trying to submit with both of the issuing PE's slots occupied reports an error.
 
 ### Write with notify and receiver subscriptions
 
-Set `DmaTransfer::notify_address` to the absolute address of a naturally
-aligned `uint32_t` in the same application SRAM window as `dst`. Zero disables
-notification. The counter must be disjoint from all payload rows. A stride
+Zero in `DmaTransfer::notify_address` disables notification. An 8-byte key
+from the Device's kernel sync region lets [DMA and SA share a counter](collectives.md#combining-dma-and-sa-on-one-counter).
+The receiver calls `sa.init(key)` before submission, then uses `sa.subscribe`
+and `sa.wait`. The engine never writes the key's memory. An unregistered
+key or a key on the wrong Core fails before the DMA takes a slot.
+
+For a raw DMA counter, set `notify_address` to the absolute address of a
+naturally aligned `uint32_t` in the same application SRAM window as `dst`.
+The counter must be disjoint from all payload rows. A stride
 gap can hold a counter if all four bytes fit. Push, pull and GM prefetch
 use the same rule. The tag-free submission path needs only a `DmaTransfer`.
 
@@ -986,7 +993,8 @@ For an example with two issuers and a strided request, run
 DMA records identify the destination Core and Device. The issuer's
 `completion_sync_offset` identifies the event slot relative to its chip sync SRAM base. For a notified transfer,
 `notify_op` is `add_bytes` and `dst_counter_offset` is relative to the destination
-Core's application SRAM base. `notify_bytes` reports the total contribution of
+Core's application SRAM base. An SA key uses `sa_key_offset` relative to
+the kernel sync base. `notify_bytes` reports the total contribution of
 the request across all copies. Kernel sync words have a separate address space.
 
 The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.

@@ -80,6 +80,7 @@ def run(platform, device, output):
             args.add_scalar(operation)
             config = CallConfig()
             config.output_prefix = str(output / name)
+            config.enable_chip_swimlane = 1
             worker.run(handle, args, config)
             worker.copy_from(actual, result)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)

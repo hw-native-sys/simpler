@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include <pto/pto-inst.hpp>
+#include <wse/dma.h>
 #include "inbox.h"
 #include "tensor.h"
 
@@ -45,13 +46,26 @@ void send(const wse::SaHandle &sa, Inbox dst, unsigned rank, Tile &tile, bool re
     if (remote) sa.publish(dst.key, TileBytes);
 }
 
-void two_producers(const wse::SaHandle &sa, Inbox dst, unsigned rank, float *input, float *output) {
+void two_producers(const wse::SaHandle &sa, const int64_t *args, unsigned rank, float *input, float *output) {
+    const auto dst = inbox(args, 2);
     if (rank < 2) {
         Tile lhs, rhs, sum;
         pto::TLOAD(lhs, slot(input, rank));
         pto::TLOAD(rhs, slot(input, rank + 2));
         pto::TADD(sum, lhs, rhs);
-        send(sa, dst, rank, sum);
+        if (rank == 0) {
+            // Stage in local SRAM and let the DMA contribute the first tile.
+            auto *local = inbox(args, rank).data;
+            auto staging = slot(local, 0);
+            pto::TSTORE(staging, sum);
+            const auto src = reinterpret_cast<uintptr_t>(local);
+            const auto target = reinterpret_cast<uintptr_t>(dst.data);
+            const auto ticket = wse::dma_submit(args, {target, src, 1, TileBytes, 0, 0, dst.key});
+            wse::dma_wait_source(args, ticket);
+        } else {
+            // Core 1 publishes the second tile after its synchronous store.
+            send(sa, dst, rank, sum);
+        }
     } else if (rank == 2) {
         sa.subscribe(dst.key, 2 * TileBytes, Event);
         sa.wait(Event);
@@ -115,7 +129,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *input = data(args[0]), *output = data(args[5]);
     switch (operation) {
     case Operation::TwoProducers:
-        two_producers(sa, inbox(args, 2), rank, input, output);
+        two_producers(sa, args, rank, input, output);
         break;
     case Operation::AllGather:
         all_gather(sa, args, rank, input, output);
