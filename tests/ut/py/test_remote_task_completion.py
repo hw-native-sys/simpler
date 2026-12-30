@@ -506,13 +506,15 @@ def _l2_executor_setup(monkeypatch, platform, runtime):
     return worker, spec, topology
 
 
-def _l2_command_stream(monkeypatch, fault, handoff, cancelled, *, expect_host_none):
+def _l2_command_stream(monkeypatch, fault, handoff, cancelled, *, expect_host_none, staged_backing=None):
     output = ctypes.create_string_buffer(b"successor")
 
     def materialize(payload, *_args, host_writebacks, chip_host_none, **_kwargs):
         assert chip_host_none is expect_host_none
-        if handoff and payload == b"next":
+        if (handoff or staged_backing is not None) and payload == b"next":
             host_writebacks.append(SimpleNamespace(base=ctypes.addressof(output), nbytes=len(output.value)))
+            if staged_backing is not None:
+                return TaskArgs(), [staged_backing]
         return TaskArgs(), []
 
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
@@ -548,6 +550,101 @@ def _l2_command_stream(monkeypatch, fault, handoff, cancelled, *, expect_host_no
     monkeypatch.setattr(mpi_direct_runtime, "_receive_frame", receive)
     monkeypatch.setattr(mpi_direct_runtime._ExecutorChannel, "_send", send)
     return output, replies, incoming, enqueue
+
+
+@pytest.mark.parametrize("outcome", ["drained", "late_front_cancel", "front_complete", "unconfirmed"])
+def test_mpi_cancel_communicating_successor_keeps_front_progress(monkeypatch, outcome):
+    from simpler.worker import RunHandle  # noqa: PLC0415
+
+    worker, spec, topology = _l2_executor_setup(monkeypatch, "a5sim", "host_build_graph")
+    backing = Mock()
+    output, replies, incoming, enqueue = _l2_command_stream(
+        monkeypatch, "", False, False, expect_host_none=True, staged_backing=backing
+    )
+    owner = Worker(WorkerSpec(2, device_id=0), platform="a5sim")
+    front, successor = RunHandle(owner, 1, ()), RunHandle(owner, 2, ())
+    active = Mock(launched=True)
+    native = Mock(
+        launched=False,
+        preparation_disposition=SimpleNamespace(name="NATIVE_PREPARED"),
+        _owner_recovery_required=outcome == "unconfirmed",
+        lane_poisoned=False,
+    )
+    owner._accept_l2_run(1, active, front)
+    owner._accept_l2_run(2, native, successor)
+    worker._chip_run_for.side_effect = owner._chip_run_for
+    cancel_front, cancel_next = Mock(), Mock()
+    worker._submit_cancellable_l2.side_effect = [(front, cancel_front), (successor, cancel_next)]
+
+    def activate():
+        native.launched = True
+        fast.sendall(b"B")
+        with pytest.raises(BlockingIOError):
+            fast.recv(1)
+
+    def poll_front(_timeout):
+        if not replies:
+            enqueue(FrameType.TASK_STAGE, 9, b"next")
+        elif not native.launched:
+            assert replies[-1].payload == bytes([StageAck.PREPARED])
+            enqueue(FrameType.TASK_LAUNCH, 9)
+        elif not cancel_next.called:
+            # The slow peer fails Prepare only once the fast peer is waiting for a response.
+            assert slow.recv(1) == b"B"
+            enqueue(FrameType.TASK_CANCEL, 9)
+            if outcome == "late_front_cancel":
+                enqueue(FrameType.PEER_CANCEL, 1)
+            return outcome == "front_complete"
+        elif not incoming:
+            return True
+        return False
+
+    def wait_next(timeout):
+        # A native FIFO wait on B blocks on A. A late PEER_CANCEL for A
+        # must still reach its owner while B retires.
+        if not front.finalized or not cancel_next.called:
+            assert timeout >= 0, "unbounded successor wait blocks front cancellation"
+            return False
+        assert fast.recv(1) == b""
+        worker.release_buffer.assert_not_called()
+        raise RuntimeError("peer failed during Prepare")
+
+    def check_release(_backing):
+        assert successor.finalized
+        assert replies[-1].header.frame_type == FrameType.COMPLETION
+
+    worker.release_buffer.side_effect = check_release
+    active.wait.side_effect = poll_front
+    native.activate.side_effect = activate
+    native.wait.side_effect = wait_next
+    fast, slow = socket.socketpair()
+    with fast, slow:
+        fast.setblocking(False)
+        slow.setblocking(False)
+        cancel_next.side_effect = lambda: fast.shutdown(socket.SHUT_RD)
+        with (
+            pytest.raises(RuntimeError, match="peer failed during Prepare")
+            if outcome == "unconfirmed"
+            else contextlib.nullcontext()
+        ):
+            assert mpi_direct_runtime._run_executor(None, None, topology, 1, spec, worker) == 0
+    cancel_next.assert_called_once_with()
+    native.abandon.assert_not_called()
+    assert cancel_front.called == (outcome == "late_front_cancel")
+    assert front.finalized and successor.finalized
+    assert owner._source_context_failed == (outcome == "unconfirmed")
+    with pytest.raises(RuntimeError, match="peer failed during Prepare"):
+        successor.wait()
+    expected = [(FrameType.TASK_PROGRESS, 1), (FrameType.TASK_STAGE_ACK, 9), (FrameType.COMPLETION, 1)]
+    if outcome == "unconfirmed":
+        worker.release_buffer.assert_not_called()
+    else:
+        worker.release_buffer.assert_called_once_with(backing)
+        expected.append((FrameType.TASK_STAGE_ACK, 9))
+        assert replies[-1].payload == bytes([StageAck.CANCELLED])
+    assert [(r.header.frame_type, r.header.sequence) for r in replies] == expected
+    assert struct.unpack_from("<i", replies[2].payload, 8)[0] == 0
+    assert output.value not in replies[2].payload
 
 
 @pytest.mark.parametrize(

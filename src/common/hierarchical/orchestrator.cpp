@@ -81,7 +81,10 @@ bool matches_mpi_member(
         return false;
     const int32_t chip = task.target_worker_id(member);
     const auto *worker = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, chip);
-    if (!worker || worker->caps().kind != WorkerEndpointKind::REMOTE_L2) return false;
+    if (!worker) return false;
+    const auto &caps = worker->caps();
+    if (caps.kind != WorkerEndpointKind::REMOTE_L2 || !caps.supports_frame_staging || caps.max_inflight_tasks < 2)
+        return false;
     // Submission validates Device references and pins shared Host mappings.
     // The endpoint withholds native preparation until each Host FD is imported.
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
@@ -1563,18 +1566,17 @@ bool Orchestrator::comm_allows_early_launch_locked(const RunState &successor, si
         if (index == 1 && first != runs_.end() && !successor.ordered_chips.empty() && manager_ &&
             first->second->ordered_chips == successor.ordered_chips &&
             first->second->ordered_mpi_domain == successor.ordered_mpi_domain) {
-            // Each local chip queues behind its accepted predecessor regardless
-            // of how the caller partitioned the targets into submissions.
-            if (!successor.ordered_mpi_domain) {
-                const auto can_queue_locally = [&](int32_t id) {
-                    const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
-                    if (!worker) return false;
-                    const auto &caps = worker->caps();
-                    return caps.is_local_chip() && caps.supports_frame_staging && caps.max_inflight_tasks >= 2;
-                };
-                if (std::all_of(successor.ordered_chips.begin(), successor.ordered_chips.end(), can_queue_locally))
-                    return true;
-            }
+            // Each MPI member proved staging capacity when the run was sealed.
+            // TASK_LAUNCH still requires that L2's own native TASK_STAGE receipt.
+            if (successor.ordered_mpi_domain) return true;
+            const auto can_queue_locally = [&](int32_t id) {
+                const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
+                if (!worker) return false;
+                const auto &caps = worker->caps();
+                return caps.is_local_chip() && caps.supports_frame_staging && caps.max_inflight_tasks >= 2;
+            };
+            if (std::all_of(successor.ordered_chips.begin(), successor.ordered_chips.end(), can_queue_locally))
+                return true;
             const auto native_staged = [&](int32_t id) {
                 auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id);
                 return worker && worker->native_staged(successor.id);

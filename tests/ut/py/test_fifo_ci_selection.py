@@ -121,7 +121,7 @@ def test_a5_peer_reads_require_local_fabric_only_for_local_allocations():
     forms = ("explicit", "single", "template")
     prefix = f"{_FIFO}/test_mpi_retained_peer.py"
     local = _collect_fifo_nodes("--manual", "only", "-m", "direct_mpi and requires_capability", platform="a5")
-    assert local == [
+    assert local == [f"{prefix}::test_mpi_prepare_failure_during_peer_read"] + [
         f"{prefix}::{name}[a5-{form}]"
         for name in ("test_mpi_same_domain_peer_enqueue_and_result", "test_mpi_two_root_requests_one_subtree")
         for form in forms

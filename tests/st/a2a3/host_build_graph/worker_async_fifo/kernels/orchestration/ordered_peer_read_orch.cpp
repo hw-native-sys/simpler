@@ -19,18 +19,18 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    rt_set_outer_calendar_hash(0);
-    // The L2 observer replaces its control marker with 1 (A) or 2 (B).
-    // Without the observer the marker is invalid. Never forward it to the AIV.
+    // Phase 3 builds B without the mandatory A5 calendar hash so native
+    // Prepare refuses it. Never forward an undecoded control marker.
     const auto phase = args.scalar(1);
-    if (phase > 2) return;
+    if (phase != 3) rt_set_outer_calendar_hash(0);
+    if (phase > 3) return;
     CoreTaskArgs copy;
     copy.add_input(args.tensor(0).ref());
     copy.add_output(args.tensor(1).ref());
     copy.add_inout(args.tensor(2).ref());
     copy.add_inout(args.tensor(3).ref());
     copy.add_scalar(args.scalar(0));
-    copy.add_scalar(phase);
+    copy.add_scalar(phase == 3 ? 2 : phase);
     rt_submit_aiv_task(0, copy);
 }
 

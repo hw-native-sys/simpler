@@ -10,6 +10,7 @@
 
 import json
 import os
+from contextlib import contextmanager
 from itertools import product
 from pathlib import Path
 
@@ -81,16 +82,8 @@ def _check_cleanup(capfd, roles):
     return reports
 
 
-@scene_level(SceneTestLevel.NODE)
-@pytest.mark.runtime("host_build_graph")
-@pytest.mark.device_count(2)
-@pytest.mark.direct_mpi
-@pytest.mark.precompile(prepare=_peer_read)
-@pytest.mark.manual(["a2a3", "a5"])
-@pytest.mark.parametrize("submission", _LOCAL_SUBMISSIONS)
-def test_mpi_same_domain_peer_enqueue_and_result(
-    st_platform, st_device_ids, require_mpi, monkeypatch, submission, capfd
-):
+@contextmanager
+def _local_peer_worker(st_platform, st_device_ids, require_mpi, monkeypatch, capfd):
     require_mpi(native=True, default_mpich=True)
     chip = _peer_read(st_platform)
     _observe_ranks(monkeypatch, Path(__file__).parent)
@@ -106,8 +99,86 @@ def test_mpi_same_domain_peer_enqueue_and_result(
         handle = worker.register(chip)
         worker.init()
         verify_l2_transport(worker, "mpi", 2)
-        _exercise_peer_reads(worker, handle, (submission, submission))
+        yield worker, handle
     _check_cleanup(capfd, ("L3", "L2", "L2"))
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=_peer_read)
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("submission", _LOCAL_SUBMISSIONS)
+def test_mpi_same_domain_peer_enqueue_and_result(
+    st_platform, st_device_ids, require_mpi, monkeypatch, submission, capfd
+):
+    with _local_peer_worker(st_platform, st_device_ids, require_mpi, monkeypatch, capfd) as (worker, handle):
+        _exercise_peer_reads(worker, handle, (submission, submission))
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a5"])
+@pytest.mark.requires_capability("a5_fabric")
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(2)
+@pytest.mark.direct_mpi
+@pytest.mark.precompile(prepare=_peer_read)
+@pytest.mark.manual
+def test_mpi_prepare_failure_during_peer_read(st_platform, st_device_ids, require_mpi, monkeypatch, capfd):
+    with _local_peer_worker(st_platform, st_device_ids, require_mpi, monkeypatch, capfd) as (worker, handle):
+        _exercise_prepare_failure(worker, handle)
+
+
+def _exercise_prepare_failure(worker, handle):
+    domain = None
+    completions = []
+
+    def allocate(orch, *_):
+        nonlocal domain
+        domain = _allocate_peer(orch, True)
+        _initialize_peer(orch, domain, True)
+
+    def graph(slot):
+        def submit(orch, _args, cfg):
+            results = [
+                domain.member(rank).buffers[f"result{slot}"].tensor((PEER_COUNT,), DataType.FLOAT32) for rank in _RANKS
+            ]
+            markers = [signals.marker(slot, rank, fail_prepare=slot == 1 and rank == 1) for rank in _RANKS]
+            _submit_peer(orch, handle, cfg, domain, slot, "explicit", results, markers)
+
+        return submit
+
+    worker.run(worker.register(allocate, kind="orch"))
+    try:
+        with PeerGates("127.0.0.1", ("explicit", "explicit")) as signals:
+            first = worker.submit(worker.register(graph(0), kind="orch"))
+            signals.await_launch(0)
+            signals.await_entry(0)
+            signals.release(0, ranks=(1,))
+            signals.await_verification(0, ranks=(1,))
+
+            second = worker.submit(worker.register(graph(1), kind="orch"), completion_callback=completions.append)
+            signals.await_launch(1, ranks=(0,))
+            assert not first.done and not second.done
+            signals.release(0, ranks=(0,))
+            signals.await_verification(0, ranks=(0,))
+            # The AIV reaches this gate only after eight peer loads and stores.
+            signals.await_entry(1, ranks=(0,))
+            first.result(timeout=6)
+            domain.release()
+            assert domain.released and not domain.freed
+            signals.release(1, ranks=(1,))
+            signals.await_refusal(1, rank=1)
+            assert not second.done and not domain.freed
+            signals.release(1, ranks=(0,))
+            with pytest.raises(RuntimeError, match="prepare_native_run failed"):
+                second.result(timeout=30)
+            assert len(completions) == 1 and completions[0] is not None
+            signals.await_verification(1, ranks=(0,))
+            assert domain.freed
+    finally:
+        domain.release()
 
 
 @scene_level(SceneTestLevel.NETWORK1)

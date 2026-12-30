@@ -4141,32 +4141,30 @@ struct ThreeChipEarlyLaunchProgressSchedulerFixture : public EarlyLaunchProgress
 
 struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture {
     WorkerEndpointKind endpoint_kind() const override { return WorkerEndpointKind::REMOTE_L2; }
-    uint8_t outputs[2][2]{};
+    uint8_t outputs[2][3]{};
+    std::shared_ptr<TaskCompletion> group_completion;
 
-    enum class Form { Singles, Group, ReversedGroup };
+    enum class Form { Singles, Group, ReversedGroup, Mixed };
     Form predecessor = Form::Singles;
     Form successor = Form::Singles;
 
-    RunId submit_mpi_pair(Form form, uint64_t generation, bool held, bool stale_binding = false) {
+    RunId submit_mpi_run(Form form, uint64_t generation, bool held, bool stale_binding = false) {
         const RunId run = orchestrator.begin_run(held, /*enqueue_before_success=*/held);
         std::vector<int32_t> chips{0, 1};
         if (form == Form::ReversedGroup) std::reverse(chips.begin(), chips.end());
         std::vector<TaskArgs> members(chips.size());
         std::vector<RemoteTaskArgsSidecar> sidecars(chips.size());
-        for (size_t i = 0; i < chips.size(); ++i) {
-            const int32_t chip = chips[i];
-            auto &args = members[i];
-            auto &sidecar = sidecars[i];
+        const auto bind = [&](int32_t chip, TaskArgs &args, RemoteTaskArgsSidecar &sidecar) {
             // The endpoint consumes only scheduling events. Use distinct stand-in
             // descriptors for a Device input and a previously imported Host output.
-            const uint64_t id = 4 * run + static_cast<uint64_t>(chip);
+            const uint64_t id = 6 * run + static_cast<uint64_t>(chip);
             auto input = wire_tensor(id);
             input.buffer.backend_kind = static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR);
             input.buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
             input.buffer.body_len = 0;
             std::memset(input.buffer.body, 0, sizeof(input.buffer.body));
             args.add_tensor(input, TensorArgType::INPUT);
-            auto output = wire_tensor(id + 2);
+            auto output = wire_tensor(id + 3);
             output.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
             output.buffer.body_len = BACKEND_ADDRESS_BODY_BYTES;
             std::memset(output.buffer.body, 0, sizeof(output.buffer.body));
@@ -4184,12 +4182,22 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
             sidecar.host_fds = {-1, 2};
             const auto bound_generation = stale_binding && chip == 1 ? generation + 1 : generation;
             sidecar.domain_contexts.push_back({{1}, 71, bound_generation, static_cast<uint32_t>(chip), 0});
-            if (form == Form::Singles) orchestrator.submit_next_level(C(1), args, config, chip, {chip}, sidecar);
+        };
+        for (size_t i = 0; i < chips.size(); ++i) {
+            bind(chips[i], members[i], sidecars[i]);
+            if (form == Form::Singles)
+                orchestrator.submit_next_level(C(1), members[i], config, chips[i], {chips[i]}, sidecars[i]);
         }
         if (form != Form::Singles) {
             orchestrator.submit_next_level_group(
-                C(1), std::move(members), config, chips, {{chips[0]}, {chips[1]}}, sidecars
+                C(1), std::move(members), config, chips, {{chips[0]}, {chips[1]}}, sidecars, group_completion
             );
+        }
+        if (form == Form::Mixed) {
+            TaskArgs args;
+            RemoteTaskArgsSidecar sidecar;
+            bind(2, args, sidecar);
+            orchestrator.submit_next_level(C(1), args, config, 2, {2}, sidecar);
         }
         const RunState::DomainIdentity domain{std::array<uint8_t, 8>{1}, 71, generation};
         orchestrator.seal_run_resources(run, {}, /*complete=*/false, /*runtime_resources_retained=*/true, domain);
@@ -4197,16 +4205,15 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
         return run;
     }
 
-    void prepare_mpi_successor(uint64_t generation, bool held = false, bool stale_binding = false) {
+    void submit_mpi_successor(uint64_t generation, bool held = false, bool stale_binding = false) {
         orchestrator.set_comm_execution_fence(71, true);
-        first = submit_mpi_pair(predecessor, 1, false);
+        first = submit_mpi_run(predecessor, 1, false);
         for (auto *endpoint : endpoints)
             ASSERT_TRUE(endpoint->wait_submitted(1));
-        second = submit_mpi_pair(successor, generation, held, stale_binding);
+        second = submit_mpi_run(successor, generation, held, stale_binding);
         for (auto *endpoint : endpoints) {
             ASSERT_TRUE(endpoint->wait_submitted(2));
             ASSERT_TRUE(endpoint->submitted().back().prepare_only);
-            endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
         }
         if (successor != Form::Singles) {
             const auto left = endpoint0->submitted().back();
@@ -4215,13 +4222,55 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
             EXPECT_EQ(left.group_index, successor == Form::ReversedGroup ? 1 : 0);
             EXPECT_EQ(right.group_index, successor == Form::ReversedGroup ? 0 : 1);
         }
+    }
+
+    void prepare_mpi_successor(uint64_t generation, bool held = false, bool stale_binding = false) {
+        ASSERT_NO_FATAL_FAILURE(submit_mpi_successor(generation, held, stale_binding));
+        for (auto *endpoint : endpoints)
+            endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
         orchestrator.wait_run_accepted(first);
         ASSERT_NO_FATAL_FAILURE(stage_chip(0));
-        expect_no_early_activation();
+    }
+
+    void accept_fast_chip() {
+        ASSERT_TRUE(endpoint0->wait_activated(second));
+        EXPECT_TRUE(endpoint0->activation_while_older_run_outstanding(second));
+        EXPECT_EQ(endpoint1->activation_attempts(second), 0u);
+        endpoint0->emit(WorkerProgressKind::ACCEPTED, endpoint0->submitted().back());
+        scheduler.invoke([] {});
+        EXPECT_EQ(accepts.load(), static_cast<int>(endpoints.size()) + 1);
+        EXPECT_FALSE(orchestrator.run_accepted(second));
+    }
+
+    void finish_slow_chip_and_drain() {
+        EXPECT_EQ(endpoint1->activation_attempts(second), 0u);
+        ASSERT_NO_FATAL_FAILURE(stage_chip(1));
+        ASSERT_TRUE(endpoint1->wait_activated(second));
+        EXPECT_TRUE(endpoint1->activation_while_older_run_outstanding(second));
+        endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted().back());
+        scheduler.invoke([] {});
+        EXPECT_TRUE(orchestrator.run_activation_authorized(second));
+        ASSERT_TRUE(orchestrator.run_accepted(second));
+        EXPECT_FALSE(orchestrator.run_done(first));
+        for (auto *endpoint : endpoints) {
+            endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().front());
+            endpoint->emit(WorkerProgressKind::COMPLETED, endpoint->submitted().back());
+        }
+        for (RunId run : {first, second}) {
+            ASSERT_TRUE(orchestrator.wait_run_for(run, 3.0));
+            orchestrator.release_run(run);
+        }
+    }
+
+    void check_independent_launch() {
+        ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
+        ASSERT_NO_FATAL_FAILURE(accept_fast_chip());
+        finish_slow_chip_and_drain();
     }
 
     void check_stale_binding() {
         ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/false, /*stale_binding=*/true));
+        expect_no_early_activation();
         ASSERT_NO_FATAL_FAILURE(stage_chip(1));
         expect_no_early_activation();
         finish_first(1);
@@ -4232,6 +4281,7 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
 
     void check_success_dependency() {
         ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1, /*held=*/true));
+        expect_no_early_activation();
         ASSERT_NO_FATAL_FAILURE(stage_chip(1));
         EXPECT_TRUE(orchestrator.held_enqueue_run_ids().empty());
         expect_no_early_activation();
@@ -4245,13 +4295,34 @@ struct DirectMpiEarlyLaunchFixture : public EarlyLaunchProgressSchedulerFixture 
     }
 };
 
-TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainActivatesAfterAllNativePreparations) {
-    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
-    activate_and_drain();
+TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainActivatesEachChipAsItPrepares) { check_independent_launch(); }
+
+struct SingleSlotDirectMpiEarlyLaunchFixture : DirectMpiEarlyLaunchFixture {
+    std::vector<uint32_t> endpoint_capacities() const override { return {2, 1}; }
+};
+
+TEST_F(SingleSlotDirectMpiEarlyLaunchFixture, PeerWithoutSuccessorCapacityKeepsFifoOrder) {
+    orchestrator.set_comm_execution_fence(71, true);
+    first = submit_mpi_run(Form::Singles, 1, false);
+    for (auto *endpoint : endpoints) {
+        ASSERT_TRUE(endpoint->wait_submitted(1));
+        endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+    }
+    orchestrator.wait_run_accepted(first);
+    second = submit_mpi_run(Form::Singles, 1, false);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    expect_no_early_activation();
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+    finish_first(1);
+    ASSERT_TRUE(endpoint0->wait_activated(second));
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    drain();
 }
 
 TEST_F(DirectMpiEarlyLaunchFixture, DifferentGenerationWaitsForPromotion) {
     ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(2));
+    expect_no_early_activation();
     ASSERT_NO_FATAL_FAILURE(stage_chip(1));
     expect_no_early_activation();
     finish_first(1);
@@ -4264,23 +4335,90 @@ TEST_F(DirectMpiEarlyLaunchFixture, StaleBindingOnOneChipPreventsEarlyActivation
 
 TEST_F(DirectMpiEarlyLaunchFixture, MatchingDomainHonorsSuccessDependency) { check_success_dependency(); }
 
-TEST_F(DirectMpiEarlyLaunchFixture, ReversedGroupActivatesAfterBothMembersPrepare) {
+TEST_F(DirectMpiEarlyLaunchFixture, ReversedGroupActivatesEachChipAsItPrepares) {
     predecessor = Form::Group;
     successor = Form::ReversedGroup;
-    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
-    activate_and_drain();
+    check_independent_launch();
 }
 
 TEST_F(DirectMpiEarlyLaunchFixture, GroupCanActivateBehindSingles) {
     successor = Form::ReversedGroup;
-    ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
-    activate_and_drain();
+    check_independent_launch();
 }
 
 TEST_F(DirectMpiEarlyLaunchFixture, SinglesCanActivateBehindGroup) {
     predecessor = Form::ReversedGroup;
+    check_independent_launch();
+}
+
+struct MixedDirectMpiEarlyLaunchFixture : DirectMpiEarlyLaunchFixture {
+    std::vector<uint32_t> endpoint_capacities() const override { return {2, 2, 2}; }
+};
+
+TEST_F(MixedDirectMpiEarlyLaunchFixture, GroupMemberAndSingleCanLaunchAfterLastPredecessorAcceptance) {
+    predecessor = successor = Form::Mixed;
+    ASSERT_NO_FATAL_FAILURE(submit_mpi_successor(1));
+    auto *single = endpoints[2];
+    ASSERT_NE(endpoint0->submitted().back().task_slot, single->submitted().back().task_slot);
+    for (auto *endpoint : {endpoint0, single})
+        endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
+    endpoint1->emit_staged(endpoint1->submitted().back(), MailboxPreparationDisposition::VALIDATED_ONLY);
+    ASSERT_NO_FATAL_FAILURE(stage_chip(0));
+    ASSERT_NO_FATAL_FAILURE(stage_chip(2));
+    ASSERT_FALSE(orchestrator.run_accepted(first));
+    expect_no_early_activation();
+    EXPECT_EQ(single->activation_attempts(second), 0u);
+
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, endpoint1->submitted().front());
+    ASSERT_NO_FATAL_FAILURE(accept_fast_chip());
+    ASSERT_TRUE(single->wait_activated(second));
+    EXPECT_TRUE(single->activation_while_older_run_outstanding(second));
+    single->emit(WorkerProgressKind::ACCEPTED, single->submitted().back());
+    scheduler.invoke([] {});
+    EXPECT_EQ(accepts.load(), 5);
+    finish_slow_chip_and_drain();
+}
+
+TEST_F(DirectMpiEarlyLaunchFixture, PeerPrepareFailureCancelsLaunchedMemberAndKeepsGroupUntilDrain) {
+    successor = Form::ReversedGroup;
+    group_completion = std::make_shared<TaskCompletion>();
     ASSERT_NO_FATAL_FAILURE(prepare_mpi_successor(1));
-    activate_and_drain();
+    ASSERT_NO_FATAL_FAILURE(accept_fast_chip());
+    // The fast chip has accepted its communication work but cannot finish without its peer.
+    const auto fast = endpoint0->submitted().back();
+    endpoint1->emit(WorkerProgressKind::COMPLETED, endpoint1->submitted().front());
+    scheduler.invoke([] {});
+    endpoint1->emit_failure(endpoint1->submitted().back(), "peer prepare failed");
+    scheduler.invoke([] {});
+    EXPECT_EQ(endpoint0->cancelled_run.load(), second);
+    EXPECT_EQ(endpoint1->activation_attempts(second), 0u);
+    EXPECT_TRUE(orchestrator.run_failed(second));
+    EXPECT_FALSE(group_completion->done());
+    ASSERT_NE(allocator.slot_state(fast.task_slot), nullptr);
+    EXPECT_EQ(allocator.slot_state(fast.task_slot)->group_terminal_count.load(), 1);
+
+    endpoint0->emit(WorkerProgressKind::COMPLETED, endpoint0->submitted().front());
+    ASSERT_TRUE(orchestrator.wait_run_for(first, 3.0));
+    orchestrator.release_run(first);
+    scheduler.invoke([] {});
+    ASSERT_NE(allocator.slot_state(fast.task_slot), nullptr);
+    EXPECT_EQ(allocator.slot_state(fast.task_slot)->run_id, second);
+    EXPECT_FALSE(orchestrator.run_done(second));
+    EXPECT_THROW(orchestrator.release_run(second), std::logic_error);
+    EXPECT_EQ(consumed.load(), 2);
+    endpoint0->emit_failure(fast, "communication cancelled");
+    EXPECT_THROW((void)group_completion->wait(3.0), std::runtime_error);
+    try {
+        (void)orchestrator.wait_run_for(second, 3.0);
+        FAIL() << "the successor must report the preparation error";
+    } catch (const std::runtime_error &err) {
+        EXPECT_NE(std::string(err.what()).find("peer prepare failed"), std::string::npos) << err.what();
+    }
+    EXPECT_EQ(terminals.load(), 4);
+    EXPECT_EQ(consumed.load(), 3);
+    orchestrator.release_run(second);
+    scheduler.invoke([] {});
+    EXPECT_EQ(allocator.slot_state(fast.task_slot), nullptr);
 }
 
 TEST_F(DirectMpiEarlyLaunchFixture, StaleBindingOnSecondGroupMemberBlocksBothActivations) {
@@ -4297,7 +4435,7 @@ TEST_F(DirectMpiEarlyLaunchFixture, GroupHonorsSuccessDependency) {
 
 TEST_F(DirectMpiEarlyLaunchFixture, ColdFdOnLastMemberKeepsEntireGroupAtFifoHead) {
     orchestrator.set_comm_execution_fence(71, true);
-    first = submit_mpi_pair(Form::Singles, 1, false);
+    first = submit_mpi_run(Form::Singles, 1, false);
     for (auto *endpoint : endpoints) {
         ASSERT_TRUE(endpoint->wait_submitted(1));
         endpoint->emit(WorkerProgressKind::ACCEPTED, endpoint->submitted().front());
@@ -4307,7 +4445,7 @@ TEST_F(DirectMpiEarlyLaunchFixture, ColdFdOnLastMemberKeepsEntireGroupAtFifoHead
     uint64_t before;
     scheduler.invoke([&] {
         before = preparable_run_query_count.load();
-        second = submit_mpi_pair(Form::ReversedGroup, 1, false);
+        second = submit_mpi_run(Form::ReversedGroup, 1, false);
     });
     ASSERT_TRUE(wait_for_preparable_scan(before));
     EXPECT_GT(endpoint0->group_fd_checks.load(), 0u);
