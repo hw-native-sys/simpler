@@ -624,6 +624,16 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The descriptor stays pinned by the synchronous caller through the import reply.
+struct HostCopySource {
+    int socket;
+    int fd;
+    CanonicalIdentity identity;
+    uint64_t size;
+    uint8_t access;
+    bool allow_import;
+};
+
 class WorkerEndpoint {
 public:
     virtual ~WorkerEndpoint() = default;
@@ -724,6 +734,7 @@ public:
     virtual RemoteBufferHandle control_remote_import(
         int32_t importer_worker_id, const RemoteBufferExport &export_desc, uint32_t requested_access_flags
     );
+    virtual bool control_import_host_fd(const HostCopySource &host);
     virtual void control_remote_release_import(const RemoteBufferHandle &handle);
     virtual std::vector<uint8_t>
     control_remote_domain(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes);
@@ -1110,6 +1121,7 @@ public:
     RemoteBufferHandle control_remote_import(
         int32_t importer_worker_id, const RemoteBufferExport &export_desc, uint32_t requested_access_flags
     );
+    bool control_import_host_fd(const HostCopySource &host);
     void control_remote_release_import(const RemoteBufferHandle &handle);
     std::vector<uint8_t>
     control_remote_domain(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes);

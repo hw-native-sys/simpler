@@ -2119,6 +2119,163 @@ def _subworker_disconnect_case():
             worker.close()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="local MPI FD channel")
+@pytest.mark.parametrize("upload", [False, True])
+def test_lost_host_copy_fences_storage_until_peer_drain(upload):
+    from _task_interface import _HostCopyUnconfirmed  # noqa: PLC0415
+
+    parent, peer = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    parent.setblocking(False)
+    size = wire.MAX_INLINE_PAYLOAD_BYTES + 1
+    with _mpi_buffer_session(3) as (worker, native), parent, peer:
+        worker._mpi_host_links[0] = parent
+        host = worker.create_buffer(size)
+        device = Mock(_remote_ref=(7, 1), _owner_slot=0)
+        native.import_copy_host_fd.return_value = True
+
+        def copy():
+            worker._copy_mpi_device_buffer(device, host, 0, 0, size, to_device=upload)
+
+        class RefusePin(dict):
+            def __setitem__(self, key, value):
+                raise MemoryError("pin refused")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(worker, "_pending_host_copies", RefusePin())
+            with pytest.raises(MemoryError, match="pin refused"):
+                copy()
+            native.remote_l2_memory_control.assert_not_called()
+
+        # A validated error reply ends the borrow. The next call may retry.
+        native.remote_l2_memory_control.side_effect = RuntimeError("confirmed failure")
+        with pytest.raises(RuntimeError, match="confirmed failure"):
+            copy()
+        native.remote_l2_memory_control.side_effect = _HostCopyUnconfirmed("lost reply")
+        with pytest.raises(_HostCopyUnconfirmed):
+            copy()
+        with pytest.raises(BufferError):
+            host.host_view()
+        with pytest.raises(BufferError):
+            worker.release_buffer(host)
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            worker.close()
+        assert not host.closed
+        peer.close()
+        worker.close()
+        assert not worker._pending_host_copies
+        assert parent.fileno() < 0
+        assert host.closed
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux Host descriptors")
+def test_distinct_mpi_copy_commands():
+    commands = wire.ControlName
+    assert len(commands.__members__) == len(commands)
+    assert [commands(i).name for i in (51, 52, 53, 55, 62)] == [
+        "OPEN_HOST_INOUT",
+        "CLOSE_HOST_INOUT",
+        "TAKE_HOST_CHUNK",
+        "ZERO_HOST_RANGE",
+        "COPY_HOST_FD",
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="local MPI FD channel")
+@pytest.mark.parametrize("late_close", [False, True])
+def test_single_import_rolls_back_before_publication(late_close, tmp_path, monkeypatch):
+    class Refuse(dict):
+        def __setitem__(self, key, record):
+            self.record = record
+            raise MemoryError("registration failed")
+
+    close = os.close
+
+    def fail_close(fd):
+        close(fd)
+        raise OSError("late close")
+
+    with _mpi_buffer_session(3) as (worker, _), (tmp_path / "file").open("w+b") as f:
+        f.truncate(8)
+        stage = remote_l3_session._HostImports(worker, True)
+        send, receive = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        key = wire.HOST_FD_KEY.pack(b"12345678", 1, 1)
+        access = int(remote_l3_session.AccessMode.READWRITE)
+        data = key + struct.pack("<QB", 8, access)
+        with send, receive, monkeypatch.context() as patch:
+            stage.link = receive
+            socket.send_fds(send, [key], [f.fileno()])
+            if late_close:
+                patch.setattr(remote_l3_session, "os", SimpleNamespace(close=fail_close))
+            else:
+                patch.setattr(stage, "imports", Refuse())
+            with pytest.raises(OSError if late_close else MemoryError):
+                stage._import(data, reject=False)
+            assert not stage.imports and not worker._buffers
+            if not late_close:
+                assert stage.imports.record.closed
+
+
+def _internal_host_copies():
+    spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=0), WorkerSpec(kind="sub")])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        increment = worker.register(_increment_subworker_host_value, kind="sub")
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        size = wire.MAX_INLINE_PAYLOAD_BYTES + 1
+        device = memory.malloc(size + 2)
+        host = worker.create_buffer(size + 2)
+        control = worker._mpi_device_control
+        commands = []
+
+        def observe(target, command, packet):
+            commands.append(command)
+            return control(target, command, packet)
+
+        try:
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(worker, "_mpi_device_control", observe)
+                for count in (size - 2, size - 1, size, 5):
+                    if count in (size - 1, size):
+                        worker.release_buffer(host)
+                        host = worker.create_buffer(size + 2)
+                    expected = b"." + b"x" * count + b"." * (size + 1 - count)
+                    with host.host_view() as view:
+                        view[:] = expected
+                    worker.copy_to(device, host, src_offset=1, dst_offset=2, nbytes=count)
+                    with host.host_view() as view:
+                        view[1 : 1 + count] = bytes(count)
+                    worker.copy_from(host, device, src_offset=2, dst_offset=1, nbytes=count)
+                    with host.host_view() as view:
+                        assert bytes(view) == expected
+            inline = [wire.ControlName.COPY_TO_REMOTE, wire.ControlName.COPY_FROM_REMOTE]
+            assert commands == inline * 2 + [wire.ControlName.COPY_HOST_FD] * 4
+
+            # The same backing is already imported by L2. SUB must establish its
+            # own mapping and finish its write before the next device transfer.
+            with host.host_view() as view:
+                struct.pack_into("<q", view, 0, 31)
+            args = TaskArgs()
+            args.add_tensor(host.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+
+            def submit(orch, run_args, _cfg):
+                orch.submit_sub(increment, run_args)
+
+            worker.run(worker.register(submit, kind="orch"), args=args)
+            worker.copy_to(device, host, nbytes=8)
+            worker.copy_from(host, device, nbytes=8)
+            with host.host_view() as view:
+                assert struct.unpack_from("<q", view) == (33,)
+        finally:
+            worker.release_buffer(host)
+            memory.free(device)
+
+
+@pytest.mark.direct_mpi
+def test_mpi_internal_host_copy_reuses_local_fd(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_internal_host_copies()")
+
+
 def _two_live_buffer_owners():
     def controller():
         return Worker(_chips(0), platform="a2a3sim", transport="mpi")

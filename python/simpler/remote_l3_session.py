@@ -111,6 +111,7 @@ from .remote_l3_protocol import (
     HELLO_FEATURE_TASK_STAGING,
     HELLO_PIPELINE_DEPTH_SHIFT,
     HOST_FD,
+    HOST_FD_COPY,
     HOST_FD_KEY,
     HOST_INLINE_WRITEBACK,
     HOST_STAGED,
@@ -581,20 +582,21 @@ class _HostImports:
         self.link: socket.socket | None = None
         self.imports: dict[bytes, Buffer] = {}
 
+    def close_link(self, cleanup_errors) -> None:
+        # EOF tells the parent that this rank has finished synchronous FD access.
+        if self.link is not None:
+            try:
+                self.link.close()
+            except Exception as exc:
+                if cleanup_errors is None:
+                    raise
+                cleanup_errors.append(exc)
+
     def control(self, command: ControlName, data: bytes, *, reject: bool = False) -> bytes:
         if command == ControlName.CONNECT_HOST_FD:
             self._connect(data)
         elif command == ControlName.IMPORT_HOST_FD:
-            # Closing the received descriptor can fail after publishing a mapping.
-            # A refused import has no peer to release it. Preserve any prior entry.
-            key = data[: HOST_FD_KEY.size]
-            new = key not in self.imports
-            try:
-                self._import(data, reject=reject)
-            except BaseException:
-                if new and key in self.imports:
-                    self.release(key)
-                raise
+            self._import(data, reject=reject)
         elif command == ControlName.RELEASE_HOST_FD:
             self.release(data)
         else:
@@ -642,18 +644,63 @@ class _HostImports:
 
     def _import(self, data: bytes, *, reject: bool) -> None:
         packet = data[: HOST_FD_KEY.size]
-        with self.receive(packet) as fd:
-            if reject:
-                raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
-            if packet in self.imports:
-                raise ValueError("duplicate Host FD packet")
-            size, access = _FD_META.unpack(data[HOST_FD_KEY.size :])
-            # Only a forwarding Worker needs a fresh identity in its own registry.
-            if self.worker is None:
-                identity = CanonicalIdentity(*HOST_FD_KEY.unpack(packet))
-                self.imports[packet] = create_host_fd_buffer(identity, size, AccessMode(access), fd)
+        buffer = None
+        try:
+            with self.receive(packet) as fd:
+                if reject:
+                    raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
+                if packet in self.imports:
+                    raise ValueError("duplicate Host FD packet")
+                size, access = _FD_META.unpack(data[HOST_FD_KEY.size :])
+                if self.worker is None:
+                    identity = CanonicalIdentity(*HOST_FD_KEY.unpack(packet))
+                    buffer = create_host_fd_buffer(identity, size, AccessMode(access), fd)
+                else:
+                    buffer = self.worker._new_mpi_host_buffer(size, AccessMode(access), fd)  # noqa: SLF001
+            # Publish only after the received descriptor has closed successfully.
+            self.imports[packet] = buffer
+        except BaseException:
+            if buffer is not None:
+                self.imports.pop(packet, None)
+                if self.worker is None:
+                    buffer.close()
+                else:
+                    self.worker.release_buffer(buffer)
+            raise
+
+    def copy_control(self, data, worker_id, buffers) -> None:
+        if not self.local or self.worker is None or self.worker.level != 2:
+            raise ValueError("Host FD copies require a local MPI L2")
+        # Link closure is the parent's last-resort access fence on lost replies.
+        # Never use a cached mapping after a packet pairing error closed it.
+        if self.link is not None and self.link.fileno() < 0:
+            raise RuntimeError("Host FD link closed")
+        owner, ident, generation, offset, size, key, start, upload = HOST_FD_COPY.unpack(data)
+        if owner != worker_id or upload > 1:
+            raise ValueError("invalid Host FD copy target or direction")
+        entry = buffers.get(_buffer_key(ident, generation))
+        if (
+            entry is None
+            or entry.released
+            or not isinstance(entry.data, Buffer)
+            or entry.data.address_space != AddressSpace.DEVICE
+            or (entry.borrowed_domain is not None and not entry.native_slice)
+            or offset + size > entry.nbytes
+        ):
+            raise ValueError("invalid Host FD copy device range")
+        imported = self.imports[key]
+        needed = AccessMode.READ if upload else AccessMode.WRITE
+        if imported.access not in (needed, AccessMode.READWRITE):
+            raise ValueError("Host FD copy exceeds imported permissions")
+        with imported._pin_host_mapping() as view:  # noqa: SLF001
+            if start + size > view.nbytes:
+                raise ValueError("Host FD copy exceeds registered storage")
+            if upload:
+                self.worker.copy_to(entry.data, view, dst_offset=offset, src_offset=start, nbytes=size)
             else:
-                self.imports[packet] = self.worker._new_mpi_host_buffer(size, AccessMode(access), fd)  # noqa: SLF001
+                if view.readonly:
+                    raise ValueError("Host FD copy requires writable storage")
+                self.worker.copy_from(view, entry.data, dst_offset=start, src_offset=offset, nbytes=size)
 
     def stage_batch(self, frame: Frame, *, reject: bool) -> StageAck:
         # A refused batch must still consume its remaining socket packets.
@@ -664,8 +711,7 @@ class _HostImports:
         for offset in range(0, len(data), stride):
             entry = data[offset : offset + stride]
             key = entry[: HOST_FD_KEY.size]
-            # _import may publish a mapping before closing the received FD fails.
-            # Reserve rollback ownership before that handoff, never for an older key.
+            # Reserve rollback ownership for this batch, never for an older key.
             if not reject and key not in self.imports:
                 imported.append(key)
             try:
@@ -2084,6 +2130,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 continue
             if header.frame_type == FrameType.CONTROL:
                 prior_token = stage.token
+                fd_reply_started = False
                 try:
                     control = decode_control(frame.payload)
                     command_bytes = bytes(control.command_bytes)
@@ -2100,10 +2147,19 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         ControlName.RETIRE_L3_DEVICE_EXPORT,
                     ):
                         raise RuntimeError("remote L2 accepts only resource cleanup after a task failure")
-                    if control.control_name in _STAGE_COMMANDS:
+                    if control.control_name == ControlName.COPY_HOST_FD:
+                        if control.control_version != 1:
+                            raise ValueError("unsupported COPY_HOST_FD version")
+                        stage.fd.copy_control(command_bytes, worker_id, buffers)
+                        fd_reply_started = True
+                        _control_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name in _STAGE_COMMANDS:
                         if inner_worker.level != 2 and not forward_mapped_host:
                             raise ValueError("Host stages require Direct MPI L2 or L3")
                         result = stage.control(control.control_name, command_bytes, reject_import=task_admission_closed)
+                        fd_reply_started = control.control_name in _FD_COMMANDS
                         _control_result_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, result
                         )
@@ -2712,6 +2768,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             f"unsupported remote control {control.control_name.name}",
                         )
                 except BaseException as exc:  # noqa: BLE001
+                    if fd_reply_started:
+                        # The success reply may already be visible. Never report
+                        # a rejection for a completed FD operation. Drain this session.
+                        raise
                     try:
                         control = decode_control(frame.payload)
                         control_name = control.control_name
@@ -2918,8 +2978,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             if graph_executor is not None:
                 graph_executor.shutdown()
         regions.sweep(manifest, cleanup_errors)
-        if stage.fd.link is not None:
-            stage.fd.link.close()
+        stage.fd.close_link(cleanup_errors)
         # Imported buffers remain registered on the inner Worker through its native drain.
         if stage.views and not terminate_endpoint:
             try:

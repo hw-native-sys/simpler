@@ -170,6 +170,7 @@ bool valid_control_name(uint32_t v) {
     case ControlName::FLUSH_DIAGNOSTICS:
     case ControlName::ALLOC_L2_DEVICE_BUFFER:
     case ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
+    case ControlName::COPY_HOST_FD:
     case ControlName::LEASE_L2_DEVICE_BUFFER:
     case ControlName::CONNECT_HOST_FD:
     case ControlName::IMPORT_HOST_FD:

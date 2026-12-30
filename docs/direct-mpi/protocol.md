@@ -420,6 +420,11 @@ For early imports, a same-host L2 with `HELLO_FEATURE_STAGE_FD` acknowledges
   Only children that imported it receive the command. On process exit
   the kernel drops that process's references. The file lives until the
   last descriptor and mapping are gone.
+- `COPY_HOST_FD` (62, version 1) identifies the device allocation, Host key,
+  offsets, byte count and direction. It uses the same local mapping as
+  `IMPORT_HOST_FD` and `RELEASE_HOST_FD`. The receiver rejects unknown
+  versions before copying. An uncertain reply ends the session. An unconfirmed
+  copy keeps the backing pinned until the peer stops accessing it.
 
 Across hosts, or for ordinary inputs without an exportable descriptor,
 the scheduler stages views after dependencies are ready. For strided
