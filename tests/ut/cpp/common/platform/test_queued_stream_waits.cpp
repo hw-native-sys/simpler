@@ -443,6 +443,61 @@ TEST_F(Fixture, ProofEventsSurviveOneWaitAndAreDestroyedOnlyWhenNoneIsLive) {
     EXPECT_LT(device_.live_events(), events_with_one_wait);
 }
 
+TEST_F(Fixture, IdleReleaseKeepsTheProofOfAQueuedWait) {
+    const size_t boundaries = device_.live_events();
+    open_cross_run_wait();
+    constexpr NativeRunIdentity kOtherSuccessor{1, 43, 0};
+    void *boundary = nullptr;
+    ASSERT_EQ(
+        waits_.open(
+            Shape::CrossRun, kOtherSuccessor, kPredecessor, fence_, StreamRole::Aicpu, StreamRole::Aicore, &boundary
+        ),
+        0
+    );
+    ASSERT_EQ(waits_.revoke(Shape::CrossRun, kOtherSuccessor), 0);
+    ASSERT_EQ(device_.live_events(), boundaries + 2);
+
+    bool released = false;
+    EXPECT_EQ(waits_.release_idle_events(released), 0);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(device_.live_events(), boundaries + 1);
+    EXPECT_EQ(waits_.release_idle_events(released), 0);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(waits_.release_events(), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_TRUE(waits_.holds_reference_to(kPredecessor));
+
+    device_.complete_next(device_.successor_aicore_stream(), 1);
+    ASSERT_EQ(waits_.discharge(kPredecessor, /*boundaries_complete=*/false, kTimeoutMs), 0);
+    EXPECT_FALSE(waits_.holds_reference_to(kPredecessor));
+    EXPECT_EQ(waits_.release_events(), 0);
+    EXPECT_EQ(device_.live_events(), boundaries);
+}
+
+TEST_F(Fixture, IdleReleaseRetainsAFailedProofEventForRetry) {
+    const size_t boundaries = device_.live_events();
+    open_cross_run_wait();
+    device_.complete_next(device_.successor_aicore_stream(), 1);
+    ASSERT_EQ(waits_.discharge(kPredecessor, /*boundaries_complete=*/false, kTimeoutMs), 0);
+    ASSERT_EQ(waits_.live_count(), 0u);
+
+    device_.fail_next_destroys(2);
+    bool released = false;
+    EXPECT_EQ(waits_.release_idle_events(released), -205);
+    void *boundary = nullptr;
+    EXPECT_EQ(
+        waits_.open(
+            Shape::CrossRun, kSuccessor, kPredecessor, fence_, StreamRole::Aicpu, StreamRole::Aicore, &boundary
+        ),
+        -205
+    );
+    EXPECT_EQ(boundary, nullptr);
+    EXPECT_FALSE(released);
+    EXPECT_EQ(device_.live_events(), boundaries + 1);
+    EXPECT_EQ(waits_.release_idle_events(released), 0);
+    EXPECT_TRUE(released);
+    EXPECT_EQ(device_.live_events(), boundaries);
+}
+
 TEST_F(Fixture, DischargingOneBoundaryOwnerLeavesAnotherOwnersWaitAlone) {
     open_own_wait();
 

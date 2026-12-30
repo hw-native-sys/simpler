@@ -353,16 +353,22 @@ failed cleanup retryable.
 
 Each fresh AICPU or AICore stream needs one counter for its first event.
 The remaining counters are shared, so a successful calendar grant cannot
-guarantee stream capacity. When an exclusive stream pair
-is created or its AICore stream is replaced, the runner records a dedicated
-event on each stream before any upload on that pair, predecessor wait or
-kernel launch. These records acquire the actual SDK counters. The event has
-no waiters and is destroyed immediately, including on a failed record.
-Otherwise its last successful record can keep a counter occupied after the
-stream is destroyed. On failure the runner releases the unpublished pair
-and returns `NotStarted`. Failed event cleanup is retried at the next pair
-initialization or close. Earlier runs can still complete. Reusing an
-initialized pair requires no additional admission records or Host waits.
+guarantee stream capacity. Before the first kernel launch, the runner records
+a dedicated event on the AICore stream and then on the AICPU stream. This
+acquires the SDK counters for a new exclusive pair, a replacement AICore
+stream or the default single-slot pair. Reuse of an admitted pair adds no
+records or Host waits. Program runs with a caller-provided stream check both
+streams on each launch because the caller controls the stream lifetime.
+
+A completed event can retain a counter after its stream is destroyed. If a
+record fails for lack of counters, the runner releases idle completion,
+caller-order and cross-run proof events, including those on old slot storage
+retained by a result. It retries the failed record once if it released any
+events. Active boundaries and pending waits stay intact.
+The admission event has no waiters and is destroyed on success or failure.
+If admission fails, the runner returns `NotStarted` before kernel submission
+and releases any unpublished exclusive pair. Live streams can still hold
+counters. Failed event destruction is retried before reuse or at close.
 
 A successful grant stays fixed for the context lifetime. One word is reserved
 for START/EXIT and every round can use all remaining business words for DONE,
@@ -370,8 +376,9 @@ fan-in and Graph-run progress. Further preparations share the immutable SET
 address table, even while an earlier result retains its lease. Binding derives
 ADD aliases from the aligned SET addresses and performs no physical allocation
 or mapping. A request larger than the published grant fails bind with the
-requested and granted counts. Close and reinitialize the Worker to obtain a
-different grant.
+requested and granted counts. To query the quota again, close the Worker
+and create and initialize a new Worker. Unchanged availability can yield
+the same grant.
 
 For example, with 18 available counters the grant is 13 words. Requests
 of 4 then 13 or 13 then 4 share the same table. Five counters remain, enough
@@ -392,8 +399,9 @@ physical release. Close stops further acquisition and releases only unleased
 resources; a failed release remains retryable. Device reset abandons old handles
 without SDK release calls, and a new context explicitly reopens the cache.
 
-Quota exhaustion in isolated preparations also fails bind before launch. This makes the
-counter demand visible at the point of failure so it can be investigated.
+Quota exhaustion in isolated preparations also fails bind before launch.
+The cache immediately releases the failed pool's partial allocation and
+retains any handles that could not be released for cleanup on retry or close.
 The `complete SoC SRAM lease required` error reports `requested`, `received`
 and `status`. Check the requested slot count and the SDK allocation error in
 the preceding `scheduler notification acquire failed` message when diagnosing
