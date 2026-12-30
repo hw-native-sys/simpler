@@ -28,7 +28,8 @@ struct WseGroupDefinition {
     std::vector<wse::GroupEndpoint> members;
 };
 struct WseKernelLaunch {
-    WseCommPlan comm{};
+    std::vector<WseCommPlan> moves;  // Block order, one source/destination pair per Move.
+    bool communication() const { return !moves.empty(); }
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
     bool shared_arguments{};
     std::vector<uint32_t> groups;

@@ -58,6 +58,36 @@ struct WseCommSpec {
     TaskId previous_round{TaskId::invalid()};
 };
 
+// One sending PE per Block. Moves identify disjoint contributions to a
+// declared destination view. Output indices are private to this submission.
+struct WseCommTaskSpec {
+    using Tensor = simpler::hbg::Tensor;
+    struct Move {
+        Tensor src, dst;
+        uint32_t output;
+        WseCommSpec layout;
+    };
+    struct Block {
+        uint32_t core, pe;
+        std::vector<Move> moves;
+    };
+    std::vector<Block> blocks;
+    std::vector<Tensor> outputs;
+    std::vector<TaskId> after;
+
+    uint32_t output(const Tensor &dst) {
+        outputs.push_back(dst);
+        return static_cast<uint32_t>(outputs.size() - 1);
+    }
+    uint32_t block(uint32_t core, uint32_t pe = 0) {
+        blocks.push_back({core, pe, {}});
+        return static_cast<uint32_t>(blocks.size() - 1);
+    }
+    void copy(uint32_t sender, const Tensor &src, const Tensor &dst, uint32_t out, const WseCommSpec &layout = {}) {
+        blocks.at(sender).moves.push_back({src, dst, out, layout});
+    }
+};
+
 static_assert(std::is_same_v<EntryArgLimits, wse::ChipArgLimits>, "WSE orchestration must use the WSE entry layout");
 
 struct WseOrchOps : OrchOps {
@@ -71,4 +101,5 @@ struct WseOrchOps : OrchOps {
     void (*bind_sram)(OrchContext *, int32_t);
     simpler::hbg::Tensor (*tensor)(OrchContext *, uint32_t, const TensorCreateInfo &, DepMode);
     TaskOutputTensors (*submit_comm)(OrchContext *, const CoreTaskArgs &, const WseCommSpec &);
+    TaskOutputTensors (*submit_collective)(OrchContext *, const WseCommTaskSpec &);
 };

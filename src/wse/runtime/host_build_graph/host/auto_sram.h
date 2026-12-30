@@ -17,6 +17,7 @@
 #include "host_build_graph/host/orchestrator.h"
 #include "../common/launch_spec.h"
 
+struct WseKernelLaunch;
 struct WseLaunchRecords;
 
 namespace wse {
@@ -36,8 +37,14 @@ public:
     void bind(int32_t external_tensors);
     bool active() const { return !pools_.empty(); }
     simpler::hbg::Tensor create(uint32_t core, const TensorCreateInfo &info, DepMode mode);
-    std::pair<uint32_t, WseCommPlan>
-    communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records);
+    std::pair<uint32_t, WseCommPlan> communication(
+        const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records,
+        WseTensorNotify *output = nullptr
+    );
+    void collective(
+        const WseCommTaskSpec &spec, WseKernelLaunch &launch, WseLaunchRecords &records, int32_t task,
+        std::vector<TaskId> &deps
+    );
     void track_block(
         const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, uint32_t block_id, bool sync_start,
         std::vector<TaskId> &deps, WseLaunchRecords &records
@@ -59,7 +66,6 @@ private:
     struct Delivery {
         uint64_t begin, end;
         uint32_t notify_index;
-        uint32_t last_consumer{UINT32_MAX}, last_block{UINT32_MAX};
     };
     struct Use {
         uint32_t task, block;
@@ -82,7 +88,8 @@ private:
         uint64_t begin, end;
         int32_t task, version;
         bool write, manual;
-        size_t block;
+        uint32_t block;
+        bool dma_source{};
     };
     struct OrderCheck {
         int32_t before, after;
@@ -95,6 +102,8 @@ private:
     int32_t pool_count_;
     std::map<uint32_t, Pool> pools_;
     std::map<uint64_t, Root> roots_;
+    // Alias forwarding can split one notification into several intervals.
+    std::vector<std::pair<uint32_t, uint32_t>> last_readers_;
     std::map<uint64_t, std::vector<Access>> history_;
     // Disjoint DMA landing runs by logical root, or by absolute address for fixed views.
     std::map<uint64_t, std::map<uint64_t, uint64_t>> landing_runs_;

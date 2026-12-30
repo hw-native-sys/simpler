@@ -16,6 +16,7 @@
 
 namespace wse {
 class DmaTrace;
+void write_transfer_fields(std::ostream &out, const WseCommPlan &first, const WseEvent &e);
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns, int32_t level,
     const WseRun *run, const std::vector<const WseEvent *> &events, decltype(&wse_sync_records) sync_records,

@@ -14,7 +14,7 @@ from collections import defaultdict
 from itertools import accumulate
 
 from . import PTO_MEMORY_INSTRUCTIONS, event_tasks, traffic_bytes
-from .memory_capture import RUN, SUMMARY, _check_dispatches, _tile_counts, issuer_pe
+from .memory_capture import RUN, SUMMARY, _check_dispatches, _copy_move, _tile_counts, _with_dispatch_counts, issuer_pe
 from .sync_events import append_kernel_sync, kernel_sync_evidence, sync_write_words
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
@@ -129,7 +129,7 @@ def _recording_starts(trace):
 
 def _managed_coverage(capture, swimlane, dma_ends):
     """Only a drained dispatch with independent calendar evidence can certify zero kernels."""
-    dispatches = capture.get("managed_dispatches", ())
+    dispatches = [_with_dispatch_counts(row) for row in capture.get("managed_dispatches", ())]
     if not dispatches or event_tasks(capture):
         return False
     meta = swimlane["metadata"]
@@ -154,7 +154,7 @@ def _managed_coverage(capture, swimlane, dma_ends):
         if level and start not in starts:
             raise ValueError("managed dispatch missing from the recorded timeline")
         starts.discard(start)
-        if level >= 2 and bisect_right(arrivals, end) - bisect_left(arrivals, start) != row["pushes"]:
+        if level >= 2 and bisect_right(arrivals, end) - bisect_left(arrivals, start) != row["arrivals"]:
             raise ValueError("incomplete receiver evidence for managed dispatch")
     _check_dispatches(dispatches, kernels, copies, completions, memory=capture.get("memory_capture", True))
     return not kernels and (not level or not starts)
@@ -173,10 +173,11 @@ def _copy_slices(capture, swimlane, slices, origin):
         task, block, core, pe, start, end = (
             _integer(copy, k) for k in ("task_id", "block_idx", "core_id", "pe_id", "begin_ns", "end_ns")
         )
-        if end < start or block:
+        if end < start:
             raise ValueError("invalid local copy scope")
+        move = _copy_move(copy)
         for op in ("read", "write"):
-            key = task, core, pe, start, end, op
+            key = task, block, move, core, pe, start, end, op
             if key in expected:
                 raise ValueError("duplicate local copy scope")
             expected[key] = len(slices)
@@ -287,7 +288,6 @@ def _local_copy_operation(row, spans):
         row["actor"] != "pe"
         or row["locality"] != "local"
         or row["core_id"] != row["issuer_core_id"]
-        or row["block_idx"]
         or size != rows * width
         or row["bytes"] != size
         or (rows > 1 and stride < width)
@@ -569,7 +569,8 @@ def _execution_coverage(capture, swimlane, mode, origin, indexed, slices, issues
 def _pe_access_slice(access, row, copies, indexed, slices, scopes):
     task, core, pe = access["task"], access["core"], access["pe"]
     if access["instruction"] == "LOCAL_COPY":
-        key = task, core, pe, row["monotonic_ns"], row["end_ns"], row["op"]
+        access["move"] = _copy_move(row)
+        key = task, access["block"], access["move"], core, pe, row["monotonic_ns"], row["end_ns"], row["op"]
         if key not in copies:
             raise ValueError("local copy operand has no unique execution interval")
         return copies.pop(key)
@@ -859,6 +860,8 @@ def _append_access_slices(events, selected, joined, host, shift):
             if "device_id" in row:
                 args["device_id"] = row["device_id"]
             args.update(core_id=row["core"], pe_id=row["pe"], task=row["task"], block_idx=row["block"])
+            if "move" in row:
+                args["move"] = row["move"]
             if "pc" in row:
                 args["pc"] = row["pc"]
         else:

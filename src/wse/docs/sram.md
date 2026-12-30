@@ -280,6 +280,77 @@ It writes the pool identities and the reservations present at submission
 in `hbg_layout` before releasing the pools. Application scratch buffers
 appear in `fixed_ranges` alongside other local allocations.
 
+### Schedule a communication task with multiple outputs
+
+Use `WseCommTaskSpec` on a single Device in a direct Auto Scope graph.
+Declare one contiguous view per output. Each sending Block names a source
+Core and PE. A Move contributes a source and destination view and can use
+the row geometry and method in `WseCommSpec`. Leave the per-Move PE and
+`previous_round` at their defaults. The Block selects the issuing PE and
+the Host allocates counters by output.
+
+In this example two 512-byte source views on Cores 0 and 1 supply both
+destinations. Each receiver can start consuming its own 1024 bytes as
+soon as its two contributions and its other prerequisites are ready.
+
+```cpp
+const uint32_t full[]{1024}, half[]{512}, left[]{0}, right[]{512};
+TensorCreateInfo info(full, 1, DataType::UINT8);
+auto x = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
+auto y = rt_wse_tensor(3, info, DepMode::DATA_DRIVEN);
+WseCommTaskSpec transfer;
+auto a = transfer.block(0);
+auto b = transfer.block(1);
+auto out_x = transfer.output(x);
+auto out_y = transfer.output(y);
+transfer.copy(a, src0, x.view(half, left), out_x);
+transfer.copy(b, src1, x.view(half, right), out_x);
+transfer.copy(a, src0, y.view(half, left), out_y);
+transfer.copy(b, src1, y.view(half, right), out_y);
+auto delivered = rt_submit_wse_comm_task(transfer);
+```
+
+- Call `add_input(x)` or `add_input(y)` on the corresponding reader.
+  Each Block waits for the outputs intersecting its data-driven inputs.
+  This applies to senders as well as consumers. Shared arguments,
+  synchronized starts and ordinary completion dependencies keep their
+  existing scope. The same Core still executes its calendar in order.
+- Declare separate output views to publish independently readable slices
+  on one Core. Reading a subset of a declared output waits for that entire
+  output. The Host rejects gaps, overlapping contributions and mismatched
+  destinations before dispatch. If an Alias forwards a middle slice, a
+  reader of both outer slices waits once for their original delivery.
+- A Block issues Moves in order, but a remote DMA reads its source
+  asynchronously. The Host rejects a later local copy in that Block
+  that overwrites any source row of the DMA. Submit the overwrite as a
+  separate task so the scheduler can order it after the transfer.
+- All remote Moves to one output share one destination counter. Each
+  request contributes its valid payload bytes. Local copies and aliases
+  must also finish and contribute zero remote bytes. A purely local
+  output uses a local Ready word without allocating a notification ID.
+  The receiver arms its NotifySlot on the last contribution and checks
+  the accumulated bytes again, including when the final Move was local.
+- The PE registers each Move after issuing all its DMA requests or
+  completing the local operation. It registers the final Move when
+  the Block retires. Once all contributions to `x` are registered
+  and its remote bytes are visible, the reader on Core 2 can start
+  even if a sender is still waiting for a DMA ticket for `y`.
+- An explicit dependency on `delivered.task_id()` waits on the shared
+  Task completion word, published once after all outputs are ready.
+  Use `transfer.after` to add task-wide control predecessors. Ordinary
+  tracked outputs retain task-completion dependencies. The source PE
+  retires DMA tickets separately. Readiness of one output does not release
+  the task's other inputs or outputs for reuse. A collective with several
+  Moves cannot serve as the single managed send in an output ring.
+
+The [two-Core test](../../../tests/st/wse/host_build_graph/write_notify/collective/test_collective.py)
+uses three communication tasks, six Moves and two DMA requests. The
+calendar reports Block, Move and output indices. The receiver timeline
+links each request to its output and each output to its consumers.
+The [ticket saturation test](../../../tests/st/wse/host_build_graph/write_notify/partial/move_progress.cpp)
+holds later requests in the same Block until the first reader finishes.
+It also checks cancellation, draining and replay on the same engine.
+
 ### Per-Core notification counters
 
 Each destination Core issues its own counter IDs for a submission.
@@ -993,6 +1064,13 @@ marker and the decoder rejects their records. Earlier captures without a receipt
 still be decoded. Receipt checks establish run identity, while decoding validates
 each record and reconciles the counters. A successful launch can be decoded again
 if a later export fails.
+
+In memory capture version 2, a single-transfer local copy on Block 0 can
+omit `move`, which defaults to 0. A dispatch without `communication_tasks`
+and `arrivals` has one task per copy, alias or push and one receiver event
+per push. Grouped dispatches supply both counts. The exact and whole-run
+exports identify each local copy by task, Block and Move, including
+multiple copies issued on the same PE.
 
 The single-device report opens with the Host and the captured memory windows in a fixed grid.
 Selecting a read or write draws an arrow in the direction the data moves. A local access

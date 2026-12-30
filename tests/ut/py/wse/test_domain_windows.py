@@ -71,14 +71,16 @@ def test_dma_requires_the_issuer_to_own_the_sram_source(tmp_path):
     # A copy has a task ID but no kernel interval. Its drain count is independent of the footer.
     header = dict(kind="capture", version=2, capture_id="a" * 32, mode="all", tile_detail="semantic")
     window = dict(kind="window", owner=7, base=1000, bytes=128, core_id=2)
-    copy = dict(row, kind="local_copy", task_id=3, block_idx=0, end_ns=6)
+    copy = dict(row, kind="local_copy", task_id=3, block_idx=1, move=2, end_ns=6)
     copy.update(src=1000, dst=1004, rows=2, src_stride_bytes=8, dst_stride_bytes=8)
     drain = dict(
         kind="dispatch",
         pe_start_ns=4,
         end_ns=7,
         completed=1,
+        communication_tasks=1,
         kernels=0,
+        arrivals=0,
         copies=1,
         aliases=0,
         pushes=0,
@@ -99,9 +101,176 @@ def test_dma_requires_the_issuer_to_own_the_sram_source(tmp_path):
         memory_capture.resolve_records(map(json.dumps, [header, window, drain, close, footer]), summary=True)
 
 
+def _local_transfer_records():
+    return [
+        dict(kind="capture", version=2, capture_id="a" * 32, mode="all", tile_detail="semantic"),
+        dict(kind="window", owner=7, base=1000, bytes=128, core_id=2),
+        dict(
+            kind="local_copy",
+            owner=7,
+            issuer_core_id=2,
+            pe_id=1,
+            task_id=0,
+            block_idx=0,
+            src=1000,
+            dst=1016,
+            rows=1,
+            row_bytes=4,
+            src_stride_bytes=4,
+            dst_stride_bytes=4,
+            monotonic_ns=5,
+            end_ns=6,
+        ),
+        dict(
+            kind="dispatch",
+            pe_start_ns=4,
+            end_ns=10,
+            completed=1,
+            kernels=0,
+            copies=1,
+            aliases=0,
+            pushes=0,
+            requests=0,
+            bytes=0,
+        ),
+        dict(kind="close", owner=7),
+        dict(kind="end", pe_records=0, host_records=0, tile_records=0, local_copy_records=1, dispatch_records=1),
+    ]
+
+
+def test_single_transfer_capture_round_trip(tmp_path):
+    from simpler_setup.tools.wse import memory_events, whole_run  # noqa: PLC0415
+    from simpler_setup.tools.wse.capture_export import _native_trace  # noqa: PLC0415
+
+    rows = _local_transfer_records()
+    (tmp_path / memory_capture.RAW).write_text("\n".join(map(json.dumps, rows)))
+    capture = memory_capture.resolve_records(map(json.dumps, rows))
+    (copy,) = capture["local_copies"]
+    (dispatch,) = capture["managed_dispatches"]
+    assert copy["move"] == 0 and [x["move"] for x in capture["accesses"]] == [0, 0]
+    assert (dispatch["communication_tasks"], dispatch["arrivals"]) == (1, 0)
+    (activity,) = whole_run.ensure_summary(tmp_path)["activity"]
+    assert activity["move"] == 0
+
+    # The same implicit fields can appear in a saved event document.
+    for item in (copy, *capture["accesses"]):
+        del item["move"]
+    del dispatch["communication_tasks"], dispatch["arrivals"]
+    trace = _native_trace(capture)
+    trace["metadata"].update(chip_swimlane_level=2, pe_start_ns=4)
+    result = memory_events.correlate_accesses(capture, trace)
+    assert result["complete"] and [a["move"] for a in result["accesses"]] == [0, 0]
+
+
+def test_single_transfer_dispatch_counts_each_push():
+    header, window, _, dispatch, close, footer = _local_transfer_records()
+    dispatch.update(copies=0, pushes=1, requests=1, bytes=4)
+    peer = dict(window, base=2000, core_id=3)
+    dma = dict(
+        kind="dma",
+        owner=7,
+        issuer_core_id=2,
+        pe_id=1,
+        src=1000,
+        dst=2000,
+        rows=1,
+        row_bytes=4,
+        src_stride_bytes=4,
+        dst_stride_bytes=4,
+        request_id=1,
+        monotonic_ns=5,
+    )
+    footer.update(local_copy_records=0, dma_records=1)
+    records = [header, window, peer, dma, dispatch, close, footer]
+    (receipt,) = memory_capture.resolve_records(map(json.dumps, records), summary=True)["managed_dispatches"]
+    assert receipt["communication_tasks"] == receipt["arrivals"] == 1
+
+
+@pytest.mark.parametrize(
+    ("index", "fields", "error"),
+    [
+        (2, {"block_idx": 1}, "missing move"),
+        (2, {"move": -1}, "invalid move"),
+        (3, {"communication_tasks": 1}, "incomplete managed dispatch counts"),
+        (3, {"arrivals": 0}, "incomplete managed dispatch counts"),
+        (3, {"communication_tasks": True, "arrivals": 0}, "invalid communication_tasks"),
+        (3, {"communication_tasks": 1, "arrivals": 2}, "invalid managed dispatch arrivals"),
+    ],
+)
+def test_transfer_capture_rejects_inconsistent_metadata(index, fields, error):
+    rows = _local_transfer_records()
+    rows[index].update(fields)
+    with pytest.raises(ValueError, match=error):
+        memory_capture.resolve_records(map(json.dumps, rows))
+
+
+def test_whole_run_keeps_distinct_moves_in_one_block(tmp_path):
+    from simpler_setup.tools.wse import whole_run  # noqa: PLC0415
+
+    rows = _local_transfer_records()
+    rows[2].update(block_idx=1, move=0)
+    rows[3].update(copies=2, communication_tasks=1, arrivals=2)
+    rows[-1].update(local_copy_records=2)
+    rows.insert(3, dict(rows[2], move=1, monotonic_ns=7, end_ns=8))
+    (tmp_path / memory_capture.RAW).write_text("\n".join(map(json.dumps, rows)))
+    summary = whole_run.ensure_summary(tmp_path)
+    # An incomplete cache must be regenerated from the recorded copies.
+    for row in summary["activity"]:
+        row.pop("move", None)
+    (tmp_path / memory_capture.SUMMARY).write_text(json.dumps(summary))
+    summary = whole_run.ensure_summary(tmp_path)
+    assert [(r["task"], r["block"], r["move"]) for r in summary["activity"]] == [(0, 1, 0), (0, 1, 1)]
+    trace = whole_run.add_to_trace(whole_run.observation_trace(summary), summary)
+    args = [e["args"] for e in trace["traceEvents"] if e.get("cat") == "wse.memory.aggregate"]
+    assert [(r["block"], r["move"]) for r in args] == [(1, 0), (1, 0), (1, 1), (1, 1)]
+
+
+def test_collective_dispatch_counts_moves_separately():
+    dispatch = dict(
+        pe_start_ns=1,
+        end_ns=20,
+        completed=3,
+        communication_tasks=3,
+        kernels=0,
+        arrivals=2,
+        copies=4,
+        aliases=0,
+        pushes=2,
+        requests=2,
+        bytes=128,
+    )
+    copies = [(1, 2), (3, 4), (11, 12), (14, 15)]
+    requests = [(5, 0, 1, 1, 64), (10, 36, 1, 1, 64)]
+
+    def check(record, local, remote):
+        memory_capture._check_dispatches([record], [], list(local), list(remote), memory=True)
+
+    check(dispatch, copies, requests)
+    with pytest.raises(ValueError, match="managed dispatch"):
+        check(dict(dispatch, completed=2), copies, requests)
+    with pytest.raises(ValueError, match="local copy coverage"):
+        check(dispatch, copies[:-1], requests)
+    with pytest.raises(ValueError, match="DMA"):
+        check(dispatch, copies, requests[:-1])
+    with pytest.raises(ValueError, match="DMA"):
+        check(dict(dispatch, bytes=127), copies, requests)
+
+
 def test_mixed_summary_matches_both_managed_and_kernel_dma():
     # One scheduled transfer and one kernel transfer have the same issuer and payload.
-    drain = dict(pe_start_ns=1, end_ns=20, completed=2, kernels=1, copies=0, aliases=0, pushes=1, requests=1, bytes=64)
+    drain = dict(
+        pe_start_ns=1,
+        end_ns=20,
+        completed=2,
+        communication_tasks=1,
+        arrivals=1,
+        kernels=1,
+        copies=0,
+        aliases=0,
+        pushes=1,
+        requests=1,
+        bytes=64,
+    )
     managed, collective = (7, 6, 0, 1, 64), (12, 6, 0, 2, 64)
 
     def check(*raw):

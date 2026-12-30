@@ -185,7 +185,8 @@ inline bool order_group_tasks(
 inline bool build_core_calendar(
     const std::vector<CalendarTask> &tasks, uint32_t core_count, CoreCalendar &out,
     const std::vector<WseTensorNotify> &notifications = {}, const std::vector<WseTensorWait> &tensor_waits = {},
-    const CalendarGroupUses &uses = {}, const std::vector<std::pair<uint32_t, uint32_t>> &local_order = {}
+    const CalendarGroupUses &uses = {}, const std::vector<std::pair<uint32_t, uint32_t>> &local_order = {},
+    const std::vector<std::vector<uint32_t>> &senders = {}
 ) {
     using namespace calendar_detail;
     if (!core_count || core_count > MAX_CORE_COUNT || tasks.size() > INT32_MAX) return false;
@@ -218,8 +219,11 @@ inline bool build_core_calendar(
     for (const auto &wait : tensor_waits) {
         if (!wait.within(notifications.size()) || wait.consumer >= states.size()) return false;
         for (uint32_t j = 0; j < wait.count; ++j) {
-            const auto &writer = notifications[wait.notify_index + j];
-            if (writer.producer >= wait.consumer || writer.block >= tasks[writer.producer].block_cores.size())
+            const auto index = wait.notify_index + j;
+            const auto &writer = notifications[index];
+            if (writer.producer >= wait.consumer ||
+                (writer.collective() ? index >= senders.size() || senders[index].empty() :
+                                       writer.block >= tasks[writer.producer].block_cores.size()))
                 return false;
             auto &source = states[writer.producer];
             auto &reader = states[wait.consumer];
@@ -235,9 +239,16 @@ inline bool build_core_calendar(
                 if (source.bindings.empty()) source.bindings.resize(source.pending_blocks);
                 if (reader.bindings.empty()) reader.bindings.resize(reader.pending_blocks);
                 auto &pending = reader.bindings[wait.block].pending;
-                if (pending == UINT32_MAX) return false;
-                ++pending;
-                source.bindings[writer.block].readers.emplace_back(wait.consumer, wait.block);
+                auto bind = [&](uint32_t block) {
+                    if (block >= source.pending_blocks || pending == UINT32_MAX) return false;
+                    ++pending;
+                    source.bindings[block].readers.emplace_back(wait.consumer, wait.block);
+                    return true;
+                };
+                if (writer.collective()) {
+                    for (auto block : senders[index])
+                        if (!bind(block)) return false;
+                } else if (!bind(writer.block)) return false;
             }
         }
     }

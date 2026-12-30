@@ -59,6 +59,26 @@ def _uint(row, key):
     return value
 
 
+def _copy_move(row):
+    """A single-transfer local copy has implicit Move zero on Block zero."""
+    if "move" in row:
+        return _uint(row, "move")
+    if _uint(row, "block_idx"):
+        raise ValueError("missing move for a multi-Block local copy")
+    return 0
+
+
+def _with_dispatch_counts(row):
+    """A single-transfer dispatch has one task per Move and one arrival per push."""
+    if "communication_tasks" not in row and "arrivals" not in row:
+        pushes = _uint(row, "pushes")
+        tasks = _uint(row, "copies") + _uint(row, "aliases") + pushes
+        return {**row, "communication_tasks": tasks, "arrivals": pushes}
+    if "communication_tasks" not in row or "arrivals" not in row:
+        raise ValueError("incomplete managed dispatch counts")
+    return row
+
+
 def issuer_pe(row, key="pe_id", *, physical=False):
     """Physical PE index, or None when a Core executor issued the record."""
     value = row[key]
@@ -274,7 +294,7 @@ class _Windows:
                 "issuer_core_id": core,
                 "pe_id": issuer_pe(row, physical=True),
                 **(
-                    {key: _uint(row, key) for key in ("task_id", "block_idx", "end_ns")}
+                    {key: _uint(row, key) for key in ("task_id", "block_idx", "move", "end_ns")}
                     if local
                     else {"request_id": _uint(row, "request_id")}
                 ),
@@ -558,11 +578,20 @@ class _KernelRecords:
     def local_copy(self, row):
         lane = _uint(row, "issuer_core_id"), _uint(row, "pe_id")
         task, block = _uint(row, "task_id"), _uint(row, "block_idx")
+        row["move"] = _copy_move(row)
         begin, end = _uint(row, "monotonic_ns"), _uint(row, "end_ns")
-        if lane in self.active or block or end < begin:
+        if lane in self.active or end < begin:
             raise ValueError("invalid local copy interval")
         self.copy_intervals.append((begin, end))
-        scope = dict(task_id=task, block_idx=block, core_id=lane[0], pe_id=lane[1], begin_ns=begin, end_ns=end)
+        scope = dict(
+            task_id=task,
+            block_idx=block,
+            move=row["move"],
+            core_id=lane[0],
+            pe_id=lane[1],
+            begin_ns=begin,
+            end_ns=end,
+        )
         if self.activity is not None:
             self.activity.begin(lane, scope, local_copy=True)
         for operand in self.windows.dma(row, self.mode, self.home_domain):
@@ -576,6 +605,7 @@ class _KernelRecords:
     def drain(self, row):
         if self.active:
             raise ValueError("dispatch completed with an open kernel scope")
+        row = _with_dispatch_counts(row)
         if not self.selected:
             _check_dispatches(
                 [row],
@@ -831,7 +861,11 @@ def _check_dispatches(dispatches, kernels, copies, completions, *, memory, last=
         last = end
         count, pushes = _uint(row, "kernels"), _uint(row, "pushes")
         transfers = _uint(row, "copies") + _uint(row, "aliases") + pushes
-        if not transfers or transfers + bool(count) > _uint(row, "completed"):
+        tasks = _uint(row, "communication_tasks")
+        arrivals = _uint(row, "arrivals")
+        if arrivals > transfers or (pushes and not arrivals):
+            raise ValueError("invalid managed dispatch arrivals")
+        if not 0 < tasks <= transfers or tasks + bool(count) > _uint(row, "completed"):
             raise ValueError("incomplete managed dispatch")
         if bisect_right(kernels, end) - bisect_left(kernels, start) != count:
             raise ValueError("missing or unexpected kernel scopes for managed dispatch")

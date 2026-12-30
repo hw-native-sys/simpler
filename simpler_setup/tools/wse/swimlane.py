@@ -130,6 +130,7 @@ def _select_records(capture, max_level):
 
 def _dependency_flows(records, tasks):
     completions = {row["task_id"]: row for row in records if row["kind"] in ("TASK_DONE", "COMM_ARRIVED")}
+    outputs = {(r["task_id"], r["output"]): r for r in records if r["kind"] == "COMM_ARRIVED" and "output" in r}
     releases = {row["task_id"]: row for row in records if row["kind"] == "GROUP_START_READY"}
     flows = defaultdict(list)
     flow_id = 0
@@ -150,6 +151,12 @@ def _dependency_flows(records, tasks):
             for producer in task["waits"]:
                 if producer in completions:
                     connect(completions[producer], row, "dependency")
+            for wait in task.get("output_waits", ()):
+                if "block" not in wait or wait["block"] == row["block_idx"]:
+                    arrival = outputs.get((wait["task"], wait["output"]))
+                    if arrival is None:
+                        raise ValueError("missing WSE communication output")
+                    connect(arrival, row, "communication output")
         if kind == "INPUTS_READY":
             connect(row, releases[task_id], "sync_start")
         elif kind == "READY" and task["sync_start"]:
@@ -220,13 +227,19 @@ def _dma_endpoints(args, core):
 
 def _transfer_links(rows, receivers, origin):
     """Join physical requests by issuer and ticket. Many segments may satisfy the same receiver threshold."""
-    arrivals = {r["task_id"]: r for r in rows if r["kind"] == "COMM_ARRIVED"}
+    arrivals = {}
+    for row in rows:
+        if row["kind"] == "COMM_ARRIVED":
+            key = row["task_id"], row.get("output")
+            if key in arrivals:
+                raise ValueError("duplicate WSE communication output")
+            arrivals[key] = row
     links = {}
     for row in rows:
         if row["kind"] != "COMM_SUBMITTED":
             continue
         key = row["core_id"], row["request_id"]
-        arrival = arrivals.get(row["task_id"])
+        arrival = arrivals.get((row["task_id"], row.get("output")))
         if key in links or arrival is None or arrival["generation"] != row["generation"]:
             raise ValueError("unmatched WSE transfer request")
         destination = {
@@ -258,6 +271,8 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes, links):
                 row, _ = links[key]
                 if row["pe_id"] != pe:
                     raise ValueError("WSE transfer changed issuing PE")
+                if "output" in row:
+                    args.update({field: row[field] for field in ("source_block", "move", "output")})
                 args.update({field: row[field] for field in ("transfer_id", "segment", "generation", "target")})
             pending[key] = [phase, flow_id, args]
         elif key not in pending or (pending[key][0], phase) not in {("submit", "begin"), ("begin", "complete")}:
@@ -318,8 +333,13 @@ def load_task_names(path):
 def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PLR0912, PLR0915
     metadata = capture["metadata"]
     version = metadata.get("wse_swimlane_version")
-    if type(version) is not int or version != 3:
+    if type(version) is not int or version not in (3, 4):
         raise ValueError(f"unsupported WSE swimlane version: {version}")
+    if version == 3 and (
+        any("output_waits" in task for task in capture["tasks"])
+        or any("output" in row for row in capture["pe_records"])
+    ):
+        raise ValueError("grouped communication requires WSE swimlane version 4")
     if metadata["device_clock_domain"] != "host_monotonic_ns":
         raise ValueError("WSE PE records require host monotonic timestamps")
     cores, pes = metadata["core_count"], metadata["pes_per_core"]
@@ -369,6 +389,8 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
         elif kind == "COMM_ARRIVED" and pe is None and 0 <= core < cores:
             tid = receivers[core]
             args.update(core_id=core, pe_id=None)
+            if "output" in row:
+                args["output"] = row["output"]
             args.update({field: row[field] for field in ("transfer_id", "target", "bytes", "generation")})
         elif isinstance(core, int) and 0 <= core < cores and (pe is None or (isinstance(pe, int) and 0 <= pe < pes)):
             if kind in _KERNEL and (pe is None) != kind.startswith("CORE_"):

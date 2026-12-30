@@ -179,7 +179,7 @@ TaskOutputTensors submit_impl(
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
-        if (comm) captured.comm = *comm;
+        if (comm) captured.moves.push_back(*comm);
         if (managed) {
             require_auto(ctx);
             if (args.predicate().op != PredicateOp::NONE || args.allow_early_resolve())
@@ -306,7 +306,7 @@ TaskOutputTensors submit_impl(
             }
             if (managed && collect_accesses)
                 state.sram.track_block(
-                    *input, captured.comm, orch.task_allocator.active_count(),
+                    *input, comm ? *comm : WseCommPlan{}, orch.task_allocator.active_count(),
                     !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b, sync_start, deps, state.launches
                 );
             block.scalars.resize(input->scalar_count());
@@ -403,6 +403,34 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
     return result;
 }
 
+TaskOutputTensors submit_collective(OrchContext *ctx, const WseCommTaskSpec &spec) {
+    auto &orch = *ctx->orchestrator;
+    try {
+        require_auto(ctx);
+        auto &state = launch_state(ctx);
+        WseKernelLaunch launch;
+        auto deps = spec.after;
+        state.sram.collective(spec, launch, state.launches, orch.task_allocator.active_count(), deps);
+        std::sort(deps.begin(), deps.end());
+        deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
+        CoreTaskArgs args;
+        args.launch_spec.set_block_num(launch.blocks.size());
+        const DepInputs controls{0, nullptr, nullptr, static_cast<int32_t>(deps.size()), deps.data()};
+        auto result = wse::submit_placed_task(&orch, INVALID_KERNEL_ID, args, controls);
+        if (orch.is_fatal() || !result.task_id().is_valid()) return {};
+        std::lock_guard lock(state.launches_mutex);
+        state.launches.ordinary.emplace(result.task_id().local_id(), std::move(launch));
+        return result;
+    } catch (const std::exception &error) {
+        std::fprintf(
+            stderr, "WSE collective task %d rejected: %s\n", static_cast<int>(orch.task_allocator.active_count()),
+            error.what()
+        );
+        orch.report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", error.what());
+        return {};
+    }
+}
+
 TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const WseCommSpec &spec) {
     try {
         require_auto(ctx);
@@ -431,6 +459,7 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.define_group = define_group;
     ops.submit_wse = submit;
     ops.submit_comm = submit_comm;
+    ops.submit_collective = submit_collective;
     ops.bind_sram = bind_sram;
     ops.tensor = create_tensor;
     ops.launch_state = &state;

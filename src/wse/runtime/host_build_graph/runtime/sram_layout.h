@@ -21,12 +21,12 @@ struct SyncCondition {
     uint32_t *address;
     uint32_t target, increments;
 };
-struct TaskRecord;
+struct Communication;
 // The receiving Core owns the ready threshold. A managed send arms its
-// completion at row retirement. Kernel outputs are armed at admission.
+// completion after its last contribution. Kernel outputs are armed at admission.
 struct NotifySlot {
     uint32_t ready, target;
-    const TaskRecord *sender;
+    const Communication *sender;
 };
 struct TaskRecord {
     uint64_t ref, entry;
@@ -55,7 +55,7 @@ struct Work {
     bool started, execute, has_notify;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset;
-    // Kernel scalars followed by an optional counter table, or a WseCommPlan.
+    // Kernel scalars followed by an optional counter table, or a list of communication Moves.
     uint64_t parameters_offset;
 };
 static_assert(sizeof(Work) == 72 && std::is_standard_layout_v<Work> && std::is_trivially_copyable_v<Work>);

@@ -19,6 +19,25 @@
 namespace wse {
 inline bool has_calendar_row(const WseNodePlan &plan) { return plan.entry || plan.comm_index; }
 
+struct TaskRecord;
+
+// A collective output is issued after every contributing Move. Only
+// remote payload bytes count towards the receiving Core's DMA threshold.
+struct CollectiveOutput {
+    uint32_t *remaining_outputs;  // Shared by the Task, serialized by the Run lock.
+    uint32_t index, pending_moves, counter_id, bytes, local_ready;
+
+    bool finish_move() { return __atomic_sub_fetch(&pending_moves, 1u, __ATOMIC_ACQ_REL) == 0; }
+};
+
+struct Communication {
+    WseCommPlan plan;
+    const TaskRecord *task;
+    CollectiveOutput *output;  // Null for a single transfer.
+};
+static_assert(std::is_trivially_copyable_v<Communication> && std::is_standard_layout_v<Communication>);
+static_assert(std::is_trivially_copyable_v<CollectiveOutput> && std::is_standard_layout_v<CollectiveOutput>);
+
 inline void validate_comm_row(
     const WseCommPlan &plan, uint32_t core, const SramRegion *storage, uint32_t cores, const Tensor *tensors
 ) {
@@ -63,12 +82,13 @@ struct ManagedDma {
     struct Ticket {
         DmaEvent event;
         uint32_t task, segment, reclaim_before;
+        WseMoveRef transfer;
     };
     DmaPort raw;
     Ticket tickets[PE_PER_CORE][DmaSlotsPerPe];
     uint32_t core;
     WseRun *run;
-    void issue(uint32_t pe, uint32_t task, const WseCommPlan &plan);
+    void issue(uint32_t pe, uint32_t task, const WseCommPlan &plan, WseMoveRef ref);
     void reclaim_output(uint32_t writer);
     void drain(uint32_t pe, uint32_t task = UINT32_MAX);
     bool reap(uint32_t pe, uint32_t task = UINT32_MAX);

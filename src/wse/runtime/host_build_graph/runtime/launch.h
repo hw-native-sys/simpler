@@ -46,6 +46,10 @@ struct WseCommPlan {
     uint32_t target, generation, previous;
     uint32_t counter_id{UINT32_MAX};
     uint32_t reclaim_before{UINT32_MAX};  // Next local writer of a circular output slot.
+    uint32_t notify_index{UINT32_MAX};    // Shared by all contributions to a collective output.
+
+    bool grouped() const { return notify_index != UINT32_MAX; }
+    bool single_push() const { return !grouped() && kind == WseCommKind::WRITE_WITH_NOTIFY; }
 
     WseCounterRef counter() const { return {dst_core, counter_id}; }
 };
@@ -123,9 +127,11 @@ struct WseStoragePlan {
 };
 static_assert(std::is_trivially_copyable_v<WseStoragePlan> && std::is_standard_layout_v<WseStoragePlan>);
 
-// Task/Block/slot identifies one output. Outputs with the same consumers
-// can share the arrival of their leader at the combined byte target.
+// Kernel outputs with identical readers can share their leader's counter.
+// Each collective output has its own slot and one or more contributing Blocks.
 struct WseTensorNotify {
+    static constexpr uint32_t COLLECTIVE = UINT32_MAX;
+    bool collective() const { return block == COLLECTIVE; }
     uint32_t producer, block, slot;
     WseCounterRef counter;
     uint32_t bytes;
@@ -173,7 +179,8 @@ struct WseGraphDescriptor {
     // A later row on this Core observes the whole producer's retirement.
     // A remote push can outlive its row and must retain its arrival wait.
     uint32_t serial_source_core(const WseNodePlan &node) const {
-        if (!node.block_plan_count || communication(node).kind == WseCommKind::WRITE_WITH_NOTIFY) return UINT32_MAX;
+        const auto &first = communication(node);
+        if (!node.block_plan_count || first.grouped() || first.single_push()) return UINT32_MAX;
         const auto *base = reinterpret_cast<const std::byte *>(this);
         const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
         const auto core = blocks->core_id;
@@ -183,11 +190,11 @@ struct WseGraphDescriptor {
     }
 
     // Admission checks table bounds and the dense indices before this lookup.
-    const WseCommPlan &communication(const WseNodePlan &node) const {
+    const WseCommPlan &communication(const WseNodePlan &node, uint32_t move = 0) const {
         static constexpr WseCommPlan none{};
         if (!node.comm_index) return none;
         const auto *start = reinterpret_cast<const std::byte *>(this) + comm_offset;
-        return reinterpret_cast<const WseCommPlan *>(start)[node.comm_index - 1];
+        return reinterpret_cast<const WseCommPlan *>(start)[node.comm_index - 1 + move];
     }
 };
 static_assert(std::is_trivially_copyable_v<WseGraphDescriptor> && std::is_standard_layout_v<WseGraphDescriptor>);
@@ -230,6 +237,9 @@ enum class WseEventKind : uint32_t {
     CORE_WALL,
     CORE_STARTUP
 };
+struct WseMoveRef {
+    uint32_t block, move, output, target;
+};
 struct WseEvent {
     uint64_t sequence;
     uint64_t task;
@@ -243,6 +253,7 @@ struct WseEvent {
     uint32_t tick{}, participants{}, rank{UINT32_MAX};
     uint64_t generation{};
     bool receiver{};
+    WseMoveRef transfer{};
 };
 
 enum class WseSectionKind : uint32_t {

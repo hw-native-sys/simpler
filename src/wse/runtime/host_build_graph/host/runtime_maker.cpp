@@ -707,6 +707,7 @@ bool create_scheduler_state(
     const uint32_t core_count = worker_count / WSE_PE_PER_CORE;
     std::vector<WseNodePlan> plans(count);
     std::vector<WseCommPlan> communications;
+    std::vector<std::vector<uint32_t>> senders;
     // Application SRAM windows are shared by every task in this run.
     std::set<std::pair<uint32_t, uint32_t>> peer_keys;
     std::vector<wse::CollectiveMember> collective_peers;
@@ -734,10 +735,23 @@ bool create_scheduler_state(
         const bool scheduled = !plan.host_done && !control;
         if (!scheduled && launches[ref]) return false;
         plan.blocks = 1;
-        if (launches[ref] && launches[ref]->comm.kind != WseCommKind::NONE) {
-            if (communications.size() == UINT32_MAX) return false;
-            communications.push_back(launches[ref]->comm);
-            plan.comm_index = static_cast<uint32_t>(communications.size());
+        if (launches[ref] && launches[ref]->communication()) {
+            const auto &launch = *launches[ref];
+            if (launch.moves.size() > UINT32_MAX - communications.size()) return false;
+            plan.comm_index = static_cast<uint32_t>(communications.size()) + 1;
+            plan.blocks = launch.blocks.size();
+            size_t move = 0;
+            for (uint32_t b = 0; b < plan.blocks; ++b) {
+                for (uint32_t i = 0; i < launch.blocks[b].plan.tensor_count / 2; ++i) {
+                    const auto &m = launch.moves.at(move++);
+                    if (m.grouped()) {
+                        if (senders.empty()) senders.resize(notifications.size());
+                        auto &writers = senders.at(m.notify_index);
+                        if (writers.empty() || writers.back() != b) writers.push_back(b);
+                    }
+                    communications.push_back(m);
+                }
+            }
         } else if (scheduled) {
             SchedulerTaskShape shape{};
             if (scheduler_classify_task_shape(access, ref, &shape) != SchedulerGraphResult::OK ||
@@ -839,7 +853,7 @@ bool create_scheduler_state(
     if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, group_plans, uses)) return false;
     wse::CoreCalendar calendar;
     if (!wse::build_core_calendar(
-            tasks, core_count, calendar, notifications, tensor_waits, uses, launch_records.local_order
+            tasks, core_count, calendar, notifications, tensor_waits, uses, launch_records.local_order, senders
         ) ||
         !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
         LOG_ERROR("WSE failed to plan the Core calendar");

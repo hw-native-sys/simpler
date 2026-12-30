@@ -66,7 +66,7 @@ def test_capture_and_projection(level):
         assert [e["ph"] for e in events if e["name"] == "dependency"] == (["s", "f"] if level >= 2 else [])
 
 
-@pytest.mark.parametrize("version", [None, 1, 2, 3.0, 4])
+@pytest.mark.parametrize("version", [None, 1, 2, 3.0, 4.0, 5])
 def test_requires_current_version(version):
     capture = _capture(1)
     if version is None:
@@ -75,6 +75,13 @@ def test_requires_current_version(version):
         capture["metadata"]["wse_swimlane_version"] = version
     with pytest.raises(ValueError, match="unsupported WSE swimlane version"):
         generate_wse_trace(capture)
+
+
+def test_task_only_swimlane_cannot_name_grouped_outputs():
+    capture = _capture(2)
+    capture["tasks"][1]["output_waits"] = [{"task": 0, "output": 1}]
+    with pytest.raises(ValueError, match="grouped communication requires"):
+        generate_wse_trace(capture, max_level=1)
 
 
 def test_projection_rejects_unknown_records_and_invalid_levels():

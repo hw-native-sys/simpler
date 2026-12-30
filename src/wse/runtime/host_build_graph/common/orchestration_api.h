@@ -42,6 +42,13 @@ static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args
     return static_cast<const WseOrchOps *>(ctx->ops)->submit_comm(ctx, args, spec);
 }
 
+// Readers declare the same Tensor inputs as for a data-driven kernel output.
+static inline TaskOutputTensors rt_submit_wse_comm_task(const WseCommTaskSpec &spec) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->submit_collective(ctx, spec);
+}
+
 // Resolve a contiguous GM range in the address space of the Device executing this orchestration.
 static inline simpler::hbg::Tensor
 rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {

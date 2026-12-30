@@ -23,12 +23,12 @@ pytestmark = [
 ]
 
 
-def test_partial_delivery(tmp_path, st_platform):
+def _run_native(tmp_path, st_platform, name):
     compiler = KernelCompiler(st_platform)
     binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
     root = compiler.project_root / "src"
     libraries = (binaries.aicore_path, binaries.host_path, binaries.sim_context_path)
-    binary = tmp_path / "partial"
+    binary = tmp_path / name
     subprocess.run(
         [
             compiler.host_gxx.cxx_path,
@@ -39,7 +39,7 @@ def test_partial_delivery(tmp_path, st_platform):
             f"-I{root / 'wse/runtime/host_build_graph/pe'}",
             f"-I{root / 'common/platform/sim/sim_context'}",
             f"-I{root / 'wse/platform/sim/host'}",
-            str(Path(__file__).with_name("partial.cpp")),
+            str(Path(__file__).with_name(f"{name}.cpp")),
             *(str(path) for path in libraries),
             *(f"-Wl,-rpath,{path.parent}" for path in libraries),
             "-o",
@@ -50,5 +50,14 @@ def test_partial_delivery(tmp_path, st_platform):
     )
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "injected DMA submission failure" in result.stderr
-    assert "peer cancelled" in result.stderr
+    return result.stderr
+
+
+def test_partial_delivery(tmp_path, st_platform):
+    stderr = _run_native(tmp_path, st_platform, "partial")
+    assert "injected DMA submission failure" in stderr
+    assert "peer cancelled" in stderr
+
+
+def test_move_progress(tmp_path, st_platform):
+    assert "peer cancelled" in _run_native(tmp_path, st_platform, "move_progress")

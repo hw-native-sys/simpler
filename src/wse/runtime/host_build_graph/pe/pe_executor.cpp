@@ -116,11 +116,20 @@ struct TaskCalendar {
     uint64_t finish_tick = 0;
 };
 
+// Admission scratch. For a collective, the last contributing row determines
+// the earliest legal reader tick, independent of Move order within a row.
+struct OutputBinding {
+    uint64_t bytes{};
+    uint32_t moves{}, tick{};
+    wse::CollectiveOutput *output{};
+};
+
 // Validate every logical dependency before eliding redundant checks.
 // A shared list is ready at the earliest reader, not at its last sibling.
 std::vector<std::vector<uint32_t>> ready_checks(
     const WseGraphDescriptor &d, const WseNodePlan *plans, const std::vector<TaskCalendar> &calendar,
-    const wse::CalendarRow *rows, const uint32_t *indices, const WseTensorNotify *outputs
+    const wse::CalendarRow *rows, const uint32_t *indices, const WseTensorNotify *outputs,
+    const std::vector<OutputBinding> &bindings
 ) {
     if (!d.tensor_wait_count) return {};
     const auto *waits = descriptor_table<WseTensorWait>(d, d.tensor_waits_offset, d.tensor_wait_count);
@@ -139,9 +148,11 @@ std::vector<std::vector<uint32_t>> ready_checks(
             throw std::invalid_argument("unordered or mixed WSE Tensor waits");
         const auto reader = shared || plan.group_count ? task.first_tick : rows[task.row_by_block[w.block]].tick;
         for (uint32_t j = 0; j < w.count; ++j) {
-            const auto &writer = outputs[w.notify_index + j];
-            if (writer.producer >= w.consumer ||
-                rows[calendar[writer.producer].row_by_block[writer.block]].tick >= reader)
+            const auto index = w.notify_index + j;
+            const auto &writer = outputs[index];
+            const auto tick = writer.collective() ? bindings[index].tick :
+                                                    rows[calendar[writer.producer].row_by_block[writer.block]].tick;
+            if (writer.producer >= w.consumer || tick >= reader)
                 throw std::invalid_argument("premature WSE calendar Block Tensor read");
         }
     }
@@ -190,8 +201,9 @@ std::vector<uint32_t> task_owners(
             // Keep the logical fanin for scheduling even when row order covers it.
             auto &source = calendar[producer];
             const auto &comm = d.communication(plans[producer]);
-            const auto local = comm.kind == WseCommKind::WRITE_WITH_NOTIFY ? comm.dst_core : source.local_source;
-            if (!wse::has_calendar_row(plan) || calendar[ref].multi_core || local != owners[ref])
+            const auto local = comm.single_push() ? comm.dst_core : source.local_source;
+            if (!wse::has_calendar_row(plan) || calendar[ref].multi_core || (plan.comm_index && plan.blocks > 1) ||
+                local != owners[ref])
                 source.needs_word = true;
             if (wse::has_calendar_row(plan) && wse::has_calendar_row(plans[producer])) continue;
             neighbors[ref].push_back(producer);
@@ -461,8 +473,25 @@ struct WseRun {
         }
         return pending;
     }
-    // Either the last write or the send's retirement can arrive first. The
-    // simulated receiver rechecks its own word when either side progresses.
+    // The Run lock serializes local delivery, DMA callbacks and Task completion.
+    void publish_delivery(uint32_t core, const wse::Communication &move, uint32_t bytes) {
+        const auto &task = *move.task;
+        const auto *output = move.output;
+        record(
+            WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::COMM_ARRIVED, task.ref, output ? output->index : 0,
+            bytes, event_time_ns(1)
+        );
+        if (output && --*output->remaining_outputs) {
+            ++ready_conditions;
+            return;
+        }
+        const auto count = ++completed;
+        record(WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::TASK_DONE, task.ref, 0, count, event_time_ns(2));
+        publish_target(executor_stream(core) + core_count, task.ref, 0, task.completion);
+    }
+
+    // DMA can finish before the last Move is issued or after its row retires.
+    // Check the receiver on both transitions and publish each threshold once.
     void publish_arrival(uint32_t core, uint32_t id) {
         auto &home = local(core);
         auto &slot = home.subscriptions[id];
@@ -471,22 +500,28 @@ struct WseRun {
         const auto *word = reinterpret_cast<const uint32_t *>(home.counter_base) + id;
         if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < slot.target) return;
         --home.pending_arrivals;
-        if (const auto *sender = slot.sender) {
-            record(
-                WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::COMM_ARRIVED, sender->ref, 0,
-                slot.target - previous, event_time_ns(1)
-            );
-            const auto count = ++completed;
-            record(
-                WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::TASK_DONE, sender->ref, 0, count, event_time_ns(2)
-            );
-            // Only an off-Core successor needs a chip-wide completion word.
-            publish_target(executor_stream(core) + core_count, sender->ref, 0, sender->completion);
-        } else {
-            ++ready_conditions;
-        }
+        if (slot.sender) publish_delivery(core, *slot.sender, slot.target - previous);
+        else ++ready_conditions;
         __atomic_store_n(&slot.ready, slot.target, __ATOMIC_RELEASE);
         changed.notify_all();
+    }
+
+    void arm_delivery(const wse::Communication &move) {
+        const auto &plan = move.plan;
+        const auto core = plan.dst_core;
+        auto *output = move.output;
+        if (output && !output->bytes) {
+            publish_delivery(core, move, 0);
+            __atomic_store_n(&output->local_ready, 1u, __ATOMIC_RELEASE);
+            changed.notify_all();
+            return;
+        }
+        // The final contribution may be a local copy to a mixed output.
+        const auto id = output ? output->counter_id : plan.counter_id;
+        auto &slot = local(core).subscriptions[id];
+        slot.sender = &move;
+        slot.target = output ? output->bytes : plan.target;
+        publish_arrival(core, id);
     }
 
     void stamp_work(WseEvent &event, const wse::Work &work, uint32_t rank, uint64_t generation) {
@@ -526,10 +561,10 @@ struct WseRun {
                            .pass();
     }
 
-    const WseCommPlan *communication(uint32_t core, const wse::Work &work) const {
+    const wse::Communication *communication(uint32_t core, const wse::Work &work) const {
         // Rowless controls never dispatch. Only transfer rows have no kernel entry.
         if (work.task->entry) return nullptr;
-        return reinterpret_cast<const WseCommPlan *>(local(core).base + work.parameters_offset);
+        return reinterpret_cast<const wse::Communication *>(local(core).base + work.parameters_offset);
     }
 
     void retire_block(uint32_t core, wse::Work &work, uint64_t generation) {
@@ -559,11 +594,11 @@ struct WseRun {
         auto &ended =
             record(stream, core, UINT32_MAX, WseEventKind::BLOCK_END, task.ref, work.block, 0, event_time_ns(2));
         stamp_work(ended, work, UINT32_MAX, generation);
-        if (const auto *comm = communication(core, work); comm && comm->kind == WseCommKind::WRITE_WITH_NOTIFY) {
-            auto &slot = subscription(comm->counter());
-            slot.sender = &task;
-            slot.target = comm->target;
-            publish_arrival(comm->dst_core, comm->counter_id);
+        if (const auto *moves = communication(core, work); moves && (moves->output || moves->plan.single_push())) {
+            // Every Block holds its last contribution until retirement. Thus the
+            // Task cannot complete while any of its rows is still running.
+            const auto &last = moves[work.tensor_count / 2 - 1];
+            if (!last.output || last.output->finish_move()) arm_delivery(last);
         } else if (work.retirement == wse::Retirement::TRACE) {
             if (--leaf_blocks[task.ref] == 0) complete_task(core, task, &work);
         } else if (work.retirement == wse::Retirement::COMPLETE &&
@@ -681,7 +716,9 @@ struct WseRun {
             counter_owners[pool.core].assign(pool.counter_count, UINT32_MAX);
             counter_ranges.emplace(pool.base + pool.bytes, counters.address({pool.core, 0}));
         }
-        descriptor_table<WseCommPlan>(*d, d->comm_offset, d->comm_count);
+        const auto *moves = descriptor_table<WseCommPlan>(*d, d->comm_offset, d->comm_count);
+        const auto *notifications = descriptor_table<WseTensorNotify>(*d, d->notify_offset, d->notify_count);
+        std::vector<OutputBinding> bindings;
         uint64_t expected_comm = 0;
         uint64_t expected_rows = 0;
         for (uint32_t ref = 0; ref < count; ++ref) {
@@ -695,15 +732,42 @@ struct WseRun {
             if (plan.mode == WseKernelMode::SINGLE_THREAD && !plan.entry)
                 throw std::invalid_argument("invalid WSE SINGLE_THREAD task " + std::to_string(ref));
             if (plan.comm_index) {
-                ++expected_comm;
-                if (plan.comm_index != expected_comm || expected_comm > d->comm_count || plan.entry ||
-                    plan.blocks != 1 || plan.has_predicate || plan.group_count)
+                if (plan.comm_index != expected_comm + 1 || plan.entry || !plan.blocks ||
+                    plan.blocks != plan.block_plan_count || plan.has_predicate || plan.group_count)
                     throw std::invalid_argument("invalid WSE communication Task");
+                const auto *placements = descriptor_table<WseBlockPlan>(*d, plan.block_plans_offset, plan.blocks);
+                const auto first = expected_comm;
+                for (uint32_t b = 0; b < plan.blocks; ++b) {
+                    const auto tensors = placements[b].tensor_count;
+                    if (!tensors || tensors % 2 || tensors / 2 > d->comm_count - expected_comm)
+                        throw std::invalid_argument("invalid WSE communication Move count");
+                    expected_comm += tensors / 2;
+                }
+                for (auto i = first; i < expected_comm; ++i) {
+                    const auto &move = moves[i];
+                    if (move.kind == WseCommKind::NONE || move.kind > WseCommKind::WRITE_WITH_NOTIFY)
+                        throw std::invalid_argument("invalid WSE communication kind");
+                    if (!move.grouped()) {
+                        if (expected_comm != first + 1) throw std::invalid_argument("missing WSE communication output");
+                        continue;
+                    }
+                    if (move.notify_index >= d->notify_count || move.generation || move.reclaim_before != UINT32_MAX)
+                        throw std::invalid_argument("invalid WSE communication output");
+                    const auto &n = notifications[move.notify_index];
+                    if (!n.collective() || n.producer != ref || n.counter.core != move.dst_core)
+                        throw std::invalid_argument("WSE communication output owner mismatch");
+                    if (bindings.empty()) bindings.resize(d->notify_count);
+                    auto &binding = bindings[move.notify_index];
+                    ++binding.moves;
+                    if (move.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+                        if (move.counter_id != n.counter.id || move.target != n.bytes)
+                            throw std::invalid_argument("WSE communication counter mismatch");
+                        binding.bytes += wse::write_notify_bytes(counters.bind(move).transfer);
+                    }
+                }
             }
             const auto comm = counters.bind(d->communication(plan));
-            if (plan.comm_index && (comm.kind == WseCommKind::NONE || comm.kind > WseCommKind::WRITE_WITH_NOTIFY))
-                throw std::invalid_argument("invalid WSE communication kind");
-            if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+            if (comm.single_push()) {
                 const auto bytes = wse::write_notify_bytes(comm.transfer);
                 auto &owner = counter_owners[comm.dst_core][comm.counter_id];
                 const bool fresh = owner == UINT32_MAX;
@@ -712,7 +776,7 @@ struct WseRun {
                 if (!fresh) {
                     const auto &last = d->communication(source_plans[owner]);
                     const auto *waits = descriptor_table<uint32_t>(*d, plan.waits_offset, plan.wait_count);
-                    if (owner != comm.previous || comm.generation != last.generation + 1 ||
+                    if (!last.single_push() || owner != comm.previous || comm.generation != last.generation + 1 ||
                         last.target > UINT32_MAX - bytes || comm.target != last.target + bytes || !plan.wait_count ||
                         std::find(waits, waits + plan.wait_count, owner) == waits + plan.wait_count)
                         throw std::invalid_argument("unordered WSE notification rounds");
@@ -781,8 +845,7 @@ struct WseRun {
                     throw std::invalid_argument("invalid WSE calendar Block" + row_location());
                 const auto *blocks = descriptor_table<WseBlockPlan>(*d, plan.block_plans_offset, plan.block_plan_count);
                 const auto &placement = blocks[row.block];
-                if (plan.comm_index && (placement.thread_num != 1 || placement.group_count ||
-                                        placement.tensor_count != 2 || placement.scalar_count))
+                if (plan.comm_index && (placement.thread_num != 1 || placement.group_count || placement.scalar_count))
                     throw std::invalid_argument("invalid WSE communication row");
                 if (placement.core_id != core || placement.group_count != plan.group_count ||
                     !wse::valid_block_placement(placement, plan.mode))
@@ -872,9 +935,39 @@ struct WseRun {
                     home.counter_base, wse::SimCounterBindings::bytes(home.counter_count), pools[i].core
                 );
         }
-        const auto *notifications = descriptor_table<WseTensorNotify>(*d, d->notify_offset, d->notify_count);
+        if (!bindings.empty()) {
+            for (uint32_t ref = 0; ref < count; ++ref) {
+                const auto &plan = source_plans[ref];
+                if (!d->communication(plan).grouped()) continue;
+                const auto *blocks = descriptor_table<WseBlockPlan>(*d, plan.block_plans_offset, plan.blocks);
+                uint32_t offset = 0;
+                for (uint32_t b = 0; b < plan.blocks; ++b) {
+                    const auto tick = rows[calendar[ref].row_by_block[b]].tick;
+                    for (uint32_t j = 0; j < blocks[b].tensor_count / 2; ++j) {
+                        auto &last = bindings[d->communication(plan, offset++).notify_index].tick;
+                        last = std::max(last, tick);
+                    }
+                }
+            }
+        }
         for (uint64_t i = 0; i < d->notify_count; ++i) {
             const auto &n = notifications[i];
+            if (n.collective()) {
+                if (n.producer >= count || n.counter.core >= cores || n.leader != i || n.target != n.bytes ||
+                    bindings.empty() || !bindings[i].moves || bindings[i].bytes != n.bytes)
+                    throw std::invalid_argument("invalid WSE communication contributions");
+                if (n.bytes) {
+                    counters.address(n.counter);
+                    auto &owner = counter_owners[n.counter.core][n.counter.id];
+                    if (!dma_ports || owner != UINT32_MAX)
+                        throw std::invalid_argument("invalid WSE communication output counter");
+                    owner = n.producer;
+                    ++local(n.counter.core).pending_arrivals;
+                } else if (n.counter.id != UINT32_MAX) {
+                    throw std::invalid_argument("unexpected local WSE notification counter");
+                }
+                continue;
+            }
             counters.address(n.counter);  // Validate the logical ID before indexing its subscription.
             auto &owner = counter_owners[n.counter.core][n.counter.id];
             auto &slot = subscription(n.counter);
@@ -888,16 +981,17 @@ struct WseRun {
                 ++local(n.counter.core).pending_arrivals;
             } else {
                 const auto &leader = notifications[n.leader];
-                if (leader.leader != n.leader || &subscription(leader.counter) != &slot ||
+                if (leader.collective() || leader.leader != n.leader || &subscription(leader.counter) != &slot ||
                     n.bytes > leader.target - slot.target)
                     throw std::invalid_argument("invalid shared WSE Tensor counter");
             }
             slot.target += n.bytes;
         }
         for (uint64_t i = 0; i < d->notify_count; ++i)
-            if (const auto &n = notifications[i]; n.leader == i && subscription(n.counter).target != n.target)
+            if (const auto &n = notifications[i];
+                !n.collective() && n.leader == i && subscription(n.counter).target != n.target)
                 throw std::invalid_argument("invalid WSE Tensor threshold");
-        const auto checks = ready_checks(*d, source_plans, calendar, rows, indices, notifications);
+        const auto checks = ready_checks(*d, source_plans, calendar, rows, indices, notifications, bindings);
         const std::vector<uint32_t> no_checks;
         uint64_t next_output = 0;
         auto check_counter_alias = [&](uint64_t address, uint64_t bytes) {
@@ -935,8 +1029,21 @@ struct WseRun {
                     publish_peer(member.device_id, member.core_id);
                 }
             }
-            const auto comm = counters.bind(d->communication(source));
-            if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+            const auto &comm = d->communication(source);
+            uint32_t move_offset = 0;
+            if (comm.grouped()) {
+                auto *remaining = image.objects<uint32_t>(owners[ref], 1, WseSectionKind::COMMUNICATION);
+                while (next_output < d->notify_count && notifications[next_output].producer == ref) {
+                    const auto &n = notifications[next_output];
+                    if (!n.collective() || n.slot != *remaining)
+                        throw std::invalid_argument("invalid WSE communication output order");
+                    auto &out = bindings[next_output++];
+                    out.output = image.objects<wse::CollectiveOutput>(n.counter.core, 1, WseSectionKind::COMMUNICATION);
+                    *out.output = {remaining, n.slot, out.moves, n.counter.id, n.bytes, 0};
+                    ++*remaining;
+                }
+                if (!*remaining) throw std::invalid_argument("missing WSE communication output");
+            } else if (comm.single_push()) {
                 ++local(comm.dst_core).pending_arrivals;
             }
             if (calendar[ref].needs_word || source.sync_start || source.group_count) {
@@ -1011,7 +1118,7 @@ struct WseRun {
                     const auto pred = waits[i];
                     if (!need_wait(pred)) continue;
                     const auto &send = d->communication(source_plans[pred]);
-                    if (send.kind == WseCommKind::WRITE_WITH_NOTIFY && send.dst_core == core)
+                    if (send.single_push() && send.dst_core == core)
                         *next++ = {&local(core).subscriptions[send.counter_id].ready, send.target, 0u};
                     else *next++ = done[pred];
                 }
@@ -1064,7 +1171,8 @@ struct WseRun {
             for (uint32_t b = 0; b < source.blocks; ++b) {
                 const auto &placement = block_plans[b];
                 const uint32_t core = placement.core_id;
-                if (placement.tensor_count > CORE_MAX_TENSOR_ARGS || placement.scalar_count > CORE_MAX_SCALAR_ARGS)
+                if ((!source.comm_index && placement.tensor_count > CORE_MAX_TENSOR_ARGS) ||
+                    placement.scalar_count > CORE_MAX_SCALAR_ARGS)
                     throw std::invalid_argument("invalid WSE Block argument count");
                 const uint32_t row = task_calendar.row_by_block[b];
                 if (core >= cores || row < indices[core] || row >= indices[core + 1])
@@ -1084,7 +1192,8 @@ struct WseRun {
                     work.conditions = next;
                     for (auto id : ids) {
                         const auto &n = notifications[id];
-                        *next++ = {&subscription(n.counter).ready, n.target, 0u};
+                        if (n.collective() && !n.bytes) *next++ = {&bindings[id].output->local_ready, 1u, 0u};
+                        else *next++ = {&subscription(n.counter).ready, n.target, 0u};
                     }
                 }
                 work.tick = rows[row].tick;
@@ -1114,7 +1223,7 @@ struct WseRun {
                 work.tensor_count = placement.tensor_count;
                 work.scalar_count = placement.scalar_count;
                 work.output_mask = placement.output_mask;
-                if (uint64_t(work.output_mask) >> work.tensor_count)
+                if (!source.comm_index && (uint64_t(work.output_mask) >> work.tensor_count))
                     throw std::invalid_argument("invalid WSE output mask");
                 const auto first_output = next_output;
                 while (next_output < d->notify_count && notifications[next_output].producer == ref &&
@@ -1125,7 +1234,8 @@ struct WseRun {
                 // Notification counters are Block-specific even when arguments are shared.
                 if (const auto *first = first_work[core]) {
                     const auto &original = block_plans[first->block];
-                    if (!work.has_notify && !first->has_notify && placement.tensors_offset == original.tensors_offset &&
+                    if (!source.comm_index && !work.has_notify && !first->has_notify &&
+                        placement.tensors_offset == original.tensors_offset &&
                         placement.scalars_offset == original.scalars_offset &&
                         work.tensor_count == first->tensor_count && work.scalar_count == first->scalar_count) {
                         work.tensors_offset = first->tensors_offset;
@@ -1135,11 +1245,14 @@ struct WseRun {
                 } else {
                     first_work[core] = &work;
                 }
-                work.tensors_offset = image.allocate<Tensor>(core, work.tensor_count, WseSectionKind::TENSORS);
+                // Transfer rows keep the bound Moves, not a second copy of every endpoint.
+                if (!source.comm_index)
+                    work.tensors_offset = image.allocate<Tensor>(core, work.tensor_count, WseSectionKind::TENSORS);
                 const auto *tensor_bytes =
                     descriptor_region(*d, placement.tensors_offset, work.tensor_count, sizeof(Tensor), alignof(Tensor));
                 for (uint32_t i = 0; i < work.tensor_count; ++i) {
-                    auto &tensor = image.at<Tensor>(core, work.tensors_offset)[i];
+                    Tensor endpoint{};
+                    auto &tensor = source.comm_index ? endpoint : image.at<Tensor>(core, work.tensors_offset)[i];
                     std::memcpy(&tensor, tensor_bytes + i * sizeof(Tensor), sizeof(Tensor));
                     if (child) {
                         SchedulerTensorBinding bound{};
@@ -1158,11 +1271,23 @@ struct WseRun {
                 }
                 if (source.comm_index) {
                     if (child) throw std::invalid_argument("WSE communication rows require a direct HBG");
-                    wse::validate_comm_row(comm, core, storage, cores, image.at<Tensor>(core, work.tensors_offset));
-                    work.parameters_offset = image.allocate<WseCommPlan>(core, 1, WseSectionKind::COMMUNICATION);
-                    *image.at<WseCommPlan>(core, work.parameters_offset) = comm;
+                    const auto count_moves = work.tensor_count / 2;
+                    work.parameters_offset =
+                        image.allocate<wse::Communication>(core, count_moves, WseSectionKind::COMMUNICATION);
+                    auto *bound = image.at<wse::Communication>(core, work.parameters_offset);
+                    bool remote = false;
+                    for (uint32_t i = 0; i < count_moves; ++i) {
+                        const auto move = counters.bind(d->communication(source, move_offset++));
+                        Tensor endpoints[2];
+                        std::memcpy(endpoints, tensor_bytes + 2 * i * sizeof(Tensor), sizeof(endpoints));
+                        wse::validate_comm_row(move, core, storage, cores, endpoints);
+                        auto *output = move.grouped() ? bindings[move.notify_index].output : nullptr;
+                        if (move.grouped() && !output) throw std::invalid_argument("missing WSE output binding");
+                        bound[i] = {move, work.task, output};
+                        remote |= move.kind == WseCommKind::WRITE_WITH_NOTIFY;
+                    }
                     auto &control = local(core);
-                    if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY && !control.managed_dma) {
+                    if (remote && !control.managed_dma) {
                         const auto &port = control.global.dma;
                         if (!port.engine || !port.submit || !port.test || !port.wait_source || !port.has_tickets)
                             throw std::invalid_argument("WSE communication row has no DMA port");
@@ -1312,9 +1437,10 @@ bool wse::ManagedDma::reap(uint32_t pe, uint32_t task) {
         }
         raw.wait_source(raw.engine, slot.event);
         run->record(
-            core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_RELEASED, slot.task, slot.segment, slot.event.id,
-            run->event_time_ns(1)
-        );
+               core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_RELEASED, slot.task, slot.segment, slot.event.id,
+               run->event_time_ns(1)
+        )
+            .transfer = slot.transfer;
         slot.event = {};
     }
     return pending;
@@ -1334,7 +1460,7 @@ void wse::ManagedDma::reclaim_output(uint32_t writer) {
             if (slot.event.id && slot.reclaim_before == writer) drain(pe, slot.task);
 }
 
-void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const WseCommPlan &plan) {
+void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const WseCommPlan &plan, WseMoveRef ref) {
     if (has_kernel_tickets(pe))
         throw std::logic_error("consume kernel DMA tickets before a managed transfer on the same PE");
     uint32_t index = 0;
@@ -1344,11 +1470,12 @@ void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const WseCommPlan &plan)
             for (auto &slot : tickets[pe]) {
                 if (slot.event.id) continue;
                 if (run->failed) throw RunAborted{};
-                slot = {raw.submit(raw.engine, pe, segment), task, index++, plan.reclaim_before};
+                slot = {raw.submit(raw.engine, pe, segment), task, index++, plan.reclaim_before, ref};
                 run->record(
-                    core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_SUBMITTED, task, slot.segment, slot.event.id,
-                    run->event_time_ns(1)
-                );
+                       core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_SUBMITTED, task, slot.segment,
+                       slot.event.id, run->event_time_ns(1)
+                )
+                    .transfer = slot.transfer;
                 return;
             }
         }
@@ -1500,8 +1627,8 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_invoke_pe_k
 // One completed local transfer is a PE operation outside any kernel.
 // The memory collector observes this boundary instead of instrumenting libc.
 extern "C" __attribute__((visibility("default"), noinline)) void
-wse_copy_local_rows(uint32_t task, const wse::DmaTransfer &t) {
-    asm volatile("" : : "r"(task) : "memory");
+wse_copy_local_rows(uint32_t task, const wse::DmaTransfer &t, uint32_t block, uint32_t move) {
+    asm volatile("" : : "r"(task), "r"(block), "r"(move) : "memory");
     for (uint64_t row = 0; row < t.rows; ++row)
         std::memcpy(
             reinterpret_cast<void *>(t.dst + row * t.dst_stride_bytes),
@@ -1568,11 +1695,25 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
         }
         auto &local = run->local(core);
         if (local.managed_dma) local.managed_dma->reap(pe);
-        if (const auto *comm = run->communication(core, *work)) {
-            if (comm->kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                local.managed_dma->issue(pe, plan.ref, *comm);
-            } else if (comm->kind == WseCommKind::LOCAL_COPY) {
-                wse_copy_local_rows(plan.ref, comm->transfer);
+        if (const auto *moves = run->communication(core, *work)) {
+            const auto count = work->tensor_count / 2;
+            for (uint32_t i = 0; i < count; ++i) {
+                if (run->failed) throw RunAborted{};
+                const auto &move = moves[i];
+                const auto &comm = move.plan;
+                if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
+                    local.managed_dma->issue(
+                        pe, plan.ref, comm, {work->block, i, move.output ? move.output->index : 0, comm.target}
+                    );
+                } else if (comm.kind == WseCommKind::LOCAL_COPY) {
+                    wse_copy_local_rows(plan.ref, comm.transfer, work->block, i);
+                }
+                // An unrelated later Move can stall on a full DMA queue.
+                if (i + 1 < count && move.output->finish_move()) {
+                    std::lock_guard lock(run->mutex);
+                    if (run->failed) throw RunAborted{};
+                    run->arm_delivery(move);
+                }
             }
         } else if (work->execute) {
             const uint64_t prepare_begin = run->event_time_ns(3);

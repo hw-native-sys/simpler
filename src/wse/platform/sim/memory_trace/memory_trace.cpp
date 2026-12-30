@@ -86,7 +86,7 @@ struct Lane {
     uintptr_t owner, core, pe;
     uintptr_t task{}, block{};
     bool in_kernel{};
-    uint64_t copy_begin{};
+    uint64_t copy_begin{}, move{};
     wse::DmaTransfer copy{};
     Transfer tile{};
     WordAccess pending{};
@@ -605,6 +605,8 @@ void begin_copy(void *wrap, void **data) {
         !dr_safe_read(reinterpret_cast<void *>(arg(wrap, 1)), sizeof(who->copy), &who->copy, nullptr))
         fail("invalid WSE local copy");
     who->task = uint32_t(arg(wrap, 0));
+    who->block = uint32_t(arg(wrap, 2));
+    who->move = uint32_t(arg(wrap, 3));
     who->copy_begin = now();
     *data = who;
 }
@@ -618,12 +620,12 @@ void finish_copy(void *wrap, void *data) {
     ++session->local_copy_records;
     emit(
         "{\"kind\":\"local_copy\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"task_id\":%llu,\"block_idx\":"
-        "0,"
+        "%llu,\"move\":%llu,"
         "\"dst\":%llu,\"src\":%llu,\"rows\":%llu,\"row_bytes\":%llu,\"src_stride_bytes\":%llu,\"dst_stride_bytes\":%"
         "llu,"
         "\"monotonic_ns\":%llu,\"end_ns\":%llu}\n",
-        who->owner, who->core, who->pe, who->task, t.dst, t.src, t.rows, t.row_bytes, t.src_stride_bytes,
-        t.dst_stride_bytes, who->copy_begin, end
+        who->owner, who->core, who->pe, who->task, who->block, who->move, t.dst, t.src, t.rows, t.row_bytes,
+        t.src_stride_bytes, t.dst_stride_bytes, who->copy_begin, end
     );
     who->copy_begin = 0;
 }
@@ -633,9 +635,11 @@ void dispatch_complete(void *wrap, void **) {
     ++session->dispatch_records;
     emit(
         "{\"kind\":\"dispatch\",\"pe_start_ns\":%llu,\"completed\":%llu,\"kernels\":%llu,\"copies\":%llu,"
-        "\"aliases\":%llu,\"pushes\":%llu,\"requests\":%llu,\"bytes\":%llu,\"end_ns\":%llu}\n",
+        "\"aliases\":%llu,\"pushes\":%llu,\"requests\":%llu,\"bytes\":%llu,\"communication_tasks\":%llu,\"arrivals\":%"
+        "llu,\"end_ns\":%"
+        "llu}\n",
         arg(wrap, 0), arg(wrap, 1), arg(wrap, 2), arg(wrap, 3), arg(wrap, 4), arg(wrap, 5), arg(wrap, 6), arg(wrap, 7),
-        now()
+        arg(wrap, 8), arg(wrap, 9), now()
     );
 }
 

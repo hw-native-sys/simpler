@@ -75,6 +75,9 @@ const char *record_kind(WseEventKind kind) {
 void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
+    const auto *notifications = reinterpret_cast<const WseTensorNotify *>(base + descriptor.notify_offset);
+    const auto *inputs = reinterpret_cast<const WseTensorWait *>(base + descriptor.tensor_waits_offset);
+    uint64_t input = 0;
     for (uint64_t i = 0; i < descriptor.graph.task_count; ++i) {
         const auto &node = nodes[i];
         out << (i ? ",\n" : "") << "{\"task_id\":" << i << ",\"block_num\":" << node.blocks << ",\"mode\":\""
@@ -83,7 +86,21 @@ void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
         const auto *waits = reinterpret_cast<const uint32_t *>(base + node.waits_offset);
         for (uint32_t j = 0; j < node.wait_count; ++j)
             out << (j ? "," : "") << waits[j];
-        out << "]}";
+        out << "]";
+        bool first = true;
+        while (input < descriptor.tensor_wait_count && inputs[input].consumer == i) {
+            const auto &wait = inputs[input++];
+            for (uint32_t j = 0; j < wait.count; ++j) {
+                const auto &n = notifications[wait.notify_index + j];
+                if (!n.collective()) continue;
+                out << (first ? ",\"output_waits\":[" : ",") << "{\"task\":" << n.producer << ",\"output\":" << n.slot;
+                if (wait.block != WseTensorWait::ALL_BLOCKS) out << ",\"block\":" << wait.block;
+                out << "}";
+                first = false;
+            }
+        }
+        if (!first) out << "]";
+        out << "}";
     }
 }
 }  // namespace
@@ -191,6 +208,17 @@ static void write_core_timing(std::ostream &out, uint32_t cores, const std::vect
     out << ']';
 }
 
+void write_transfer_fields(std::ostream &out, const WseCommPlan &first, const WseEvent &e) {
+    out << ",\"transfer_id\":" << e.task << ",\"generation\":" << first.generation;
+    if (first.grouped()) {
+        out << ",\"output\":" << (e.receiver ? e.block : e.transfer.output)
+            << ",\"target\":" << (e.receiver ? e.value : e.transfer.target);
+        if (!e.receiver) out << ",\"source_block\":" << e.transfer.block << ",\"move\":" << e.transfer.move;
+    } else out << ",\"target\":" << first.target;
+    if (e.receiver) out << ",\"bytes\":" << e.value;
+    else out << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+}
+
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t pe_start_ns, int32_t level,
     const WseRun *run, const std::vector<const WseEvent *> &events, decltype(&wse_sync_records) sync_records,
@@ -207,11 +235,21 @@ bool write_swimlane_records(
     std::ofstream out(temp);
     if (!out) return false;
     const uint32_t cores = descriptor.calendar_core_count;
+    // A grouped task identifies a receiver by (task, output). Single-transfer
+    // recordings use one receiver per task, even when the DMA has many rows.
+    const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
+    unsigned version = 3;
+    for (uint64_t i = 0; i < descriptor.graph.task_count; ++i) {
+        if (descriptor.communication(nodes[i]).grouped()) {
+            version = 4;
+            break;
+        }
+    }
     out << "{\"chip_swimlane_level\":" << level << ",\"metadata\":{\"platform\":\"" << SIMPLER_PLATFORM_NAME
         << "\",\"runtime\":\"" << SIMPLER_RUNTIME_NAME
-        << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":3,"
-           "\"device_clock_domain\":\"host_monotonic_ns\",\"pe_start_ns\":"
-        << pe_start_ns << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
+        << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":" << version
+        << ",\"device_clock_domain\":\"host_monotonic_ns\",\"pe_start_ns\":" << pe_start_ns
+        << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
     if (barrier_file && *barrier_file) out << ",\"barrier_files\":[\"" << barrier_file << "\"]";
     const char *id = std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID");
     const std::string_view capture_id = id ? id : "";
@@ -222,7 +260,6 @@ bool write_swimlane_records(
     write_tasks(out, descriptor);
     out << "],\n\"pe_records\":[";
     bool first = true;
-    const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
     for (const auto *event : events) {
         const auto &e = *event;
         if (e.receiver && e.kind == WseEventKind::TASK_DONE) continue;
@@ -238,11 +275,7 @@ bool write_swimlane_records(
             << ",\"pe_id\":" << (e.pe == UINT32_MAX ? "null" : std::to_string(e.pe));
         if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
             e.kind == WseEventKind::COMM_ARRIVED) {
-            const auto &comm = descriptor.communication(nodes[e.task]);
-            out << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
-                << ",\"target\":" << comm.target;
-            if (e.receiver) out << ",\"bytes\":" << e.value;
-            else out << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
+            write_transfer_fields(out, descriptor.communication(nodes[e.task]), e);
         } else {
             out << ",\"mode\":\"" << wse_kernel_mode_name(e.mode) << "\",\"tick\":" << e.tick
                 << ",\"participants\":" << e.participants << ",\"generation\":" << e.generation;

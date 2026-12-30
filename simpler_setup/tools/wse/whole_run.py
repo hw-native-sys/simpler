@@ -45,7 +45,7 @@ class _Activity:
             "core": lane[0],
             "pe": lane[1],
             "begin": scope["begin_ns"],
-            **({"local_copy": True} if local_copy else {}),
+            **({"local_copy": True, "move": scope["move"]} if local_copy else {}),
             "groups": {},
         }
 
@@ -139,6 +139,7 @@ def summary_for_export(directory, *, chip_level=0):
         data = json.loads(path.read_bytes())
         if (capture_id is None or data.get("capture_id") == capture_id) and all(
             "activity" in d
+            and all("move" in row for row in d["activity"] if row.get("local_copy"))
             and (not chip_level or not d.get("managed_dispatches") or d.get("dispatches_verified"))
             and (not d.get("memory_capture") or all("dma_digest" in row for row in d.get("managed_dispatches", ())))
             for d in data.get("devices", [data])
@@ -314,7 +315,7 @@ def add_to_trace(trace, summary, *, memory: bool | str = True, sync: bool = True
                 "highest_exclusive_offset": group["high"],
                 "first_observation_ns": first,
                 "last_observation_ns": group["last"] - origin,
-                **{k: row[k] for k in ("task", "block", "core", "pe") if row.get(k) is not None},
+                **{k: row[k] for k in ("task", "block", "move", "core", "pe") if row.get(k) is not None},
             }
             args.update(_traffic_args(group))
             events.append(

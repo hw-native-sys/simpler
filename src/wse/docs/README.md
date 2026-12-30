@@ -216,9 +216,14 @@ and L3 contains the measured scheduler phases. Tracks are grouped by Core, with 
 before the physical PEs. L1 shows an Executor only on Cores that ran a single-thread kernel.
 L2 and L3 retain every Core's Executor for scheduling. Select a kernel
 to see its task, Block, `core_id` and `pe_id`. A skipped Block has a marker at level 2. The timeline
-uses the simulator monotonic clock and includes Host scheduling. The converter
-requires `metadata.wse_swimlane_version` to be `3`. Use `--wse-level 1` to
-render the L1 tracks from a higher-level capture.
+uses the simulator monotonic clock and includes Host scheduling. Use
+`--wse-level 1` to render the L1 tracks from a higher-level capture.
+
+`metadata.wse_swimlane_version` identifies the receiver key. Recordings with
+grouped communication use version 4, where the key is the task and output
+index. Other recordings use version 3, where the task alone identifies a
+receiver. A version-3-only converter rejects a grouped recording. Use a
+converter supporting version 4 to trace each request to its own output.
 
 On the L2 PE track, `Kernel running` uses the same entry and return timestamps
 as L1. `Completion` measures the elapsed time from kernel return until the

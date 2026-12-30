@@ -204,7 +204,8 @@ function renderPage() {
         r.actor === "dma"             ? "Core " + r.core + " / DMA · PE " + r.pe :
                                         "Core " + r.core + " / " + laneName(r);
     const bounds = "0x" + g.low.toString(16) + " – 0x" + g.high.toString(16);
-    const operation = r.runtime ? (r.actor === "host" ? "Deploy" : "Operand") :
+    const operation = r.local_copy ? "Local copy · Block " + r.block + " · Move " + r.move :
+        r.runtime ? (r.actor === "host" ? "Deploy" : "Operand") :
         g.footprint_source === "semantic" ? g.operation + " · logical" : g.operation;
     const object = r.runtime ? g.operation :
         g.object === null            ? "Undeclared" :
