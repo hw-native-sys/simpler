@@ -298,7 +298,7 @@ def _run_ring(worker, program, tmp_path, mode, capfd=None):
     if mode == 1:
         with pytest.raises(RuntimeError):
             worker.submit(handle, args).wait(timeout=60)
-        assert "WSE storage release requires consumed kernel DMA tickets" in capfd.readouterr().err
+        assert "WSE kernel must consume its DMA tickets before returning" in capfd.readouterr().err
         return
     worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=15)
     for addr, expected in zip(bufs[3:], data):

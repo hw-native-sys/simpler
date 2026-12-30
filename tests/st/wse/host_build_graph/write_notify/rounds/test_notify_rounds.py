@@ -40,7 +40,8 @@ def _check_rounds(path, mode):
     assert root["core"] == 72 and root["bytes"] == 3072
     waits = [sorted(edges) for edges in calendar["waits"]]
     assert waits[:4] == [[], [], [0, 1], [1, 2]]
-    assert 3 in waits[4] and 3 in waits[5] and 4 in waits[5] and waits[6] == [4, 5]
+    first_left = 2 if mode == Case.RIGHT_FIRST else 1
+    assert 3 in waits[4] and 3 in waits[5] and 4 in waits[5] and waits[6] == [first_left, 4, 5]
     _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     block_begin, task_done = 4, 6
     assert sorted(e["task"] for e in events if e["kind"] == task_done) == list(range(7))
@@ -49,13 +50,15 @@ def _check_rounds(path, mode):
     assert finished[0] < started[2] and finished[1] < started[2]
     assert finished[3] < min(started[4], started[5])
     assert finished[4] < started[5]
+    arrivals = {e["task"]: e["value"] for e in events if e["kind"] == 30}
     counters = {}
     local = mode == Case.LOCAL_RIGHT
     readers = {row["task"]: row for row in calendar["cores"][72] if 0 in row["thread_pes"]}
     for round_id, first in enumerate((1, 4)):
         waits = readers[first + 2]["arrival_waits"]
         payloads = [2048] if local else [1024, 2048]
-        assert sorted(w["target"] for w in waits) == [(round_id + 1) * width for width in payloads]
+        targets = [(round_id + 1) * width for width in payloads]
+        assert sorted(w["target"] for w in waits) == ([2048] if round_id else []) + targets
         assert not readers[first + 2]["sync_waits"]
         writers = calendar["transfers"][first : first + 2]
         reverse = mode == Case.RIGHT_FIRST or (local and round_id == 1)
@@ -69,6 +72,7 @@ def _check_rounds(path, mode):
                 assert transfer["kind"] == "local_copy" and transfer["counter"] == transfer["target"] == 0
                 continue
             assert transfer["kind"] == "write_with_notify"
+            assert arrivals[transfer["task"]] == width
             assert transfer["generation"] == round_id
             assert transfer["target"] == (round_id + 1) * width
             assert transfer["counter_id"] == next(w["counter_id"] for w in waits if w["counter"] == transfer["counter"])

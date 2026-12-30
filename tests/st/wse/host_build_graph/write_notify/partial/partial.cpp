@@ -18,7 +18,7 @@
 
 namespace {
 constexpr uint32_t row_bytes = 16, rows = 4, total = rows * row_bytes;
-enum class Trial { REJECT_SECOND, CANCEL_FULL, RETRY };
+enum class Trial { REJECT_SECOND, CANCEL_FULL, SUBMIT_FIRST, ARRIVE_FIRST };
 
 struct Wire {
     WseGraphDescriptor descriptor{};
@@ -42,21 +42,25 @@ void reader(int64_t *) {
     }
 }
 
-// All transfers go through the native engine. Only the second call can be rejected.
-struct Rejection {
+// The native engine can complete the last write while submit is still on the stack.
+struct SubmitGate {
     wse::DmaPort raw;
+    Trial mode;
     uint32_t calls = 0;
     std::promise<void> second, release;
 
-    static inline Rejection *active = nullptr;
+    static inline SubmitGate *active = nullptr;
     static wse::DmaEvent submit(void *engine, uint32_t pe, const wse::DmaTransfer &transfer) {
         auto &gate = *active;
-        if (++gate.calls == 2) {
+        ++gate.calls;
+        if (gate.mode == Trial::REJECT_SECOND && gate.calls == 2) {
             gate.second.set_value();
             gate.release.get_future().wait();
             throw std::runtime_error("injected DMA submission failure");
         }
-        return gate.raw.submit(engine, pe, transfer);
+        auto event = gate.raw.submit(engine, pe, transfer);
+        if (gate.mode == Trial::ARRIVE_FIRST && gate.calls == rows) gate.release.get_future().wait();
+        return event;
     }
 };
 
@@ -77,43 +81,60 @@ void trial(
     Trial mode, wse::DmaEngine &engine, const std::vector<wse::SramAllocation> &windows, const wse::SramRegion *regions,
     Wire &wire
 ) {
-    const bool success = mode == Trial::RETRY;
+    const bool success = mode == Trial::SUBMIT_FIRST || mode == Trial::ARRIVE_FIRST;
     const auto &t = wire.transfer.transfer;
-    const auto *counter = reinterpret_cast<const uint32_t *>(wire.pool.base + wire.pool.bytes - sizeof(uint32_t));
+    auto *counters = reinterpret_cast<uint32_t *>(wire.pool.base + wire.pool.bytes) - wire.pool.counter_count;
+    const auto *counter = counters + wire.transfer.counter_id;
     auto *dst = reinterpret_cast<uint8_t *>(t.dst);
     std::fill_n(dst, total, 0xff);
     reads = 0;
+    entered = {};
+    allow_exit = {};
     alignas(128) std::byte sync[128]{};
     const uint64_t sync_base = reinterpret_cast<uintptr_t>(sync);
     std::vector<WseSyncWord> words;
     wse::HostCalendarSyncLayout layout{{sync_base, sizeof(sync), sizeof(sync), sync_base}, words};
     auto binding = layout.binding();
+    std::promise<void> sender_retired;
+    binding.observer_context = &sender_retired;
+    binding.observe = [](void *context, const WseEvent &event) noexcept {
+        if (event.kind == WseEventKind::ROW_RETIRED && event.task == 0)
+            static_cast<std::promise<void> *>(context)->set_value();
+    };
     wse::DmaPort ports[2]{engine.port(), {}};
-    Rejection rejection{ports[0]};
-    if (mode == Trial::REJECT_SECOND) {
-        Rejection::active = &rejection;
-        ports[0].submit = Rejection::submit;
+    SubmitGate gate{ports[0], mode};
+    if (mode == Trial::REJECT_SECOND || mode == Trial::ARRIVE_FIRST) {
+        SubmitGate::active = &gate;
+        ports[0].submit = SubmitGate::submit;
     }
     char error[256]{};
+    auto admitted = windows;
     auto create = [&] {
         return wse_create_run_with_gm_windows(
-            &wire.descriptor, 2, regions, 2, 1, windows.data(), windows.size(), &binding, 3, error, sizeof(error), ports
+            &wire.descriptor, 2, regions, 2, 1, admitted.data(), admitted.size(), &binding, 3, error, sizeof(error),
+            ports
         );
     };
     if (success) {
         // A binding must name an issued ID in the destination Core's pool.
         wire.pool.counter_capacity = 0;
         assert(!create() && std::strstr(error, "invalid WSE Core counter pool"));
-        wire.pool.counter_capacity = 1;
-        wire.transfer.counter_id = 1;
+        wire.pool.counter_capacity = 2;
+        wire.transfer.counter_id = 2;
         assert(!create() && std::strstr(error, "unbound WSE Core counter ID"));
-        wire.transfer.counter_id = 0;
+        wire.transfer.counter_id = 1;
         wire.transfer.dst_core = 0;
         assert(!create() && std::strstr(error, "unbound WSE Core counter ID"));
         wire.transfer.dst_core = 1;
         wire.transfer.transfer.notify_address = reinterpret_cast<uintptr_t>(counter);
         assert(!create() && std::strstr(error, "physical notification address"));
         wire.transfer.transfer.notify_address = 0;
+        // ID 1 is referenced, but initialization also clears the unreferenced ID 0.
+        admitted[1].bytes = total;
+        admitted.push_back({reinterpret_cast<uintptr_t>(counter), sizeof(uint32_t), 1, 0});
+        counters[0] = 0xA5A5A5A5;
+        assert(!create() && std::strstr(error, "unallocated") && counters[0] == 0xA5A5A5A5);
+        admitted = windows;
     }
     auto *run = create();
     if (!run) throw std::runtime_error(error);
@@ -131,11 +152,24 @@ void trial(
     std::atomic<uint32_t> submitted{0}, completed{0};
     engine.bind(slots, done, {}, [&](const wse::DmaTraceEntry &e) {
         if (e.phase == wse::DmaPhase::Submit && ++submitted == wse::DmaSlotsPerPe) full.set_value();
+        if (mode == Trial::SUBMIT_FIRST && e.phase == wse::DmaPhase::Begin && completed == rows - 1)
+            sender_retired.get_future().wait();
         if (e.phase == wse::DmaPhase::Complete) {
             ++completed;
-            wse_dma_visible(run, e.dst_core);
+            const auto address = e.transfer.notify_address;
+            if (success && completed == rows) {
+                // All bytes are visible, but neither a private counter nor ID 0 can publish ID 1.
+                wse_notify_visible(run, e.dst_core, wire.pool.base);
+                wse_notify_visible(run, e.dst_core, address - sizeof(uint32_t));
+                assert(!wse_completed_tasks(run));
+            }
+            wse_notify_visible(run, e.dst_core, address);
             // Rechecking the same write must neither increment the byte count nor complete a second time.
-            wse_dma_visible(run, e.dst_core);
+            wse_notify_visible(run, e.dst_core, address);
+            if (mode == Trial::ARRIVE_FIRST && completed == rows) {
+                assert(!wse_completed_tasks(run) && !reads);
+                gate.release.set_value();
+            }
         }
         if (e.phase == wse::DmaPhase::Begin && first) {
             first = false;
@@ -147,11 +181,12 @@ void trial(
     threads.start(run, 2);
 
     begun.get_future().wait();
-    if (mode == Trial::REJECT_SECOND) rejection.second.get_future().wait();
+    assert(counters[0] == 0);
+    if (mode == Trial::REJECT_SECOND) gate.second.get_future().wait();
     else full.get_future().wait();
     wait_until_readers_block(run);
     assert(!reads && !completed && !__atomic_load_n(counter, __ATOMIC_ACQUIRE));
-    if (mode == Trial::REJECT_SECOND) rejection.release.set_value();
+    if (mode == Trial::REJECT_SECOND) gate.release.set_value();
     else if (mode == Trial::CANCEL_FULL) wse_cancel_run(run);
     else {
         resume.set_value();
@@ -201,7 +236,7 @@ void trial(
     }
     assert(arrivals == (success ? 1u : 0u));
     wse_destroy_run(run);
-    Rejection::active = nullptr;
+    SubmitGate::active = nullptr;
 }
 }  // namespace
 
@@ -227,7 +262,7 @@ int main() {
     d.calendar_rows_offset = offsetof(Wire, calendar);
     d.pool_offset = offsetof(Wire, pool);
     d.pool_count = 1;
-    wire.pool = {1, windows[1].base + 1024, 1024, 1, 1};
+    wire.pool = {1, windows[1].base + 1024, 1024, 2, 2};
     d.comm_offset = offsetof(Wire, transfer);
     d.comm_count = 1;
     wire.nodes[0].comm_index = 1;
@@ -238,7 +273,7 @@ int main() {
         total,
         0,
         UINT32_MAX,
-        0
+        1
     };
     wire.nodes[1].entry = reinterpret_cast<uintptr_t>(reader);
     wire.nodes[1].wait_count = 1;
@@ -255,6 +290,6 @@ int main() {
         wire.tensors[i] = simpler::hbg::make_tensor_external(sram[i], shape, 1, DataType::UINT8);
     }
     wse::DmaEngine engine(0, windows, {}, 1);
-    for (auto mode : {Trial::REJECT_SECOND, Trial::CANCEL_FULL, Trial::RETRY})
+    for (auto mode : {Trial::REJECT_SECOND, Trial::CANCEL_FULL, Trial::SUBMIT_FIRST, Trial::ARRIVE_FIRST})
         trial(mode, engine, windows, regions, wire);
 }

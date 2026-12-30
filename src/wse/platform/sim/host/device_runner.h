@@ -75,7 +75,7 @@ private:
     decltype(&wse_create_run_with_gm_windows) create_run_{nullptr};
     decltype(&wse_destroy_run) destroy_run_{nullptr};
     decltype(&wse_cancel_run) cancel_run_{nullptr};
-    decltype(&wse_dma_visible) dma_visible_{nullptr};
+    decltype(&wse_notify_visible) notify_visible_{nullptr};
     decltype(&wse_execute_pe) execute_pe_{nullptr};
     decltype(&wse_execute_core) execute_core_{nullptr};
     decltype(&wse_run_events) run_events_{nullptr};

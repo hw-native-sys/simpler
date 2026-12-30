@@ -319,7 +319,7 @@ const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);
 uint64_t wse_control_address(const WseRun *, uint32_t core);
 void wse_destroy_run(WseRun *);
 void wse_cancel_run(WseRun *);
-void wse_dma_visible(WseRun *, uint32_t destination_core);
+void wse_notify_visible(WseRun *, uint32_t destination_core, uint64_t notify_address);
 int wse_execute_pe(WseRun *, uint32_t worker);
 int wse_execute_core(WseRun *, uint32_t core);
 // Physical worker streams precede one stream per Core. UINT32_MAX selects Host preparation.

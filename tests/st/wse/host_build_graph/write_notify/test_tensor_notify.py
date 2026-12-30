@@ -61,7 +61,7 @@ def _check_trace(path, mode):
     assert pool["counter_values"] == [1024] * counters
     capture = json.loads((path / "chip_swimlane_records.json").read_text())
     sends = [r for r in capture["dma_records"] if r["phase"] == "submit"]
-    assert len(sends) == 3
+    assert len(sends) == {0: 2, 15: 1, 16: 1}.get(mode, 3)
     _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     begin = {e["task"]: e["seq"] for e in events if e["kind"] == 16}
     end = {e["task"]: e["seq"] for e in events if e["kind"] == 17}
@@ -75,13 +75,18 @@ def _check_trace(path, mode):
     writes = [r["last_write_ns"] for r in capture["dma_records"] if "last_write_ns" in r]
     reads = [e["monotonic_ns"] for e in events if e["kind"] == 16 and e["task"] in (1, 2)]
     assert max(writes[:2]) <= min(reads)
-    if not mixed:
+    if not mixed and mode < 15:
         assert max(reads) < writes[2]
     assert not b["sync_waits"] and not c["sync_waits"]
     assert b["tensor_waits"] == c["tensor_waits"]
     assert sorted((b["ready_checks"], c["ready_checks"])) == [0, 1]
     (x,) = b["tensor_waits"]
     assert (x["slot"], x["target"]) == (1, 1024)
+    if mode in (15, 16):
+        assert sends[0]["notify_bytes"] == 640
+        (y,) = d["tensor_waits"]
+        assert (y["slot"], y["target"]) == (2, 1024) and y["counter"] != x["counter"]
+        return
     assert [s["notify_bytes"] for s in sends[:2]] == [512, 512]
     assert sends[0]["dst_counter_offset"] == sends[1]["dst_counter_offset"]
     if mixed:
@@ -106,7 +111,7 @@ def test_tensor_notify(tmp_path, st_platform, st_device_ids):
         memory = worker.device_memory()
         buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
         # Ordinary, driven, replay, mixed outputs and a run without recording.
-        for run, mode in enumerate((0, 1, 1, 8, 1)):
+        for run, mode in enumerate((0, 1, 1, 8, 1, 15, 16)):
             data = bytearray((i * 13 + run) % 251 for i in range(1024))
             worker.copy_to(buffers[0], data)
             path = tmp_path / str(run)
@@ -309,6 +314,8 @@ def _check_block_calendar(tmp_path, mode, other_core, expected_waits, ticks):
         memory = json.loads((tmp_path / "wse_sram.json").read_text())
         deps = [s["bytes"] for s in memory["sections"] if s["owner"] == 2 and s["name"] == "dependencies"]
         assert deps == [16]
+        # All 128 output views use one receiver slot.
+        assert sum(s["bytes"] for s in memory["sections"] if s["owner"] == 2 and s["name"] == "communication") == 16
         assert cal["waits"] == [[], []] and not cal["sync_words"]
         assert [row["ready_checks"] for row in rows] == [1] + [0] * 127
         assert {(w["counter_id"], w["bytes"], w["target"]) for w in rows[0]["tensor_waits"]} == {(0, 512, 65536)}
@@ -435,6 +442,10 @@ def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
         pytest.param(7, "overlapping data-driven WSE outputs", id="overlap"),
         pytest.param(9, "expected=1024 actual=512", id="shared-short"),
         pytest.param(10, "notification exceeds its view", id="shared-overpayment"),
+        pytest.param(12, "notification exceeds its view", id="exclusive-overpayment"),
+        pytest.param(18, "kernel must consume its DMA tickets", id="port-ticket"),
+        pytest.param(19, "DMA port requires the executing PE", id="port-wrong-pe"),
+        pytest.param(17, "notification exceeds its view", id="store-overpayment"),
     ],
 )
 def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode, reason):

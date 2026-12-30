@@ -236,7 +236,7 @@ data or count toward the first wait.
 
 In the two-producer example, Core 2 initializes one key in the Device's
 kernel sync region. Core 0 pushes 4,096 bytes from its local SRAM using
-that key. Core 1 writes a separate tile with `pto::TSTORE_WITH_NOTIFY`,
+that key. Core 1 writes a separate tile with `wse::tstore_publish`,
 which publishes 4,096 bytes on completion. Only Core 2 subscribes. Its
 8,192-byte wait covers both contributions in either order.
 
@@ -246,16 +246,24 @@ auto ticket = wse::dma_submit(args, {dst, src, 1, bytes, 0, 0, key});
 wse::dma_wait_source(args, ticket);
 
 // Core 1 uses <wse/tstore_with_notify.h> and its own slot on Core 2.
-pto::TSTORE_WITH_NOTIFY(target, tile, key, sa);
+wse::tstore_publish(args, target, tile, key);
 
 // Core 2 waits for both producers before reading either slot.
+const auto sa = wse::bind_sa(args);
 sa.subscribe(key, 8192, 6);
 sa.wait(6);
 ```
 
-The [WSE TileOp extension](../platform/include/wse/tstore_with_notify.h)
-publishes once after a successful synchronous LINX CPU store. It counts
-the valid rectangle, excluding stride gaps and inactive elements.
+[`wse::tstore_publish`](../platform/include/wse/tstore_with_notify.h)
+binds the sender's SA from `args` and calls `pto::TSTORE_WITH_NOTIFY`.
+Pass a PTO destination view and the receiver's registered SA key.
+The sender needs no DMA ticket or separate publish. For a graph-managed
+Tensor, use [`wse::tstore_with_notify`](sram.md#data-driven-kernel-outputs)
+and let the graph bind the counter.
+
+Both paths publish once after the synchronous LINX CPU store succeeds
+when notification is enabled. Only the valid rectangle contributes
+bytes, excluding stride gaps and inactive elements.
 The helper rejects sub-byte Tile types before calling `TSTORE`. The LINX
 CPU backend reads the destination byte for each 4-bit update, even with
 an even element count. Remote writes must be push-only. Pack each pair

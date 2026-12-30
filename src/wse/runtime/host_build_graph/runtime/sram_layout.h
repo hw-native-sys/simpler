@@ -15,12 +15,18 @@
 #include "scheduler/scheduler_graph.h"
 
 namespace wse {
-struct CommArrival;
 struct ManagedDma;
 // Immutable calendar operands. Only the pointed-to words carry inter-Core state.
 struct SyncCondition {
     uint32_t *address;
     uint32_t target, increments;
+};
+struct TaskRecord;
+// The receiving Core owns the ready threshold. A managed send arms its
+// completion at row retirement. Kernel outputs are armed at admission.
+struct NotifySlot {
+    uint32_t ready, target;
+    const TaskRecord *sender;
 };
 struct TaskRecord {
     uint64_t ref, entry;
@@ -40,12 +46,10 @@ struct Work {
     uint16_t group_count;
     bool guard_dma : 1;
     bool reclaim_output : 1;
-    bool shared_notify : 1;
     Retirement retirement : 2;
     // A rank is a local lane index. Pack the four ranks to retain the 72-byte calendar row.
     static constexpr uint8_t INACTIVE_PE = UINT8_MAX;
     uint8_t pe_rank[PE_PER_CORE];
-    // Input waits followed by storage release contributions at retirement.
     const SyncCondition *conditions;
     uint32_t wait_count;
     uint32_t tick, output_mask;
@@ -53,7 +57,7 @@ struct Work {
     uint8_t release_count;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset;
-    // Kernel scalars followed by an optional counter table, or a Communication record.
+    // Kernel scalars followed by an optional counter table, or a WseCommPlan.
     uint64_t parameters_offset;
 };
 static_assert(sizeof(Work) == 72 && std::is_standard_layout_v<Work> && std::is_trivially_copyable_v<Work>);
@@ -65,9 +69,12 @@ struct CoreControl {
     SramAccess access;
     GlobalContext global;
     TaskRecord *first_control;
-    CommArrival *arrivals;
+    NotifySlot *subscriptions;
+    uint64_t counter_base;
+    uint32_t counter_count, pending_arrivals;
     ManagedDma *managed_dma;
 };
 static_assert(std::is_standard_layout_v<TaskRecord> && std::is_trivially_copyable_v<TaskRecord>);
+static_assert(sizeof(NotifySlot) == 16 && std::is_trivially_copyable_v<NotifySlot>);
 static_assert(std::is_standard_layout_v<CoreControl> && std::is_trivially_copyable_v<CoreControl>);
 }  // namespace wse

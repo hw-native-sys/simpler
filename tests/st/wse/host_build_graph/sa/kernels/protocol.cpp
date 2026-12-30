@@ -47,7 +47,7 @@ void cancel_blocked_waiter(const wse::SaHandle &sa, int fd) {
     throw std::runtime_error("unsatisfied SA wait succeeded");
 }
 
-void store_bytes(const wse::SaHandle &sa, uintptr_t address, int fd) {
+void store_bytes(const int64_t *args, uintptr_t address, int fd) {
     // Only the valid 3 x 5 rectangle contributes, despite the 32-element row stride.
     alignas(64) float input[32 * 32] = {}, output[32 * 32] = {};
     using GM = pto::global_tensor<float, pto::RowMajor<32, 32>>;
@@ -56,13 +56,14 @@ void store_bytes(const wse::SaHandle &sa, uintptr_t address, int fd) {
     input[2 * 32 + 4] = 17;
     output[5] = 42;
     pto::TLOAD(tile, src);
+    const auto sa = wse::bind_sa(args);
     sa.init(address, UINT32_MAX - 3 * 5 * sizeof(float));
     // A rejected store must leave the byte counter unchanged.
     pto::global_tensor<float, pto::RowMajor<2, 32>> too_small(output);
     expect_error<std::invalid_argument>([&] {
-        pto::TSTORE_WITH_NOTIFY(too_small, tile, address, sa);
+        wse::tstore_publish(args, too_small, tile, address);
     });
-    pto::TSTORE_WITH_NOTIFY(dst, tile, address, sa);
+    wse::tstore_publish(args, dst, tile, address);
     sa.subscribe(address, UINT32_MAX, 0);
     sa.wait(0);
     if (output[2 * 32 + 4] != 17 || output[5] != 42) throw std::runtime_error("unexpected partial TSTORE contents");
@@ -123,12 +124,13 @@ void check_binding(const int64_t *args) {
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    const auto sa = wse::bind_sa(args);
     const auto scenario = static_cast<Scenario>(args[0]);
     const auto base = get_kernel_sync_region(args).at(0, 32, 8);
     const bool separate = scenario == Scenario::CoreEvents || scenario == Scenario::Unconsumed;
     const auto address = base + (separate && get_core_id() == 6 ? 16 : 0);
     const auto other = address + 8;
+    if (scenario == Scenario::StoreBytes) return store_bytes(args, address, static_cast<int>(args[1]));
+    const auto sa = wse::bind_sa(args);
     if (scenario == Scenario::InitReceiver) {
         // A new Run starts with an empty counter table, even on the same Worker.
         expect_error<std::logic_error>([&] {
@@ -137,7 +139,6 @@ extern "C" void kernel_entry(int64_t *args) {
         sa.init(address);
         return;
     }
-    if (scenario == Scenario::StoreBytes) return store_bytes(sa, address, static_cast<int>(args[1]));
     if (scenario == Scenario::OrderedTasks) return ordered_tasks(sa, address, static_cast<int>(args[1]));
     if (scenario == Scenario::PeerExit) return peer_exit(sa, args, address, other);
     if (scenario == Scenario::SingleBlockLeak || scenario == Scenario::SameCoreBlocks ||

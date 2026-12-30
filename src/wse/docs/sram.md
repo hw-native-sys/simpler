@@ -307,10 +307,32 @@ Each `hbg_pools` entry in `wse_sram.json` reports `counter_capacity`,
 `counter_count` and the final `counter_values` indexed by local ID.
 Counters are released with the submission's pool.
 
+For graph outputs, WSEsim uses the destination Core and counter address
+to look up one subscription by local ID. DMA and synchronous stores contribute
+to the same word. A kernel output can become ready while its producer is
+running. A managed transfer also requires its submission row to retire.
+The receiver checks the count on both arrival and row retirement so either
+can happen first. Each NotifyID uses one 16-byte subscription across all its
+rounds. It publishes each cumulative threshold once. A late reader can still
+wait on an earlier threshold.
+
 ### Data-driven kernel outputs
 
+Choose the InCore call based on who binds the destination and counter.
+
+| Transfer | Explicit destination and notification | Original graph output |
+| -------- | ------------------------------------- | --------------------- |
+| Asynchronous DMA | `wse::dma_submit(args, transfer)` | `wse::dma_with_notify(args, output, src, bytes, offset)` |
+| Synchronous TSTORE | [`wse::tstore_publish(args, dst, tile, key)`](collectives.md#combining-dma-and-sa-on-one-counter) | `wse::tstore_with_notify(args, output, tile, offset)` |
+
+For an explicit TSTORE, `dst` is a PTO view and `key` identifies a
+receiver-initialized SA counter. For either graph call, the last
+argument is an optional byte offset. The graph selects the counter
+for `DATA_DRIVEN` and skips notification for `AUTO`. Only DMA returns
+a source ticket.
+
 Use `DepMode::DATA_DRIVEN` for a managed SRAM Tensor written through DMA
-by one or more InCore kernels. Before dispatch, the runtime waits for
+or synchronous TSTORE by one or more InCore kernels. Before dispatch, the runtime waits for
 every output view that intersects the bytes read. A partial read of one
 view still waits for that entire view.
 
@@ -340,8 +362,8 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
 const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
 const auto src = input.buffer.addr + input.start_offset;
-auto first = wse::write_with_notify(args, output, src, 512);
-auto second = wse::write_with_notify(args, output, src + 512, 512, 512);
+auto first = wse::dma_with_notify(args, output, src, 512);
+auto second = wse::dma_with_notify(args, output, src + 512, 512, 512);
 wse::dma_wait_source(args, first);
 wse::dma_wait_source(args, second);
 ```
@@ -351,7 +373,32 @@ The fourth argument is the byte count and the optional fifth argument
 is the byte offset from the start of the output view, defaulting to zero.
 Each call returns a DMA ticket. Consume it once and keep the source
 stable until then.
-The usual DMA endpoint and per-PE ticket limits apply.
+The usual DMA endpoint and per-PE ticket limits apply. Direct DMA port
+calls must use the executing physical PE ID. A logical rank can differ
+from the PE ID when a Block uses a subset of the Core's PEs.
+
+For synchronous register-to-SRAM stores, include
+[`<wse/tensor_store.h>`](../platform/include/wse/tensor_store.h).
+Pass a tile and an optional byte offset into the original output.
+Pack sub-byte elements into a byte tile on the source Core first.
+Even with an even column count, LINX reads the old destination byte
+for each 4-bit update. Both TSTORE paths reject sub-byte tiles before
+writing or publishing.
+The helper packs the valid rows and columns in row-major order and
+publishes their byte count after `TSTORE` succeeds. The destination
+must be a contiguous view in remote SRAM. A synchronous store returns
+without a DMA ticket. Both helpers charge the same per-view byte budget.
+
+```cpp
+// Fill a 1,024-byte output with one DMA and a partial UINT8 tile.
+auto ticket = wse::dma_with_notify(args, output, src, 640);
+pto::VecTileM16<uint8_t, 4, 128, 4, 96> tail;
+pto::global_tensor<uint8_t, pto::RowMajor<4, 96>> input_tail(
+    reinterpret_cast<uint8_t *>(src + 640));
+pto::TLOAD(tail, input_tail);
+wse::tstore_with_notify(args, output, tail, 640);  // 4 x 96 valid bytes
+wse::dma_wait_source(args, ticket);
+```
 
 Different tasks can write disjoint contiguous views of the same Tensor.
 For example, two writers can each produce 512 bytes of `x` using
@@ -386,14 +433,15 @@ do not require a synchronized start.
 Each output view has one producing Block. Its final writes must cover
 each byte of the view exactly once. Use the helper for every such write
 and exclude intermediate operations. A total byte count
-alone cannot detect a repeated range hiding a hole. For shared counters,
-WSEsim checks the submitted bytes per output argument across all PEs.
+alone cannot detect a repeated range hiding a hole. For both dedicated and
+shared counters, WSEsim tracks submitted bytes locally per output argument
+across all producing PEs. The producer never reads the destination counter.
 It rejects excess bytes before issue and checks for missing bytes and
 outstanding DMA tickets at Block exit. Use a separate logical Tensor
 for another round. Each submission initializes its own counters.
 
-With the default `DepMode::AUTO`, the same helper submits an ordinary DMA
-and readers wait for writer completion. In either mode explicit controls
+With the default `DepMode::AUTO`, both helpers perform the write without
+notification and readers wait for writer completion. In either mode explicit controls
 and other ordinary dependencies still apply. The Calendar orders the
 writer before readers. A blocked Core cannot skip to a later row. An early
 arrival permits reads of the delivered range. The writer may still be
@@ -455,7 +503,7 @@ wait. Remaining writers share the union of the outstanding requirements.
 
 1. If only one managed push remains, use its existing destination arrival
    as credit. Its latch requires both Block exit and delivery. Kernel
-   `write_with_notify` can publish earlier and cannot supply that credit.
+   `dma_with_notify` can publish earlier and cannot supply that credit.
 2. If the remaining Blocks cover exactly one compute Task, use its
    completion word when present. For a distributed Task or a Task with
    a completion successor, the handoff can allocate that word even if

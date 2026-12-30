@@ -88,8 +88,11 @@ struct LocalContext {
     const uint64_t *output_counters{};
     int32_t core_id{-1};
     int32_t kernel_error{};
-    // Simulator validation for producers sharing a destination counter.
+    // Per-output byte totals shared by the PEs of this producing Block.
     uint32_t *issued_bytes{};
+    // Synchronous final stores signal the same receiver as DMA, without a ticket.
+    void *notify_context{};
+    void (*store_complete)(void *, uint32_t core, uint64_t counter, uint32_t bytes){};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *args) {

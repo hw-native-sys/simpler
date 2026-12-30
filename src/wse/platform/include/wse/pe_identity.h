@@ -13,6 +13,7 @@
 #include "common/hardware_spec.h"
 #include <cstdint>
 #include <dlfcn.h>
+#include <stdexcept>
 
 namespace wse {
 // Disjoint non-pointer ranges identify physical workers and Core executors.
@@ -28,6 +29,12 @@ static inline uintptr_t invocation_id() noexcept {
 static inline int32_t current_worker_id() noexcept {
     const auto encoded = invocation_id();
     return encoded > 0 && encoded < CORE_CONTEXT_BASE ? static_cast<int32_t>(encoded - 1) : -1;
+}
+// Standalone host engines have no invocation. A bound caller owns only its physical PE's slots.
+static inline void check_dma_pe(uint32_t core, uint32_t pe) {
+    const auto bound = invocation_id();
+    if (pe >= PE_PER_CORE || (bound && bound != core * PE_PER_CORE + pe + 1))
+        throw std::invalid_argument("WSE DMA port requires the executing PE");
 }
 }  // namespace wse
 

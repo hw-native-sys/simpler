@@ -51,6 +51,15 @@ Python 负责部署和提交，详见 [Worker 用法](../../../../src/wse/docs/s
 
 ### InCore 生产者声明数据就绪
 
+| 数据通路 | 算子指定目的地址和通知 | 编排传入原始输出 Tensor |
+| -------- | ---------------------- | ----------------------- |
+| 异步 DMA | `wse::dma_submit(args, transfer)` | `wse::dma_with_notify(args, output, src, bytes, offset)` |
+| 同步 TSTORE | `wse::tstore_publish(args, dst, tile, key)` | `wse::tstore_with_notify(args, output, tile, offset)` |
+
+显式发送时，`dst` 是 PTO 目的视图，`key` 是接收核已初始化的 SA 计数器键。发送端从 `args` 取得 SA 上下文，写入成功后只发布一次。DMA 的 `transfer.notify_address` 可以使用同一个键，接收核按两者的累计字节数订阅和等待。参见[两个生产者共享计数器的示例](../../../../examples/wse/host_build_graph/sa_collectives/kernels/collectives.cpp)。
+
+图管理的两个接口都由框架绑定通知，`offset` 是相对输出视图起点的字节偏移，省略时为 0。只有 DMA 返回需要回收的源端票据。
+
 生产者通过 DMA 写入受管 SRAM 时，可以把通知绑定到逻辑 Tensor。以下示例中，Core 6 的计算 Task 将 1024 字节分两次写入 Core 2，两个消费者继续使用普通的 `add_input`。
 
 ```cpp
@@ -76,16 +85,20 @@ rt_submit_wse_task(2, c, {.placement = {{2, {1}}}});
 const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
 const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
 const auto src = input.buffer.addr + input.start_offset;
-auto first = wse::write_with_notify(args, output, src, 512);
-auto second = wse::write_with_notify(args, output, src + 512, 512, 512);
+auto first = wse::dma_with_notify(args, output, src, 512);
+auto second = wse::dma_with_notify(args, output, src + 512, 512, 512);
 wse::dma_wait_source(args, first);
 wse::dma_wait_source(args, second);
 ```
 
-- 编排只需在创建 Tensor 时选择模式。省略模式默认使用 `DepMode::AUTO`，同一个生产者接口提交普通 DMA，消费者按原有完成条件调度。WSE Runtime、编排库、PE Executor 和 Kernel 需要从同一版本构建并一起部署。
-- 生产者传入原始输出参数的引用，最后两个参数分别是传输字节数和相对于输出 View 起点的目的字节偏移，偏移默认值为 0。每个连续输出 View 由一个 Block 写入。算子负责让每个最终输出字节恰好参与一次通知，中间写入不计数。仅凭总字节数无法识别重复写入掩盖的缺口。
+生产者也可以从本核寄存器同步写入远端 SRAM。包含 [`<wse/tensor_store.h>`](../../../../src/wse/platform/include/wse/tensor_store.h)，调用 `wse::tstore_with_notify(args, output, tile, dst_offset)`。框架按行连续写出 Tile 的有效矩形，写入成功后按有效字节数通知，无需回收 DMA 票据。两种写入可以共同构成一个输出。例如 DMA 写前 640 B，TStore 写偏移 640 B 处的 4 行、每行 96 B，接收核只需等一个 1024 B 的门限。
+
+图输出和[显式 SA 写入](../../../../src/wse/platform/include/wse/tstore_with_notify.h)共用字节数检查、同步存储和写后通知逻辑。LINX 逐个写入 4 位元素时需要读回目的字节，即使列数为偶数也一样。两条路径都拒绝直接写入 4 位 Tile。生产者应先在本核打包成 `uint8_t` Tile，再按实际字节数写出。
+
+- 编排只需在创建 Tensor 时选择模式。省略模式默认使用 `DepMode::AUTO`，两种写入都不计数，消费者按原有完成条件调度。WSE Runtime、编排库、PE Executor 和 Kernel 需要从同一版本构建并一起部署。
+- 生产者传入原始输出参数的引用。DMA 接口的最后两个参数分别是传输字节数和相对于输出 View 起点的目的字节偏移，偏移默认值为 0。每个连续输出 View 由一个 Block 写入。算子负责让每个最终输出字节恰好参与一次通知，中间写入不计数。仅凭总字节数无法识别重复写入掩盖的缺口。
 - Host 收齐读者信息后按提交顺序分配 Counter ID。写入同一 Core、消费它们的 Task 和 Block 集合完全相同且非空、合计字节数能用 32 位表示的输出 View 可以共享一个计数器。共享计数器的各个 View 仍占用互不重叠的落地空间。
-- 共享计数器时，WSEsim 按生产者的 Block 和输出参数分别统计各 PE 的提交字节数。超量写在提交前被拒绝，漏发通知或未回收 DMA 票据会在 Block 退出时报错。
+- 无论计数器独占还是共享，WSEsim 都在生产核按 Block 和输出参数汇总各 PE 的提交字节数。生产者无需回读目的核计数器。超量写在提交前被拒绝，漏发通知或未回收 DMA 票据会在 Block 退出时报错。
 - 数据到达只允许读取。显式控制前驱、其他普通输入、同一 Core 的队列顺序和存储复用约束继续生效。生产者可以在读者执行时继续处理其他输出。另一个生产轮次需要新的逻辑 Tensor。
 
 使用 `WseLaunchSpec::block_args` 分别传参时，普通 Block 只等待与自己输入范围相交的通知。同一份数据在一个 Block 内重复读取只登记一次。不同 Core 上的 Block 可以独立启动。同一 Core 上的 Block 按日历串行执行。共用参数列表或指定 `set_require_sync_start(true)` 时，所有 Block 仍等待整组输入就绪。普通输入和显式 Task 依赖继续约束整个 Task，后继的完成依赖仍需等待全部 Block 结束。
@@ -112,13 +125,13 @@ Ready 按计数器统计到达的字节，Release 保护工作区的覆盖写。
 
 其余写者共同等待未覆盖的旧访问，`calendar.json` 的 `releases` 记录每次交接。
 
-- `arrival` 表示只剩一笔受管 DMA 回写。框架复用原有的目的端到达信号作为信用，发布条件包含传输 Block 退出和数据到达。核内 `write_with_notify` 可能提前发布，不能单独证明输入用完。
+- `arrival` 表示只剩一笔受管 DMA 回写。框架复用原有的目的端到达信号作为信用，发布条件包含传输 Block 退出和数据到达。核内 `dma_with_notify` 可能提前发布，不能单独证明输入用完。
 - `completion` 表示剩余贡献者恰好覆盖某个计算 Task 的全部 Block，交接使用该 Task 的完成字。若 Task 跨核执行或有等待其完成的后继，即使原有等待均由本核行序保证，交接也可以为它分配完成字。只涉及部分 Block 时不能等待无关的兄弟 Block。
 - `release` 表示使用独立的 32 位计数器。每个剩余 Block 对同一存储只贡献一次，重复 View 不重复计数。
 
 框架保留相关 DMA 的完成检查，纯计算 Block 退出时无需等同一 PE 上无关的受管 DMA。算子无需调用 Release 接口。
 
-同一个 Tensor 可以由多个 Task 分片写入。下面的两个生产者分别向 Core 2 写入 512 字节，消费者使用普通的 `add_input` 读取完整的 1024 字节。这里假定两个输入分别位于 Core 6 和 Core 7，生产 Kernel 对各自的输出 View 调用一次 `write_with_notify`，传输 512 字节，目的偏移均为 0。
+同一个 Tensor 可以由多个 Task 分片写入。下面的两个生产者分别向 Core 2 写入 512 字节，消费者使用普通的 `add_input` 读取完整的 1024 字节。这里假定两个输入分别位于 Core 6 和 Core 7，生产 Kernel 对各自的输出 View 调用一次 `dma_with_notify`，传输 512 字节，目的偏移均为 0。
 
 ```cpp
 rt_wse_bind_sram(3);
@@ -175,9 +188,9 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 | -------- | ---- | -------------- |
 | 同一地址、布局和版本 | `ALIAS` | 源及显式前驱就绪，保留通信行 |
 | 同核不相交的存储 | `LOCAL_COPY` | 本地复制完成 |
-| 不同 Core | `WRITE_WITH_NOTIFY` | 本次提交完成且目的核累计值达到门限 |
+| 不同 Core | `WRITE_WITH_NOTIFY` | 发送行退役且目的核累计值达到本轮门限 |
 
-[运行镜像](../../../../src/wse/runtime/host_build_graph/runtime/launch.h) 中每个节点占 64 B。`WseNodePlan.comm_index` 为零时表示普通计算或控制节点，非零时按从 1 开始的连续下标引用 `WseCommPlan`。加载时校验表边界、索引、类型、核归属、视图跨度和计数器。每条跨核通信独占一份到达记录，所有段累加到同一个目的计数器，多个后继共享就绪状态。
+[运行镜像](../../../../src/wse/runtime/host_build_graph/runtime/launch.h) 中每个节点占 64 B。`WseNodePlan.comm_index` 为零时表示普通计算或控制节点，非零时按从 1 开始的连续下标引用 `WseCommPlan`。加载时校验表边界、索引、类型、核归属、视图跨度和计数器。每个目的核按计数器 ID 分配一份 `NotifySlot`，同一 ID 的有序通信轮次复用这份订阅。启动前校验整个清零范围属于该核的有效 SRAM 分配，包括未被引用的 ID。
 
 ### 每核 3D SRAM 的申请顺序与管理职责
 
@@ -203,7 +216,7 @@ Host 将存储根按 Core 分组，用[公共 Heap Planner](../../../../src/comm
 [PE 执行器](../../../../src/wse/runtime/host_build_graph/pe/pe_executor.cpp) 按队列执行。计算行沿用原有的线程映射与组同步，所有参与者完成后才发布计算结果。通信行则区分三个时刻。
 
 1. **提交完成。** 源 PE 通过 [ManagedDma](../../../../src/wse/runtime/host_build_graph/pe/communication.h) 发出各段并登记 ticket，随后可以执行无关计算。槽满时等待空槽。
-2. **目的可读。** 源端提交结束和 DMA 完成回调都会推进目的核的 `CommArrival`。该记录只发布一次。数据读者和显式等待该通信的控制后继都观察这份状态。例如 D 等 M0，M1 又等 D，D 只需等 M0，C 仍须等齐两笔写。
+2. **目的可读。** 发送行退役时登记本轮门限。行退役和 DMA 到达回调都会检查目的核的 `NotifySlot`。两者无论谁先发生，都要等发送行退役且累计字节数达到门限，才发布本轮就绪状态，每轮只发布一次。多个后继可以等待同一门限。例如 D 等 M0，M1 又等 D，D 只需等 M0，C 仍须等齐两笔写。
 3. **资源归还。** 每个 ticket 经 `wait_source` 消费一次。最后一个读者和转发任务完成后才允许复用相应存储。失败时停止新增提交，唤醒等待方，并在引擎排空后归还图池。
 
 ### 当前算子怎样使用本核 SRAM
@@ -257,9 +270,13 @@ Core 6  [生产 X6][提交 6→2][GEMM X6·W6][等 X2@6][GEMM X2·W6]
 
 ### 每核 Counter 资源
 
+芯片公共区的 Counter 支持多对多发布和订阅。本节使用核旁的 Counter，每个 Counter 只允许所属 Core 订阅，其他 Core 可以向它写入。一次 Device Run 内，计数值跨 Task 保留。接收核为每个目的地分别注册，广播到多个核时各核使用自己的 Counter。
+
 每个目标 Core 独立从 0 开始分配 Counter ID。Host 按输出 View 所在的 Core 绑定 `(core, counter_id)`，整张图的通知表下标只用来关联读者和生产者。数据驱动输出和受管跨核通信共用同一核的配额。例如，Core 2 和 Core 3 的首个输出都可使用本核 ID 0。之后发给 Core 2 的新通信使用该核 ID 1。显式 `previous_round` 校验目标核、目标区域和代次后继续使用原 ID。
 
-`hardware.notify_counters_per_core` 支持统一整数或长度为 `core_count` 的逐核数组。每核可配 0 到 4096 个，省略时使用 12 位编码的上限 4096。容量为 0 时该核不能申请受管通知。某核配额用完会拒绝提交，其他核的空闲编号不能借用。编号在本次提交内有效，随图池一起回收。算子自行管理的私有 DMA 计数器不占用这些编号。
+`hardware.notify_counters_per_core` 支持统一整数或长度为 `core_count` 的逐核数组。每核可配 0 到 4096 个，省略时使用 12 位编码的上限 4096。容量为 0 时该核不能申请受管通知。某核配额用完会拒绝提交，其他核的空闲编号不能借用。编号在本次提交内有效，随图池一起回收。图优先分配所需编号，接收核调用 `sa.init(key)` 时从本核剩余编号中分配。算子在应用 SRAM 手工放置的原始 DMA 计数字不占用这些编号。
+
+需要手工管理 SA 注册键时，参见 [DMA 与 SA 共用计数器](../../../../src/wse/docs/collectives.md#combining-dma-and-sa-on-one-counter)。受管 Tensor 的计数器由框架绑定，生产者使用输出参数即可，无需手工注册或额外发布。
 
 在 `calendar.json` 的 `tensor_waits` 和 `arrival_waits` 中，通过 `core` 和 `counter_id` 确认归属，`counter` 是本次运行解析出的模拟地址。`wse_sram.json` 的 `hbg_pools` 按核记录容量 `counter_capacity`、实际申请数 `counter_count` 和按本核 ID 索引的终值 `counter_values`。
 
@@ -268,7 +285,7 @@ Core 6  [生产 X6][提交 6→2][GEMM X6·W6][等 X2@6][GEMM X2·W6]
 [现有 DmaTransfer](../../../../src/wse/platform/include/wse/dma_types.h) 具有行数、行距和 `notify_address`，适合作为功能模拟接口。[模拟后端](../../../../src/wse/runtime/host_build_graph/runtime/sim_counter_bindings.h)在装载图时将 `(dst_core, counter_id)` 映射到目的核图池末尾预留的 `uint32_t` 数组。`counter_id=0` 对应数组中的第一个字，模拟器用 `notify_address=0` 表示关闭计数。每个模拟计数器用 4 B，硬件按 SHA 条目核算。第 2 节的 X 在目的核占用 3072 B，两条通信分别占用一个模拟计数器，共 8 B。顺序等待时只需一条活动订阅和一个 SPR。
 
 - [DmaEngine](../../../../src/wse/platform/sim/host/dma_engine.cpp) 每次复制后用 release 原子加有效字节。4096 B 复制步长仅用于模拟推进。使用一条带 stride 的模拟请求可验证功能，评估硬件提交压力时要按实际连续段数建模。
-- [dma_subscribe](../../../../src/wse/platform/include/wse/dma.h) 当前只保存地址和绝对门限，[wait_counter](../../../../src/wse/platform/include/wse/dma_counter.h) 可重复检查字节数。受管路径使用相同的绝对累计门限。Host 每轮只累加一次有效字节数，接收端以 acquire 读取计数器，达到门限后从等待列表中摘除该项并发布就绪。每个在途传输有独立的等待记录，不对物理 SPR 数量作假设。
+- [dma_subscribe](../../../../src/wse/platform/include/wse/dma.h) 当前只保存地址和绝对门限，[wait_counter](../../../../src/wse/platform/include/wse/dma_counter.h) 可重复检查字节数。受管路径使用相同的绝对累计门限。DMA 与 TStore 的完成通知根据目的核和通知地址定位本核 NotifyID，接收端用 acquire 读取对应计数器。私有 DMA 计数器不触发受管订阅。每个 ID 的各轮共用一份 16 B 的订阅状态。每轮只发布一次，累计就绪值达到或超过门限即可放行，晚到的读者仍可等待前一轮的门限。
 - 用宽整数检查所有地址乘加、累计门限和资源占用。模拟器阈值不能超过 `UINT32_MAX`。硬件计数位宽独立于 Length 位宽，由后端能力决定。禁止通过回绕满足新一轮等待。
 
 模拟器按连续行向 DMA 引擎提交 `DmaTransfer`，每段携带目的计数器地址。硬件编码表仅作协议说明。模拟器不把 Host 虚拟地址作为硬件物理地址下发，也不模拟 NoC 内部重试与 SHA 反压的周期时延。

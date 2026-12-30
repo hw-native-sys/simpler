@@ -18,9 +18,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const uint32_t shape[]{1024}, half[]{512}, zero[]{0};
     TensorCreateInfo info(shape, 1, DataType::UINT8);
     // Create the two roots in the opposite order to their output argument slots.
-    const bool mixed = mode == 8;
-    auto y = rt_wse_tensor(2, info, mode && !mixed ? DepMode::DATA_DRIVEN : DepMode::AUTO);
-    auto x = mode ? rt_wse_tensor(2, info, DepMode::DATA_DRIVEN) : rt_wse_tensor(2, info);
+    const bool direct = mode == 18 || mode == 19;
+    const bool driven = mode && !direct;
+    const bool mixed = mode == 8 || mode == 12;
+    auto y = rt_wse_tensor(2, info, driven && !mixed ? DepMode::DATA_DRIVEN : DepMode::AUTO);
+    auto x = driven ? rt_wse_tensor(2, info, DepMode::DATA_DRIVEN) : rt_wse_tensor(2, info);
 
     CoreTaskArgs writer;
     const auto partial = x.view(half, zero);
@@ -31,9 +33,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     writer.add_scalar(mode);
     WseLaunchSpec launch{.placement = {{6}}};
     if (mode == 11) launch.placement = {{6, {0, 1}}};
+    if (direct) launch.placement = {{6, {3}}};
     const auto sender = rt_submit_wse_task(0, writer, launch).task_id();
-    if (rt_is_fatal()) return;
-    if (mode >= 9) {
+    if (rt_is_fatal() || direct) return;
+    if (mode >= 9 && mode != 15 && mode != 16) {
         // Both views have exactly the same reader, including in the
         // failure cases where one writer under- or over-contributes.
         CoreTaskArgs together;

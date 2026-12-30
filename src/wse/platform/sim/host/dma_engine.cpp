@@ -13,6 +13,7 @@
 #include <algorithm>
 #include "wse/dma_counter.h"
 #include "wse/host/notification_state.h"
+#include "wse/pe_identity.h"
 #include <ctime>
 #include <pthread.h>
 #include <string>
@@ -83,8 +84,9 @@ DmaPort DmaEngine::port() {
         },
         [](void *self, uint32_t pe) {
             auto &engine = *static_cast<DmaEngine *>(self);
+            check_dma_pe(engine.core_, pe);
             std::lock_guard lock(engine.mutex_);
-            if (!engine.accepting_ || pe >= PE_PER_CORE) throw std::logic_error("WSE DMA port is unavailable");
+            if (!engine.accepting_) throw std::logic_error("WSE DMA port is unavailable");
             // Completion alone does not return a slot. Only wait_source clears the ticket ID.
             for (uint32_t i = 0; i < DmaSlotsPerPe; ++i)
                 if (engine.slots_[pe * DmaSlotsPerPe + i].id) return true;
@@ -135,8 +137,9 @@ bool DmaEngine::is_sa_key(uint64_t address) const {
 }
 
 DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
+    check_dma_pe(core_, pe);
     std::lock_guard lock(mutex_);
-    if (!accepting_ || pe >= PE_PER_CORE) throw std::logic_error("WSE DMA port is unavailable");
+    if (!accepting_) throw std::logic_error("WSE DMA port is unavailable");
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
     const auto sram_window = [&](uint64_t address, uint64_t stride, const char *error) -> int32_t {
         const auto matches = [&](const SramAllocation &window) {
