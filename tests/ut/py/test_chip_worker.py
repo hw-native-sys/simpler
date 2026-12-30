@@ -1430,7 +1430,11 @@ class TestWorkerNativeChip:
         try:
             assert control.test_progress_wait(30, 1, 3000)
             control.test_progress_set(9, 0)
-            first._wait_for_acceptance()  # noqa: SLF001 -- ensure B has permission on its first frame
+            # B needs A's acceptance to receive permission on its first frame.
+            deadline = time.monotonic() + 3
+            while not worker._orch._run_accepted(first._run_id):  # noqa: SLF001
+                assert time.monotonic() < deadline, "A never reached native acceptance"
+                time.sleep(0.001)
             observer.start()
             wait_for_word(request_words, 1)
             second = worker.submit(handle)

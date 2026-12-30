@@ -6026,8 +6026,6 @@ class RunHandle:
         self._resources = resources if resources is not None else _RunResources()
         self._cv = threading.Condition()
         self._wait_in_progress: object = False
-        self._accept_wait_in_progress = False
-        self._launch_accepted = False
         self._terminal = False
         self._execution_done = False
         self._error: BaseException | None = None
@@ -6055,8 +6053,6 @@ class RunHandle:
         handle._resources = _RunResources()
         handle._cv = threading.Condition()
         handle._wait_in_progress = False
-        handle._accept_wait_in_progress = False
-        handle._launch_accepted = True
         handle._terminal = True
         handle._execution_done = True
         handle._error = None
@@ -6130,41 +6126,6 @@ class RunHandle:
         except BaseException:  # noqa: BLE001
             self._clear_wait_owner(election)
 
-    def _clear_acceptance_owner(self) -> None:
-        """Make an interrupted acceptance wait re-electable."""
-        try:
-            while self._accept_wait_in_progress:
-                try:
-                    self._accept_wait_in_progress = False
-                except BaseException:  # noqa: BLE001, PERF203
-                    pass
-            try:
-                with self._cv:
-                    self._cv.notify_all()
-            except BaseException:  # noqa: BLE001
-                # Parked waiters use bounded re-checks and observe the plain flag.
-                pass
-        except BaseException:  # noqa: BLE001
-            self._clear_acceptance_owner()
-
-    def _publish_acceptance(self) -> None:
-        """Publish launch acceptance before releasing its elected owner."""
-        try:
-            while not self._launch_accepted or self._accept_wait_in_progress:
-                try:
-                    self._launch_accepted = True
-                    self._accept_wait_in_progress = False
-                except BaseException:  # noqa: BLE001, PERF203
-                    pass
-            try:
-                with self._cv:
-                    self._cv.notify_all()
-            except BaseException:  # noqa: BLE001
-                # Launch acceptance is visible before notification.
-                pass
-        except BaseException:  # noqa: BLE001
-            self._publish_acceptance()
-
     def _publish_terminal(self, error: BaseException | None) -> BaseException | None:
         """Publish one terminal result despite interruptions between assigns."""
         effective_error = error
@@ -6191,7 +6152,7 @@ class RunHandle:
             if self._outer_completion_pending:
                 self._worker._complete_outer_callback(self)
                 self._outer_completion_pending = False
-            while not self._terminal or self._wait_in_progress or self._accept_wait_in_progress:
+            while not self._terminal or self._wait_in_progress:
                 try:
                     if not self._terminal:
                         self._error = effective_error
@@ -6199,10 +6160,8 @@ class RunHandle:
                         self._completion = None
                         if not self._finalization_abandoned:
                             self._keepalive = None
-                        self._launch_accepted = True
                         self._terminal = True
                     self._wait_in_progress = False
-                    self._accept_wait_in_progress = False
                 except BaseException as exc:  # noqa: BLE001, PERF203
                     if not self._terminal and effective_error is None:
                         effective_error = exc
@@ -6345,18 +6304,9 @@ class RunHandle:
             if not completed:
                 raise TimeoutError("RunHandle.wait() timed out")
 
-            # An elected acceptance observer retains its task reference until its own wait returns.
-            with self._cv:
-                if native_error is None:
-                    self._execution_done = True
-                while self._accept_wait_in_progress:
-                    remaining = None if deadline is None else deadline - _monotonic()
-                    if remaining is not None and remaining <= 0:
-                        raise TimeoutError("RunHandle.wait() timed out")
-                    recheck = (
-                        _RUN_HANDLE_WAIT_RECHECK_S if remaining is None else min(remaining, _RUN_HANDLE_WAIT_RECHECK_S)
-                    )
-                    self._cv.wait(timeout=recheck)
+            # Only the elected waiter can publish execution completion during finalization.
+            if native_error is None:
+                self._execution_done = True
 
             # Finalization owns the accepted-set retirement from this point.
             # An escape after this flag takes conservative abandonment rather
@@ -6420,38 +6370,6 @@ class RunHandle:
         except Exception:
             # Cached on the handle for its public wait()/result().
             pass
-
-    def _wait_for_acceptance(self) -> None:
-        """Wait until this run's dispatches cross their acceptance boundary."""
-        elected = False
-        acceptance_completed = False
-        try:
-            with self._cv:
-                while not self._terminal and self._accept_wait_in_progress:
-                    self._cv.wait(timeout=_RUN_HANDLE_WAIT_RECHECK_S)
-                if self._terminal or self._launch_accepted:
-                    return
-                completion = self._completion
-                elected = True
-                self._accept_wait_in_progress = True
-
-            boundary_hook = getattr(self, "_wait_boundary_hook", None)
-            if boundary_hook is not None:
-                boundary_hook("after_acceptance_election")
-
-            self._worker._wait_run_handle_accepted(completion)
-            acceptance_completed = True
-            if boundary_hook is not None:
-                boundary_hook("after_acceptance_wait")
-            self._publish_acceptance()
-        except BaseException:
-            if not elected:
-                raise
-            if acceptance_completed:
-                self._publish_acceptance()
-            else:
-                self._clear_acceptance_owner()
-            raise
 
 
 class PreparedSubmission(RunHandle):
@@ -8615,7 +8533,8 @@ class Worker:
                     self._lease_depth.pop(tid, None)
                 else:
                     self._lease_depth[tid] = depth
-                self._hierarchical_start_cv.notify_all()
+                if self._lifecycle is _Lifecycle.CLOSED and self._active_ops == 0:
+                    self._hierarchical_start_cv.notify_all()
 
     def _invalidate_endpoint_registry(self) -> None:
         self._endpoint_registry = None
@@ -18003,7 +17922,6 @@ class Worker:
             # close() may be waiting for this operation's lease; its drain set
             # must include the accepted run before that lease is released.
             self._accepted_run_handles.add(handle)
-            self._hierarchical_start_cv.notify_all()
 
     def _rollback_unpublished_submission(self, run_id: int, native, handle: PreparedSubmission | None) -> None:
         """Withdraw a prepared submission whose handle never reached the caller.
@@ -18220,7 +18138,6 @@ class Worker:
         handle._completion_callback_thread = callback_thread
         with self._hierarchical_start_cv:
             self._accepted_run_handles.add(handle)
-            self._hierarchical_start_cv.notify_all()
 
         scope_open = False
         self._building_run_resources = resources
@@ -18369,7 +18286,6 @@ class Worker:
         if isinstance(handle, PreparedSubmission):
             self._pending_kernels.pop(handle, None)
         self._accepted_run_handles.discard(handle)
-        self._hierarchical_start_cv.notify_all()
 
     def wait_any(self, handles: Sequence[RunHandle], timeout: float | None = None) -> RunHandle | None:
         """Wait for a selected hierarchical run whose outcome can be observed.
@@ -18445,10 +18361,6 @@ class Worker:
             return self._orch._wait_run_for(task, timeout)
         finally:
             del task
-
-    def _wait_run_handle_accepted(self, task) -> None:
-        assert self._orch is not None
-        self._orch._wait_run_accepted(task)
 
     def _finalize_run_handle(
         self,

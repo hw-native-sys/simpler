@@ -223,8 +223,10 @@ for room in the FIFO under the current admission capacity. A successor
 can begin building before a lease is available. Closing its submission
 makes the run eligible for a lease, which `refresh_leases_locked`
 assigns in FIFO order. Existing leases survive a capacity reduction.
-Physical retirement returns the lease and applies the smallest endpoint
-capacity report before waking waiting callers. See
+Physical retirement removes the run from the FIFO, returns its leases
+and closes its ready queues once. Admission uses the smallest reported
+endpoint capacity. A later result wakes result waiters and applies any
+changed capacity reports without repeating execution retirement. See
 [automatic run admission](task-flow.md#automatic-run-admission).
 
 The active head can dispatch tasks while its callback is still building.
