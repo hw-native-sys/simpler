@@ -30,7 +30,7 @@ Tests remap rank 0 to Core 119 and the final vocabulary rank to Core 0.
 
 | Root | Tensor count | Directions |
 | ---- | -----------: | ---------- |
-| Standalone K2 | 360 | 120 sets of IN, INOUT, IN |
+| Standalone K2 | 360 | 120 sets of IN, OUT, IN |
 | Draft head test | 880 | 360 IN, 400 OUT, 120 INOUT |
 | Target | 1001 | 360 IN, 400 OUT, 240 INOUT, one OUT |
 

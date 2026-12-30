@@ -25,8 +25,8 @@ from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
-from tests.st.wse.host_build_graph.dsv41.operators.k.program import validate_latent_k64
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as k
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k.program import validate_latent_k64
 
 DEVICES = (3,)
 LABELS = (1, 0, 34, 3, 4, 5, 6, 7)

@@ -13,11 +13,13 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
-from simpler.task_interface import TaskArgs
+from simpler.task_interface import DataType, TaskArgs
+from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.cases.operators.c1_compressor import inputs as c1_case
 from tests.st.wse.host_build_graph.dsv41.operators.c1_compressor import program as c1
+from tests.st.wse.host_build_graph.dsv41.operators.hc_qa.program import cores_for, encode_bf16
 
 
 def _read(worker, address, nbytes):
@@ -64,9 +66,33 @@ pytestmark = [
 ]
 
 
-@pytest.mark.parametrize("case", c1_case.cases)
+def fixed_sender_inputs(batch, x, *, following=False):
+    """Combine an external BF16 sender with an internal swap at different ranks in each batch."""
+    cores = list(cores_for(80, None))
+    dest = int(following)
+    cores[dest] = 119
+    cores[dest + 1], cores[dest + 2] = cores[dest + 2], cores[dest + 1]
+    memory = batch.worker.device_memory()
+    addresses = memory.alloc_local(cores, shape=(8, 64), dtype=DataType.BFLOAT16)
+    batch.callback(memory.free_local, addresses)
+    return tuple(
+        batch.input(
+            address.tensor((8, 64), DataType.BFLOAT16),
+            child=0,
+            core=core,
+            address=address,
+            data=encode_bf16(x[:, 64 * rank : 64 * (rank + 1)]),
+        )
+        for rank, (core, address) in enumerate(zip(cores, addresses, strict=True))
+    )
+
+
+@pytest.mark.parametrize("case", (*c1_case.cases, "fixed_batch-sender"))
 def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    sender = case == "fixed_batch-sender"
+    if sender:
+        case = "fixed_batch"
     build_dir = tmp_path / "build"
     compiled = c1.build(build_dir=build_dir)
     if case == "fixed_batch":
@@ -87,7 +113,14 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
             return results
 
         def run(inputs):
-            deployment = c1.prepare(worker, inputs)
+            if sender:
+                with SramBinding(worker) as batch:
+                    shards = fixed_sender_inputs(batch, inputs["batches"][0])
+                    deployment = c1.prepare_in_graph(
+                        batch, dict(inputs, batches=(shards,)), arena_offset=16 << 20, binding_type=c1.Deployment
+                    )
+            else:
+                deployment = c1.prepare(worker, inputs)
             entry = compiled.register_device(deployment)
             try:
                 with patch.object(KernelCompiler, "compile_orchestration", side_effect=AssertionError("late compile")):
@@ -112,6 +145,11 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
                             pytest.raises(ValueError, match="changed its prepared placement"),
                         ):
                             deployment.launch(entry)
+                    if sender:
+                        assert deployment.placement[:3] == ((0, 0), (0, 30), (0, 60))
+                        assert [ep.core for ep, _ in deployment.source_bindings[0][:3]] == [119, 60, 30]
+                        assert [layout.gathers for layout in deployment.layouts[:4]] == [1, 1, 1, 0]
+                        assert (0, 119) not in deployment.placement
                     first_base = deployment.frames[0].address.base
                     observed.update(capture(deployment, entry))
                     if case == "permuted_two_batches":

@@ -19,8 +19,12 @@ graph pools, and 512 Scalar arguments. Both simulation profiles reserve
   and the relay to the other four head lanes. Verify the K138 to K134
   edge and the actual Query and
   Window producers for K134. Trace QA and Query independently of KV in
-  both directions. Check the explicit edges and the implicit same-Core
-  ordering added during composition against the original producer subsets.
+  both directions. Check each direct data edge against the producer's
+  actual shard. A shared Core does not order independent readers. Compare
+  the invocation's control predecessors with the captured graph. Managed
+  AUTO predecessors can also appear as explicit after Runtime merging.
+  Post consumes W and QB directly in indexed layers. K221 waits for K20
+  through its 32 shard views and has no Query predecessor.
 - Compare the real physical sites with the generated binding descriptors.
   Include every Q, K, weight, selection and output role. Check K138
   token membership, cache-pair and attention rounds, and PE participation.

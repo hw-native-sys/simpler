@@ -251,7 +251,7 @@ def bind_attention(c, plans):
     field("query_workspace", b, INOUT, 100352, 0)
     field("hidden_workspace", b, INOUT, 4096, 0)
     field("history_workspace", r, INOUT, 2048, 0)
-    field("compact", a, OUTPUT, (32, 512), dtype=DataType.BFLOAT16)
+    field("compact", a, OUTPUT, 32768)
     if count == 1:
         for key, size in (("x", 4096), ("mix", 128), ("c", 1024)):
             field(key, d, INPUT, size)
@@ -260,7 +260,7 @@ def bind_attention(c, plans):
     field("qa", d, OUTPUT, 132)
     field("kv_h", v, INOUT, 70720, 0)
     field("kv_q", v, INOUT, 70720, 0)
-    field("q17", q, OUTPUT, (8, 512), dtype=DataType.BFLOAT16)
+    field("q17", q, OUTPUT, 8192)
     field("sh_h", k, INOUT, 136, 0)
     field("sh_q", k, INOUT, 136, 0)
     field("fa", a, INOUT, lambda j: 282752 if RECEIVERS[j] % 30 < 6 else 209024, 0)

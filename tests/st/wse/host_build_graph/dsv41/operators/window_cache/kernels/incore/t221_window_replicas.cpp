@@ -26,9 +26,12 @@ extern "C" void kernel_entry(int64_t *args) {
         return *reinterpret_cast<const Tensor *>(args[index]);
     };
     const unsigned pe = get_pe_id(args);
-    auto group = wse::init_group(args, args[3]);
+    auto group = wse::init_group(args, args[4]);
     auto *ws = address(tensor(2));
-    const bool receiver = args[4];
+    const bool receiver = args[5];
+    const auto fourth_bytes = tensor(3).nbytes();
+    const bool source = fourth_bytes == L::ShardBytes;
+    const bool split_table = !receiver && (fourth_bytes == sizeof(L::Table<8>) || fourth_bytes == sizeof(L::Table<9>));
     const auto *hdr = receiver ? reinterpret_cast<const L::Header *>(ws + L::HeaderOff) : nullptr;
     auto field = [&](unsigned offset) {
         return ws + (offset - (receiver ? 0u : L::ReceiveFlag - (address(tensor(0)) - ws)));
@@ -41,8 +44,13 @@ extern "C" void kernel_entry(int64_t *args) {
     for (unsigned ret = 0; ret < 4; ++ret) {
         if (!pe &&
             ((receiver ? hdr->gather_mask : *reinterpret_cast<const uint32_t *>(address(tensor(1)))) & (1u << ret))) {
-            const uint8_t *tbl = field(L::GatherTblBaseOff + ret * L::GatherTblStride);
-            if (word(L::GatherSize + 4 * ret) == 8u) {
+            const auto members = word(L::GatherSize + 4 * ret);
+            if (split_table && !((members == 8u && fourth_bytes == sizeof(L::Table<8>)) ||
+                                 (members == 9u && fourth_bytes == sizeof(L::Table<9>))))
+                __builtin_trap();
+            const uint8_t *tbl =
+                split_table ? address(tensor(3)) : field(L::GatherTblBaseOff + ret * L::GatherTblStride);
+            if (members == 8u) {
                 const auto &t = *reinterpret_cast<const L::Table<8> *>(tbl);
                 wse::gather(args, t.group, t.buffers, L::ShardBytes);
             } else {
@@ -53,7 +61,11 @@ extern "C" void kernel_entry(int64_t *args) {
         pipe_sync();
         group.sync();
     }
-    if (word(L::Representative)) {
+    const bool representative =
+        receiver || source || split_table ?
+            word(L::Representative) != 0 :
+            (*reinterpret_cast<const uint16_t *>(ws) | *reinterpret_cast<const uint16_t *>(address(tensor(3)))) != 0;
+    if (representative) {
         if (!pe) {
             const unsigned ret = hdr->rep_ret;
             for (unsigned local = 0; local < 8; ++local) {
@@ -80,17 +92,18 @@ extern "C" void kernel_entry(int64_t *args) {
     pipe_sync();
     group.sync();
     if (!pe && (receiver ? hdr->is_recv : *reinterpret_cast<const uint32_t *>(address(tensor(0))))) {
-        const auto &bc = *reinterpret_cast<const L::Table<20> *>(ws + L::BcastTblOff);
+        const auto *table = source ? ws + L::BcastTblOff : address(tensor(3));
+        const auto &bc = *reinterpret_cast<const L::Table<20> *>(table);
         wse::broadcast(args, bc.group, bc.buffers, L::FullBytes);
     }
     pipe_sync();
     wse::init_block_group(args).sync();
-    if (args[4]) {
+    if (receiver) {
         auto *window = address(tensor(0));
         const auto &slots = tensor(1);
         auto *slot_data = reinterpret_cast<const uint32_t *>(address(slots));
         const auto *sources = ws + L::BcastDstOff;
-        const unsigned valid_rows = args[5];
+        const unsigned valid_rows = args[6];
         unsigned written[8];
         for (unsigned token = 0; token < valid_rows; ++token) {
             written[token] = slot_data[token * slots.strides[0]];

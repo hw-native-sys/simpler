@@ -19,6 +19,7 @@ from simpler.task_interface import TensorArgType
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
+    _independent,
     check_index_publication,
     track_transfers,
 )
@@ -31,7 +32,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.dispatch_counts impor
 )
 
 
-def _validate_targets(plan, probe, blocks, scope):
+def _validate_targets(plan, write, blocks, scope):
     index = plan.cache.index
     for field in ("split_k", "split_s", "combined_k"):
         assert index[field]["owners"] == blocks
@@ -40,8 +41,8 @@ def _validate_targets(plan, probe, blocks, scope):
             assert (e.child, e.core) == (0, physical_core_id(scope[block]))
             assert e.address == index[field]["addresses"][block]
             assert e.device_id == plan.cache.devices[e.child]
-    for n, target in enumerate(probe.targets):
-        pos = probe.start + n
+    for n, target in enumerate(write.targets):
+        pos = write.start + n
         slot = 128 * int(index["split_table"][pos // 128]) + pos % 128
         other = 128 * int(index["combined_table"][pos // 128]) + pos % 128
         group, lane = divmod(other, 8)
@@ -59,8 +60,8 @@ def _validate_targets(plan, probe, blocks, scope):
         assert target == tuple(expected), "cache row does not match the independent page maps"
 
 
-def _check_probe(plan, stage, probe, batch):
-    """Map all three replica columns at their submitted position, including the observer's local copy."""
+def _check_write(plan, stage, write):
+    """Map all three replica columns at their submitted position."""
     root = plan.tasks[0]
     replicas = plan.cache.index["split_k"]["owner_placement"]
     layout = root.scalar(4)
@@ -70,10 +71,14 @@ def _check_probe(plan, stage, probe, batch):
     if plan.scan is not None:
         assert bool(stage.targets) == (set(replicas.values()) == {(0, i) for i in range(8)})
     if stage.targets:
-        assert not probe.writers and stage.targets == probe.targets
+        assert write.arguments is None and stage.targets == write.targets
     else:
-        assert set(probe.writers) == set(replicas.values())
-        assert all(ep == records for ep in probe.writers.values())
+        assert write.arguments is not None
+        assert write.arguments.tensor_count() == 120 and write.arguments.scalar_count() == 2
+        for slot, name in enumerate(("split_table", "combined_table")):
+            table = plan.cache.index[name]
+            lo, hi = write.start // 128, (write.start + write.rows - 1) // 128
+            assert write.arguments.scalar(slot) == int(table[lo]) | (int(table[hi]) << 32)
     for i in range(8):
         core = (layout >> (8 * i)) & 255
         owner = next(r for r, site in replicas.items() if site == (0, core))
@@ -88,18 +93,13 @@ def _check_probe(plan, stage, probe, batch):
                 read(plan.batch.worker, replica, "u1", (replica.nbytes,)).tobytes()
                 == read(plan.batch.worker, records, "u1", (records.nbytes,)).tobytes()
             )
-    (task,) = probe.arguments
-    assert task.scalar(0) == (0 if stage.targets else stage.rows)
-    assert task.scalar(1) == probe.start % 128
-    assert task.scalar(4) == probe.result.core and task.scalar(5) == records.core
-    assert task.scalar(6) == sum(e.core << (8 * i) for i, e in enumerate(probe.targets[-1][::4]))
-    assert task.tensor_count() == 121 and task.scalar_count() == 7 + len(probe.writers)
     return sum(core != records.core for _, core in replicas.values())
 
 
 def _handoff(plan, stage, batch):
     worker, devices = plan.batch.worker, plan.cache.devices
-    begin = 24 + (plan.compressor.arguments.tensor_count() if plan.compressor else 0) + 145 * batch
+    begin = 24 + (plan.compressor.arguments.tensor_count() if plan.compressor else 0)
+    begin += (24 if stage.targets else 144) * batch
     fields = stage.outputs["input_k64"]
     observations = []
     for rank, ep in enumerate(fields):
@@ -122,21 +122,17 @@ def _handoff(plan, stage, batch):
     return observations
 
 
-def records(plan, scope, blocks, probe_owner):
-    devices = plan.cache.devices
+def records(plan, scope, blocks):
     replicas = [scope[i] for i in blocks]
     fields = {
         name: tuple(plan.cache.index[name]["endpoints"][i] for i in blocks)
         for name in ("split_k", "split_s", "combined_k")
     }
     observations = []
-    for batch, (stage, probe) in enumerate(zip(plan.keys, plan.probes, strict=True)):
-        _validate_targets(plan, probe, blocks, scope)
-        record_tables = _check_probe(plan, stage, probe, batch)
+    for batch, (stage, write) in enumerate(zip(plan.keys, plan.writes, strict=True)):
+        _validate_targets(plan, write, blocks, scope)
+        record_tables = _check_write(plan, stage, write)
         sources = _handoff(plan, stage, batch)
-        ep = probe.result
-        child, core = (0, physical_core_id(scope[probe_owner]))
-        assert (ep.child, ep.core, ep.device_id, ep.nbytes) == (child, core, devices[child], 1088)
         origin = stage.outputs["records"]
         assert origin.core == stage.cores[stage.members.index(stage.owner)]
         assert origin.nbytes == 68 * stage.rows
@@ -144,21 +140,18 @@ def records(plan, scope, blocks, probe_owner):
         observations.append(
             dict(
                 batch=batch,
-                start=probe.start,
+                start=write.start,
                 k_members=stage.members,
                 k_owner=stage.owner,
                 prefixes=sources,
                 placement=stage.placement,
                 replicas=replicas,
-                probe=dict(owner=scope[probe_owner], device=ep.device_id, core=ep.core),
                 traffic=track_transfers(records=(origin,), **fields),
                 writeback=dict(
                     kernel=132 if stage.targets else 62,
                     remote_replicas=remote,
-                    destination_segments=sum(len(t) for t in probe.targets),
-                    destination_bytes=sum(e.nbytes for t in probe.targets for e in t),
-                    probe_reads=len(probe.targets[-1]),
-                    probe_bytes=ep.nbytes,
+                    destination_segments=sum(len(t) for t in write.targets),
+                    destination_bytes=sum(e.nbytes for t in write.targets for e in t),
                     remote_sources=record_tables,
                 ),
             )
@@ -166,8 +159,46 @@ def records(plan, scope, blocks, probe_owner):
     return observations
 
 
-def assert_cache_graph(document, *, child, compression, batches, scan):
-    """Require exact producer, current batch and probe edges in the captured Device graph."""
+def _check_record(edges, compression):
+    assert len(edges) == 1, "expected one K record dependency"
+    (edge,) = edges
+    assert edge["consumer_dtype"] == "UINT8"
+    assert edge["consumer_strides"] == edge["producer_strides"] == [1]
+    assert edge["consumer_shape"] == edge["producer_shape"] == [68 * (8 if compression == 60 else 4)]
+    assert edge["consumer_start_offset"] == edge["producer_start_offset"]
+
+
+def _gap_records(scan, start):
+    """Reconstruct overlaps of an unread four-row publication with each physical Scan span."""
+    pages = scan.inputs["history"][0]
+
+    def row(i):
+        return int(pages[i // 128]) * 128 + i % 128
+
+    # The next batch begins at the end of a full observation tile. Each
+    # split column has two two-row writes, both on the same page.
+    assert start % 8 == 0
+    bounds = {}
+    for key, (codes, _) in scan.cache_sources.items():
+        fragment = scan.frames[key].fragment
+        first = fragment.first * 8
+        end = first + ((fragment.rows + 7) & ~7)
+        assert end <= start
+        lo, hi = bounds.get(codes.base, (1 << 32, 0))
+        for i in range(first, end, 8):
+            lo, hi = min(lo, row(i)), max(hi, row(i) + 8)
+        bounds[codes.base] = lo, hi
+    return Counter(
+        (pos * width, 2 * width, lo * width, (hi - lo) * width)
+        for lo, hi in bounds.values()
+        for pos in (row(start), row(start + 2))
+        if lo <= pos and pos + 2 <= hi
+        for width in (64, 4)
+    )
+
+
+def assert_cache_graph(document, *, child, compression, batches, scan, distributed):
+    """Require exact producer, current batch and writeback edges in the captured Device graph."""
     assert type(child) is int and child == 0 and batches in (1, 2)
     assert document["runtime"] == "host_build_graph"
     tasks = document["tasks"]
@@ -178,55 +209,106 @@ def assert_cache_graph(document, *, child, compression, batches, scan):
         actual = [k for k in task["kernel_ids"] if k >= 0]
         assert len(actual) == 1, "ambiguous cache task"
         by_kernel[actual[0]].append((tid, task["block_num"]))
-    expected = {62: [120] * batches}
+    expected = {62: [120] * batches} if distributed else {}
     if compression is not None:
         expected[compression] = [80]
-    if not child:
-        expected[132] = [8] * batches
-    if scan:
+    expected[132] = [8] * batches
+    if scan is not None:
         expected.update({131: [80], 130: [64, 120], 138: [120]})
     assert {k: sorted(n for _, n in v) for k, v in by_kernel.items()} == expected, "incorrect cache roles"
-    explicit, graph = set(), {t: set() for t in ids}
+    sources = defaultdict(set)
+    views = defaultdict(list)
+    graph = {t: set() for t in ids}
     for edge in document["edges"]:
         u, v = str(edge["pred"]), str(edge["succ"])
         assert u in graph and v in graph, "unknown cache graph endpoint"
         graph[u].add(v)
-        if edge.get("source") == "explicit":
-            explicit.add((u, v))
+        sources[u, v].add(edge["source"])
+        if edge["source"] == "tensormap":
+            views[u, v].append(edge)
     remaining = set(ids)
-    order = []
     while remaining:
-        ready = sorted(remaining - set().union(*(graph[t] for t in remaining)))
+        ready = remaining - set().union(*(graph[t] for t in remaining))
         assert ready, "cache graph cycle"
-        order.extend(ready)
         remaining.difference_update(ready)
-    stages = []
-    if compression is not None:
-        stages.append(by_kernel[compression][0][0])
-    probes = sorted((t for t, _ in by_kernel[62]), key=order.index)
-    keys = sorted((t for t, _ in by_kernel.get(132, ())), key=order.index)
-    for b, probe in enumerate(probes):
-        if not child:
-            stages.append(keys[b])
-        stages.append(probe)
-    for u, v in zip(stages[:-1], stages[1:], strict=True):
-        assert (u, v) in explicit, "missing explicit compression/K/probe dependency"
-    if scan:
+    # Task slots follow submission order even when independent batches execute concurrently.
+    writers = sorted((t for t, _ in by_kernel[62]), key=int)
+    keys = sorted((t for t, _ in by_kernel[132]), key=int)
+    compression_id = by_kernel[compression][0][0] if compression is not None else None
+    for b, key in enumerate(keys):
+        if compression_id is not None:
+            prefixes = views[compression_id, key]
+            assert sources[compression_id, key] == {"tensormap"} and len(prefixes) == 8, "missing K.X dependency"
+            assert len({e["tensor_id"] for e in prefixes}) == 8, "duplicate K.X dependency"
+            for edge in prefixes:
+                assert edge["producer_shape"] == [8 if compression == 60 else 4, 64]
+                assert edge["consumer_shape"] == [128, 64]
+                assert edge["producer_start_offset"] == edge["consumer_start_offset"]
+        if distributed:
+            writer = writers[b]
+            assert sources[key, writer] == {"tensormap"}, "missing K record dependency"
+            _check_record(views[key, writer], compression)
+            if b:
+                assert not sources[writers[b - 1], key], "unexpected cross-batch dependency"
+    if scan is not None:
         target = by_kernel[138][0][0]
         post = next(t for t, n in by_kernel[130] if n == 120)
-        assert (stages[-1], target) in explicit and target in graph[post], "missing cache and projection join"
+        qb = next(t for t, n in by_kernel[130] if n == 64)
+        weights = by_kernel[131][0][0]
+        _independent(graph, set(keys + writers), {weights, qb, post})
+        assert sources[weights, post] == sources[qb, post] == {"tensormap"}, "missing projection dependency"
+        # Score capture reads the full last eight-row tile.
+        assert sources[post, target] == {"tensormap"}, "missing cache and projection join"
+        scan_start = scan.inputs["start"] // 2
+        end = (scan_start + 4 + 7) & ~7
+        for b, publisher in enumerate(writers if distributed else keys):
+            start = scan_start + 4 * b
+            if start < end:
+                assert sources[publisher, target] == {"tensormap"}, "missing cache and projection join"
+                continue
+            gaps = _gap_records(scan, start)
+            actual = Counter(
+                (
+                    int(e["producer_start_offset"]),
+                    *e["producer_shape"],
+                    int(e["consumer_start_offset"]),
+                    *e["consumer_shape"],
+                )
+                for e in views[publisher, target]
+            )
+            assert actual == gaps, "incorrect physical gap overlaps"
+            assert sources[publisher, target] == ({"tensormap"} if gaps else set()), "unexpected cache dependency"
     return {tid: (k, n) for k, entries in by_kernel.items() for tid, n in entries}
+
+
+def check_dispatch(path, plan):
+    graph = json.loads((path / "deps.json").read_text())
+    compressor = None if plan.compressor is None else 60 if plan.keys[0].rows == 8 else 61
+    roles = assert_cache_graph(
+        graph,
+        child=0,
+        compression=compressor,
+        batches=len(plan.keys),
+        scan=plan.scan,
+        distributed=not plan.keys[0].targets,
+    )
+    if os.environ.get("SIMPLER_WSE_CAPTURE_SYNC") == "1":
+        _sync(path, plan, {(plan.cache.devices[0], tid): role for tid, role in roles.items()})
+    return graph
 
 
 def _sync(path, plan, lookup):
     records, headers, issues = read_records(path, capture_id=os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
     kernels, rounds = associate(records, issues)
     assert not issues and len(headers) == 1, issues
-    assert len({(h["owner_instance_id"], h["run_id"], h["task_slot"]) for h in headers.values()}) == 1
+    (header,) = headers.values()
+    # Standalone dispatch has no group owner. A grouped capture identifies the single device.
+    group_size = len(plan.cache.devices) if int(header["owner_instance_id"], 16) else 0
+    assert header["group_size"] == group_size
     actual = defaultdict(set)
     for begin, _ in kernels.values():
         task = begin["device_id"], str(begin["task_id"])
-        assert begin["group_size"] == 1 and begin["group_index"] == plan.cache.devices.index(task[0])
+        assert begin["group_size"] == group_size and begin["group_index"] == plan.cache.devices.index(task[0])
         actual[task].add((begin["block_idx"], endpoint(begin)))
     assert actual.keys() == lookup.keys()
     for (device, tid), (kernel, count) in lookup.items():
@@ -248,6 +330,7 @@ def _sync(path, plan, lookup):
             {tid: role for (_, tid), role in lookup.items()},
             plan.keys[0],
             tuple(physical_core_id(i) for i in range(120)),
+            layer_barrier=False,
         )
     observed = Counter()
     for barrier in rounds:
@@ -266,10 +349,9 @@ def _sync(path, plan, lookup):
             assert lookup[item["device_id"], str(item["task_id"])][0] == kernel
         observed[kernel, group] += 1
     batches = len(plan.keys)
-    expected = {
-        (62, 4): sum(2 if stage.targets else 3 for stage in plan.keys),
-        (132, 0): batches,
-    }
+    expected = {(132, 0): batches}
+    if not plan.keys[0].targets:
+        expected[62, 4] = 2 * batches
     if plan.compressor is not None:
         k = 60 if plan.keys[0].rows == 8 else 61
         expected[k, 3] = (3 if k == 60 else 7) * batches
@@ -305,7 +387,12 @@ def check_run(path, plan, events):
         assert meta["group_index"] == child and meta["group_size"] == 1
         data = json.loads(identity.with_name("deps.json").read_text())
         roles = assert_cache_graph(
-            data, child=child, compression=compression, batches=len(plan.keys), scan=plan.scan is not None
+            data,
+            child=child,
+            compression=compression,
+            batches=len(plan.keys),
+            scan=plan.scan,
+            distributed=not plan.keys[0].targets,
         )
         lookup.update({(plan.cache.devices[child], tid): item for tid, item in roles.items()})
     assert len(lookup) == counts["tasks"]

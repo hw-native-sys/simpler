@@ -24,7 +24,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *ws = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
     const bool receiver = args[3];
     if (pe == 0) {
-        const auto *plan = ws + 64u;
+        const auto *plan = ws + (receiver ? 64u : 8u);
         const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<120> *>(plan);
         const auto send_count = *reinterpret_cast<const uint32_t *>(plan + sizeof(hdr));
         const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(plan + sizeof(hdr) + 4u);
@@ -33,7 +33,7 @@ extern "C" void kernel_entry(int64_t *args) {
     }
     pipe_sync();
     block.sync();
-    const uint32_t managed_copy = *reinterpret_cast<const uint32_t *>(ws + 56u);
+    const uint32_t managed_copy = *reinterpret_cast<const uint32_t *>(ws + (receiver ? 56u : 0u));
     if (receiver && managed_copy) {
         const auto &out = *reinterpret_cast<const Tensor *>(args[1]);
         constexpr uint32_t Chunk = 2048u / 4u;

@@ -70,8 +70,8 @@ inline void orchestrate(const mla_prolog::Groups &graph, Layer &layer) {
 
     window_qkv::project_kv(graph, h, layer.hist_dst);
     window_qkv::compute(graph, h);
-    const auto visible = mla_prolog::orchestrate(graph, layer.front);
-    sparse_attn::orchestrate(graph, layer.fa, visible);
+    mla_prolog::orchestrate(graph, layer.front);
+    sparse_attn::orchestrate(graph, layer.fa);
     hc_ffn::orchestrate_wo_hc(graph, layer.tail);
 }
 
@@ -176,7 +176,7 @@ inline void decode_fields(
         const auto slots = row.native(col.slots + j, core, u32, {16});
         h.slots[j] = slots.slice(0, 0, 8);
         q.slots[j] = slots.slice(0, 8, 16);
-        front.compact[b] = row.native(w + 680 + j, core, bf, {32, 512});
+        front.compact[b] = row.bytes(w + 680 + j, core, 32768);
         const auto frame = row.bytes(a + 368 + j, core, o % 30 < 6 ? 282752 : 209024);
         fa.workspace[o] = frame.slice(0, 0, sparse_attn::workspace_bytes(o));
         fa.request[b] = row.bytes(col.rotation + 128 + j, core, o % 30 < 18 ? 680 : 676);
@@ -219,7 +219,7 @@ inline void decode_fields(
         hc.results.ffn_coeff[r] = row.native(a + 976 + r, core, fp, {8, 24});
         if (r < 64) {
             unsigned i = q.deployment.query_index(r);
-            q.query[i] = row.native(a + 240 + r, core, bf, {8, 512});
+            q.query[i] = row.bytes(a + 240 + r, core, 8192);
             q.query_weight[r] = model.slice(0, 227328, 903168);
             q.rotation[q.deployment.rotation_index(r)] = row.native(col.rotation + 64 + r, core, fp, {8, 32, 2});
             front.qr[r] = row.bytes(col.qr + r, core, 10560, true);

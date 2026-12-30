@@ -13,7 +13,7 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import unbf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import quantize
-from tests.st.wse.host_build_graph.dsv41.cases.operators.q.golden import golden as q_reference
+from tests.st.wse.host_build_graph.dsv41.cases.operators.indexer_q.golden import golden as q_reference
 
 
 def reference(inputs):

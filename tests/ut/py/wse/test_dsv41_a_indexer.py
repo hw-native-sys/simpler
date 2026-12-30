@@ -29,10 +29,10 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_depende
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.li_chain import program as indexer_runtime
 from tests.st.wse.host_build_graph.dsv41.common.communication import indexer_exchange
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as qa_norm_input
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as query
-from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_head_weights import program as weights
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q import program as qa_norm_input
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q import program as query
 
 DEVICES = (3,)
 
@@ -91,13 +91,14 @@ def test_indexer_dependencies():
         check_graph(invalid, stages)
 
 
-def test_indexer_shared_core_orders_reuse():
+def test_indexer_shared_core_does_not_imply_reuse():
     stages = (Stage("idx_weights", 131, (0, 1, 2)), Stage("idx_qb", 130, (2, 4)), Stage("idx_post", 130, (5, 6)))
     doc = _document(stages)
-    with pytest.raises(AssertionError, match="missing Indexer dependencies"):
-        check_graph(doc, stages)
-    doc["edges"].append(dict(pred="400", succ="401", source="explicit"))
+    doc["edges"][0]["source"] = "tensormap"
     check_graph(doc, stages)
+    doc["edges"].append(dict(pred="400", succ="401", source="explicit"))
+    with pytest.raises(AssertionError, match="unexpected Indexer dependency"):
+        check_graph(doc, stages)
 
 
 @pytest.mark.parametrize("wrong", [13, 37])

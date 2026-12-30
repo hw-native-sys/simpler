@@ -45,16 +45,7 @@ inline void orchestrate(const c1::Groups &graph, Fields &fields) {
     // Compression and K publish both cache views. W starts independently at Norm.
     cache.norm = front.norm;
     c1_compressor::orchestrate(graph, cache);
-    index.norm = front.norm;
-    const auto weights = indexer_qw::orchestrate_weights(graph, index);
-
-    mla_prolog::orchestrate_projection(graph, front);
-    mla_prolog::orchestrate_qa(graph, front);
-    mla_prolog::orchestrate_qr(graph, front);
-    const auto q = mla_prolog::orchestrate_q(graph, front);
-    const auto qb = indexer_qw::orchestrate_qb(graph, index);
-    const auto visible = mla_prolog::orchestrate_gather(graph, front, {q, qb, weights});
-    indexer_qw::orchestrate_post(graph, index, visible);
+    indexer_qw::orchestrate_with_query(graph, front, index);
 
     // K138 waits for the cache and Post while FA also needs Gather and the private window.
     scan.split_k = cache.split_k;
@@ -68,7 +59,7 @@ inline void orchestrate(const c1::Groups &graph, Fields &fields) {
     retrieval::orchestrate(graph, scan);
     fa.headers = scan.headers;
     fa.window = front.window;
-    sparse_attn::orchestrate(graph, fa, visible);
+    sparse_attn::orchestrate(graph, fa);
     ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 

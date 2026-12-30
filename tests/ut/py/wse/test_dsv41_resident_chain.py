@@ -33,7 +33,25 @@ def test_resident_graph_checks_wo_variant_and_direct_cache_edges():
     tasks, edges = [], []
 
     def edge(source, target):
-        edges.append(dict(pred=source, succ=target, source="explicit" if source[:2] == target[:2] else "tensormap"))
+        if target.endswith(":221"):
+            for rank in range(32):
+                edges.append(
+                    dict(
+                        pred=source,
+                        succ=target,
+                        source="tensormap",
+                        tensor_id=f"{source}/{rank}",
+                        producer_shape=[136],
+                        consumer_shape=[136],
+                        producer_start_offset="0",
+                        consumer_start_offset="0",
+                        consumer_dtype="UINT8",
+                        consumer_strides=[1],
+                        producer_strides=[1],
+                    )
+                )
+        else:
+            edges.append(dict(pred=source, succ=target, source="explicit" if source[:2] == target[:2] else "tensormap"))
 
     for layer in (25, 24, 20):
         variants = {14: 246, 238: 252, 244: 245}

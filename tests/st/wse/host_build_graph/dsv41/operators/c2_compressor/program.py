@@ -45,7 +45,7 @@ from ..hc_qa.program import (
     placement_override,
     preparation,
 )
-from ..k.program import (
+from ..indexer_k.program import (
     CacheGeneration,
     argument_signature,
     bind_cache_fields,
@@ -58,6 +58,7 @@ from ..k.program import (
     region,
     require_available,
     require_disjoint,
+    resident_compression_bytes,
 )
 
 __all__ = ["build", "children", "prepare", "Program", "c2_children", "c2_plan", "bind_c2_fields"]
@@ -101,7 +102,7 @@ def c2_children(*, build_dir, graph=False, compiled=None):
     (root / "compress").mkdir(parents=True, exist_ok=True)
     compiler = flash_norm_compiler("wsesim", flash_norm=True)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN] + [D.SCALAR] * 9,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 9,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/t61_c2_compress.cpp"),
             core_type="",
@@ -118,7 +119,7 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=Fals
     source = Path(__file__).parent / "kernels/incore/t61_c2_compress.cpp"
     compiler = flash_norm_compiler(platform, flash_norm=flash_norm)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN] + [D.SCALAR] * 9,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 9,
         binary=compiler.compile_incore(
             str(source),
             core_type="",
@@ -618,8 +619,10 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
     writes, static = [], []
     operands = {}
 
+    byte_inputs = resident_compression_bytes(sources, targets)
+
     def view(e, *, activation=False):
-        tensor = e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16) if activation else e.tensor()
+        tensor = e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16) if activation and not byte_inputs else e.tensor()
         return batch.view(tensor, child=e.child, core=e.core, address=e.address)
 
     def write(e, data, *, activation=False):

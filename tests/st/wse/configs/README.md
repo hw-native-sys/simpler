@@ -45,6 +45,6 @@ stripes. The default physical Core for owner `o` is
 [DSv4.1 placement rules](../host_build_graph/dsv41/README.md).
 
 ```bash
-python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/q/test_q.py \
+python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/indexer_q/test_q.py \
   -k routes_default --platform wsesim --manual include --runtime host_build_graph --device 0
 ```

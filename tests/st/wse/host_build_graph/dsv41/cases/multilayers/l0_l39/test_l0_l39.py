@@ -298,10 +298,17 @@ def _check_bindings(model, calendar):
             all_views = set().union(*(addresses(b) for b in bindings[fa]["blocks"]))
             assert model.caches[step.cache].address.base in all_views
             name = "C2.fa" if n < 20 else "C1.fa"
+            headers = {b["core"]: b["views"][6] for b in bindings[fa]["blocks"]}
             for t in range(8):
                 for lane in range(1, 5 if model.long_history and n >= 20 else 2):
                     c = 30 * (t // 2) + 3 * (t % 2) + 6 * lane
-                    assert model.rows[step.selection, name, c].address.base in all_views
+                    # C2 has a fixed count and loads IDs only. C1 reads Count and the selected prefix.
+                    header = headers[c]
+                    row = model.rows[step.selection, name, c]
+                    start = 4 if n < 20 else 0
+                    count = 1 + t // 2 if n < 20 else 1 + (128 * lane if model.long_history else 9 + t)
+                    assert header["base"] + header["offset"] == row.address.base + start
+                    assert header["span"] == header["bytes"] == 4 * count <= row.nbytes - start
         previous, last = n, combine
     for tap in captures:
         assert calendar["waits"][tap] == [tap - 1]

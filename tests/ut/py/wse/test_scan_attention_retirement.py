@@ -25,7 +25,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l2_l3 import golden
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program as full
 from tests.st.wse.host_build_graph.dsv41.multilayers.l2_l3 import program as pair
-from tests.st.wse.host_build_graph.dsv41.operators.k.program import CacheGeneration, region
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k.program import CacheGeneration, region
 
 # ── Program Build ─────────────────────
 

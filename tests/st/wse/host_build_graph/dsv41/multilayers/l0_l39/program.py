@@ -122,12 +122,12 @@ class Column:
 def _specs(long_history):
     """Entry order, single-row geometry and non-contiguous row pitches in bytes."""
     i, m, o = Tag.INPUT, Tag.INOUT, Tag.OUTPUT_EXISTING
-    u, b, f, w = T.UINT8, T.BFLOAT16, T.FLOAT32, T.UINT32
+    u, f, w = T.UINT8, T.FLOAT32, T.UINT32
     yield "Window", m, u, (256, 544)
     yield "layer_workspace", m, u, ()
     yield "K221.gather_mask", m, w, ()
     yield "HCQA.work", m, u, (215040,)
-    yield "QKV.query", o, b, (8, 512)
+    yield "QKV.query", o, u, (8192,)
     yield "QKV.kv", m, u, (70720,), 70784
     yield "Window.shard", o, u, (136,), 256
     for name, size in (
@@ -179,7 +179,7 @@ def _specs(long_history):
     yield "C1.rotation", i, f, (64,)
     yield "C1.sin", i, f, (8, 64)
     yield "C1.cos", i, f, (8, 64)
-    yield "K.X", m, b, (128, 64)
+    yield "K.X", m, u, (16384,)
     for pages in (1, 6) if long_history else (1,):
         suffix = ".long" if pages == 6 else ""
         yield "Cache.split_k" + suffix, m, u, (128 * pages, 64)

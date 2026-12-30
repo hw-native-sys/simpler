@@ -12,9 +12,9 @@
 import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.qa_norm.token0.golden import reference
-from tests.st.wse.host_build_graph.dsv41.cases.operators.q.inputs import make_deployment_inputs
-from tests.st.wse.host_build_graph.dsv41.operators.q.program import default_plan
-from tests.st.wse.host_build_graph.dsv41.operators.q.program import make_q_inputs as q_inputs
+from tests.st.wse.host_build_graph.dsv41.cases.operators.indexer_q.inputs import make_deployment_inputs
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q.program import default_plan
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q.program import make_q_inputs as q_inputs
 
 INTERFACE_VERSION = 2
 cases = ("token0",)

@@ -24,7 +24,7 @@ The layer passes K134 a `FaRange` with the first result slot, the first page slo
 
 Page indices and signed positions or IDs retain their four-byte little-endian encoding and alignment. Short contexts use lane one for compressed records. At 128K all four compressed lanes participate. The first half reads the page prefix on its own core and delivers the records to the second half. The eight selection roots remain separate from the 80 local Scan headers.
 
-* L2 and resident L3 consume the local header prefix of `4(1+N)` bytes. The first ID in lane `l` starts at word `1+128(l−1)`. The page list covers every visible row. L3 borrows the same completed generation.
+* L2 and resident L3 bind only the live IDs of each lane, up to 128. The first ID in lane `l` starts at word `1+128(l−1)` of the local header. The page list covers every visible row. L3 borrows the same completed generation.
 * Independent L3 consumes a headerless local segment of at most 128 IDs. Its page count is one plus the highest segment ID divided by 128, rounded down. The two halves each receive an independent record output of 320 bytes per ID.
 
 The token group `16+t` synchronizes before and after paired delivery. PE0 sends 320 bytes per selected row after block synchronization. The head groups 32–47 retain Max AllGather, Mass Gather, PV synchronization, eight output gathers and the release broadcasts between rounds. Empty lanes still participate in the head reductions and final publication on group 2. K26 depends on the published task.
@@ -37,6 +37,10 @@ A dynamic pair reads the Count on both halves. Each computes the actual
 number of live IDs from Count, lane and capacity. Slot 3 then holds a
 four-byte U32 length output and slot 8 the local 320-byte records.
 The paired receiver reads its own Count and only the primary reads IDs.
+The primary binds the prefix from Count through the end of its lane's
+capacity. A 512-ID header yields prefixes of 516, 1028, 1540 and
+2052 bytes in lane order. The Kernel skips preceding IDs and reads
+only the live segment.
 A zero segment does no row access. Static masks contain 128 FP32 values.
 When sharing a slot with length outputs, masks and lengths use independent
 four-byte-aligned U8 columns. L25 reads L24 selection and L20 pool in the
@@ -49,8 +53,8 @@ at byte 0, mask at 64 and positions at 576. The sink stays in ModelWeights.
 The result starts at byte 249984 of the root work area. A fully masked
 lane has no live rows and still participates in the five-way reductions.
 
-A managed K216 result has an AUTO dependency and a U8[32768] root holding
-BF16[32,512]. Fixed layer and Draft compact inputs use BF16 directly.
+Every K216 result is a U8[32768] view holding BF16[32,512]. The fixed,
+managed and Draft paths all bind the producer view as the Query input.
 Element offsets are scaled by the actual element size exactly once.
 An independently prepared dense or hybrid request supplies its own padded
 BF16[64,512] query and local packed records. An empty selection has no
@@ -89,9 +93,9 @@ partial workspace after consumption. No ID beyond Count participates.
 
 When the first head root moves from core 0 to 113, K216 and K221 keep
 the original compact query and Window on core 0. K134 then launches 80
-compute blocks and one sender. Only this fixed placement encodes compact
-BF16[32,512], eight UINT64 metadata words and 128 FP32 mask values as
-separate U8[32768], U8[64] and U8[512] fields at their producers. The
+compute blocks and one sender. This placement pairs the U8[32768] compact
+query with eight UINT64 metadata words and 128 FP32 mask values in
+separate U8[64] and U8[512] fields at their producers. The
 alignments are 64, 8 and 4 bytes respectively. The first head still
 receives the original I32 positions in a 512-byte field. Metadata word
 6 marks the remote Window in bit 6 and word 7 counts distinct live rows.

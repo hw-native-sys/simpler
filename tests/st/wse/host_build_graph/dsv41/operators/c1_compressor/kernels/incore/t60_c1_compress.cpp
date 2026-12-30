@@ -56,6 +56,7 @@ inline void normalize_row(const float *source, const float *weights, __bf16 *des
 #include <wse/collective.h>
 #include <wse/pipe_sync.h>
 #include "../orchestration/layout.h"
+#include "../../../indexer_k/kernels/orchestration/layout.h"
 namespace dsv41::compressor_wkv {
 namespace {
 using namespace pto;
@@ -149,7 +150,7 @@ __attribute__((noinline)) void write_main_row(
         pipe_sync();
     }
     block.sync();
-    auto *record = reinterpret_cast<uint8_t *>(home + 320ull * layout.slots[batch]);
+    auto *record = reinterpret_cast<uint8_t *>(home);
     const auto *values = reinterpret_cast<const uint16_t *>(normalized) + ColsPerPe * pe;
     constexpr unsigned GroupsPerPe = ColsPerPe / 16, RopeGroups = 64 / 16;
     const unsigned first = GroupsPerPe * pe, plain = pe == Pes - 1 ? GroupsPerPe - RopeGroups : GroupsPerPe;
@@ -169,19 +170,30 @@ uint8_t *data(const Tensor &tensor) {
 }
 
 void compress(int64_t *args) {
+    const auto *params = args + 8;
+    auto field = [&](unsigned slot) {
+        return data(*reinterpret_cast<const Tensor *>(args[slot]));
+    };
     auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
-    if (args[3] == 80) {
+    if (params[0] == 80) {
         if (!get_pe_id()) {
-            const uint64_t dev_core = static_cast<uint64_t>(args[4]);
+            const uint64_t dev_core = static_cast<uint64_t>(params[1]);
             const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
-            const unsigned count = static_cast<unsigned>(args[5]);
-            // The receive notification immediately precedes the input plan by InputPlanOff bytes.
-            const auto *plan = data(*reinterpret_cast<const Tensor *>(args[2]));
-            const uint32_t first_notify = static_cast<uint32_t>(args[6] >> 32) + reinterpret_cast<uintptr_t>(plan) -
-                                          reinterpret_cast<uintptr_t>(base) - c1_compressor::InputPlanOff;
+            const unsigned count = static_cast<unsigned>(params[2]);
+            uint32_t first_notify = static_cast<uint32_t>(params[4]);
+            if (!dsv41::indexer_k::byte_sender<Tensor>(args, count)) {
+                base = dsv41::indexer_k::compressor_span<Tensor>(args, 0, (1u << 3) | (count == 1 ? 1u << 4 : 0), 1024);
+                dsv41::indexer_k::compressor_span<Tensor>(
+                    args, 1, (count == 1 ? 1u << 5 : 0) | (1u << 6) | (1u << 7), 1024
+                );
+                // The receive notification immediately precedes the input plan by InputPlanOff bytes.
+                const auto *plan = data(*reinterpret_cast<const Tensor *>(args[2]));
+                first_notify = static_cast<uint32_t>(params[3] >> 32) + reinterpret_cast<uintptr_t>(plan) -
+                               reinterpret_cast<uintptr_t>(base) - c1_compressor::InputPlanOff;
+            }
             for (unsigned i = 0; i < count; ++i) {
-                const uint64_t w0 = static_cast<uint64_t>(args[6 + 2 * i]);
-                const uint64_t w1 = static_cast<uint64_t>(args[7 + 2 * i]);
+                const uint64_t w0 = static_cast<uint64_t>(params[3 + 2 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(params[4 + 2 * i]);
                 wse::CollectiveGroup<2> pair{0u, {{{local_core}, {static_cast<uint32_t>((w1 >> 32) & 0xffu)}}}};
                 const wse::AllToAllVSend send{
                     1u, static_cast<uint32_t>(w0), static_cast<uint32_t>(w0 >> 32), static_cast<uint32_t>(w1 >> 40),
@@ -192,16 +204,22 @@ void compress(int64_t *args) {
         }
         return;
     }
-    auto *weights = data(*reinterpret_cast<const Tensor *>(args[2]));
     const auto &layout = *reinterpret_cast<const Layout *>(base);
-    const unsigned rank = args[3], pe = get_pe_id(), batches = args[7];
-    const auto mode = static_cast<Mode>(args[6]);
+    const unsigned rank = params[0], pe = get_pe_id(), batches = params[4];
+    const auto mode = static_cast<Mode>(params[3]);
     const auto row = layout.row;
-    if (rank >= ComputeCores || (row != Missing && row >= Rows) ||
-        (mode == Mode::Cache && row != Missing) != bool(args[9] && args[10]))
-        __builtin_trap();
+    const bool writer = mode == Mode::Cache && row != Missing;
+    const auto gm_rows = writer ? batches : 0;
+    auto *weights = dsv41::indexer_k::compressor_span<Tensor>(
+        args, 2, (gm_rows ? 0 : 1u << 3) | (gm_rows == 2 ? 0 : 1u << 4),
+        65536 + (mode != Mode::Project && row != Missing ? 2048 : 0)
+    );
+    auto *activation = dsv41::indexer_k::compressor_span<Tensor>(
+        args, 1, (batches == 1 ? 1u << 5 : 0) | (writer ? 0 : 1u << 6) | (writer && batches == 2 ? 0 : 1u << 7), 1024
+    );
+    if (rank >= ComputeCores || (row != Missing && row >= Rows)) __builtin_trap();
     const auto block = wse::init_block_group(args);
-    const auto group = wse::init_group(args, args[5]);
+    const auto group = wse::init_group(args, params[2]);
     struct PeerSend {
         uint32_t dst_core, src_off, dst_off, bytes, notify_off;
     };
@@ -211,7 +229,7 @@ void compress(int64_t *args) {
     };
     for (unsigned b = 0; b < batches; ++b) {
         auto *partial = base + layout.partial[b];
-        auto *x = b ? reinterpret_cast<uint8_t *>(args[8]) : data(*reinterpret_cast<const Tensor *>(args[1]));
+        auto *x = b ? field(5) : activation;
         auto *ws = base + layout.exchange + b * c1_compressor::BatchStride;
         if (!pe) {
             const auto *plan = ws + c1_compressor::InputPlanOff;
@@ -257,7 +275,8 @@ void compress(int64_t *args) {
                 );
             else if (mode == Mode::Cache)
                 write_main_row(
-                    base, layout, block, pe, b, value, args[10], weights, reinterpret_cast<const float *>(args[4])
+                    base, layout, block, pe, b, value, reinterpret_cast<uint64_t>(field(3 + b)), weights,
+                    reinterpret_cast<const float *>(params[1])
                 );
         }
         pipe_sync();

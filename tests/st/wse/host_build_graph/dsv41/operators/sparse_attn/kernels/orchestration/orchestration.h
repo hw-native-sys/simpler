@@ -22,7 +22,6 @@
 
 #include "orchestration_api.h"
 #include <functional>
-#include <optional>
 #include "layout.h"
 
 namespace dsv41::sparse_attn {
@@ -81,18 +80,9 @@ inline std::array<unsigned, 80> compact_cores(const FaInputs &f) {
     return result;
 }
 
-inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<TaskId> query_publication);
-
 // ── Business Orchestration ────────────
 
-// Fixed BF16 compact queries arrive through K216's indirect delivery protocol.
-// Standalone queries arrive with the request and managed queries carry their own producer.
-inline void
-orchestrate(const Groups &graph, const FaInputs &fields, std::optional<TaskId> query_publication = std::nullopt) {
-    const bool indirect = !fields.direct && !fields.paged && fields.compact.front().dtype == DataType::BFLOAT16;
-    if (indirect && !query_publication) throw std::invalid_argument("missing K216 query publication");
-    launch_fa(graph, fields, indirect ? query_publication : std::nullopt);
-}
+inline void orchestrate(const Groups &graph, const FaInputs &f);
 
 // ── Field Decoding ────────────────────
 
@@ -399,7 +389,7 @@ inline void bind_relay(
     }
 }
 
-inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<TaskId> query_publication) {
+inline void orchestrate(const Groups &graph, const FaInputs &f) {
     using namespace sparse_attn_layout;
     const unsigned publication = f.publication, pair_base = 16;
     const bool dynamic = f.c1 && !f.cpu;
@@ -435,11 +425,9 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
             if (query.dtype != DataType::UINT8 || query.nbytes() != 32768 || !query.is_contiguous || query.manual_dep ||
                 query.start_offset || query.buffer.size != 32768)
                 throw std::invalid_argument("invalid managed K216 root");
-        } else if (f.remapped) local_offset(relay ? 0 : core, query, 32768, DataType::UINT8, 64);
-        else
-            local_offset(
-                core, query, (f.direct || f.paged) ? 65536 : 32768, f.external ? DataType::UINT8 : DataType::BFLOAT16
-            );
+        } else if (f.direct || f.paged) {
+            local_offset(core, query, 65536, f.external ? DataType::UINT8 : DataType::BFLOAT16);
+        } else local_offset(relay ? 0 : core, query, 32768, DataType::UINT8, 64);
         const auto &metadata = f.draft ? f.request[b] : f.meta[b];
         const auto &mask = dynamic && active ? f.length[b] : f.mask[b];
         const unsigned first = l ? 128 * (l - 1) : 0;
@@ -557,7 +545,10 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
             local_offset(core, ids, ids.nbytes());
             local_offset(core, f.pages[b], 4 * meta[3]);
             v[5] = f.pool;
-            v[6] = ids.slice(0, 0, bytes);
+            // Dynamic C1 reads Count and clips the segment at runtime. Static lanes read only their IDs.
+            const unsigned begin = f.cpu || dynamic ? 0 : 4 * (1 + first);
+            const unsigned end = dynamic ? 4 * (1 + first + n) : begin + 4 * n;
+            v[6] = ids.slice(0, begin, end);
             v[7] = f.pages[b];
         } else if (dynamic && active) {
             local_offset(core, f.headers[b], 2052);
@@ -725,7 +716,6 @@ inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<Task
         launch.group_ids.push_back(pair_base + t);
         graph(pair_base + t, pairs[t], true);
     }
-    if (query_publication) invocation.set_dependencies(&*query_publication, 1);
     rt_submit_wse_task(kernel_id(f.reuse_attention), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K134 submission failed");
 }

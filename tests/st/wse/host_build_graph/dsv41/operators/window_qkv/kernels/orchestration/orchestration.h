@@ -83,8 +83,7 @@ inline void compute(const Groups &graph, const Fields &f) {
         rotations[rank] = f.rotation[24 * (rank % 4) + 16 + f.deployment.shard_index(rank) % 8];
         gamma[rank] = f.separate ? f.gamma[rank] : f.models[f.deployment.kv[rank]].slice(0, 67584, 67840);
     }
-    const auto shards = window_cache::compute(f, sums, rotations, gamma);
-    window_cache::replicate(graph, f, shards);
+    window_cache::update(graph, f, sums, rotations, gamma);
 }
 
 // ── Field Decoding ────────────────────
@@ -102,7 +101,7 @@ inline void decode_fields(Fields &f, const ChipTaskArgs &root, const Columns &co
     column(f.slots, columns.slots, DataType::UINT32, 32);
     column(f.mask, columns.mask, DataType::UINT32, 4);
     column(f.packet, columns.packet, DataType::UINT8, 132);
-    column(f.query, columns.query, DataType::BFLOAT16, 8192);
+    column(f.query, columns.query, DataType::UINT8, 8192);
     column(f.kv, columns.kv, DataType::UINT8, 70720);
     column(f.shard, columns.shard, DataType::UINT8, 136);
     column(f.rotation, columns.rotation, rotation_bytes ? DataType::UINT8 : DataType::FLOAT32, 2048);
@@ -111,7 +110,7 @@ inline void decode_fields(Fields &f, const ChipTaskArgs &root, const Columns &co
 // ── Leaf Tasks ────────────────────────
 
 // K137 consumes the delivered QR packets and publishes BF16 rows for query gather.
-inline TaskId project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &delivered) {
+inline void project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &delivered) {
     std::vector<CoreTaskArgs> blocks(64);
     std::vector<std::array<Tensor, 4>> views(64);
     WseLaunchSpec launch;
@@ -132,9 +131,8 @@ inline TaskId project_query(const Groups &, const Fields &f, const std::array<Te
     }
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
-    auto task = rt_submit_wse_task(kernel_id(f.compensated), args, launch);
+    rt_submit_wse_task(kernel_id(f.compensated), args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
-    return task.task_id();
 }
 
 inline void prepare_kv_reduce(const std::array<Placement, 40> &placements, const std::array<uint8_t *, 40> &frames);
@@ -144,7 +142,7 @@ inline void prepare_kv_reduce(const std::array<Placement, 40> &placements, const
 inline void project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &delivered) {
     const auto group = f.kv_group;
     std::vector<CoreTaskArgs> blocks(40);
-    std::vector<std::array<Tensor, 3>> views(40);
+    std::vector<std::array<Tensor, 5>> views(40);
     constexpr unsigned kv_body = L::CommOffset;
     std::array<Placement, 40> placements{};
     std::array<uint8_t *, 40> frames{};
@@ -159,19 +157,24 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({core, pe});
         auto &v = views[rank];
+        const auto &key = f.kv[f.deployment.kv_index(rank)];
+        if (key.dtype != DataType::UINT8 || !key.is_contiguous || key.nbytes() != kv_body + L::KV_WORKSPACE_BYTES)
+            throw std::invalid_argument("invalid KV record");
         v = {
-            f.kv[f.deployment.kv_index(rank)], delivered[rank],
-            f.separate ? f.kv_weight[rank] : f.models[f.deployment.kv[rank]].slice(0, 0, 67584)
+            key.slice(0, 0, L::KV_SCALES + 32), delivered[rank],
+            f.separate ? f.kv_weight[rank] : f.models[f.deployment.kv[rank]].slice(0, 0, 67584),
+            key.slice(0, L::SumOffset, kv_body), key.slice(0, kv_body + L::KV_TABLE, kv_body + L::KV_REQUIRED)
         };
 
-        const auto &key = v[0];
         const auto win = rt_wse_local_sram(core);
         const auto addr = key.buffer.addr + key.start_offset;
         const auto offset = frame_offset(win.base, win.bytes, addr, key.nbytes(), kv_body + L::KV_REQUIRED, 64);
         placements[rank] = {core, static_cast<uint32_t>(offset + kv_body)};
         frames[rank] = reinterpret_cast<uint8_t *>(addr + kv_body);
-        blocks[rank].add_inout(v[0]);
+        blocks[rank].add_output(v[0]);
         blocks[rank].add_input(v[1], v[2]);
+        blocks[rank].add_output(v[3]);
+        blocks[rank].add_inout(v[4]);
         blocks[rank].add_scalar(rank, 0u, group);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[rank]);

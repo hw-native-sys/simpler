@@ -526,7 +526,6 @@ unsigned deliver_cache(
     const unsigned visible = meta[6] >> 18;
     const bool primary = meta[6] & 4;
     const bool dynamic = meta[7] == 2;
-    const bool segment = meta[2] == 1 && !dynamic;
     if (!length) return 0;
     auto pair = wse::init_group(args, static_cast<unsigned>(args[PAIR_IDS]) >> 8);
     pipe_sync();
@@ -539,7 +538,7 @@ unsigned deliver_cache(
     }
     if (primary && length) {
         const bool roots = args[BLOCK_FLAGS] & 24u;
-        const unsigned skip = roots ? unsigned(!first) : segment ? 0 : 1 + first;
+        const unsigned skip = roots ? unsigned(!first) : dynamic ? 1 + first : 0;
         if ((!roots && sparse_bytes(args[ROW_IDS]) < 4 * (skip + length)) ||
             sparse_bytes(args[PAGES_OR_RESULT]) != 4 * meta[3] || sparse_bytes(args[DATA]) != meta[4] * 320)
             __builtin_trap();

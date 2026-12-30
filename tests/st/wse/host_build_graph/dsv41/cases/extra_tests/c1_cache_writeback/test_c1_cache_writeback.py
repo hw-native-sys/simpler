@@ -17,6 +17,7 @@ from simpler import Worker, WorkerSpec
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c1_cache_writeback import application as c1
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c1_cache_writeback.runner import _collect, compare
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c2_cache_writeback import application as c2
+from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c2_cache_writeback.verification import check_dispatch
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -36,6 +37,7 @@ def test_c1_cache_writeback(case, tmp_path, st_platform, st_device_ids):
                 outputs, plan = c1.deploy_cache_chain(worker, inputs, work=tmp_path, device_ids=st_device_ids)
             try:
                 submit.assert_called_once()
+                check_dispatch(tmp_path / "capture", plan)
                 return {name: _collect(worker, field) for name, field in outputs.items()}
             finally:
                 plan.batch.close()

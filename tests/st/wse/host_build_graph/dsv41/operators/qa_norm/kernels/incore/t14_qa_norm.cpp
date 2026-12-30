@@ -84,10 +84,9 @@ void normalize32(Vector<BF> &rounded, BF *qa, BF *gamma, Scalar &inverse) {
 
 namespace dsv41 {
 void prepare_qr_shards(
-    unsigned rank, unsigned pe, BF *qa_rows, BF *gamma, BF *qr, __fp8_e4m3 *qr_codes, __fp8_e8m0 *qr_scales
+    unsigned rank, unsigned pe, BF *qa, BF *gamma, BF *qr, __fp8_e4m3 *qr_codes, __fp8_e8m0 *qr_scales
 ) {
-    const unsigned row = rank / 10, lane = rank % 10, col = 32 * pe;
-    auto *qa = qa_rows + row * 1280;
+    const unsigned lane = rank % 10, col = 32 * pe;
     Scalar inverse;
     rms_inverse(pe, qa, inverse);
     Vector<BF> rounded;

@@ -73,18 +73,9 @@ inline void orchestrate_full(const Groups &graph, Fields &fields, bool use_engra
 
     cache.norm = front.norm;
     c2_compressor::orchestrate(graph, cache);
-    index.norm = front.norm;
-    const auto weights = indexer_qw::orchestrate_weights(graph, index);
+    indexer_qw::orchestrate_with_query(graph, front, index);
 
-    mla_prolog::orchestrate_projection(graph, front);
-    mla_prolog::orchestrate_qa(graph, front);
-    mla_prolog::orchestrate_qr(graph, front);
-    const auto q = mla_prolog::orchestrate_q(graph, front);
-    const auto qb = indexer_qw::orchestrate_qb(graph, index);
-    const auto visible = mla_prolog::orchestrate_gather(graph, front, {q, qb, weights});
-    indexer_qw::orchestrate_post(graph, index, visible);
-
-    // K138 consumes the split key pages after key publication and the post-index query after gather.
+    // K138 reads the split key pages and the local query and weights from Post.
     scan.split_k = cache.split_k;
     scan.split_s = cache.split_s;
     scan.split_pages = cache.split_pages;
@@ -96,7 +87,7 @@ inline void orchestrate_full(const Groups &graph, Fields &fields, bool use_engra
     fa.window = front.window;
     fa.pool = cache.pool;
     fa.headers = scan.headers;
-    sparse_attn::orchestrate(graph, fa, visible);
+    sparse_attn::orchestrate(graph, fa);
 
     // K26 waits on FA and reads its result with MLA rotation. HC still reads the residual and coefficients.
     ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);

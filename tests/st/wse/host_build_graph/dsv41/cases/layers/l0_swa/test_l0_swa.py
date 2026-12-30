@@ -99,7 +99,7 @@ def audit_launch(binding, arguments):
         window, query = front["Window"][j], front["compact"][j]
         assert window.core == query.core == core
         assert roots["Window"][j] == window.tensor(shapes=(256, 544))
-        assert roots["compact"][j] == query.tensor(shapes=(32, 512), dtype=DataType.BFLOAT16)
+        assert roots["compact"][j] == query.tensor(shapes=(32768,), dtype=DataType.UINT8)
     for j, group in enumerate(FA_GROUPS):
         result = binding.stages["fa"]["result"][j]
         assert result.core == physical_core_id(group[0])

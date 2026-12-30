@@ -12,7 +12,7 @@
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import verify_full_scan
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.cache_writeback import program
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as c1_cache
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as c1_cache
 
 from . import golden
 
@@ -21,7 +21,6 @@ cases = ("single_page", "cross_page_two_batches", "key_midpoints", "scan_top512"
 final_checks = {"selection": golden.check_selection}
 
 CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)
-PROBE_BLOCK = 114
 
 
 def deploy(worker, inputs, *, built, config, device_ids, scope_owners, k_members=None):
@@ -36,21 +35,17 @@ def deploy(worker, inputs, *, built, config, device_ids, scope_owners, k_members
         rows=4,
         scope=scope_owners,
         replicas=copies,
-        probe=PROBE_BLOCK,
         k_members=members,
         k_owner=members[0],
     )
     program.launch(plan, config=config)
     outputs = c1_cache.cache_outputs(plan.cache.main, plan.cache.index, page_tables=False)
     outputs["compressed_pool"] = dict(outputs["compressed_pool"], owners=(0,))
-    for batch, (key, probe) in enumerate(zip(plan.keys, plan.probes, strict=True)):
+    for batch, key in enumerate(plan.keys):
         outputs[f"records_{batch}"] = dict(endpoints=(key.outputs["records"],), dtype="u1", shape=(4, 68))
         outputs[f"k_input_{batch}"] = dict(endpoints=key.outputs["input_k64"], dtype="bf16", shape=(128, 64))
         if "latent" in inputs:
             outputs[f"key_rope_{batch}"] = dict(endpoints=(key.outputs["rope"],), dtype="bf16", shape=(4, 128))
-        outputs[f"latest_{batch}"] = dict(
-            owners=(scope_owners[PROBE_BLOCK],), endpoints=(probe.result,), dtype="u1", shape=(16, 68)
-        )
     scan_report = None
     if plan.scan is not None:
         ordered = sorted((owner, (t, s)) for t, group in enumerate(LI_GROUPS) for s, owner in enumerate(group))
