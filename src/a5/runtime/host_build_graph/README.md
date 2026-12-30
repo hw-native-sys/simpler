@@ -628,6 +628,18 @@ and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
 first. When the earlier observer finds its target already reached, it leaves
 the queue counters in place and publishes its own completion credit.
 
+Within a registration, consecutive pending URMA targets for the same
+workspace and physical row share one row claim. The observer checks each
+target against the locally verified SQ and CQ tails. It publishes the
+verified prefix once before releasing the row, even if a later check fails.
+The first missing CQE stays pending for this claim, even if hardware
+completes it during the scan. Later targets still undergo consistency
+checks, but only targets independent of that CQE can advance. The next
+claim reads the slot afresh. Targets retired before the claim use the
+existing tail checks because their slots may already have been reused.
+Other rows and engines can still make progress, and a single remaining
+URMA target can use the usual probe.
+
 The Host leaves paced counter polling off for waits on producers that may
 defer. During a direct dependency wait or a non-summarized follower wait,
 a lane can probe the first missing CQE when its owned record has only one
