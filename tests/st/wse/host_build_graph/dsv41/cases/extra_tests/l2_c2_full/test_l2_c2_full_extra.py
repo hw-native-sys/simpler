@@ -23,6 +23,7 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig, DataType
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import _ordered
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs import (
@@ -43,8 +44,13 @@ from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full.test_l2_c2_full
 )
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l3_c2_reuse import golden as successor_golden
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l2_l3 import inputs as pair_inputs
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import inputs as chain_inputs
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program
 from tests.st.wse.host_build_graph.dsv41.layers.l3_c2_reuse import program as successor
+from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as c1
+from tests.st.wse.host_build_graph.dsv41.layers.l24_c1_reindex import program as reindex
+from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse import program as reuse
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program as chain
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 # ── Execution ─────────────────────────
@@ -233,6 +239,27 @@ def run_rebind(work, *, platform, device_id, change, monkeypatch):
     )
 
 
+def _reject_c1_writers(worker, work, pool):
+    offset = pool.byte_offset
+    with (
+        patch.object(worker, "copy_to", side_effect=AssertionError("retained pool reached upload")),
+        patch.object(worker, "_submit_locked", side_effect=AssertionError("retained pool reached submit")),
+    ):
+        for layer, name, writer in (
+            (24, "l24_c1_reindex_standalone", reindex),
+            (25, "l25_c1_reuse_standalone", reuse),
+            (20, "l20_c1_full", c1),
+        ):
+            sample = context.make_inputs(layer, name)
+            for start in (offset, offset - 64, offset + sample.attention["pool"].nbytes - 64):
+                with pytest.raises(ValueError, match="overlaps retained C2 storage"):
+                    writer.prepare(worker, sample, built=None, global_offset=start)
+        samples = chain_inputs.make_inputs("l20_l24_l25")
+        samples[20].attention["pool_offset"] = offset
+        with pytest.raises(ValueError, match="overlaps retained C2 storage"):
+            chain.deploy(worker, samples, built=chain.build(build_dir=work / "c1"), build_dir=work)
+
+
 def run_cross_batch(work, *, platform, device_id):
     case = "l2_c2_full"
     inputs = golden.make_inputs(case)
@@ -260,6 +287,7 @@ def run_cross_batch(work, *, platform, device_id):
             )
             native = program.resident_outputs(producer, acceptance=acceptance)
             lease = native["lease"]
+            _reject_c1_writers(worker, work, lease.pool)
             roots = native["selection_sources"]
             retained_tensor = roots[0].tensor()
             downstream.incoming["resident"] = native

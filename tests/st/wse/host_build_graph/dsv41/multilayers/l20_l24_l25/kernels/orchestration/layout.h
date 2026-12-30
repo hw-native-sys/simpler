@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "../../../../layers/l20_c1_full/kernels/orchestration/layout.h"
 #include "orchestration_api.h"
 #include <array>
 #include <cstring>
@@ -20,8 +21,27 @@
 #include <tuple>
 
 namespace dsv41::c1_chain {
+namespace variants {
+enum class Family { c1_full, c1_reindex, c1_reuse };
+
+struct Layer {
+    Family family;
+    bool compensated_wo, compensated_ffn, c2_gate;
+
+    constexpr bool swa() const { return false; }
+    constexpr bool c1() const { return true; }
+    constexpr bool full_c1() const { return family == Family::c1_full; }
+    constexpr bool rescan() const { return family == Family::c1_reindex; }
+    constexpr bool fused_index() const { return false; }
+    constexpr bool reuse_attention() const { return false; }
+    constexpr bool compensated_query() const { return true; }
+};
+}  // namespace variants
+
+using c1::StageBudget;
 struct Deployment {
     unsigned layer, start;
+    const variants::Layer variant;
     std::array<unsigned, 64> query;
     std::array<unsigned, 40> kv;
     std::array<unsigned, 64> pack;
@@ -38,28 +58,19 @@ struct Column {
     uint32_t shape[4], stride[4];
     unsigned bytes;
 };
-struct Segment {
-    unsigned layer;
-    const char *stage;
-    unsigned core;
-    bool weight;
-    unsigned offset, size;
-};
-
 // Each typed column belongs to one physical core. Only its participating layers consume a row.
 using Key = std::pair<std::string_view, unsigned>;
 using Fields = std::map<Key, Tensor>;
 struct Row : Deployment {
-    const ChipTaskArgs &root;
     static constexpr bool managed = false, rotated_wo = false;
     bool remapped = false;
     unsigned transform = 0;
     Fields values, weights, scratch;
-    Row(const Deployment &deployment, const ChipTaskArgs &root) :
-        Deployment(deployment),
-        root(root) {}
+    explicit Row(const Deployment &deployment) :
+        Deployment(deployment) {}
+    unsigned rotation_offset() const { return 0; }
     Tensor operator()(std::string_view name, unsigned core) const {
-        if (name == "Scan.pages.C1") name = layer == 20 ? "Scan.pages.C1.F" : "Scan.pages.C1.R";
+        if (name == "Scan.pages.C1") name = variant.full_c1() ? "Scan.pages.C1.F" : "Scan.pages.C1.R";
         const auto it = values.find({name, core});
         if (it == values.end())
             throw std::invalid_argument(

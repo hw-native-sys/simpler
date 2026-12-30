@@ -214,7 +214,7 @@ def assert_cache_graph(document, *, child, compression, batches, scan):
     if scan:
         target = by_kernel[138][0][0]
         post = next(t for t, n in by_kernel[130] if n == 120)
-        assert (stages[-1], target) in explicit and (post, target) in explicit, "missing cache and projection join"
+        assert (stages[-1], target) in explicit and target in graph[post], "missing cache and projection join"
     return {tid: (k, n) for k, entries in by_kernel.items() for tid, n in entries}
 
 

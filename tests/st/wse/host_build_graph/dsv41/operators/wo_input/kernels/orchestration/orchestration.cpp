@@ -34,7 +34,7 @@ extern "C" void field_entry(const ChipTaskArgs &root) {
         rt_define_wse_domain_group(id, std::move(members));
         if (rt_is_fatal()) throw std::runtime_error("Group declaration failed");
     };
-    PackTask{decode(root)}.submit(graph, {});
+    PackTask{decode(root)}.submit(graph);
 }
 
 // ── Argument Decoding ─────────────────

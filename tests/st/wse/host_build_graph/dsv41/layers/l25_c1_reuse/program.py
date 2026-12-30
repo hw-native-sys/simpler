@@ -11,6 +11,7 @@
 
 from pathlib import Path
 
+from simpler.task_interface import DataType
 from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -73,13 +74,14 @@ def prepare(worker, inputs, *, built, device_ids=None, global_offset=160 << 20):
     query, kv = c1.projection(placement, values)
     with SramBinding(worker) as batch:
         stages = dict(mla=mla.bind_mla_fields(batch, values, query, kv))
-        pool = c1.input_pool(batch, home, incoming["pool"])
+        pool = home.tensor(incoming["pool"].shape, DataType.UINT8)
         stages["fa"] = attention.bind_fa_fields(batch, values, c1=True)
         pack = stages["mla"]["pack_cores"]
         stages.update(ffn.prepare_tail(batch, values, pack))
         plans = plan_fields(values, placement, query, kv, pack)
         count = 1995 if opts["index_start"] == 8 else 2091
         args, layout = c1.bind_layer(batch, stages, plans, pool, writer=False, count=count)
+        c1.upload_pool(batch, home, incoming["pool"])
     binding = c1.Binding(worker, batch, args, stages, layout, built)
     binding.resident_inputs = incoming
     binding.next_global_offset = global_offset + incoming["pool"].nbytes

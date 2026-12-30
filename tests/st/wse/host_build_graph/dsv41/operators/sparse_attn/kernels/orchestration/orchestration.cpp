@@ -48,7 +48,7 @@ void submit_attention(const ChipTaskArgs &root, Request request) {
             rt_define_wse_domain_group(group, members);
             if (rt_is_fatal()) throw std::runtime_error("failed to define FA head");
         },
-        f, {}
+        f
     );
 }
 }  // namespace

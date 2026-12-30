@@ -21,12 +21,6 @@ void decode_fields(const ChipTaskArgs &args, dsv41::hc_qa::Fields &fields);
 }  // namespace
 
 namespace {
-Tasks incoming(const ChipTaskArgs &root) {
-    Tasks deps;
-    for (unsigned i = 0; i < root.explicit_dep_count(); ++i)
-        deps.push_back(root.explicit_dep(i));
-    return deps;
-}
 bool before(const wse::GroupEndpoint &a, const wse::GroupEndpoint &b) {
     return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
 }
@@ -57,8 +51,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     };
     hc_qa::Fields fields{};
     decode_fields(args, fields);
-    const auto ready = hc_qa::orchestrate_norm(groups, fields, incoming(args));
-    hc_qa::orchestrate_projection(groups, fields, ready);
+    hc_qa::orchestrate_norm(groups, fields);
+    hc_qa::orchestrate_projection(groups, fields);
 }
 
 // ── Argument Decoding ─────────────────

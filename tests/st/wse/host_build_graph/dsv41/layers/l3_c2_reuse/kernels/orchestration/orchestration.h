@@ -23,7 +23,6 @@ namespace dsv41::c2_reuse {
 // ── Business Types ────────────────────
 
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
-using Tasks = std::vector<TaskId>;
 
 struct Fields {
     mla_prolog::MlaInputs front;
@@ -34,27 +33,30 @@ struct Fields {
 // ── Business Orchestration ────────────
 
 // The parent supplies activation and pool views and schedules Combine after local experts.
+inline void bind_history(Fields &f, const Tensor &pool, const std::array<Tensor, 80> &selection) {
+    f.fa.pool = pool;
+    f.fa.headers = selection;
+}
+
 template <class Row>
-inline void bind_graph(Fields &f, const Row &row) {
-    mla_prolog::bind_graph(f.front, row);
+inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn::Activation &output) {
+    mla_prolog::bind_graph(f.front, row, previous);
     sparse_attn::bind_graph(f.fa, row);
-    f.tail.experts.keep = true;
-    ffn::bind_graph(f.tail, row);
+    ffn::bind_graph(f.tail, row, output);
 }
 
 // The pool is read-only. Resident headers and pages stay in the producer's batch through the reader wait.
-inline Tasks orchestrate_reuse(const Groups &graph, Fields &fields, const Tensor &pool, const Tasks &incoming = {}) {
+inline void orchestrate_reuse(const Groups &graph, Fields &fields) {
     auto &[front, fa, tail] = fields;
+    fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
 
     // K134 joins this layer's query and private window with the selection bound at entry.
-    const auto ready = mla_prolog::orchestrate(graph, front, incoming);
-    fa.compact = front.compact;
+    const auto visible = mla_prolog::orchestrate(graph, front);
     fa.window = front.window;
-    fa.pool = pool;
-    const auto attended = sparse_attn::orchestrate(graph, fa, ready);
+    sparse_attn::orchestrate(graph, fa, visible);
 
     // K26 waits on FA and reads its result with MLA rotation. HC still reads the residual and coefficients.
-    return ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result, attended);
+    ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 
 }  // namespace dsv41::c2_reuse

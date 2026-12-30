@@ -82,14 +82,18 @@ per K216 receiver (80). K216 preserves the fixed output's BF16 row order in
 a byte-addressed root. Each PE copies 8192 bytes, applying the byte offset
 once. K134 consumes this root.
 
-Each delivery takes two tensors, a group ID and a graph writer flag. A
-writer publishes the graph root in the second slot. All other roles read
-local communication data through that slot. K229 reads its AllToAllV plan
-at byte 64. K226 and K216 read 64-byte headers at offsets 32704 and 100288
-respectively. The first slot's writable range ends before the read-only
-slice. Tables and headers stay live from graph construction through their
-last communication. Query may reuse the QR workspace after the projection
-has consumed K226's result.
+Each delivery takes a group ID and a receiver flag. K229 binds its
+workspace and either an input Norm shard or a Hidden output. Its AllToAllV
+plan starts at byte 64 in the workspace. K226 binds its local K14 packet
+before the workspace and delivery slots. K216 binds just the workspace
+and delivery slots. Byte receivers publish their output through the
+delivery slot. Other participants use it to read their 64-byte header at
+workspace offset 32704 for K226 or 100288 for K216.
+
+K216 reads Query and writes fixed BF16 destinations through collective
+tables. Its explicit projection waits and publication cover these indirect
+accesses. The tables stay live through the last communication. Query may
+reuse the QR workspace after the projection has consumed K226's result.
 
 Draft uses groups 1, 4 and 7. K231 starts 80 senders and 40 receivers
 synchronously. Senders read C and the plan. Each pair sends two ordered

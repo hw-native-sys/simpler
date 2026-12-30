@@ -186,6 +186,7 @@ def audit_receivers(directory, model):
         assert 0 <= v["offset"] and v["offset"] + v["reserved"] <= 43392
     calendar = json.loads((directory / "calendar.json").read_bytes())
     audit_reuse(values, calendar)
+    _check_mla_targets(model, values, calendar)
     _check_bindings(model, calendar)
     dependencies = directory / "deps.json"
     if dependencies.exists():
@@ -193,6 +194,45 @@ def audit_receivers(directory, model):
     reused = sum(bool(v["reused_from"]) for v in values)
     assert reused > 0
     return dict(count=len(values), reused=reused, peak=max(v["peak"] for v in values))
+
+
+def _check_mla_targets(model, values, calendar):
+    """Check each receiver against its writer and every reader of this generation."""
+    accesses = {v["address"]: [] for v in values}
+    for task in calendar["bindings"]:
+        for rank, block in enumerate(task["blocks"]):
+            for slot, view in enumerate(block["views"]):
+                if view["base"] in accesses:
+                    accesses[view["base"]].append((task["task"], block["core"], rank, slot, view))
+
+    # The same physical address can hold successive layers' results.
+    compact = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+    for size in (2048, 10560, 32768):
+        writers = sorted({v["first_task"] for v in values if v["bytes"] == size})
+        for step, writer in zip(model.steps, writers, strict=True):
+            query, kv, _ = model.projections[step.layer]
+            cores = {2048: kv, 10560: query, 32768: compact}[size]
+            roots = {v["core"]: v for v in values if v["first_task"] == writer}
+            assert set(roots) == set(cores)
+            for rank, core in enumerate(cores):
+                root = roots[core]
+                users = defaultdict(list)
+                for task, endpoint, block, slot, view in accesses[root["address"]]:
+                    if writer <= task <= root["last_task"]:
+                        assert endpoint == core and (task == writer or block == rank)
+                        assert view["span"] == view["bytes"]
+                        users[task].append((slot, view["offset"], view["bytes"], view["version"]))
+                ((_, _, _, version),) = users[writer]
+                whole = [(1, 0, size, version)]
+                # K226 consumes the QA packet before its workspace and QR destination.
+                writer_slot = 2 if size == 10560 else 1
+                assert users.pop(writer) == [(writer_slot, 0, size, version)]
+                expected = [whole]
+                if size == 10560 and step.family in ("c2_full", "c1_full", "c1_reindex"):
+                    # C1 odd ranks consume the packed record. Other QB ranks split codes and scales.
+                    split = [(1, 0, 10240, version), (2, 10240, 320, version)]
+                    expected.append(whole if step.family != "c2_full" and rank % 2 else split)
+                assert sorted(users.values()) == sorted(expected), (step.layer, core, size, users)
 
 
 def _check_bindings(model, calendar):
@@ -385,9 +425,10 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     ):
         assert model.run.finalized
         submit.assert_called_once()
+        assert not any(column.name.startswith("WO.") for column in model.columns)
         assert (
             len(model.steps) == 40
-            and model.args.tensor_count() == 3193
+            and model.args.tensor_count() == 2631
             and not model.args.scalar_count()
             and len(model.peak_bytes) == 120
         )

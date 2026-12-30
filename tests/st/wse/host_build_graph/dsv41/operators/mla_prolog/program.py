@@ -39,7 +39,9 @@ from ..window_qkv import program as window_qkv
 # ── Program Build ─────────────────────
 
 
-def mla_children(*, build_dir, c2_reuse=False, compensated=True, flash_norm=True, managed=False, qa_kernel=14):
+def mla_children(
+    *, build_dir, c2_reuse=False, compensated=True, flash_norm=True, managed=False, qa_kernel=14, compiled=None
+):
     """Build the shared fixed-delivery leaves for full and reuse C2 layers."""
     root = Path(build_dir)
     result = hc_qa.kernel_needs(root / "hc")
@@ -50,6 +52,7 @@ def mla_children(*, build_dir, c2_reuse=False, compensated=True, flash_norm=True
             qa_kernel=246 if managed else qa_kernel,
             compensated=compensated,
             managed=managed,
+            compiled=compiled,
         )
     )
     compiler = KernelCompiler("wsesim")
@@ -63,7 +66,8 @@ def mla_children(*, build_dir, c2_reuse=False, compensated=True, flash_norm=True
             build_dir=str(folder),
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         )
-        result.append((number, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=binary)))
+        signature = ([D.IN] if number == 226 else []) + [D.INOUT, D.INOUT, D.SCALAR, D.SCALAR]
+        result.append((number, CoreCallable.build(signature=signature, binary=binary)))
     return result
 
 
@@ -106,7 +110,11 @@ def mla_plan(inputs, query_cores, kv_cores):
     weights, sizes = window_qkv.window_plan(inputs, query_cores, kv_cores)
     records = {core: hc.get(core, b"") + weights.get(core, b"") for core in hc.keys() | weights.keys()}
     # After the window workspace, QR and query share 100352 bytes. Hidden delivery has its own 4096.
-    return records, {core: size + 100352 + 4096 for core, size in sizes.items()}
+    sizes = {core: size + 100352 + 4096 for core, size in sizes.items()}
+    if inputs.get("graph_inputs"):
+        for core in hc:
+            sizes[core] += 256  # Per-rank QA packet, private through the QR gather.
+    return records, sizes
 
 
 def mla_pack_cores(query_cores):
@@ -165,13 +173,13 @@ def graph_fields(inputs, query, kv):
         "slots": dict.fromkeys(receivers, slots),
         "rotation": dict.fromkeys(sorted(q + k[:32]), rotation),
         "HCQA.work": work,
-        "QANorm.packet": dict.fromkeys(work),
         "QKV.query": dict.fromkeys(sorted(q)),
         "QKV.kv": dict.fromkeys(k, bytes(70720)),
         "Window.shard": dict.fromkeys(sorted(k[:32])),
         "K221.gather_mask": dict.fromkeys(others, bytes(4)),
     }
     if not inputs.get("graph_inputs"):
+        fields["QANorm.packet"] = dict.fromkeys(work)
         fields.update({"MLA.hidden": dict.fromkeys(k), "MLA.qr": dict.fromkeys(q), "compact": dict.fromkeys(receivers)})
     return fields
 

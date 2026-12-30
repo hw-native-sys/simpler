@@ -194,6 +194,13 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                 assert {core for _, core in deployment["placement"]} == expected
             config.enable_dep_gen = True
             _chain(worker, platform, work, children, batch, config, first, second, third)
+            graph = json.loads((work / f"capture-{repetition}" / "deps.json").read_bytes())
+            assert [task["kernel_ids"][0] for task in graph["tasks"]] == [26, 101, 234]
+            pack_id, wo_id, hc_id = (int(task["task_id"]) for task in graph["tasks"])
+            assert {(int(edge["pred"]), int(edge["succ"]), edge["source"]) for edge in graph["edges"]} == {
+                (pack_id, wo_id, "tensormap"),
+                (wo_id, hc_id, "tensormap"),
+            }
             packed = _collect(worker, input_program, first, {"codes": ("u1", (8, 4096)), "scales": ("u1", (8, 128))})
             expected_packed = input_golden.reference(original)
             for name in ("codes", "scales"):

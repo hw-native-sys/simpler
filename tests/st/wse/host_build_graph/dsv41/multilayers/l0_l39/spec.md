@@ -3,8 +3,8 @@
 One batch of eight tokens traverses the backbone on one WSEsim Worker.
 The scope starts with the embedding-shaped residual and ends at L39's
 combined residual. It excludes the embedding lookup, LM head and sampling.
-The Host submits one root containing all forty layers to one Device. The previous Combine tasks are explicit
-dependencies of the next Engram or HC stage. The Host waits once at the end.
+The Host submits one root containing all forty layers to one Device. Each Engram or HC stage reads the previous Combine
+views directly. The runtime tracks those reads and the independent K230 taps. The Host waits once at the end.
 The Host uses `deploy(worker, samples, device_ids=..., build_dir=...)` as a context
 manager. The caller owns the initialized Worker and supplies one sample and
 one set of remote expert returns for each layer. The Entry binds one
@@ -14,14 +14,16 @@ receiver pool per active Core. All four signatures have zero scalars.
 
 | Graph | Layers | GM homes | External tensors | Including pools |
 | ----- | ------ | -------: | ---------------: | --------------: |
-| Backbone | 0–39 | 4 | 3193 | 3313 |
-| Target | 0–39 | 4 | 3273 | 3393 |
-| Capture probe | 0, 2, 20, 36, 37, 38, 39 | 2 | 3163 | 3283 |
-| Generation probe | 0, 2, 20, 24, 36, 37 | 2 | 3658 | 3778 |
+| Backbone | 0–39 | 4 | 2631 | 2751 |
+| Target | 0–39 | 4 | 2711 | 2831 |
+| Capture probe | 0, 2, 20, 36, 37, 38, 39 | 2 | 2601 | 2721 |
+| Generation probe | 0, 2, 20, 24, 36, 37 | 2 | 3096 | 3216 |
 
-In both full graphs, slot 360 is the QA Norm packet on Core 9. It holds
-40 rows of 132 bytes at a pitch of 256 bytes. The last 80 external tensors
-hold the private slot indices. Query, KV, pack and rotation columns use
+The MLA workspace owns the QA Norm packets. The expert workspace owns
+routed dispatch, pair, selected, local and full expert results. The host
+initializes shared dispatch with the requested token rows. It also observes
+Gate selection and the packed Down shards. The last 80 external tensors
+hold the private slot indices. Query, KV and rotation columns use
 the role order for the actual layer number. Only participating layers
 occupy rows on a given Core. The reader receives the exact row span.
 
@@ -33,6 +35,12 @@ Core. The next layer still consumes the original four streams. The
 graph adds 80 output columns of three rows each. Only after completion
 can the caller copy these features and the L39 residual and mixing weights
 out of the batch. The standalone backbone omits all three taps.
+
+The Backbone builds its own program from the selected layer families.
+Each operator records its compiled variant before graph-local ID assignment.
+The builder checks the actual CoreCallable at each selected slot, including
+variants with identical signatures. Generated assertions match the C++
+selectors to those slots.
 
 | Operator | SWA | C2 Full | C2 Reuse | C1 |
 | -------- | --- | ------- | -------- | -- |
@@ -111,6 +119,8 @@ boundaries. No layer reuses a sibling's scratch or notification area.
 The test reconstructs the live reservations and pool intervals from
 `wse_sram.json` and matches the 7360 intermediate values against actual
 calendar views and dependencies. It checks the runtime reserve separately.
+WO/HC partitions its own workspace for packed inputs, projection scratch,
+reduction scratch and attention. These values stay inside the graph.
 WO uses local Cores 10 through 29 on each reticle. Ten projection shards
 stay on Cores 20 through 29. The other six rotate over Cores 10 through 19.
 All 40 output boundaries stay readable until the deployment context closes.

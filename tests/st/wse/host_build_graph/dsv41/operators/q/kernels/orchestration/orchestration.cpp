@@ -18,17 +18,17 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     unsigned tensor = 0, scalar = 0;
     if (!root.scalar_count()) throw std::invalid_argument("missing Q source");
-    dsv41::q::Tasks ready;
+    std::optional<TaskId> packet_source;
     std::vector<Tensor> packets;
     if (root.scalar<unsigned>(scalar++)) {
         dsv41::qa_norm::Fields f;
         dsv41::qa_norm::Inputs qa, gamma;
         dsv41::qa_norm::decode_fields(root, f, qa, gamma, tensor, scalar);
-        ready = dsv41::qa_norm::normalize(f, qa, gamma, {});
+        packet_source = dsv41::qa_norm::normalize(f, qa, gamma);
         for (unsigned r = 0; r < f.count; ++r)
             packets.push_back(f.quantized(r));
     }
-    dsv41::q::orchestrate({}, root, tensor, scalar, ready, packets);
+    dsv41::q::orchestrate({}, root, tensor, scalar, packets, packet_source);
     if (tensor != root.tensor_count() || scalar != root.scalar_count())
         throw std::invalid_argument("unexpected Q arguments");
 }

@@ -11,6 +11,7 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from threading import RLock
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
@@ -55,17 +56,29 @@ def graph():
     return dict(
         runtime="host_build_graph",
         tasks=[
-            dict(task_id="901", kernel_ids=[134, -1], block_num=20),
-            dict(task_id="9007199254740993", kernel_ids=[-1, 138], block_num=30),
+            dict(task_id="901", kernel_ids=[134, -1], block_num=80),
+            dict(task_id="9007199254740993", kernel_ids=[-1, 138], block_num=120),
         ],
-        edges=[dict(pred="9007199254740993", succ="901", source="explicit")],
+        edges=[
+            dict(
+                pred="9007199254740993",
+                succ="901",
+                source="tensormap",
+                producer_shape=[40],
+                consumer_shape=[4] if i % 2 else [40],
+                producer_start_offset=0,
+                consumer_start_offset=0,
+                tensor_id=str(i),
+            )
+            for i in range(16)
+        ],
     )
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "reverse", "duplicate", "foreign", "implicit", "blocks", "kernel", "task", "extra"]
+    "case", ["missing", "reverse", "duplicate", "foreign", "explicit", "blocks", "kernel", "task", "extra"]
 )
-def test_explicit_edge(graph, case):
+def test_scan_to_attention_edges(graph, case):
     assert assert_scan_attention_graph(graph) == {138: "9007199254740993", 134: "901"}
     edges = graph["edges"]
     if case == "missing":
@@ -73,11 +86,11 @@ def test_explicit_edge(graph, case):
     elif case == "reverse":
         edges[0].update(pred="901", succ="9007199254740993")
     elif case == "duplicate":
-        edges.append(edges[0])
+        edges[1] = edges[0]
     elif case == "foreign":
         edges[0]["pred"] = "other-device"
-    elif case == "implicit":
-        edges[0]["source"] = "tensormap"
+    elif case == "explicit":
+        edges[0]["source"] = "explicit"
     elif case == "blocks":
         graph["tasks"][0]["block_num"] = 19
     elif case == "kernel":
@@ -348,7 +361,7 @@ def _updates(monkeypatch, batch):
     copy = Mock()
     monkeypatch.setattr(key, "upload", copy)
     owner.publish()
-    copy.assert_called_once_with(worker, address, bytes(320))
+    copy.assert_called_once_with(worker, address, bytes(320), producer=None)
     return owner
 
 
@@ -481,16 +494,25 @@ def test_completed_source_is_distinct_from_a_live_destination_prefix():
 @pytest.mark.parametrize("failure", [0, 1, 2])
 def test_partial_copy_discards_only_the_possibly_touched_prefix(monkeypatch, failure):
     worker = Owner()
-    addresses = [SimpleNamespace(base=i * 256, nbytes=64) for i in range(4)]
+    addresses = [
+        SimpleNamespace(base=i * 256, nbytes=64, identity=i, tensor=Mock(return_value=SimpleNamespace(byte_offset=0)))
+        for i in range(4)
+    ]
     copies = [(address, bytes(64), None) for address in addresses]
     seen = []
 
-    def copy(owner, address, data, *, permit):
+    worker._fixed_memory_lock = RLock()
+    worker._fixed_allocations = {}
+    worker._bound_input_ranges = set()
+    worker._bind_fixed_input = Mock()
+    worker._release_fixed_inputs = Mock()
+
+    def copy(owner, address, data):
         seen.append(address.base)
         if len(seen) == failure + 1:
             raise OSError("copy failed")
 
-    monkeypatch.setattr(key, "upload", copy)
+    monkeypatch.setattr(key, "_copy", copy)
     with pytest.raises(OSError, match="copy failed"):
         key._initialize(worker, copies, batch=None, permit=None)
     assert seen == [address.base for address in addresses[: failure + 1]]

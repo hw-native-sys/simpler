@@ -105,18 +105,17 @@ void check_query_owners() {
     using namespace dsv41::indexer_qw;
     // L2 and L24 assign the two spare projection columns to local owners 8 and 17.
     constexpr unsigned columns[] = {0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17};
-    ChipTaskArgs root;
     IndexInputs index{};
     for (unsigned r = 0; r < 64; ++r)
         index.query_cores[r] = 36 * (r % 4) + columns[r / 4];
     for (bool rescan : {false, true}) {
         const unsigned start = rescan ? 8 : 1;
-        configure(index, root, rescan, start, rescan);
+        configure(index, rescan, start, rescan);
         assert(index.count == (rescan ? 16u : 8u));
         // Two same-size rows remain in the same Reticle after the swap.
         std::swap(index.query_cores[0], index.query_cores[4]);
         rejects([&] {
-            configure(index, root, rescan, start, rescan);
+            configure(index, rescan, start, rescan);
         });
         std::swap(index.query_cores[0], index.query_cores[4]);
     }

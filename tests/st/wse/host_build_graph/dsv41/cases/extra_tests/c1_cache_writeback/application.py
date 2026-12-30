@@ -20,7 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.k import program as c1_cache
 from . import golden
 
 INTERFACE_VERSION = 2
-cases = ("single_page", "cross_page_two_batches", "key_midpoints")
+cases = ("single_page", "cross_page", "cross_page_two_batches", "key_midpoints")
 CACHE_OWNERS = (2, 5, 18, 26, 44, 65, 89, 110)
 PROBE_OWNER = 114
 
@@ -62,7 +62,9 @@ def deploy_cache_chain(worker, inputs, *, work, pto_isa_root=None, chip_level=0,
 
 
 def example(case, run, compare):
-    inputs = golden.make_inputs(case)
+    inputs = golden.make_inputs("cross_page_two_batches" if case == "cross_page" else case)
+    if case == "cross_page":
+        inputs["batches"] = inputs["batches"][:1]
     actual = run(inputs)
     for name, expected in golden.reference(inputs).items():
         compare(actual[name], expected, exact=True)

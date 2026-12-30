@@ -61,7 +61,7 @@ def _path(graph, start, targets):
     return None
 
 
-def _assert_attention_inputs(tasks, explicit, *, separate_attention):
+def _assert_attention_inputs(tasks, graph, explicit, *, separate_attention):
     def task_id(*kernels):
         matches = [_task_id(t["task_id"]) for t in tasks if set(kernels).intersection(t["kernel_ids"])]
         assert len(matches) == 1, f"expected one native task for {kernels}"
@@ -73,7 +73,7 @@ def _assert_attention_inputs(tasks, explicit, *, separate_attention):
     query, window = task_id(216), task_id(221)
     for branch in ((task_id(17, 137), query, *join), (task_id(18), task_id(20), window, *join)):
         for source, consumer in zip(branch[:-1], branch[1:], strict=True):
-            assert _path(explicit, source, {consumer}), f"missing explicit attention path {source} -> {consumer}"
+            assert _path(graph, source, {consumer}), f"missing attention path {source} -> {consumer}"
     predecessors = {tid for tid, successors in explicit.items() if window in successors}
     assert predecessors == {task_id(20)}, f"K221 expects only K20 as an explicit predecessor, got {predecessors}"
 
@@ -96,7 +96,7 @@ def assert_front_branch_independence(deps_path, *, separate_attention=False):
     """Validate one Device's real depgen graph and return JSON-ready evidence.
 
     K201 feeds both K1 and K229. K229 feeds K18. QA14 feeds Q17/137 through
-    explicit task edges. QA/Q and K18 to K20 share no
+    the packet and QR Views. QA/Q and K18 to K20 share no
     ancestor path after K229 releases the QA senders. They can join at Query delivery
     (K216). Task IDs remain exact strings, independent of task order and
     numeric width.
@@ -157,16 +157,16 @@ def _front_graph(document, *, separate_attention=False):
     qa_branch = roles["projection"] | roles["qa"] | roles["q"]
     kv_branch = roles["kv"] | roles["cache"]
     _independent(graph, qa_branch, kv_branch)
-    _require_paths(explicit, roles["norm"], roles["projection"], "explicit K201 to K1")
-    _require_paths(explicit, roles["norm"], roles["hidden"], "explicit K201 to K229")
-    _require_paths(explicit, roles["hidden"], roles["kv"], "explicit K229 to K18")
+    _require_paths(graph, roles["norm"], roles["projection"], "K201 to K1")
+    _require_paths(graph, roles["norm"], roles["hidden"], "K201 to K229")
+    _require_paths(graph, roles["hidden"], roles["kv"], "K229 to K18")
     qa_to_q = {}
     for q_id in sorted(roles["q"]):
-        paths = [_path(explicit, qa_id, {q_id}) for qa_id in sorted(roles["qa"])]
+        paths = [_path(graph, qa_id, {q_id}) for qa_id in sorted(roles["qa"])]
         path = next((path for path in paths if path is not None), None)
-        assert path is not None, f"Q task {q_id} has no explicit dependency path from an actual QA14 task"
+        assert path is not None, f"Q task {q_id} has no dependency path from an actual QA14 task"
         qa_to_q[q_id] = path
-    _assert_attention_inputs(document["tasks"], explicit, separate_attention=separate_attention)
+    _assert_attention_inputs(document["tasks"], graph, explicit, separate_attention=separate_attention)
     return (
         graph,
         explicit,
@@ -186,7 +186,7 @@ def assert_index_dependencies(ids, edges):
     for edge in edges:
         source, target = _task_id(edge["pred"]), _task_id(edge["succ"])
         graph[source].add(target)
-        if target == ids["post"] and edge["source"] == "explicit":
+        if target == ids["post"]:
             producers.add(source)
     assert {ids[131], ids["qb"], ids[216]} <= producers, f"missing direct Indexer Post input in {producers}"
     if 132 in ids:
@@ -196,7 +196,7 @@ def assert_index_dependencies(ids, edges):
 
 
 def resident_layer_graphs(document):
-    """Split one Device's DAG by explicit ancestry, not task order or numeric IDs."""
+    """Split one Device's DAG by causal ancestry, not task order or numeric IDs."""
 
     # All three families share the C1 QA, Gate and FFN binaries. Only L20 uses compensated WO-A.
     common = {246: 14, 252: 238, 245: 244}
@@ -204,10 +204,10 @@ def resident_layer_graphs(document):
         document,
         tasks=[dict(t, kernel_ids=[common.get(k, k) for k in t["kernel_ids"]]) for t in document["tasks"]],
     )
-    graph, explicit, _, _ = _task_graph(document)
+    graph, _, _, _ = _task_graph(document)
     starts = [_task_id(t["task_id"]) for t in document["tasks"] if 201 in t["kernel_ids"]]
     assert len(starts) == 3, "expected three resident HC inputs"
-    suffixes = [{tid for tid in graph if _path(explicit, start, {tid})} for start in starts]
+    suffixes = [{tid for tid in graph if _path(graph, start, {tid})} for start in starts]
     suffixes.sort(key=len, reverse=True)
     assert suffixes[0] == set(graph) and suffixes[2] < suffixes[1] < suffixes[0], "disconnected resident layers"
     layers, roles = {}, {}
@@ -232,10 +232,15 @@ def resident_layer_graphs(document):
         ((24, 136), (25, 201)),
         (cache, (24, 138)),
         ((20, 138), (24, 138)),
-        (cache, (25, 134)),
         ((24, 138), (25, 134)),
     ):
-        assert roles[target] in explicit[roles[source]], f"missing explicit resident edge {source} -> {target}"
+        assert roles[target] in graph[roles[source]], f"missing resident edge {source} -> {target}"
+        assert any(
+            str(e["pred"]) == roles[source] and str(e["succ"]) == roles[target] and e["source"] == "tensormap"
+            for e in document["edges"]
+        ), f"resident dependency must be inferred from data {source} -> {target}"
+    # L25 reads the GM pool indirectly. L24 Scan reads L20's split views and publishes L25's headers.
+    assert _path(graph, roles[cache], {roles[25, 134]})
     return layers
 
 
@@ -250,11 +255,23 @@ def assert_scan_attention_graph(document):
         assert len(ids) == 1 and ids[0] not in by_kernel
         kernel = ids[0]
         assert kernel in (138, 134)
-        assert task["block_num"] == (30 if kernel == 138 else 20)
+        assert task["block_num"] == (120 if kernel == 138 else 80)
         by_kernel[kernel] = _task_id(task["task_id"])
     assert len(set(by_kernel.values())) == 2
-    edges = [(_task_id(e["pred"]), _task_id(e["succ"]), e.get("source")) for e in document["edges"]]
-    assert edges == [(by_kernel[138], by_kernel[134], "explicit")], edges
+    edges = document["edges"]
+    assert len(edges) in (16, 64)
+    views = set()
+    lengths = 0
+    for edge in edges:
+        assert (_task_id(edge["pred"]), _task_id(edge["succ"])) == (by_kernel[138], by_kernel[134])
+        assert edge["source"] == "tensormap"
+        assert edge["consumer_start_offset"] == edge["producer_start_offset"]
+        assert edge["consumer_shape"] in ([4], edge["producer_shape"])
+        lengths += edge["consumer_shape"] == [4]
+        view = (edge["producer_start_offset"], edge["consumer_start_offset"], edge["tensor_id"])
+        assert view not in views
+        views.add(view)
+    assert 2 * lengths == len(edges)
     return by_kernel
 
 
@@ -563,7 +580,7 @@ def _paged_graph(layer, folder, expected, doc=None):
     if standalone:
         doc = json.loads((folder / "deps.json").read_bytes())
         assert_front_branch_independence(folder / "deps.json")
-    edges = {(str(e["pred"]), str(e["succ"])) for e in doc["edges"] if e["source"] == "explicit"}
+    edges = {(str(e["pred"]), str(e["succ"])) for e in doc["edges"]}
     ids, projected = {}, []
     orders = defaultdict(dict)
     calendar = json.loads((folder / "calendar.json").read_bytes())

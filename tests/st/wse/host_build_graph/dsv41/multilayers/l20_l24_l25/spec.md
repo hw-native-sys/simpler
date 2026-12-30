@@ -7,6 +7,11 @@ single final fence. A timed out wait retries the same Run. Unconfirmed
 reclamation isolates the Worker and retains the registration and storage.
 No output is published after a failed invocation.
 
+Pass the compiled kernel set returned by `build` directly to `deploy`.
+The single-layer program omits the plain WO projection. The three-layer
+program requires both K101 and K247. Each deployment checks the original
+kernel bindings before preparing inputs or registering the graph.
+
 Read-only model images and mutable workspaces occupy separate physical
 columns per Core. Each stage starts at a 128-byte boundary. The Entry
 checks column bounds and gives kernels only their own slices. Window,
@@ -17,7 +22,8 @@ selection, page and expert records belong to the request.
 The graph consumes eight tokens after 1,016 history positions. The caller
 supplies each layer's own remote expert results, window and weights.
 L20 writes the only GM pool in slot 0. Slot 360 is HC QA work on every
-deployment. The default layout has 3,415 tensors. Physical remapping
+deployment. The default layout has 3,191 tensors. WO/HC allocates its packed results, projection scratch
+and attention views within its per-Core workspace. Physical remapping
 changes column participation and can change the count. The direct path has no scalars or injected SRAM pool arguments.
 
 | Layer | Tasks | Blocks | Producer and consumer |

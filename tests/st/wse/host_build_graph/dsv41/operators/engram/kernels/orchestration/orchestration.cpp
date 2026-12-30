@@ -21,12 +21,6 @@ void decode(const ChipTaskArgs &, Fields &);
 }  // namespace
 
 namespace {
-Tasks incoming(const ChipTaskArgs &root) {
-    Tasks deps;
-    for (unsigned i = 0; i < root.explicit_dep_count(); ++i)
-        deps.push_back(root.explicit_dep(i));
-    return deps;
-}
 bool before(const wse::GroupEndpoint &a, const wse::GroupEndpoint &b) {
     return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
 }
@@ -45,7 +39,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     Fields f;
     decode(args, f);
-    orchestrate(groups, f, incoming(args));
+    orchestrate(groups, f);
 }
 
 // ── Argument Decoding ─────────────────

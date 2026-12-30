@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "../../../../layers/l20_c1_full/kernels/orchestration/layout.h"
 #include "orchestration_api.h"
 #include <array>
 #include <cstring>
@@ -20,8 +21,30 @@
 #include <tuple>
 
 namespace dsv41::backbone {
+namespace variants {
+enum class Family { swa, c2_full, c2_reuse, c1_full, c1_reindex, c1_reuse };
+
+struct Layer {
+    Family family;
+    bool compensated_wo, compensated_ffn, c2_gate;
+
+    constexpr bool swa() const { return family == Family::swa; }
+    constexpr bool c1() const {
+        return family == Family::c1_full || family == Family::c1_reindex || family == Family::c1_reuse;
+    }
+    constexpr bool full_c1() const { return family == Family::c1_full; }
+    constexpr bool rescan() const { return family == Family::c1_reindex; }
+    constexpr bool fused_index() const { return family == Family::c2_full; }
+    constexpr bool reuse_attention() const { return family == Family::c2_reuse; }
+    constexpr bool compensated_query() const { return !swa(); }
+};
+
+}  // namespace variants
+
+using c1::StageBudget;
 struct Deployment {
     unsigned layer, start;
+    const variants::Layer variant;
     std::array<unsigned, 64> query;
     std::array<unsigned, 40> kv;
     std::array<unsigned, 64> pack;
@@ -36,26 +59,17 @@ struct Column {
     uint32_t shape[4], stride[4];
     unsigned bytes;
 };
-struct Segment {
-    unsigned layer;
-    const char *stage;
-    unsigned core;
-    bool weight;
-    unsigned offset, size;
-};
-
 // Each typed column belongs to one physical core. Only its participating layers consume a row.
 using Key = std::pair<std::string_view, unsigned>;
 using Fields = std::map<Key, Tensor>;
 struct Row : Deployment {
-    const ChipTaskArgs &root;
     static constexpr bool managed = true, rotated_wo = true;
     static constexpr unsigned transform = 0;
     bool engram = false;
     Fields values, weights, scratch;
-    Row(const Deployment &deployment, const ChipTaskArgs &root) :
-        Deployment(deployment),
-        root(root) {}
+    explicit Row(const Deployment &deployment) :
+        Deployment(deployment) {}
+    unsigned rotation_offset() const { return 3 * layer % 10; }
     Tensor operator()(std::string_view name, unsigned core) const {
         if (name == "FA.pages.C1" || name == "FA.pages.C2") name = "FA.pages";
         return require(values, name, core);
@@ -78,8 +92,8 @@ inline Tensor layer_view(const Tensor &column, const Column &spec, unsigned inde
     if (!std::strcmp(spec.name, "fa_length")) return column.slice(0, 4 * index, 4 * index + 4);
     // Sparse participation keeps an explicit leading dimension even for a single row.
     const std::string_view name = spec.name;
-    const bool stacked = name.substr(0, 8) == "Indexer." || name == "QKV.query" || name == "Window.shard" ||
-                         name == "WO.pack" || name == "WO.local" || name == "WO.reduce" || name == "rotation";
+    const bool stacked =
+        name.substr(0, 8) == "Indexer." || name == "QKV.query" || name == "Window.shard" || name == "rotation";
     if (!stacked && !(spec.layers & (spec.layers - 1))) return column;
     auto row = column.slice(0, index, index + 1);
     return spec.rank > 1 ? row.reshape(spec.shape + 1, spec.rank - 1) : row;

@@ -45,6 +45,8 @@ def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0,))
         inputs = dict(wk=original["wk"], norm=sources[0])
         expected = golden.reference(dict(original, batches=values))
         members = [4 * (rank // 4) + (1, 0, 2, 3)[rank % 4] for rank in range(80)]
+        # Move one projection off its HC source Core to exercise a separate sender Block.
+        members[0] = 81
         assert [sum(owner % 4 == child for owner in members) for child in range(4)] == [20] * 4
         inputs["members"] = members
         source = sources[-1]["shards"][-1]["endpoint"]
@@ -72,12 +74,22 @@ def run_resident_case(work, *, platform="wsesim", chip_level=0, device_ids=(0,))
         producer["cleanup"].callback(retained.close)
         deployment = program.prepare(worker, inputs, device_ids=device_ids)
         entry = compiled.register_device(deployment)
+        config.enable_dep_gen = True
         for _ in range(2):
             completion = deployment.launch(entry, config=config)
             deployment.wait(completion, timeout=600)
             actual = _outputs(deployment, 0)["latent"]
             compare(actual, expected["latent"], atol=1e-5, rtol=1e-4, max_nrms=0.008)
         assert deployment.batches == 1
+        projections = [core for _, core in deployment.placement]
+        senders = {s["endpoint"].core for s in sources[0]["shards"]} - set(projections)
+        assert len(senders) == 1
+        calendar = json.loads((work / "capture/calendar.json").read_text())
+        scheduled = [(row["block"], core) for core, rows in enumerate(calendar["cores"]) for row in rows]
+        assert sorted(scheduled) == list(enumerate([*projections, *senders]))
+        for rows in calendar["cores"]:
+            for row in rows:
+                assert row["sync_start"] and row["thread_pes"] == [0, 1, 2, 3]
         for batch, source_binding in enumerate(sources):
             observed = np.concatenate(
                 [

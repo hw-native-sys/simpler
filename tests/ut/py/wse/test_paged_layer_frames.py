@@ -28,7 +28,7 @@ from tests.st.wse.host_build_graph.dsv41.operators.k.program import CacheGenerat
 
 
 def test_internal_frame_ownership():
-    worker = object()
+    worker = SimpleNamespace()
     region = Region("owned", (4096,), 512)
     hold = CacheGeneration(worker, [region])
     writes = (Region("result", (4192,), 416),)

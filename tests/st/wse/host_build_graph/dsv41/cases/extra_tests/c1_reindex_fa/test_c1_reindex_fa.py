@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check compressed-cache attention and rescan without intermediate Host submissions."""
 
+import json
 from dataclasses import replace
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_search import ordered_ids
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import headers
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import assert_scan_attention_graph
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, LI_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read, same_span
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.c1_reindex_fa import golden as reindex_golden
@@ -74,10 +76,16 @@ def test_c1_reindex_fa(case, remap, tmp_path, st_platform, st_device_ids, monkey
         handle = worker.register(retrieval.build_program(scan, tmp_path / "build"))
         try:
             previous = None
-            for _ in range(2):
+            for run in range(2):
+                capture = tmp_path / f"capture-{run}"
+                config = CallConfig()
+                config.enable_dep_gen = True
+                config.output_prefix = str(capture)
                 with patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submit:
-                    scan.batch.wait(retrieval.launch_reindex(worker, handle, scan, binding, CallConfig()), timeout=300)
+                    scan.batch.wait(retrieval.launch_reindex(worker, handle, scan, binding, config), timeout=300)
                 submit.assert_called_once()
+                graph = json.loads((capture / "deps.json").read_text())
+                assert_scan_attention_graph(graph)
                 assert verify_scan_sources(worker, scan) > 0
                 roots = scan.output_addresses["selected_positions"]
                 assert set(roots) == {group[0] for group in LI_GROUPS}

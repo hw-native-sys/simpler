@@ -22,10 +22,12 @@
 
 #include "orchestration_api.h"
 #include <functional>
+#include <optional>
 #include "layout.h"
 
 namespace dsv41::sparse_attn {
-using Tasks = std::vector<TaskId>;
+constexpr unsigned kernel_id(bool reuse) { return reuse ? 251 : 134; }
+
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 using simpler::hbg::Tensor;
 
@@ -62,7 +64,8 @@ struct FaInputs {
     bool cpu = false, c1 = false, swa = false, draft = false, managed = false, direct = false, publish = true,
          roots = false, paged = false;
     std::array<unsigned, 8> counts{};
-    unsigned lanes = 0, start = 0, publication = 2, kernel = 134;
+    unsigned lanes = 0, start = 0, publication = 2;
+    bool reuse_attention = false;
     std::array<unsigned, 120> cores = [] {
         std::array<unsigned, 120> ids{};
         for (unsigned o = 0; o < 120; ++o)
@@ -71,14 +74,24 @@ struct FaInputs {
     }();
 };
 
-inline Tasks launch_fa(const Groups &graph, const FaInputs &f, const Tasks &ready);
+inline std::array<unsigned, 80> compact_cores(const FaInputs &f) {
+    std::array<unsigned, 80> result;
+    for (unsigned b = 0; b < result.size(); ++b)
+        result[b] = f.cores[owner(b)];
+    return result;
+}
+
+inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<TaskId> query_publication);
 
 // ── Business Orchestration ────────────
 
-// Wait for Query, Window and selection producers through ready. K26 consumes the 16 results
-// behind the returned K134 dependency. The layer retains the pool and local frames through use.
-inline Tasks orchestrate(const Groups &graph, const FaInputs &fields, const Tasks &ready) {
-    return launch_fa(graph, fields, ready);
+// Fixed BF16 compact queries arrive through K216's indirect delivery protocol.
+// Standalone queries arrive with the request and managed queries carry their own producer.
+inline void
+orchestrate(const Groups &graph, const FaInputs &fields, std::optional<TaskId> query_publication = std::nullopt) {
+    const bool indirect = !fields.direct && !fields.paged && fields.compact.front().dtype == DataType::BFLOAT16;
+    if (indirect && !query_publication) throw std::invalid_argument("missing K216 query publication");
+    launch_fa(graph, fields, indirect ? query_publication : std::nullopt);
 }
 
 // ── Field Decoding ────────────────────
@@ -208,9 +221,9 @@ template <class Row>
 void bind_graph(FaInputs &f, const Row &row) {
     f.start = row.start;
     f.managed = row.managed;
-    f.swa = row.layer < 2;
-    f.c1 = row.layer >= 20;
-    f.kernel = !f.swa && !f.c1 && row.layer % 6 != 2 ? 251 : 134;
+    f.swa = row.variant.swa();
+    f.c1 = row.variant.c1();
+    f.reuse_attention = row.variant.reuse_attention();
     f.lanes = f.swa ? 0 : std::min(4u, ((row.start + 8) / (f.c1 ? 1 : 2) + 127) / 128);
     for (unsigned b = 0; b < 80; ++b) {
         const unsigned o = owner(b), core = f.cores[o], l = b % 5;
@@ -349,7 +362,6 @@ inline void bind_relay(
         pieces[parts + i - 1] = window.slice(0, off / 544, (off + sends[i].bytes) / 544);
     }
     for (auto &piece : pieces) {
-        piece.manual_dep = true;
         sender.add_input(piece);
     }
     sender.add_scalar(0ull, 0ull, 34ull | (uint64_t(sends.size()) << 8) | (uint64_t(device) << 32));
@@ -390,7 +402,7 @@ inline void bind_relay(
     }
 }
 
-inline Tasks launch_fa(const Groups &graph, const FaInputs &f, const Tasks &ready) {
+inline void launch_fa(const Groups &graph, const FaInputs &f, std::optional<TaskId> query_publication) {
     using namespace sparse_attn_layout;
     const auto device = rt_wse_device_id();
     const unsigned publication = f.publication, pair_base = 16;
@@ -577,10 +589,6 @@ inline Tasks launch_fa(const Groups &graph, const FaInputs &f, const Tasks &read
             v[8] = ws.slice(0, PARTIAL_O, workspace_bytes(o));
             records[b] = offsets[b] + PARTIAL_O;
         }
-        for (auto &field : v)
-            field.manual_dep = !f.managed || &field != &v[1];
-
-        // All blocks bind nine tensors and fifteen scalars. The layer provides the manual dependencies.
         auto &block = blocks[b];
         block.add_inout(v[0]);
         for (unsigned i = 1; i < 7; ++i) {
@@ -726,10 +734,9 @@ inline Tasks launch_fa(const Groups &graph, const FaInputs &f, const Tasks &read
         launch.group_ids.push_back(pair_base + t);
         graph(pair_base + t, pairs[t], true);
     }
-    invocation.set_dependencies(ready.data(), ready.size());
-    const auto task = rt_submit_wse_task(f.kernel, invocation, launch);
+    if (query_publication) invocation.set_dependencies(&*query_publication, 1);
+    rt_submit_wse_task(kernel_id(f.reuse_attention), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K134 submission failed");
-    return {task.task_id()};
 }
 
 inline uint64_t address(const Tensor &v) { return v.buffer.addr + v.start_offset * get_element_size(v.dtype); }

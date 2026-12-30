@@ -12,7 +12,9 @@ All seven attend to 8 + n + 7 keys, including the last valid query. Logical
   Before the first task, each layer prepares one K221 exchange for
   History (4n shards) and one for Query (28 shards). Each shard is 136 B.
   Submission uses these two separate tables. Replay refreshes both
-  tables and preserves the notification counters.
+  tables and preserves the notification counters. Both K221 submissions use
+  the same window view. Query replication waits for history replication
+  while K201 can start as soon as its activation is ready.
 - K201 reads X and pre_mix. K229 feeds the query stage, which writes seven temporary records outside that prefix.
   K134 publishes on Group 2 and runs 19 reduction rounds on each of
   Groups 32 through 47. The two PAD half-head groups still participate.

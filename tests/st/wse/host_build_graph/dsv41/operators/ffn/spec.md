@@ -8,12 +8,13 @@ WO/HC then Gate/expert order. `local_tail_children` selects the matching
 kernel variants. `prepare_tail` reserves both sets of fields in the layer
 batch. Full binds before allocating the segments. Reuse allocates first.
 
-After FA, the layer passes rotation, residual, coefficients, FA results
-and the predecessor tasks to `ffn::orchestrate_tail`. It connects WO and
-HC, gives Gate the same HC xffn views, then returns the local expert tasks
-in the same graph. The layer retains ownership through completion and
-readback. A layer that publishes an activation supplies its own pending
-outputs to `orchestrate_combine` with the expert tasks as predecessors.
+After FA, the layer passes rotation, residual, coefficients and FA results
+to `ffn::orchestrate_tail`. WO reads the FA results and HC reads WO's
+attention shards. Gate consumes HC's xffn views and produces the dispatch
+records for the local experts. The layer retains ownership through completion
+and readback. A layer that publishes an activation supplies its output views
+to `orchestrate_combine`. Combine reads Gate selections, packed expert rows,
+HC post_z and coefficients, and the remote EP inputs.
 The three-layer and backbone entries bind the rows from
 `tail_graph_fields` with `bind_graph`. The group callback belongs to
 the enclosing entry. Kernel IDs select the compiled WO, Gate and expert
@@ -56,8 +57,8 @@ Each combined model holds Gate constants, the applicable Up matrices and
 their scales, then Down matrices and scales in slot order. Each workspace
 holds disjoint Gate and expert regions. `bind_expert_fields` prepares the
 130 public fields for the C2 tail. `orchestrate_experts` consumes the HC
-outputs in that graph. Gate publishes all dispatch replicas on the
-explicit predecessor edge. K244 has six Tensor and fourteen Scalar
+outputs in that graph. The expert blocks declare the Gate dispatch
+replicas they read as inputs. K244 has six Tensor and fourteen Scalar
 arguments. The first two are the communication plan and the expert model.
 Other arguments cover the local inputs, outputs and workspace sections.
 The projection uses the same arithmetic for resident and preloaded inputs.

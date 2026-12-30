@@ -163,6 +163,8 @@ def test_index_post_requires_direct_producers(index_graph, producer):
     for edge in edges:
         if (edge["pred"], edge["succ"]) == (ids[producer], ids["post"]):
             edge["source"] = "tensormap"
+    assert_index_dependencies(ids, edges)
+    edges[:] = [e for e in edges if (e["pred"], e["succ"]) != (ids[producer], ids["post"])]
     with pytest.raises(AssertionError, match="Post"):
         assert_index_dependencies(ids, edges)
 
@@ -185,14 +187,17 @@ def test_rejects_absent_edge_task_id(captured_graph):
         assert_front_branch_independence(path)
 
 
-def test_requires_explicit_qa_to_q_path(captured_graph):
+def test_requires_qa_to_q_path(captured_graph):
     path, ids = captured_graph()
     document = json.loads(path.read_text())
     for edge in document["edges"]:
         if edge["pred"] == ids["qa"]:
             edge["source"] = "tensormap"
     path.write_text(json.dumps(document))
-    with pytest.raises(AssertionError, match="no explicit dependency path"):
+    assert_front_branch_independence(path)
+    document["edges"] = [e for e in document["edges"] if e["pred"] != ids["qa"]]
+    path.write_text(json.dumps(document))
+    with pytest.raises(AssertionError, match="no dependency path"):
         assert_front_branch_independence(path)
 
 
@@ -265,5 +270,5 @@ def test_attention_requires_query_and_window(captured_graph, missing):
     doc = json.loads(path.read_text())
     doc["edges"] = [edge for edge in doc["edges"] if edge["pred"] != ids[missing]]
     path.write_text(json.dumps(doc))
-    with pytest.raises(AssertionError, match="missing explicit attention path"):
+    with pytest.raises(AssertionError, match="missing attention path"):
         assert_front_branch_independence(path)

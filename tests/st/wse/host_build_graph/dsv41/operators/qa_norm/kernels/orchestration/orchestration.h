@@ -17,6 +17,7 @@
 #include <vector>
 
 namespace dsv41::qa_norm {
+constexpr unsigned kernel_id(bool resident) { return resident ? 246 : 14; }
 
 // ── Business Types ────────────────────
 
@@ -60,7 +61,6 @@ inline uint32_t frame_offset(
     return static_cast<uint32_t>(address - window);
 }
 
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 struct Fields {
@@ -68,7 +68,7 @@ struct Fields {
     std::array<unsigned, 80> cores;
     unsigned count = 80;
     bool publish = false;
-    unsigned kernel = 14;
+    bool resident_norm = false;
 
     Tensor quantized(unsigned rank) const {
         if (rank >= count) throw std::invalid_argument("missing K14 rank");
@@ -78,16 +78,15 @@ struct Fields {
 };
 
 using Inputs = std::array<Tensor, 80>;
-inline Tasks normalize(const Fields &, const Inputs &, const Inputs &, const Tasks &);
+inline TaskId normalize(const Fields &, const Inputs &, const Inputs &);
 inline void decode_fields(const ChipTaskArgs &, Fields &, Inputs &, Inputs &, unsigned &, unsigned &);
 
 // ── Business Orchestration ────────────
-inline Tasks
-orchestrate(const Groups &, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, const Tasks &ready = {}) {
+inline void orchestrate(const Groups &, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
     Fields fields;
     Inputs qa, gamma;
     decode_fields(root, fields, qa, gamma, tensor, scalar);
-    return normalize(fields, qa, gamma, ready);
+    normalize(fields, qa, gamma);
 }
 
 // ── Field Decoding ────────────────────
@@ -118,8 +117,7 @@ decode_fields(const ChipTaskArgs &args, Fields &f, Inputs &qa, Inputs &gamma, un
 
 // MLA orders K14 after HC projection and before QR delivery. Each of the 80 ranks
 // reads the projected QA frame and its local gamma lane and writes one 132-byte packet.
-inline Tasks
-normalize(const Fields &f, const std::array<Tensor, 80> &qa, const std::array<Tensor, 80> &gamma, const Tasks &deps) {
+inline TaskId normalize(const Fields &f, const std::array<Tensor, 80> &qa, const std::array<Tensor, 80> &gamma) {
     std::vector<std::array<Tensor, 3>> views(f.count);
     std::vector<CoreTaskArgs> blocks(f.count);
     WseLaunchSpec launch;
@@ -137,9 +135,7 @@ normalize(const Fields &f, const std::array<Tensor, 80> &qa, const std::array<Te
         local(v[0], 20480);
         local(v[1], qa_norm_layout::result_bytes(f.publish));
         local(v[2], qa_norm_layout::gamma_bytes);
-        // The enclosing graph carries both dependencies across these sliced views.
-        for (auto &x : v)
-            x.manual_dep = true;
+
         blocks[rank].add_input(v[0]);
         blocks[rank].add_output(v[1]);
         blocks[rank].add_input(v[2]);
@@ -149,9 +145,8 @@ normalize(const Fields &f, const std::array<Tensor, 80> &qa, const std::array<Te
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(f.count);
-    invocation.set_dependencies(deps.data(), deps.size());
-    auto task = rt_submit_wse_task(f.kernel, invocation, launch);
+    auto task = rt_submit_wse_task(kernel_id(f.resident_norm), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit qa_norm task");
-    return {task.task_id()};
+    return task.task_id();
 }
 }  // namespace dsv41::qa_norm

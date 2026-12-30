@@ -43,7 +43,9 @@ loads and stores for same-core operands. Clear bits read the input views
 directly. An active Engram producer may write the first 4096 bytes as the
 x input. In that case K201 binds [4096,215040) for writes and [0,4096)
 for x reads. K201 measures the table and output offsets from this shorter
-view, with its temporary area at 83968. K1 uses the full frame. All blocks of a task use the same dtype in each slot.
+view, with its temporary area at 83968. K1 binds [6272,215040) starting at the
+statistics, leaving Norm available to independent readers. Its temporary area
+starts at 81792 within this view. All blocks use the same dtype in each slot.
 
 K201 gathers and broadcasts FP32 statistics, writes the 1024-byte Norm shard
 at 5248 and publishes the local CUBE rows at 70592 and scales at 71616.

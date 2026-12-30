@@ -172,7 +172,7 @@ def test_draft_attention(tmp_path, st_platform, st_device_ids, monkeypatch):
 
 def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_CORE_IDS):
     """Use task instances to distinguish history/query KV and repeated layers in one Run."""
-    order = (231, 18, 20, 221, 201, 229, 1, 14, 18, 20, 226, 17, 216, 221, 134, 26, 101, 234)
+    order = (231, 18, 20, 221, 201, 229, 1, 14, 18, 20, 221, 226, 17, 216, 134, 26, 101, 234)
     tasks = graph["tasks"]
     ids = [str(t["task_id"]) for t in tasks]
     roles = [t["kernel_ids"][0] for t in tasks]
@@ -209,7 +209,7 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
     for start in starts:
         assert tuple(roles[start : start + len(order)]) == order
         stage = ids[start : start + len(order)]
-        for chain in ((0, 1, 2, 3, 4, 5, 8, 9, 13, 14), (4, 6, 7, 10, 11, 12, 14), (14, 15, 16, 17)):
+        for chain in ((0, 1, 2, 3, 10, 14), (4, 5, 8, 9, 10), (4, 6, 7, 11, 12, 13, 14), (14, 15, 16, 17)):
             ordered(*(stage[i] for i in chain))
         if len(starts) == 3:
             ordered(ids[roles.index(236)], stage[0])

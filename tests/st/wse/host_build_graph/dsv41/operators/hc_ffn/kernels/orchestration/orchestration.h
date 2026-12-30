@@ -24,7 +24,6 @@
 
 namespace dsv41::hc_ffn {
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
-using Tasks = std::vector<TaskId>;
 
 #include "layout.h"
 namespace stage {
@@ -40,10 +39,9 @@ struct Inputs {
     std::array<uint64_t, Owners> placement;
     unsigned group;
     Results results;
-    bool track_outputs = false;
 };
 
-inline TaskId submit_hc(const Groups &graph, const Inputs &in, const Tasks &ready);
+inline void submit_hc(const Groups &graph, const Inputs &in);
 }  // namespace stage
 
 struct WoHcInputs {
@@ -52,11 +50,12 @@ struct WoHcInputs {
     std::array<Tensor, 64> pack, local, rotation;
     std::array<Tensor, 16> reduce, fa;
     stage::Shards attention, post_z, xffn, ffn_coeff, residual, coeff;
-    unsigned pack_group = 0, projection_group = 6, hc_group = 5, projection_kernel = 101;
+    unsigned pack_group = 0, projection_group = 6, hc_group = 5;
+    bool compensated_wo = false;
     Tensor extra_workspace;
     bool local_packets = true;
     bool rotated_wo = false, remapped_swa = false, remapped_c1 = false;
-    unsigned layer = 0;
+    unsigned rotation_offset = 0;
     std::array<unsigned, 120> placement = [] {
         std::array<unsigned, 120> result{};
         for (unsigned i = 0; i < result.size(); ++i)
@@ -78,7 +77,7 @@ struct WoHcInputs {
     }
     unsigned reduction_owner(unsigned rank) const {
         const unsigned local = rank / 4;
-        const unsigned col = !rotated_wo ? local : (local < 10 ? 20 + local : 10 + (local + 3 * layer) % 10);
+        const unsigned col = !rotated_wo ? local : (local < 10 ? 20 + local : 10 + (local + rotation_offset) % 10);
         return column(projection_sites[30 * (rank % 4) + col]);
     }
     unsigned hc_owner(unsigned r) const { return column(hc_sites[30 * (r % 4) + r / 4]); }
@@ -127,19 +126,16 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f);
 
 // ── Business Orchestration ────────────
 
-// The resident entry carries root dependencies. Layer calls pass FA tasks on the first edge.
-// All intermediate views use manual dependencies and remain owned by the calling graph.
-inline Tasks orchestrate_wo_hc(const Groups &graph, const WoHcStages &stages, const Tasks &attended) {
-    const auto packed = wo_input::stage::PackTask{stages.pack}.submit(graph, attended);
-    const auto projected = wo_projection::stage::ProjectionTask{stages.projection}.submit(graph, {packed});
-    return {stage::submit_hc(graph, stages.hc, {projected})};
+inline void orchestrate_wo_hc(const Groups &graph, const WoHcStages &stages) {
+    wo_input::stage::PackTask{stages.pack}.submit(graph);
+    wo_projection::stage::ProjectionTask{stages.projection}.submit(graph);
+    stage::submit_hc(graph, stages.hc);
 }
 
-// FFN supplies the FA views and the per-core weight and scratch slices.
-inline Tasks orchestrate_wo_hc(const Groups &graph, const WoHcInputs &f, const Tasks &attended) {
+inline void orchestrate_wo_hc(const Groups &graph, const WoHcInputs &f) {
     WoHcStages stages;
     bind_stages(stages, f);
-    return orchestrate_wo_hc(graph, stages, attended);
+    orchestrate_wo_hc(graph, stages);
 }
 
 // ── Field Decoding ────────────────────
@@ -180,37 +176,66 @@ inline unsigned workspace_bytes(const WoHcInputs &f, unsigned owner) {
 }
 
 template <class Row>
+inline void bind_private_wo(WoHcInputs &f, const Row &row) {
+    constexpr unsigned projection = wo_projection::layout::PartialBytes;
+    constexpr unsigned scratch = wo_projection::layout::Workspace;
+    constexpr unsigned attention_bytes = 8 * 64 * sizeof(uint16_t);
+    const auto assigned = f.assignment();
+    std::array<int, 144> ranks;
+    ranks.fill(-1);
+    for (unsigned r = 0; r < assigned.size(); ++r) {
+        const auto core = f.core(f.reduction_owner(r));
+        if (ranks.at(core) >= 0) throw std::invalid_argument("duplicate WO reduction Core");
+        ranks[core] = r;
+    }
+    unsigned packed = 0, local = 0, reduce = 0;
+    for (unsigned core = 0; core < ranks.size(); ++core) {
+        const bool packs = std::find(f.pack_cores.begin(), f.pack_cores.end(), core) != f.pack_cores.end();
+        if (!packs && ranks[core] < 0) continue;
+        const auto owner = f.column(core);
+        const auto ws = row.workspace("wo", core);
+        auto offset = workspace_bytes(f, owner);
+        auto take = [&](unsigned bytes) {
+            if (offset + bytes > ws.nbytes()) throw std::invalid_argument("short WO/HC workspace");
+            const unsigned start = offset;
+            offset += bytes;
+            return ws.slice(0, start, offset);
+        };
+        if (packs) f.pack.at(packed++) = take(wo_input::layout::IO_BYTES);
+        if (ranks[core] < 0) continue;
+        const unsigned r = ranks[core];
+        if (assigned[r] >= 0) {
+            const auto staging = f.pack_cores.at(assigned[r]) == core ? 0u : wo_projection::layout::ACTIVATION;
+            f.local.at(local++) = take(projection + scratch + staging);
+        } else {
+            f.reduce.at(reduce++) = take(scratch);
+        }
+        f.attention[r] = take(attention_bytes);
+    }
+    if (packed != f.pack.size() || local != f.local.size() || reduce != f.reduce.size())
+        throw std::invalid_argument("invalid WO partition");
+}
+
+template <class Row>
 inline void bind_graph(WoHcInputs &f, const Row &row) {
     f.pack_cores = row.pack;
     f.rotated_wo = row.rotated_wo;
-    f.layer = row.layer;
+    f.rotation_offset = row.rotation_offset();
+    f.compensated_wo = row.variant.compensated_wo;
     if constexpr (!Row::rotated_wo) {
         f.remapped_c1 = row.remapped;
         f.projection_sites = row.wo_projection;
         f.hc_sites = row.hc_ffn;
     }
-    auto assigned = f.assignment();
     for (unsigned o = 0; o < 144; ++o) {
         const unsigned c = f.core(o);
         if (weight_bytes(f, o)) f.models[o] = row.model("wo", c);
         if (workspace_bytes(f, o)) f.workspace[o] = row.workspace("wo", c);
     }
 
-    auto sorted = f.pack_cores;
-    std::sort(sorted.begin(), sorted.end());
-    for (unsigned i = 0; i < 64; ++i)
-        f.pack[i] = row("WO.pack", sorted[i]);
-    unsigned local = 0, reduce = 0;
-    for (unsigned c = 0; c < 144; ++c) {
-        for (unsigned r = 0; r < 80; ++r)
-            if (f.core(f.reduction_owner(r)) == c) {
-                if (assigned[r] >= 0) f.local.at(local++) = row("WO.local", c);
-                else f.reduce.at(reduce++) = row("WO.reduce", c);
-            }
-    }
+    bind_private_wo(f, row);
     for (unsigned r = 0; r < 80; ++r) {
         const unsigned c = f.core(f.hc_owner(r));
-        f.attention[r] = row("WO.attention", f.core(f.reduction_owner(r)));
         f.post_z[r] = row("HCFFN.post_z", c);
         f.xffn[r] = row("HCFFN.xffn", c);
         f.ffn_coeff[r] = row("HCFFN.ffn_coeff", c);
@@ -225,7 +250,7 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f) {
     pack.fa.assign(f.fa.begin(), f.fa.end());
     pack.rotation = f.rotation;
     pack.group = f.pack_group;
-    projection.kernel = f.projection_kernel;
+    projection.compensated_wo = f.compensated_wo;
     pack.local_packets = true;
     projection.group = f.projection_group;
     projection.attention = f.attention;
@@ -347,7 +372,7 @@ private:
     void pack_sends(CoreTaskArgs &block, unsigned core);
 };
 
-inline TaskId submit_hc(const Groups &graph, const Inputs &in, const Tasks &ready) {
+inline void submit_hc(const Groups &graph, const Inputs &in) {
     const auto device = rt_wse_device_id(), id = in.group;
     if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
     HcTask task{in, device, id};
@@ -368,10 +393,8 @@ inline TaskId submit_hc(const Groups &graph, const Inputs &in, const Tasks &read
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
-    const auto result = rt_submit_wse_task(234, invocation, launch);
+    rt_submit_wse_task(234, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
-    return result.task_id();
 }
 
 inline void HcTask::bind_owners() {
@@ -425,8 +448,6 @@ inline void HcTask::bind_owners() {
             outgoing[sc].push_back({src_off, dst_off, notify_off, core, bytes});
             src_cores[rank][field] = sc;
         }
-        for (auto &field : v)
-            field.manual_dep = true;
     }
 }
 
@@ -461,7 +482,6 @@ inline void HcTask::bind_blocks() {
                 if (base < other + v[j].nbytes() && other < base + output.nbytes())
                     throw std::invalid_argument("HC result overlaps live field");
             }
-            output.manual_dep = !in.track_outputs;
         }
         block.add_input(v[0]);
         block.add_inout(v[1]);

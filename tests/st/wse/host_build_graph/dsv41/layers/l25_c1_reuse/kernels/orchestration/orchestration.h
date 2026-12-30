@@ -27,27 +27,41 @@ struct Fields {
 
 // ── Business Orchestration ────────────
 
-inline c1::Tasks
-orchestrate(const c1::Groups &graph, Fields &fields, const c1::Tasks &ready, const c1::Tasks &published) {
+inline void orchestrate(const c1::Groups &graph, Fields &fields) {
     auto &[front, fa, tail] = fields;
+    fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
     // The private window may progress while the predecessor publishes the selection.
-    const auto visible = mla_prolog::orchestrate(graph, front, ready);
-    const auto inputs = c1::joined(visible, published);
-    fa.compact = front.compact;
+    const auto visible = mla_prolog::orchestrate(graph, front);
     fa.window = front.window;
-    const auto attended = sparse_attn::orchestrate(graph, fa, inputs);
-    const auto experts =
-        ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result, attended);
-    return experts;
+    sparse_attn::orchestrate(graph, fa, visible);
+    ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 
 // ── Field Decoding ────────────────────
 
+inline void bind_history(Fields &f, const c1::History &history, const std::array<Tensor, 80> &selection) {
+    f.fa.pool = history.pool;
+    f.fa.pages[1] = history.pages(f.fa.start);
+    f.fa.headers = selection;
+}
+
 template <class Row>
-inline void bind_graph(Fields &f, const Row &row) {
-    mla_prolog::bind_graph(f.front, row);
+inline void validate_selection(const Fields &f, const Row &source) {
+    for (unsigned b = 0; b < f.fa.headers.size(); ++b) {
+        const auto core = f.fa.cores[sparse_attn::owner(b)];
+        const auto expected = source("C1.fa", core);
+        const auto &header = f.fa.headers[b];
+        if (header.buffer.addr != expected.buffer.addr || header.start_offset != expected.start_offset ||
+            header.dtype != DataType::UINT8 || header.nbytes() != 2052)
+            throw std::invalid_argument("L25 requires the L24 selection on each FA receiver");
+    }
+}
+
+template <class Row>
+inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn::Activation &output) {
+    mla_prolog::bind_graph(f.front, row, previous);
     sparse_attn::bind_graph(f.fa, row);
-    ffn::bind_graph(f.tail, row);
+    ffn::bind_graph(f.tail, row, output);
 }
 
 }  // namespace dsv41::c1_reuse

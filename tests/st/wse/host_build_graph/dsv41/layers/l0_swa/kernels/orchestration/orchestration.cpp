@@ -60,12 +60,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         groups[id] = std::move(members);
     };
 
-    Tasks incoming;
-    for (uint32_t i = 0; i < root.explicit_dep_count(); ++i)
-        incoming.push_back(root.explicit_dep(i));
-    std::sort(incoming.begin(), incoming.end());
-    incoming.erase(std::unique(incoming.begin(), incoming.end()), incoming.end());
-    orchestrate(graph, *fields, incoming, active);
+    orchestrate(graph, *fields, active);
 }
 
 // ── Argument Decoding ─────────────────

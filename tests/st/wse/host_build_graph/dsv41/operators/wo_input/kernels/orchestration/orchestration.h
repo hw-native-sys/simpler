@@ -25,7 +25,6 @@
 
 namespace dsv41::wo_input {
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
-using Tasks = std::vector<TaskId>;
 
 struct Placement {
     uint32_t device, core, offset;
@@ -134,7 +133,7 @@ public:
         sender_views(144),
         views(Owners) {}
 
-    TaskId submit(const Groups &graph, const Tasks &ready) {
+    void submit(const Groups &graph) {
         core_to_idx.fill(-1);
 
         launch.thread_num = 4;
@@ -143,7 +142,6 @@ public:
         for (unsigned i = 0; i < (local_packets ? 4u : 1u); ++i)
             launch.group_ids.push_back(group + i);
 
-        // Each manual input is either preloaded or covered by the FA predecessor.
         bind_owners();
 
         dsv41::wo_input::prepare_tables<layout::RANKS>(
@@ -168,10 +166,8 @@ public:
         CoreTaskArgs invocation;
         invocation.launch_spec.set_block_num(launch.placement.size());
         invocation.launch_spec.set_require_sync_start(true);
-        invocation.set_dependencies(ready.data(), ready.size());
-        const auto result = rt_submit_wse_task(26, invocation, launch);
+        rt_submit_wse_task(26, invocation, launch);
         if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
-        return result.task_id();
     }
 
 private:
@@ -247,8 +243,6 @@ private:
                 }
             }
             if (!attention) v[0] = v[0].slice(0, layout::CODES, layout::IO_BYTES);
-            for (auto &view : v)
-                view.manual_dep = true;
         }
     }
 
@@ -577,7 +571,7 @@ inline void split_sources(CoreTaskArgs &block, std::array<Tensor, N> &views, con
         if (!source.is_contiguous || source.dtype != DataType::UINT8 || !source.nbytes() || source.nbytes() % 64)
             throw std::invalid_argument("invalid sender byte source");
         uint32_t n = source.nbytes();
-        auto t = source.reshape(&n, 1, true);
+        auto t = source.reshape(&n, 1);
         const auto addr = t.buffer.addr + t.start_offset;
         bool repeated = false;
         for (const auto &p : parts) {
@@ -595,8 +589,8 @@ inline void split_sources(CoreTaskArgs &block, std::array<Tensor, N> &views, con
         });
         unsigned split = (it->nbytes() / 128) * 64;
         if (!split) throw std::invalid_argument("too few sender bytes");
-        auto right = it->slice(0, split, it->nbytes(), 1, true);
-        *it = it->slice(0, 0, split, 1, true);
+        auto right = it->slice(0, split, it->nbytes());
+        *it = it->slice(0, 0, split);
         parts.insert(it + 1, right);
     }
     for (unsigned i = 0; i < N; ++i) {

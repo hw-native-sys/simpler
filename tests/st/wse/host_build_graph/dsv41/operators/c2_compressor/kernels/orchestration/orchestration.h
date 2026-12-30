@@ -26,7 +26,6 @@
 
 namespace dsv41::c2_compressor {
 using simpler::hbg::Tensor;
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
 constexpr unsigned interleaved_owner(unsigned rank) { return 30 * (rank % 4) + rank / 4; }
@@ -41,31 +40,27 @@ struct C2Inputs : k::KeyInputs {
     Tensor pool, carry;
     bool long_context;
     unsigned start;
-    const ChipTaskArgs *root;
 };
 
 inline unsigned weight_bytes(unsigned o, bool large);
 inline unsigned workspace_bytes(unsigned o, bool large);
-inline Tasks submit_compress(const Groups &graph, const Tasks &ready, const C2Inputs &f);
+inline TaskId submit_compress(const Groups &graph, const C2Inputs &f);
 
 // ── Business Orchestration ────────────
 
-// L2 supplies the normalization predecessor. K61 produces the GM rows and eight K.X prefixes.
-inline Tasks orchestrate_compress(const Groups &graph, const C2Inputs &f, const Tasks &norm) {
-    return submit_compress(graph, norm, f);
-}
-
-// K132 depends only on compression here. L2 joins this task with Indexer Post before Scan.
-inline Tasks orchestrate_key(const Groups &graph, const C2Inputs &f, const Tasks &compressed) {
+// Only eight of the 80 U8 Blocks write BF16 K.X prefixes through the collective plan.
+// The same completion publishes the GM rows before K132 exposes the split replicas.
+inline void orchestrate(const Groups &graph, const C2Inputs &f) {
+    const auto compressed = submit_compress(graph, f);
     // Each K slice ends at its own segment boundary, after any workspace alignment gap.
     std::array<Tensor, 8> work, weights;
     for (unsigned o = 0; o < 8; ++o) {
         auto end = workspace_bytes(o, f.long_context);
-        work[o] = f.workspace[o].slice(0, end - k::workspace_bytes(o), end, 1, true);
+        work[o] = f.workspace[o].slice(0, end - k::workspace_bytes(o), end);
         end = weight_bytes(o, f.long_context);
-        weights[o] = f.models[o].slice(0, end - k::weight_bytes(o), end, 1, true);
+        weights[o] = f.models[o].slice(0, end - k::weight_bytes(o), end);
     }
-    return k::submit_key(graph, compressed, f, work, weights, f.start);
+    k::submit_key(graph, compressed, f, work, weights, f.start);
 }
 
 // ── Field Decoding ────────────────────
@@ -73,7 +68,6 @@ inline Tasks orchestrate_key(const Groups &graph, const C2Inputs &f, const Tasks
 // The layer supplies the first cache root. Return the first slot beyond the four main page tables.
 inline unsigned
 decode_fields(C2Inputs &f, const ChipTaskArgs &root, unsigned first, bool large, unsigned index_start = 1) {
-    f.root = &root;
     f.long_context = large;
     f.start = large ? 65532 : index_start / 2;
     auto next = [&]() {
@@ -114,10 +108,9 @@ inline unsigned workspace_bytes(unsigned o, bool large) {
 
 template <class Row>
 inline void bind_graph(C2Inputs &f, const Row &row) {
-    f.root = &row.root;
     f.start = row.start / 2;
     f.long_context = !(row.start & 1);
-    f.key_kernel = 250;
+    f.key_kernel = k::kernel_id(true);
     k::bind_graph(f, row);
     for (unsigned o = 0; o < 120; ++o) {
         if (o % 30 >= 20) continue;
@@ -163,7 +156,7 @@ struct Exchange {
 };
 }  // namespace stage
 
-inline Tasks submit_compress(const Groups &graph, const Tasks &ready, const C2Inputs &f) {
+inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
     constexpr unsigned group = 3;
     const bool large = f.long_context;
     const unsigned start = f.start;
@@ -184,12 +177,10 @@ inline Tasks submit_compress(const Groups &graph, const Tasks &ready, const C2In
         cores[rank] = core;
         cohort_group.members[rank] = {device, core};
 
-        // K61 owns the leading model and workspace slices. The layer supplies the norm dependency.
         auto &[workspace, input, weights] = fields[rank];
-        workspace = f.workspace[o].slice(0, 0, compress_workspace(o, large), 1, true);
+        workspace = f.workspace[o].slice(0, 0, compress_workspace(o, large));
         input = f.norm[rank];
-        weights = f.models[o].slice(0, 0, compress_weights(o, large), 1, true);
-        weights.manual_dep = workspace.manual_dep = input.manual_dep = true;
+        weights = f.models[o].slice(0, 0, compress_weights(o, large));
         const auto base = k::address(workspace, DataType::UINT8, compress_workspace(o, large));
         bases[rank] = base;
         const auto win = rt_wse_local_sram(core);
@@ -271,10 +262,9 @@ inline Tasks submit_compress(const Groups &graph, const Tasks &ready, const C2In
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
     auto task = rt_submit_wse_task(Kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("cache submission failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 
 namespace stage {
@@ -402,8 +392,8 @@ inline uint64_t destination(const Tensor &tensor) {
     return tensor.buffer.addr + tensor.start_offset * sizeof(uint16_t);
 }
 
-inline Tasks orchestrate(
-    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const Tasks &ready,
+inline TaskId submit_direct(
+    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
     const std::vector<Tensor> &prefix_views = {}
 ) {
     constexpr unsigned Header = 7, PhysicalCoreCount = 144;
@@ -476,7 +466,6 @@ inline Tasks orchestrate(
             throw std::invalid_argument("invalid C2 workspace");
         activation(input);
         weights = args.tensor(begin + 3 * rank + 2).ref();
-        weights.manual_dep = workspace.manual_dep = input.manual_dep = true;
         const auto following = batches == 2 ? activation(args.tensor(begin + 3 * Blocks + rank).ref()) : 0;
         const bool has_prefix = has_bit(prefix_lo, prefix_hi, rank);
         const uint64_t prefix = has_prefix ? destination(prefix_views.at(next_prefix++)) : 0;
@@ -611,8 +600,8 @@ inline Tasks orchestrate(
                         ext_src_views[sc] = x;
                         const auto at = ((l.flags >> 2) & 16383) * 64 + 1024 * b;
                         const auto control = ws - base + InputPlanOff;
-                        receive_slots[sc] = fields[dst][0].slice(0, at, at + 1024, 1, true);
-                        receive_plans[sc] = fields[dst][0].slice(0, control, control + sizeof(InputPhase), 1, true);
+                        receive_slots[sc] = fields[dst][0].slice(0, at, at + 1024);
+                        receive_plans[sc] = fields[dst][0].slice(0, control, control + sizeof(InputPhase));
                     }
                 }
             }
@@ -635,7 +624,6 @@ inline Tasks orchestrate(
         if (next_block >= blocks.size()) throw std::invalid_argument("too many C2 blocks");
         auto &sender = blocks[next_block++];
         auto &src_view = ext_src_views[sc];
-        src_view.manual_dep = true;
         sender.add_inout(receive_slots[sc]);
         sender.add_input(src_view);
         sender.add_input(receive_plans[sc]);
@@ -661,9 +649,8 @@ inline Tasks orchestrate(
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    invocation.set_dependencies(ready.data(), ready.size());
     auto task = rt_submit_wse_task(Kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("compressor submission failed");
-    return {task.task_id()};
+    return task.task_id();
 }
 }  // namespace dsv41::c2_compressor

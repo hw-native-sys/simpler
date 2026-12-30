@@ -41,7 +41,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         if (!rt_is_fatal()) rt_define_wse_domain_group(id, std::move(members));
         if (rt_is_fatal()) throw std::runtime_error("WO/HC group declaration failed");
     };
-    hc_ffn::orchestrate_wo_hc(graph, stages, {});
+    hc_ffn::orchestrate_wo_hc(graph, stages);
 }
 
 // ── Argument Decoding ─────────────────

@@ -11,7 +11,7 @@
 
 import hashlib
 import struct
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -70,11 +70,14 @@ def record_failure(batch, error):
         batch.worker._dsv41_pending = (batch, error)
 
 
-def k_children(*, build_dir, fused_k=True):
+def k_children(*, build_dir, fused_k=True, compiled=None):
     """Build the six-Tensor K132 leaf with the caller's quantization mode."""
     compiler = Compiler("wsesim", k_postprocess="single_pe_sram", fused_k=fused_k)
     signature = [D.INOUT, D.IN, D.IN] + [D.INOUT] * 3 + [D.SCALAR] * 8
-    return [(132, _kernel(compiler, "t132_k_pipeline.cpp", signature, build_dir, None))]
+    core = _kernel(compiler, "t132_k_pipeline.cpp", signature, build_dir, None)
+    if compiled is not None:
+        compiled[132, fused_k] = core
+    return [(132, core)]
 
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="single_pe_sram", fused_k=False):
@@ -1454,6 +1457,7 @@ class CacheGeneration:
         self.authorized = None
         self.closed = False
         self.retiring = False
+        self.producer = None
 
     def require(self, worker, revision, *, batch=None):
         if worker is not self.worker or revision != self.revision or self.pending or self.closed:
@@ -1493,6 +1497,7 @@ class CacheGeneration:
             ):
                 raise ValueError("inconsistent cache home mapping")
             for address in target.starts:
+                check_retained_write(worker, address, target.size, producer=self.producer)
                 if not any(
                     start <= address and address + target.size <= start + r.size
                     for r in self.regions
@@ -1502,6 +1507,9 @@ class CacheGeneration:
 
     def begin(self, worker, revision, writes, *, initial_output=False):
         self.check(worker, revision, writes)
+        registry = vars(worker).get("_scan_replicas")
+        if registry is not None:
+            registry.invalidate_overlaps(_spans(writes))
         if not initial_output:
             self.authorized = tuple(writes)
         self.pending = True
@@ -1516,15 +1524,84 @@ class CacheGeneration:
             self.closed = True
 
 
-def upload(worker, address, payload, *, permit=None):
+def _spans(regions):
+    return tuple((start, start + r.size) for r in regions for start in r.starts)
+
+
+def check_retained_write(worker, start, size, *, producer=None):
+    """Check the actual byte range at preparation and again on replay."""
+    end = start + size
+    held = vars(worker).get("_c2_resident")
+    if producer is not None:
+        if held is not producer or not any(low <= start and end <= high for low, high in held.spans):
+            raise ValueError("invalid C2 producer upload")
+    elif held is not None and any(start < high and low < end for low, high in held.spans):
+        raise ValueError("write overlaps retained C2 storage")
+    reader = vars(worker).get("_attention_pool")
+    if reader and reader.batch._state != "closed" and start < reader.end and reader.base < end:
+        raise ValueError("attention pool overlaps retained reader")
+    if any(start < b and a < end for a, b in vars(worker).get("_cache_writes", ())):
+        raise ValueError("cache overlaps pending publication")
+    registry = vars(worker).get("_scan_replicas")
+    if registry is not None:
+        registry.check_writer(((start, end),))
+
+
+def _reserve_replicas(worker, copies, leases):
+    """Keep fixed SRAM destinations out of the allocator through the last copy."""
+    leases.callback(worker._release_fixed_inputs, leases)
+    for address, payload, _ in copies:
+        if address.identity in worker._fixed_allocations:
+            continue
+        start, end = address.base, address.base + len(payload)
+        tensor = address.tensor((len(payload),), DataType.UINT8)
+        offset = tensor.byte_offset
+        for identity, low, size in worker._bound_input_ranges:
+            if identity == address.identity and low < offset + len(payload) and offset < low + size:
+                raise ValueError("cache overlaps borrowed SRAM input")
+        for allocation, _, _, size in worker._fixed_allocations.values():
+            if start < allocation.base + size and allocation.base < end:
+                raise ValueError("cache overlaps allocated SRAM")
+        worker._bind_fixed_input(0, tensor, (len(payload),), DataType.UINT8, (1,), owner=leases)
+
+
+@contextmanager
+def cache_uploads(worker, regions, *, producer=None, copies=()):
+    """Check every destination before the first copy, including late page-table aliases."""
     require_available(worker)
-    if len(payload) > address.nbytes:
-        raise ValueError("cache payload exceeds backing memory")
+    spans = _spans(regions)
+    with ExitStack() as leases:
+        with worker._fixed_memory_lock:
+            for start, end in spans:
+                check_retained_write(worker, start, end - start, producer=producer)
+            if copies:
+                _reserve_replicas(worker, copies, leases)
+            pending = worker.__dict__.setdefault("_cache_writes", set())
+            pending.update(spans)
+        try:
+            yield
+        finally:
+            with worker._fixed_memory_lock:
+                pending.difference_update(spans)
+
+
+def upload(worker, address, payload, *, permit=None, producer=None):
+    target = region("cache upload", address, len(payload))
+    if producer is not None and (address.base, address.base + len(payload)) not in producer.spans:
+        raise ValueError("invalid C2 producer upload")
     if permit is not None:
-        permit.expect((region("cache upload", address, len(payload)),))
+        permit.expect((target,))
+    with cache_uploads(worker, (target,), producer=producer):
+        _copy(worker, address, payload)
+
+
+def _copy(worker, address, payload):
     host = worker.create_buffer(len(payload))
     try:
         host.host_view()[:] = payload
+        registry = vars(worker).get("_scan_replicas")
+        if registry is not None:
+            registry.invalidate_overlaps(((address.base, address.base + len(payload)),))
         worker.copy_to(address, host)
     finally:
         worker.release_buffer(host)
@@ -1555,11 +1632,12 @@ class CacheUpdates:
             for image in self.images:
                 image.close()
 
-    def publish(self):
+    def publish(self, *, producer=None):
         if self.phase != "planned" or self.closed:
             raise ValueError("cache initialization requires its original batch")
         self.phase = "initializing"
-        upload(self.worker, *self.payload)
+        upload(self.worker, *self.payload, producer=producer)
+        self.images[0].producer = producer
         self.payload = None
         self.phase = "ready"
 
@@ -1687,15 +1765,17 @@ def _initialize(worker, copies, *, batch, permit, pool=None):
     require_disjoint(all_targets)
     if permit is not None:
         permit.expect(all_targets)
-    if batch is None and pool is not None:
-        upload(worker, pool[1], pool[2], permit=permit)
-    for address, data, view in copies:
-        if batch is None:
-            upload(worker, address, data, permit=permit)
-        else:
-            batch.input(view, data=data)
-    if batch is None:
-        return CacheGeneration(worker, all_targets)
+    with cache_uploads(worker, all_targets, copies=copies if batch is None else ()):
+        if batch is None and pool is not None:
+            _copy(worker, pool[1], pool[2])
+        for address, data, view in copies:
+            if batch is None:
+                _copy(worker, address, data)
+            else:
+                registry = vars(worker).get("_scan_replicas")
+                if registry is not None:
+                    registry.invalidate_overlaps(((address.base, address.base + len(data)),))
+                batch.input(view, data=data)
     return CacheGeneration(worker, all_targets, batch=batch)
 
 
@@ -1839,6 +1919,8 @@ def plan_main_cache(
     home_tensors = tuple((window + offset).tensor(shapes=pool.shape, dtype=DataType.UINT8) for window in home_windows)
     # One payload with one canonical view per participating child.
     main_range = global_region("main pool", memories, device_ids, offset, pool.nbytes)
+    for start in main_range.starts:
+        check_retained_write(worker, start, pool.nbytes)
     binding = dict(
         worker=worker,
         device_ids=tuple(device_ids),
@@ -1901,7 +1983,10 @@ def main_updates(worker, cache, devices, start, rows, *, batch=None):
         raise ValueError("main pool and pages require the same initialization")
     slots = cache_slots(cache["table"], shape[0], start, rows)
     bases = tuple(dict.fromkeys(h.base + offset for h in homes))
-    return tuple(Region("compressor row", tuple(a + 320 * int(p) for a in bases), 320) for p in slots)
+    updates = tuple(Region("compressor row", tuple(a + 320 * int(p) for a in bases), 320) for p in slots)
+    for first, end in _spans(updates):
+        check_retained_write(worker, first, end - first)
+    return updates
 
 
 @dataclass(frozen=True)

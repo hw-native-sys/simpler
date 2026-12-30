@@ -144,3 +144,19 @@ def test_standalone(tmp_path, st_device_ids, st_platform, monkeypatch):
         worker.init()
         binding, *_ = run_with_worker(worker, "l24_c1_reindex_standalone", tmp_path / "work", device_ids=st_device_ids)
         binding.close()
+
+
+def test_reject_split_before_upload(tmp_path, st_device_ids, st_platform, monkeypatch):
+    monkeypatch.setenv("DSV41_RUN_ROOT", str(tmp_path))
+    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
+    sample = context.make_inputs(24, "l24_c1_reindex_standalone")
+    cache = sample.incoming["read_only_cache"]
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        with patch.object(worker, "copy_to", side_effect=AssertionError("invalid split reached upload")):
+            for name in ("split_s", "split_k"):
+                invalid = dict(cache, **{name: cache[name][:-1]})
+                sample.incoming["read_only_cache"] = invalid
+                with pytest.raises(ValueError, match=f"invalid L20 {name} replica"):
+                    program.prepare(worker, sample, built=None)
+                assert not worker._fixed_allocations

@@ -14,33 +14,19 @@
 #include "../../../q/kernels/orchestration/orchestration.h"
 #include "../../../weights/kernels/orchestration/orchestration.h"
 namespace dsv41::indexer_qw {
-using Tasks = std::vector<TaskId>;
 using Groups = weights::Groups;
 
 // ── Business Orchestration ────────────
 
-inline Tasks orchestrate_weights(const Groups &graph, const IndexInputs &f, const Tasks &norm) {
-    if (norm.empty()) throw std::invalid_argument("missing HC normalization");
-    return weights::project(graph, f, norm);
-}
-inline Tasks orchestrate_qb(const Groups &, const IndexInputs &f, const Tasks &qr) {
-    if (qr.empty()) throw std::invalid_argument("missing QR delivery");
-    return q::project(f, qr);
-}
-inline Tasks
-orchestrate_post(const Groups &, const IndexInputs &f, const Tasks &qb, const Tasks &w, const Tasks &visible) {
-    if (qb.empty() || w.empty() || visible.empty()) throw std::invalid_argument("missing Indexer publication");
-    Tasks ready = qb;
-    ready.insert(ready.end(), w.begin(), w.end());
-    ready.insert(ready.end(), visible.begin(), visible.end());
-    std::sort(ready.begin(), ready.end());
-    ready.erase(std::unique(ready.begin(), ready.end()), ready.end());
-    return q::post(f, ready);
+inline TaskId orchestrate_weights(const Groups &graph, const IndexInputs &f) { return weights::project(graph, f); }
+inline TaskId orchestrate_qb(const Groups &, const IndexInputs &f) { return q::project(f); }
+inline void orchestrate_post(const Groups &, const IndexInputs &f, TaskId query_publication) {
+    q::post(f, query_publication);
 }
 
 inline void decode_host(IndexInputs &f, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned home);
 
-inline Tasks
+inline void
 orchestrate_host(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, IndexInputs &f) {
     if (scalar >= root.scalar_count() || root.scalar<unsigned>(scalar++))
         throw std::invalid_argument("unexpected W transfer");
@@ -48,18 +34,15 @@ orchestrate_host(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor
     if (!w.projection || w.home != 37 || w.kernel != 131) throw std::invalid_argument("invalid independent W");
     f.result = w.result;
     decode_host(f, root, tensor, scalar, w.cores[w.home]);
-    auto ready = weights::reduce(graph, w, {});
-    auto qb = q::project(f, {});
-    ready.insert(ready.end(), qb.begin(), qb.end());
-    return q::post(f, ready);
+    weights::reduce(graph, w);
+    q::project(f);
+    q::post(f);
 }
 
 // ── Field Decoding ────────────────────
 
 // Receiver order is token then stripe. Each column is bound in ascending physical core order.
-inline void
-configure(IndexInputs &f, const ChipTaskArgs &root, bool c1, unsigned start, bool rescan, bool pinned = false) {
-    f.root = &root;
+inline void configure(IndexInputs &f, bool c1, unsigned start, bool rescan, bool pinned = false) {
     f.c1 = c1;
     f.rank.fill(64);
     if (start > 131064 || (!c1 && (rescan || (start != 1 && start != 1023 && start != 131064))))
@@ -134,18 +117,17 @@ inline Tensor field(Tensor v, unsigned k, unsigned bytes) {
         throw std::invalid_argument("invalid Indexer field");
     auto win = rt_wse_local_sram(k);
     weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset, bytes, bytes, 4);
-    v.manual_dep = true;
     return v;
 }
 
-inline void decode_columns(IndexInputs &f, unsigned first, unsigned count) {
+inline void decode_columns(IndexInputs &f, const ChipTaskArgs &root, unsigned first, unsigned count) {
     const auto end = first + count;
-    if (first > f.root->tensor_count() || count > f.root->tensor_count() - first ||
+    if (first > root.tensor_count() || count > root.tensor_count() - first ||
         count != (f.c1 ? 64 + 2 * f.count : 3 * f.count) + (f.token[f.w_owner] >= 8))
         throw std::invalid_argument("invalid Indexer column count");
     bind_columns(f, [&](const char *, unsigned o, unsigned bytes) {
         if (first >= end) throw std::invalid_argument("short Indexer fields");
-        return field(f.root->tensor(first++).ref(), core(o), bytes);
+        return field(root.tensor(first++).ref(), core(o), bytes);
     });
 }
 
@@ -153,14 +135,14 @@ inline void decode_fields(
     IndexInputs &f, const ChipTaskArgs &root, unsigned first, bool long_context, bool remapped = false,
     unsigned start = 131064
 ) {
-    configure(f, root, false, long_context ? start : 1, false, remapped);
-    decode_columns(f, first, 3 * f.count + (f.token[f.w_owner] >= 8));
+    configure(f, false, long_context ? start : 1, false, remapped);
+    decode_columns(f, root, first, 3 * f.count + (f.token[f.w_owner] >= 8));
 }
 
 inline void
 decode_c1(IndexInputs &f, const ChipTaskArgs &root, unsigned first, unsigned count, unsigned start, bool rescan) {
-    configure(f, root, true, start, rescan);
-    decode_columns(f, first, count);
+    configure(f, true, start, rescan);
+    decode_columns(f, root, first, count);
 }
 
 inline Tensor transform_input(Tensor v, unsigned physical_core, bool encoded = false) {
@@ -172,7 +154,6 @@ inline Tensor transform_input(Tensor v, unsigned physical_core, bool encoded = f
         throw std::invalid_argument("Expected contiguous Hadamard transpose");
     auto win = rt_wse_local_sram(physical_core);
     weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset * 2, 32768, 32768, 64);
-    v.manual_dep = true;
     return v;
 }
 
@@ -195,8 +176,8 @@ template <class Row>
 inline void bind_graph(IndexInputs &f, const Row &row) {
     f.query_cores = row.query;
     f.managed = row.managed;
-    f.kernel = row.layer < 20 ? 249 : 130;
-    configure(f, row.root, row.layer >= 20, row.start, row.layer > 20);
+    f.fused_index = row.variant.fused_index();
+    configure(f, row.variant.c1(), row.start, row.variant.rescan());
     bind_columns(f, [&](const char *name, unsigned o, unsigned bytes) {
         return field(row(name, core(o)), core(o), bytes);
     });
@@ -204,7 +185,7 @@ inline void bind_graph(IndexInputs &f, const Row &row) {
     f.transform = row.transform;
     if (f.transform == 2)
         for (unsigned o = 0; o < 120; ++o)
-            if (f.token[o] < 8 || (row.layer == 20 && o == 0))
+            if (f.token[o] < 8 || (row.variant.full_c1() && o == 0))
                 f.ht[o] =
                     transform_input(row("Indexer.Post.hadamard", core(o)), core(o), f.count == 16 && f.token[o] < 8);
     for (unsigned o = 0; o < 120; ++o) {
@@ -215,7 +196,6 @@ inline void bind_graph(IndexInputs &f, const Row &row) {
 
 inline void decode_host(IndexInputs &f, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned home) {
     if (scalar + 31 > root.scalar_count()) throw std::invalid_argument("short QW placement");
-    f.root = &root;
     f.independent = true;
     const unsigned profile = root.scalar<unsigned>(scalar++);
     f.c1 = !(profile & 1);

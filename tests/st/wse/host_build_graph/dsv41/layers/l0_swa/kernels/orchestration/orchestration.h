@@ -23,7 +23,6 @@ namespace dsv41::l0_swa {
 // ── Business Types ────────────────────
 
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
-using Tasks = std::vector<TaskId>;
 
 struct Fields {
     mla_prolog::MlaInputs front;
@@ -34,9 +33,9 @@ struct Fields {
 
 // ── Business Orchestration ────────────
 
-inline void validate_private_windows(const mla_prolog::MlaInputs &first, const mla_prolog::MlaInputs &second) {
-    for (const auto &a : first.window)
-        for (const auto &b : second.window) {
+inline void validate_private_windows(const Fields &first, const Fields &second) {
+    for (const auto &a : first.front.window)
+        for (const auto &b : second.front.window) {
             const auto x = a.buffer.addr + a.start_offset;
             const auto y = b.buffer.addr + b.start_offset;
             if (x <= y ? y - x < a.nbytes() : x - y < b.nbytes())
@@ -44,30 +43,27 @@ inline void validate_private_windows(const mla_prolog::MlaInputs &first, const m
         }
 }
 
-inline Tasks orchestrate_input_window(const Groups &graph, Fields &fields, const Tasks &incoming, bool use_engram) {
-    const auto ready = use_engram ? engram::orchestrate(graph, fields.lookup, incoming) : incoming;
-    return mla_prolog::orchestrate(graph, fields.front, ready);
-}
-
-inline Tasks orchestrate(const Groups &graph, Fields &fields, const Tasks &incoming, bool use_engram) {
-    const auto visible = orchestrate_input_window(graph, fields, incoming, use_engram);
+inline void orchestrate(const Groups &graph, Fields &fields, bool use_engram) {
+    if (use_engram) engram::orchestrate(graph, fields.lookup);
     auto &front = fields.front;
+    fields.fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fields.fa));
+    const auto visible = mla_prolog::orchestrate(graph, front);
     // K134 waits for both the gathered queries and this layer's newly replicated window.
-    fields.fa.compact = front.compact;
     fields.fa.window = front.window;
-    const auto attended = sparse_attn::orchestrate(graph, fields.fa, visible);
-    return ffn::orchestrate_tail(
-        graph, fields.tail, front.rotation, front.residual, front.coeff, fields.fa.result, attended
-    );
+    sparse_attn::orchestrate(graph, fields.fa, visible);
+    ffn::orchestrate_tail(graph, fields.tail, front.rotation, front.residual, front.coeff, fields.fa.result);
 }
 
 // ── Field Decoding ────────────────────
 
 template <class Row>
-void bind_graph(Fields &fields, const Row &row) {
-    mla_prolog::bind_graph(fields.front, row);
+void bind_graph(Fields &fields, const Row &row, const Residual *previous, ffn::Activation &output) {
+    mla_prolog::bind_graph(fields.front, row, previous);
     sparse_attn::bind_graph(fields.fa, row);
-    ffn::bind_graph(fields.tail, row);
-    if (row.engram) engram::bind_graph(fields.lookup, row);
+    ffn::bind_graph(fields.tail, row, output);
+    if (row.engram) {
+        engram::bind_graph(fields.lookup, row);
+        mla_prolog::bind_engram(fields.front, fields.lookup.x, fields.lookup.y);
+    }
 }
 }  // namespace dsv41::l0_swa

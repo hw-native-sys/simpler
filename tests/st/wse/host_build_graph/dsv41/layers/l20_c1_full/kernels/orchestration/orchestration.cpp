@@ -34,10 +34,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupEndpoint> &members, bool canonical) {
         c1::define_group(groups, id, members, canonical);
     };
-    c1::Tasks ready;
-    for (uint32_t i = 0; i < root.explicit_dep_count(); ++i)
-        ready.push_back(root.explicit_dep(i));
-    orchestrate(graph, *fields, ready);
+    orchestrate(graph, *fields);
 }
 
 // ── Argument Decoding ─────────────────

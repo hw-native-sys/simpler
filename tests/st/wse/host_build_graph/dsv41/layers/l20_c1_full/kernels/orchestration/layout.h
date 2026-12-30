@@ -12,23 +12,25 @@
 
 #include "orchestration_api.h"
 #include <algorithm>
+#include <array>
 #include <functional>
 #include <map>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
 namespace dsv41::c1 {
 
-using Tasks = std::vector<TaskId>;
 using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
 
-inline Tasks joined(Tasks a, const Tasks &b) {
-    a.insert(a.end(), b.begin(), b.end());
-    std::sort(a.begin(), a.end());
-    a.erase(std::unique(a.begin(), a.end()), a.end());
-    return a;
-}
+struct History {
+    const Tensor &pool, &main_pages;
+    const std::array<Tensor, 8> &split_k, &split_s, &split_pages;
+    const std::array<Tensor, 120> &candidate;
+
+    Tensor pages(unsigned start) const { return main_pages.slice(0, 0, 4 * ((start + 128) / 128)); }
+};
 
 // The group history belongs to one entry. Ordered and canonical memberships remain distinct.
 inline void define_group(
@@ -103,6 +105,34 @@ private:
     const Tensor &root_;
     uint64_t end_ = 0;
 };
+
+struct StageBudget {
+    unsigned layer;
+    const char *stage;
+    unsigned core;
+    bool weight;
+    unsigned size;
+};
+
+// Keep per-core slicing independent of the calling graph's row representation.
+using StageColumns = std::map<std::pair<bool, unsigned>, Tensor>;
+template <size_t N, class Bind>
+void partition_columns(const StageColumns &parents, const StageBudget (&budgets)[N], Bind bind) {
+    std::map<StageColumns::key_type, CoreSegments> columns;
+    for (const auto &[key, parent] : parents)
+        columns.try_emplace(key, parent, key.second);
+    for (const auto &s : budgets) {
+        if (!s.size) throw std::invalid_argument("invalid stage budget");
+        Tensor view;
+        columns.at({s.weight, s.core}).take(view, s.size);
+        if (std::string_view(s.stage) == "combine" &&
+            view.buffer.addr + view.start_offset - rt_wse_local_sram(s.core).base + view.nbytes() > (1u << 27))
+            throw std::invalid_argument("Combine notification exceeds 27 bits");
+        bind(s, view);
+    }
+    for (const auto &[key, column] : columns)
+        column.finish();
+}
 }  // namespace dsv41::c1
 
 namespace dsv41::c1_full {
