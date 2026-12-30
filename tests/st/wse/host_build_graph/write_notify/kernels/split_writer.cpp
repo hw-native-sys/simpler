@@ -25,6 +25,6 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
     if (args[2]) wait_gate(args[2]);
     const auto src = input.buffer.addr + input.start_offset;
-    wse::dma_wait_source(args, wse::write_with_notify(args, output, src, 512));
+    wse::dma_wait_source(args, wse::dma_with_notify(args, output, src, 512));
     if (args[3]) wait_gate(args[3]);
 }

@@ -14,21 +14,46 @@
 #include <wse/sa.h>
 #include <utility>
 
+namespace wse::detail {
+// Graph outputs and explicit SA stores use the same remote write contract.
+template <typename Element>
+inline uint32_t tstore_bytes(uint64_t rows, uint64_t cols) {
+    constexpr unsigned bits = pto::linx_cpu::bits<Element>;
+    // A sub-byte store reads the destination to preserve the other nibble.
+    if constexpr (bits < 8)
+        throw std::invalid_argument("WSE remote TSTORE needs a whole-byte tile. Pack sub-byte elements first");
+    const uint64_t pitch = cols * (bits / 8);
+    if (pitch && rows > UINT32_MAX / pitch) throw std::overflow_error("WSE TSTORE byte count exceeds counter capacity");
+    return static_cast<uint32_t>(rows * pitch);
+}
+
+// LINX completes the store synchronously. A failed store must not credit the receiver.
+template <pto::GlobalMemoryView G, class S, class Publish>
+inline void tstore_and_publish(G &dst, S &&src, uint32_t bytes, Publish publish) {
+    pto::TSTORE(dst, std::forward<S>(src));
+    publish(bytes);
+}
+}  // namespace wse::detail
+
 namespace pto {
 // The LINX CPU store completes before returning. Publish only the valid payload
 // of this invocation, excluding tile padding and gaps in the destination view.
 template <GlobalMemoryView G, class S>
     requires(Readable<S> || SharedReadable<S>)
 inline void TSTORE_WITH_NOTIFY(G &dst, S &&src, uintptr_t counter_addr, const wse::SaHandle &sa) {
-    constexpr unsigned bits = linx_cpu::bits<linx_cpu::dtype_t<S>>;
-    // A sub-byte store reads the destination to preserve the other nibble.
-    if constexpr (bits < 8)
-        throw std::invalid_argument("WSE remote TSTORE needs a whole-byte tile. Pack sub-byte elements first");
-    const uint64_t rows = linx_cpu::validRows(src);
-    const uint64_t cols = linx_cpu::validCols(src);
-    const uint64_t bytes = rows * cols * (bits / 8);
-    if (bytes > UINT32_MAX) throw std::overflow_error("WSE TSTORE byte count exceeds counter capacity");
-    pto::TSTORE(dst, std::forward<S>(src));
-    sa.publish(counter_addr, static_cast<uint32_t>(bytes));
+    const auto bytes =
+        wse::detail::tstore_bytes<linx_cpu::dtype_t<S>>(linx_cpu::validRows(src), linx_cpu::validCols(src));
+    wse::detail::tstore_and_publish(dst, std::forward<S>(src), bytes, [&](uint32_t written) {
+        sa.publish(counter_addr, written);
+    });
 }
 }  // namespace pto
+
+namespace wse {
+// InCore chooses the destination view and the receiving Core's SA key.
+template <pto::GlobalMemoryView G, class S>
+    requires(pto::Readable<S> || pto::SharedReadable<S>)
+inline void tstore_publish(const int64_t *args, G &dst, S &&tile, uintptr_t key) {
+    pto::TSTORE_WITH_NOTIFY(dst, std::forward<S>(tile), key, bind_sa(args));
+}
+}  // namespace wse

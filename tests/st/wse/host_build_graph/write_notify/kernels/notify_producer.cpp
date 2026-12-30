@@ -9,7 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "tensor.h"
-#include <wse/dma.h>
+#include <wse/tensor_store.h>
+#include <chrono>
 #include <poll.h>
 #include <unistd.h>
 
@@ -20,39 +21,75 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto gate = static_cast<int>(args[3]);
     const auto mode = args[4];
     const auto src = input.buffer.addr + input.start_offset;
+    if (mode == 18 || mode == 19) {
+        // The only participant is PE 3. Its logical rank 0 cannot own the ticket.
+        const auto &port = wse::dma_port(args);
+        const auto event = port.submit(port.engine, mode == 19 ? 0 : get_pe_id(), {x.buffer.addr, src, 1, 1024, 0, 0});
+        // Polling for completion does not release the ticket.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!port.test(port.engine, event)) {
+            if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("DMA completion timed out");
+        }
+        return;
+    }
     if (mode == 3) {
-        wse::write_with_notify(args, input, src, 512);
+        wse::dma_with_notify(args, input, src, 512);
         return;
     }
     if (mode == 4) {
         auto copy = x;
-        wse::write_with_notify(args, copy, src, 512);
+        wse::dma_with_notify(args, copy, src, 512);
         return;
     }
     if (mode == 5) {
-        wse::write_with_notify(args, x, src, 512, 513);
+        wse::dma_with_notify(args, x, src, 512, 513);
         return;
     }
 
     if (mode == 11) {
         const auto offset = 512 * get_pe_id(args);
         for (const auto *view : {&x, &y})
-            wse::dma_wait_source(args, wse::write_with_notify(args, *view, src + offset, 512, offset));
+            wse::dma_wait_source(args, wse::dma_with_notify(args, *view, src + offset, 512, offset));
         return;
     }
-    const auto first = wse::write_with_notify(args, x, src, 512);
-    if (mode == 2 || mode == 9) {
+    if (mode >= 15) {
+        // The 4 x 96 valid rectangle of the logical 4 x 128 tile contains 384 bytes.
+        pto::VecTileM16<uint8_t, 4, 128, 4, 96> tail;
+        pto::global_tensor<uint8_t, pto::RowMajor<4, 96>> input_tail(reinterpret_cast<uint8_t *>(src + 640));
+        pto::TLOAD(tail, input_tail);
+        if (mode == 16) wse::tstore_with_notify(args, x, tail, 640);
+        wse::dma_wait_source(args, wse::dma_with_notify(args, x, src, 640));
+        if (mode == 15) {
+            // Odd and even widths both require a remote read to preserve the other nibble.
+            pto::global_tensor<__uint4x2, pto::RowMajor<1, 32>> packed(reinterpret_cast<__uint4x2 *>(src + 128));
+            for (auto cols : {3, 4}) {
+                pto::VecTileM16<__uint4x2, 1, 32, 1, pto::DYNAMIC> nibbles(cols);
+                pto::TLOAD(nibbles, packed);
+                try {
+                    wse::tstore_with_notify(args, x, nibbles, cols * 4);
+                } catch (const std::invalid_argument &) {
+                    continue;
+                }
+                throw std::runtime_error("TSTORE accepted a remote 4-bit tile");
+            }
+        }
+        if (mode != 16) wse::tstore_with_notify(args, x, tail, 640);
+        if (mode == 17) wse::tstore_with_notify(args, x, tail);
+    } else {
+        const auto first = wse::dma_with_notify(args, x, src, 512);
+        if (mode == 2 || mode == 9) {
+            wse::dma_wait_source(args, first);
+            return;
+        }
+        const auto second = wse::dma_with_notify(args, x, src + 512, 512, 512);
         wse::dma_wait_source(args, first);
-        return;
-    }
-    const auto second = wse::write_with_notify(args, x, src + 512, 512, 512);
-    wse::dma_wait_source(args, first);
-    wse::dma_wait_source(args, second);
-    if (mode == 10) {
-        // The combined total would still be 2048 bytes.
-        wse::dma_wait_source(args, wse::write_with_notify(args, x, src, 512));
-        wse::dma_wait_source(args, wse::write_with_notify(args, y, src, 512));
-        return;
+        wse::dma_wait_source(args, second);
+        if (mode == 10 || mode == 12) {
+            // X exceeds its own extent even when the two outputs share a threshold.
+            wse::dma_wait_source(args, wse::dma_with_notify(args, x, src, 512));
+            wse::dma_wait_source(args, wse::dma_with_notify(args, y, src, 512));
+            return;
+        }
     }
     if (gate) {
         pollfd fd{gate, POLLIN, 0};
@@ -60,5 +97,11 @@ extern "C" void kernel_entry(int64_t *args) {
         if (poll(&fd, 1, 8000) != 1 || read(gate, &token, 1) != 1)
             throw std::runtime_error("readers could not run before writer completion");
     }
-    wse::dma_wait_source(args, wse::write_with_notify(args, y, src, 1024));
+    if (mode == 0 || mode >= 15) {
+        // The same packed data can be sent as whole bytes.
+        pto::VecTileM16<uint8_t, 8, 128> tile;
+        pto::global_tensor<uint8_t, pto::RowMajor<8, 128>> source(reinterpret_cast<uint8_t *>(src));
+        pto::TLOAD(tile, source);
+        wse::tstore_with_notify(args, y, tile);
+    } else wse::dma_wait_source(args, wse::dma_with_notify(args, y, src, 1024));
 }

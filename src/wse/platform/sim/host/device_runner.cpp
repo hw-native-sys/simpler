@@ -509,7 +509,7 @@ int DeviceRunner::ensure_binaries_loaded() {
     create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows"));
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
     cancel_run_ = reinterpret_cast<decltype(cancel_run_)>(dlsym(aicore_so_handle_, "wse_cancel_run"));
-    dma_visible_ = reinterpret_cast<decltype(dma_visible_)>(dlsym(aicore_so_handle_, "wse_dma_visible"));
+    notify_visible_ = reinterpret_cast<decltype(notify_visible_)>(dlsym(aicore_so_handle_, "wse_notify_visible"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
     execute_core_ = reinterpret_cast<decltype(execute_core_)>(dlsym(aicore_so_handle_, "wse_execute_core"));
     run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events"));
@@ -518,7 +518,7 @@ int DeviceRunner::ensure_binaries_loaded() {
     memory_sections_ = reinterpret_cast<decltype(memory_sections_)>(dlsym(aicore_so_handle_, "wse_memory_sections"));
     sync_records_ = reinterpret_cast<decltype(sync_records_)>(dlsym(aicore_so_handle_, "wse_sync_records"));
     control_address_ = reinterpret_cast<decltype(control_address_)>(dlsym(aicore_so_handle_, "wse_control_address"));
-    if (!create_run_ || !destroy_run_ || !cancel_run_ || !dma_visible_ || !execute_pe_ || !execute_core_ ||
+    if (!create_run_ || !destroy_run_ || !cancel_run_ || !notify_visible_ || !execute_pe_ || !execute_core_ ||
         !run_events_ || !completed_tasks_ || !runtime_used_ || !memory_sections_ || !control_address_ ||
         !sync_records_) {
         LOG_ERROR("Missing required WSE runtime entry point");
@@ -619,12 +619,12 @@ int DeviceRunner::prepare_execution(
         std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID") && (!memory || std::string_view(memory) != "0");
     const bool capture = run->dma_trace.swimlane || capture_memory;
     if (descriptor->pool_count || capture)
-        observer = [visible = descriptor->pool_count ? dma_visible_ : nullptr, state = run->state, capture,
+        observer = [visible = descriptor->pool_count ? notify_visible_ : nullptr, state = run->state, capture,
                     &trace = run->dma_trace](const wse::DmaTraceEntry &entry) {
             // Complete is delivered outside the engine lock. The receiver must
             // progress even when every PE on its Core is inside a kernel.
             if (visible && entry.phase == wse::DmaPhase::Complete && entry.transfer.notify_address && !entry.sa_notify)
-                visible(state, entry.dst_core);
+                visible(state, entry.dst_core, entry.transfer.notify_address);
             if (capture) trace.observe(entry);
         };
     uint64_t section_count = 0;
@@ -949,7 +949,7 @@ void DeviceRunner::unload_executor() {
     create_run_ = nullptr;
     destroy_run_ = nullptr;
     cancel_run_ = nullptr;
-    dma_visible_ = nullptr;
+    notify_visible_ = nullptr;
     execute_pe_ = nullptr;
     execute_core_ = nullptr;
     run_events_ = nullptr;

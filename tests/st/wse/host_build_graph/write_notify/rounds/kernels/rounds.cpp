@@ -56,6 +56,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         CoreTaskArgs reader;
         reader.add_input(x);
         reader.add_output(snapshot);
+        // The second snapshot also depends on the first threshold of the left counter.
+        if (round) reader.set_dependencies(&plans[0].previous_round, 1);
         rt_submit_wse_comm_task(reader);
     }
 }

@@ -37,10 +37,10 @@ inline DmaEvent dma_submit(const int64_t *args, const DmaTransfer &transfer) {
     return port.submit(port.engine, get_pe_id(), transfer);
 }
 
-// Only writes contributing to the final output use this helper. Both offsets
-// and lengths are in bytes. AUTO outputs use the same DMA without a counter.
-inline DmaEvent
-write_with_notify(const int64_t *args, const Tensor &output, uint64_t src, uint64_t bytes, uint64_t dst_offset = 0) {
+namespace detail {
+// DMA and synchronous stores share one byte limit per original output view.
+template <typename Write>
+inline void write_output(const int64_t *args, const Tensor &output, uint64_t bytes, uint64_t dst_offset, Write write) {
     const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
     // The executor packs this Block's Tensor arguments contiguously. Match
     // the descriptor itself, never a data address that another view may alias.
@@ -48,35 +48,48 @@ write_with_notify(const int64_t *args, const Tensor &output, uint64_t src, uint6
     const auto slot = (address - static_cast<uintptr_t>(args[0])) / sizeof(Tensor);
     if (!local || slot >= 32 || !(local->output_mask & (uint32_t{1} << slot)) ||
         static_cast<uintptr_t>(args[slot]) != address)
-        throw std::invalid_argument("WSE write_with_notify requires an original output argument");
+        throw std::invalid_argument("WSE output write requires an original output argument");
     uint64_t dst = 0, extent = 0;
     if (!bytes || !output.is_contiguous || !tensor_span(output, dst, extent) || dst_offset > extent ||
         bytes > extent - dst_offset)
-        throw std::out_of_range("WSE write_with_notify exceeds a contiguous output");
+        throw std::out_of_range("WSE output write exceeds a contiguous output");
     const uint64_t counter = local->output_counters ? local->output_counters[slot] : 0;
-    const DmaTransfer transfer{dst + dst_offset, src, 1, bytes, 0, 0, counter};
-    if (!counter || !local->issued_bytes) return dma_submit(args, transfer);
+    dst += dst_offset;
+    if (!counter) return write(dst, counter);
 
-    // A shared threshold must never let one view cover another's missing bytes.
+    // Each view has its own byte budget, including views that share a counter.
     auto *issued = local->issued_bytes + slot;
     const auto limit = extent - bytes;
     if (local->thread_num == 1) {
         if (*issued > limit) throw std::out_of_range("WSE output notification exceeds its view");
-        auto event = dma_submit(args, transfer);
+        write(dst, counter);
         *issued += bytes;
-        return event;
+        return;
     }
-    // Multiple PEs must reserve before issuing. A rejected DMA can be retried.
+    // Reserve before issuing. A rejected operation returns its bytes.
     auto prior = __atomic_load_n(issued, __ATOMIC_RELAXED);
     do {
         if (prior > limit) throw std::out_of_range("WSE output notification exceeds its view");
     } while (!__atomic_compare_exchange_n(issued, &prior, prior + bytes, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
     try {
-        return dma_submit(args, transfer);
+        write(dst, counter);
     } catch (...) {
         __atomic_fetch_sub(issued, bytes, __ATOMIC_RELAXED);
         throw;
     }
+}
+
+}  // namespace detail
+
+// Only writes contributing to the final output use this helper. Both offsets
+// and lengths are in bytes. AUTO outputs use the same DMA without a counter.
+inline DmaEvent
+dma_with_notify(const int64_t *args, const Tensor &output, uint64_t src, uint64_t bytes, uint64_t dst_offset = 0) {
+    DmaEvent event{};
+    detail::write_output(args, output, bytes, dst_offset, [&](uint64_t dst, uint64_t counter) {
+        event = dma_submit(args, {dst, src, 1, bytes, 0, 0, counter});
+    });
+    return event;
 }
 
 inline bool dma_test(const int64_t *args, DmaEvent event) {

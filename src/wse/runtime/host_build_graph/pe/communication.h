@@ -19,20 +19,6 @@
 namespace wse {
 inline bool has_calendar_row(const WseNodePlan &plan) { return plan.entry || plan.comm_index; }
 
-// One record per transfer on the destination Core. Only the scheduler touches the
-// subscription. Parallel consumers and explicit control successors observe ready.
-struct CommArrival {
-    CommArrival *next;
-    uint64_t counter;
-    uint32_t task, bytes, target, ready;
-    bool submitted, kernel_output;
-};
-
-struct Communication {
-    WseCommPlan plan;
-    CommArrival *arrival;
-};
-
 inline void validate_comm_row(
     const WseCommPlan &plan, uint32_t core, const SramRegion *storage, uint32_t cores, const Tensor *tensors
 ) {
@@ -89,7 +75,5 @@ struct ManagedDma {
     bool has_kernel_tickets(uint32_t pe);
     DmaPort kernel_port();
 };
-static_assert(std::is_trivially_copyable_v<CommArrival> && std::is_standard_layout_v<CommArrival>);
-static_assert(std::is_trivially_copyable_v<Communication> && std::is_standard_layout_v<Communication>);
 static_assert(std::is_trivially_copyable_v<ManagedDma> && std::is_standard_layout_v<ManagedDma>);
 }  // namespace wse

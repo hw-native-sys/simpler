@@ -41,13 +41,13 @@ void copy_tile(GM dst, GM src) {
 }
 
 // Each sender owns one slot on the destination. A self-copy is already visible on return.
-void send(const wse::SaHandle &sa, Inbox dst, unsigned rank, Tile &tile, bool remote = true) {
+void send(const int64_t *args, Inbox dst, unsigned rank, Tile &tile, bool remote = true) {
     auto target = slot(dst.data, rank);
-    if (remote) pto::TSTORE_WITH_NOTIFY(target, tile, dst.key, sa);
+    if (remote) wse::tstore_publish(args, target, tile, dst.key);
     else pto::TSTORE(target, tile);
 }
 
-void two_producers(const wse::SaHandle &sa, const int64_t *args, unsigned rank, float *input, float *output) {
+void two_producers(const int64_t *args, unsigned rank, float *input, float *output) {
     const auto dst = inbox(args, 2);
     if (rank < 2) {
         Tile lhs, rhs, sum;
@@ -65,9 +65,10 @@ void two_producers(const wse::SaHandle &sa, const int64_t *args, unsigned rank, 
             wse::dma_wait_source(args, ticket);
         } else {
             // Core 1 publishes the second tile after its synchronous store.
-            send(sa, dst, rank, sum);
+            send(args, dst, rank, sum);
         }
     } else if (rank == 2) {
+        const auto sa = wse::bind_sa(args);
         sa.subscribe(dst.key, 2 * TileBytes, Event);
         sa.wait(Event);
         for (unsigned src = 0; src < 2; ++src)
@@ -75,13 +76,14 @@ void two_producers(const wse::SaHandle &sa, const int64_t *args, unsigned rank, 
     }
 }
 
-void all_gather(const wse::SaHandle &sa, const int64_t *args, unsigned rank, float *input, float *output) {
+void all_gather(const int64_t *args, unsigned rank, float *input, float *output) {
+    const auto sa = wse::bind_sa(args);
     // A fast sender can start the next round before a peer has received this one.
     for (unsigned round = 0; round < GatherRounds; ++round) {
         Tile tile;
         pto::TLOAD(tile, slot(input, round * Cores + rank));
         for (unsigned dst = 0; dst < Cores; ++dst)
-            send(sa, inbox(args, dst, round), rank, tile, dst != rank);
+            send(args, inbox(args, dst, round), rank, tile, dst != rank);
         const auto local = inbox(args, rank, round);
         sa.subscribe(local.key, (Cores - 1) * TileBytes, Event);
         sa.wait(Event);
@@ -90,13 +92,15 @@ void all_gather(const wse::SaHandle &sa, const int64_t *args, unsigned rank, flo
     }
 }
 
-void reduce_sum(const wse::SaHandle &sa, Inbox dst, unsigned rank, float *input, float *output) {
+void reduce_sum(const int64_t *args, unsigned rank, float *input, float *output) {
+    const auto dst = inbox(args, 0);
     if (rank != 0) {
         Tile tile;
         pto::TLOAD(tile, slot(input, rank));
-        send(sa, dst, rank, tile);
+        send(args, dst, rank, tile);
         return;
     }
+    const auto sa = wse::bind_sa(args);
     sa.subscribe(dst.key, (Cores - 1) * TileBytes, Event);
     Tile sum, peer;
     pto::TLOAD(sum, slot(input, 0));
@@ -109,12 +113,13 @@ void reduce_sum(const wse::SaHandle &sa, Inbox dst, unsigned rank, float *input,
     pto::TSTORE(root, sum);
 }
 
-void all_to_all(const wse::SaHandle &sa, const int64_t *args, unsigned rank, float *input, float *output) {
+void all_to_all(const int64_t *args, unsigned rank, float *input, float *output) {
     for (unsigned dst = 0; dst < Cores; ++dst) {
         Tile tile;
         pto::TLOAD(tile, slot(input, rank * Cores + dst));
-        send(sa, inbox(args, dst), rank, tile, dst != rank);
+        send(args, inbox(args, dst), rank, tile, dst != rank);
     }
+    const auto sa = wse::bind_sa(args);
     const auto local = inbox(args, rank);
     sa.subscribe(local.key, (Cores - 1) * TileBytes, Event);
     sa.wait(Event);
@@ -124,22 +129,21 @@ void all_to_all(const wse::SaHandle &sa, const int64_t *args, unsigned rank, flo
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    const auto sa = wse::bind_sa(args);
     const unsigned rank = get_block_idx(args);
     const auto operation = static_cast<Operation>(args[6]);
     auto *input = data(args[0]), *output = data(args[5]);
     switch (operation) {
     case Operation::TwoProducers:
-        two_producers(sa, args, rank, input, output);
+        two_producers(args, rank, input, output);
         break;
     case Operation::AllGather:
-        all_gather(sa, args, rank, input, output);
+        all_gather(args, rank, input, output);
         break;
     case Operation::ReduceSum:
-        reduce_sum(sa, inbox(args, 0), rank, input, output);
+        reduce_sum(args, rank, input, output);
         break;
     case Operation::AllToAll:
-        all_to_all(sa, args, rank, input, output);
+        all_to_all(args, rank, input, output);
         break;
     default:
         throw std::invalid_argument("unknown SA example");
