@@ -10,16 +10,22 @@
  */
 #include "orchestration_api.h"
 
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 4}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 7}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
+    const WseLaunchSpec launch{.placement = {{0}, {1}, {2}, {3}}};
+    CoreTaskArgs setup;
+    setup.add_scalar(args.scalar(0));
+    setup.launch_spec.set_block_num(4);
+    const auto ready = rt_submit_wse_task(0, setup, launch).task_id();
+
     CoreTaskArgs task;
     task.add_input(args.tensor(0).ref());
-    task.add_inout(args.tensor(1).ref());
-    task.add_output(args.tensor(2).ref());
+    for (unsigned i = 1; i <= 4; ++i)
+        task.add_inout(args.tensor(i).ref());
+    task.add_output(args.tensor(5).ref());
     task.add_scalar(args.scalar(0));
     task.launch_spec.set_block_num(4);
-    task.launch_spec.set_require_sync_start(true);
-    rt_define_wse_group(0, {{0, 0}, {1, 0}, {2, 0}, {3, 0}});
-    rt_submit_wse_task(0, task, {.placement = {{0}, {1}, {2}, {3}}, .group_ids = {0}});
+    task.set_dependencies(&ready, 1);
+    rt_submit_wse_task(1, task, launch);
 }

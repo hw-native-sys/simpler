@@ -35,27 +35,27 @@ void expect_error(Operation operation, std::string_view message) {
 void check_early_and_late_subscribers() {
     wse::NotificationState state;
     state.init(2, Key);
-    state.subscribe(Producer, 2, Key, 2, 6);
-    auto publish = [&] {
-        state.publish(Key);
+    state.subscribe(Producer, 2, Key, 191, 6);
+    auto publish = [&](uint32_t bytes) {
+        state.publish(Key, bytes);
     };
-    auto first = std::async(std::launch::async, publish);
-    auto second = std::async(std::launch::async, publish);
+    auto first = std::async(std::launch::async, publish, 64);
+    auto second = std::async(std::launch::async, publish, 128);
     first.get();
     second.get();
 
-    state.subscribe(Consumer, 6, Key, 2, 6);
     state.wait(Producer, 2, 6, 0ms);
     assert(!state.has_pending_events(Producer, 2));
-    assert(state.has_pending_events(Consumer, 6));
+    state.subscribe(Consumer, 2, Key, 192, 6);
+    assert(state.has_pending_events(Consumer, 2));
     expect_error<std::logic_error>(
         [&] {
             state.init(2, Key);
         },
         "WSE SA counter still has subscribers"
     );
-    state.wait(Consumer, 6, 6, 0ms);
-    assert(!state.has_pending_events(Consumer, 6));
+    state.wait(Consumer, 2, 6, 0ms);
+    assert(!state.has_pending_events(Consumer, 2));
 }
 
 void check_instance_isolation() {
@@ -66,12 +66,12 @@ void check_instance_isolation() {
     second.subscribe(Producer, 2, Key, 1, 6);
     expect_error<std::overflow_error>(
         [&] {
-            first.publish(Key);
+            first.publish(Key, 1);
         },
         "WSE SA arrival count overflow"
     );
     first.abort();
-    second.publish(Key);
+    second.publish(Key, 1);
     second.wait(Producer, 2, 6, 0ms);
     assert(first.has_pending_events(Producer, 2));
     expect_error<std::runtime_error>(
@@ -90,7 +90,7 @@ void check_timeout() {
         state.wait(Producer, 2, 6, 0ms);
     };
     expect_error<std::runtime_error>(wait, "WSE SA wait timed out");
-    state.publish(Key);
+    state.publish(Key, 1);
     expect_error<std::logic_error>(wait, "WSE SA event has no available subscription");
     assert(state.has_pending_events(Producer, 2));
 }
@@ -98,7 +98,7 @@ void check_timeout() {
 void check_event_ownership() {
     wse::SyncAgent agent;
     const auto port = agent.port();
-    port.init(port.context, 2, Key, 0);
+    port.init(port.context, 6, Key, 0);
     port.init(port.context, 6, Key + 8, 0);
     port.subscribe(port.context, Consumer, 6, Key, 1, 0);
     port.publish(port.context, Key, 1);
@@ -136,19 +136,61 @@ void check_event_ownership() {
     port.depart(port.context, Producer, 6);
 }
 
+void check_capacity() {
+    wse::NotificationState state;
+    state.configure_core(2, 2, 1);
+    state.configure_core(6, 1, 0);
+    state.configure_core(10, 0, 0);
+    state.init(2, Key);
+    state.init(2, Key, 64);
+    state.subscribe(Consumer, 2, Key, 64, 0);
+    state.wait(Consumer, 2, 0, 0ms);
+    expect_error<std::length_error>(
+        [&] {
+            state.init(2, Key + 8);
+        },
+        "WSE SA counter IDs exhausted"
+    );
+    expect_error<std::length_error>(
+        [&] {
+            state.init(10, Key + 8);
+        },
+        "WSE SA counter IDs exhausted"
+    );
+    state.init(6, Key + 8);
+    expect_error<std::out_of_range>(
+        [&] {
+            state.configure_core(1, 1, 2);
+        },
+        "invalid WSE SA Core counter capacity"
+    );
+}
+
 void check_core_local_ids() {
     wse::NotificationState state;
     // Each home Core allocates slot zero independently. More keys on Core 2 must preserve that binding.
     state.init(2, Key, 3);
+    expect_error<std::logic_error>(
+        [&] {
+            state.subscribe(Consumer, 6, Key, 3, 0);
+        },
+        "WSE SA requires a counter on the calling Core"
+    );
+    expect_error<std::logic_error>(
+        [&] {
+            state.init(6, Key);
+        },
+        "WSE SA requires a counter on the calling Core"
+    );
     state.init(6, Key + 8);
-    state.subscribe(Consumer, 10, Key, 3, 0);
-    state.subscribe(Consumer, 10, Key + 8, 1, 1);
+    state.subscribe(Consumer, 2, Key, 3, 0);
+    state.subscribe(Consumer, 6, Key + 8, 1, 0);
     for (unsigned i = 2; i < 64; ++i)
         state.init(2, Key + 8 * i);
-    state.wait(Consumer, 10, 0, 0ms);
+    state.wait(Consumer, 2, 0, 0ms);
     expect_error<std::runtime_error>(
         [&] {
-            state.wait(Consumer, 10, 1, 0ms);
+            state.wait(Consumer, 6, 0, 0ms);
         },
         "WSE SA wait timed out"
     );
@@ -160,5 +202,6 @@ int main() {
     check_instance_isolation();
     check_timeout();
     check_event_ownership();
+    check_capacity();
     check_core_local_ids();
 }

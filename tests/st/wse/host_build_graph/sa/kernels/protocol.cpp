@@ -17,10 +17,11 @@
 
 namespace {
 template <class Error, class Operation>
-void expect_error(Operation operation) {
+void expect_error(Operation operation, std::string_view message = {}) {
     try {
         operation();
-    } catch (const Error &) {
+    } catch (const Error &error) {
+        if (!message.empty() && error.what() != message) throw;
         return;
     }
     throw std::runtime_error("invalid WSE SA operation succeeded");
@@ -48,15 +49,10 @@ void cancel_blocked_waiter(const wse::SaHandle &sa, int fd) {
 
 void ordered_tasks(const wse::SaHandle &sa, uintptr_t address, int fd) {
     if (get_core_id() == 2) {
-        // Each Run starts with an empty counter table, even on the same Worker.
-        expect_error<std::logic_error>([&] {
-            sa.publish(address);
-        });
-        sa.init(address);
-        sa.publish(address);
-        sa.publish(address);
+        sa.publish(address, 64);
+        sa.publish(address, 128);
     } else {
-        sa.subscribe(address, 2, 6);
+        sa.subscribe(address, 192, 6);
         sa.wait(6);
         notify_test(fd, 'W');
     }
@@ -70,16 +66,19 @@ void peer_exit(const wse::SaHandle &sa, const int64_t *args, uintptr_t address, 
         wse::init_group(args, 0).sync();
         sa.subscribe(other, 1, 0);
         sa.wait(0);
+        // The producer has retired, but this Core's outstanding event still pins the counter.
+        expect_error<std::logic_error>(
+            [&] {
+                sa.init(address);
+            },
+            "WSE SA counter still has subscribers"
+        );
         sa.wait(6);
     } else if (get_core_id() == 2) {
         wse::init_group(args, 0).sync();
-        sa.publish(address);
+        sa.publish(address, 1);
     } else {
-        // Task A has retired. The reader's pending subscription still pins its counter.
-        expect_error<std::logic_error>([&] {
-            sa.init(address);
-        });
-        sa.publish(other);
+        sa.publish(other, 1);
     }
 }
 
@@ -103,9 +102,19 @@ void check_binding(const int64_t *args) {
 
 extern "C" void kernel_entry(int64_t *args) {
     const auto sa = wse::bind_sa(args);
-    const auto address = get_kernel_sync_region(args).at(0, 16, 8);
-    const auto other = address + 8;
     const auto scenario = static_cast<Scenario>(args[0]);
+    const auto base = get_kernel_sync_region(args).at(0, 32, 8);
+    const bool separate = scenario == Scenario::CoreEvents || scenario == Scenario::Unconsumed;
+    const auto address = base + (separate && get_core_id() == 6 ? 16 : 0);
+    const auto other = address + 8;
+    if (scenario == Scenario::InitReceiver) {
+        // A new Run starts with an empty counter table, even on the same Worker.
+        expect_error<std::logic_error>([&] {
+            sa.publish(address, 1);
+        });
+        sa.init(address);
+        return;
+    }
     if (scenario == Scenario::OrderedTasks) return ordered_tasks(sa, address, static_cast<int>(args[1]));
     if (scenario == Scenario::PeerExit) return peer_exit(sa, args, address, other);
     if (scenario == Scenario::SingleBlockLeak || scenario == Scenario::SameCoreBlocks ||
@@ -129,9 +138,9 @@ extern "C" void kernel_entry(int64_t *args) {
         if (rank < 2) cancel_blocked_waiter(sa, static_cast<int>(args[1]));
         return;
     }
-    if (rank == 0) {
+    if (get_pe_id() == 1) {
         expect_error<std::logic_error>([&] {
-            sa.publish(address);
+            sa.publish(address, 1);
         });
         expect_error<std::logic_error>([&] {
             sa.subscribe(address, 0, 0);
@@ -151,10 +160,10 @@ extern "C" void kernel_entry(int64_t *args) {
         expect_error<std::overflow_error>([&] {
             sa.publish(other, 2);
         });
-        sa.publish(other);
+        sa.publish(other, 1);
         sa.publish(other, 0);
         expect_error<std::overflow_error>([&] {
-            sa.publish(other);
+            sa.publish(other, 1);
         });
         expect_error<std::out_of_range>([&] {
             sa.subscribe(address, 2, 7);
@@ -162,11 +171,17 @@ extern "C" void kernel_entry(int64_t *args) {
         expect_error<std::out_of_range>([&] {
             sa.wait(UINT32_MAX);
         });
-        sa.subscribe(address, 2, 6);
+        if (rank == 0) sa.subscribe(address, 2, 6);
     }
     group.sync();
     // Core 6 cannot consume Core 2's ready notification.
     if (rank == 2) {
+        expect_error<std::logic_error>([&] {
+            sa.subscribe(base, 2, 0);
+        });
+        expect_error<std::logic_error>([&] {
+            sa.init(base);
+        });
         expect_error<std::logic_error>([&] {
             sa.wait(6);
         });
@@ -177,7 +192,10 @@ extern "C" void kernel_entry(int64_t *args) {
     if (get_pe_id() == 1) sa.subscribe(address, 5, 6);
     group.sync();
     if (scenario == Scenario::Unconsumed) return;
-    if (rank == 0) sa.publish(address, 4);
+    if (rank == 0) {
+        sa.publish(base, 4);
+        sa.publish(base + 16, 4);
+    }
     if (get_pe_id() == 3) {
         expect_error<std::logic_error>([&] {
             sa.init(address);

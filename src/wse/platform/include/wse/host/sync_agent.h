@@ -18,6 +18,10 @@
 namespace wse {
 class SyncAgent {
 public:
+    void configure_core(uint32_t core, uint32_t capacity, uint32_t reserved) {
+        notifications_.configure_core(core, capacity, reserved);
+    }
+
     SaPort port() {
         return {
             &notifications_,

@@ -20,28 +20,33 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 KERNELS = Path(__file__).parent / "kernels"
 CORES = 4
+GATHER_ROUNDS = 2
 
 
 def build(platform):
     compiler = KernelCompiler(platform)
-    signature = [D.IN, D.INOUT, D.OUT, D.SCALAR]
-    image = compiler.compile_incore(
-        str(KERNELS / "collectives.cpp"),
-        core_type="",
-        extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-    )
+    signature = [D.IN, *([D.INOUT] * CORES), D.OUT, D.SCALAR]
+
+    def kernel(name, operands):
+        image = compiler.compile_incore(
+            str(KERNELS / name),
+            core_type="",
+            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+        )
+        return CoreCallable.build(signature=operands, binary=image)
+
     return ChipCallable.build(
         platform=platform,
         signature=signature,
         func_name="aicpu_orchestration_entry",
         binary=compiler.compile_orchestration("host_build_graph", str(KERNELS / "orchestration.cpp")),
-        children=[(0, CoreCallable.build(signature=signature, binary=image))],
+        children=[(0, kernel("setup.cpp", [D.SCALAR])), (1, kernel("collectives.cpp", signature))],
     )
 
 
 def cases(tiles):
     yield "two_producers", tiles[:2] + tiles[2:4]
-    rounds = tiles[:8].reshape(2, CORES, 32, 32)
+    rounds = tiles[: GATHER_ROUNDS * CORES].reshape(GATHER_ROUNDS, CORES, 32, 32)
     yield "all_gather", rounds[:, None].expand(-1, CORES, -1, -1, -1)
     yield "reduce_sum", tiles[:CORES].sum(dim=0)
     yield "all_to_all", tiles.reshape(CORES, CORES, 32, 32).transpose(0, 1)
@@ -54,21 +59,24 @@ def run(platform, device, output):
         handle = worker.register(program)
         # Small integers keep every FP32 sum exact. Each 32 x 32 Tile has distinct contents.
         tiles = torch.arange(CORES * CORES * 32 * 32, dtype=torch.float32).reshape(-1, 32, 32)
-        source = worker.device_memory().get_base_addr(memory="global")
-        shared = source + tiles.nbytes
-        result = shared + tiles.nbytes
+        memory = worker.device_memory()
+        source = memory.get_base_addr(memory="global")
+        result = source + tiles.nbytes
+        empty = torch.full((GATHER_ROUNDS * CORES * 32 * 32,), torch.nan, dtype=torch.float32)
+        inboxes = memory.alloc_local(list(range(CORES)), shape=empty.shape, dtype=DataType.FLOAT32)
         worker.copy_to(source, tiles)
         for operation, (name, expected) in enumerate(cases(tiles)):
             actual = torch.full(expected.shape, torch.nan, dtype=expected.dtype)
-            worker.copy_to(shared, torch.full_like(tiles, torch.nan))
+            for inbox in inboxes:
+                worker.copy_to(inbox, empty)
             worker.copy_to(result, actual)
             args = TaskArgs()
-            for address, value, role in (
-                (source, tiles, TensorArgType.INPUT),
-                (shared, tiles, TensorArgType.INOUT),
-                (result, actual, TensorArgType.OUTPUT_EXISTING),
-            ):
-                args.add_tensor(address.tensor(shapes=(value.numel(),), dtype=DataType.FLOAT32), role)
+            args.add_tensor(source.tensor(shapes=(tiles.numel(),), dtype=DataType.FLOAT32), TensorArgType.INPUT)
+            for inbox in inboxes:
+                args.add_tensor(inbox.tensor(shapes=empty.shape, dtype=DataType.FLOAT32), TensorArgType.INOUT)
+            args.add_tensor(
+                result.tensor(shapes=(actual.numel(),), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING
+            )
             args.add_scalar(operation)
             config = CallConfig()
             config.output_prefix = str(output / name)

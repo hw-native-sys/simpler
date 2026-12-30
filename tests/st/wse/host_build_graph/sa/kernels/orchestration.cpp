@@ -19,7 +19,15 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     task.add_scalar(args.scalar(0));
     task.add_scalar(args.scalar(1));
     if (scenario == Scenario::OrderedTasks) {
-        const auto producer = rt_submit_wse_task(0, task, {.placement = {{2}}}).task_id();
+        CoreTaskArgs setup;
+        setup.add_scalar(static_cast<int64_t>(Scenario::InitReceiver));
+        setup.add_scalar(args.scalar(1));
+        const auto ready = rt_submit_wse_task(0, setup, {.placement = {{6}}}).task_id();
+        CoreTaskArgs writer;
+        writer.add_scalar(args.scalar(0));
+        writer.add_scalar(args.scalar(1));
+        writer.set_dependencies(&ready, 1);
+        const auto producer = rt_submit_wse_task(0, writer, {.placement = {{2}}}).task_id();
         task.set_dependencies(&producer, 1);
         rt_submit_wse_task(0, task, {.placement = {{6}}});
         return;

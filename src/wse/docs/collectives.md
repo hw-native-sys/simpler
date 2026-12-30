@@ -137,40 +137,46 @@ FP32 reduction uses 32 valid rows followed by one. Neither path pads the
 last store.
 Only remote writes contribute to notification counters.
 
-## Scalar publication after TSTORE
+## Core-local byte notifications after TSTORE
 
-On one Device, the WSE Sync Agent (SA) lets a producer publish completed
-stores and a consumer wait for an arrival count. Include
-[`<wse/sa.h>`](../platform/include/wse/sa.h) in the kernel. A producer and
-consumer can run in different tasks, even if the producer has already exited.
+A WSE Sync Agent (SA) counter belongs to the Core that receives the
+payload. Multiple senders can contribute bytes to that Core. Only the
+receiver can initialize, reset, subscribe to or wait on its counter.
+A broadcast to four receivers therefore needs four keys. Chip-wide
+publish/subscribe belongs to a separate synchronization mechanism.
 
-For example, schedule two ordinary single-Block tasks with an explicit
-dependency. Both use the default launch policy.
+Include [`<wse/sa.h>`](../platform/include/wse/sa.h) in the kernel.
+For example, order three ordinary single-Block tasks with explicit
+dependencies. The receiver initializes the key on Core 6, a producer
+writes from Core 2, and a later task reads the data on Core 6.
 
 ```cpp
-CoreTaskArgs producer, consumer;
-const auto id = rt_submit_wse_task(0, producer, {.placement = {{2}}}).task_id();
-consumer.set_dependencies(&id, 1);
-rt_submit_wse_task(1, consumer, {.placement = {{6}}});
+CoreTaskArgs setup, producer, consumer;
+const auto ready = rt_submit_wse_task(0, setup, {.placement = {{6}}}).task_id();
+producer.set_dependencies(&ready, 1);
+const auto sent = rt_submit_wse_task(1, producer, {.placement = {{2}}}).task_id();
+consumer.set_dependencies(&sent, 1);
+rt_submit_wse_task(2, consumer, {.placement = {{6}}});
 ```
 
-The kernels use the same aligned address in the Device's kernel sync region.
+Each kernel obtains the same key and its own handle.
 
 ```cpp
-// Task A, kernel 0
 const auto sa = wse::bind_sa(args);
 const auto key = get_kernel_sync_region(args).at(0, 8, 8);
+```
+
+```cpp
+// Setup on Core 6
 sa.init(key);
-sa.publish(key);  // After the first TSTORE.
-sa.publish(key);  // After the second TSTORE.
-```
 
-```cpp
-// Task B, kernel 1
-const auto sa = wse::bind_sa(args);
-const auto key = get_kernel_sync_region(args).at(0, 8, 8);
-sa.subscribe(key, 2, 6);
-sa.wait(6);  // Both arrivals still count. The consumer can now TLOAD.
+// Producer on Core 2, after each successful synchronous store to Core 6
+sa.publish(key, 64);
+sa.publish(key, 128);
+
+// Consumer on Core 6
+sa.subscribe(key, 192, 6);
+sa.wait(6);  // Both stores are visible. The consumer can now TLOAD.
 ```
 
 `bind_sa` borrows the Device port from `GlobalContext` and the task and
@@ -183,29 +189,24 @@ A waiter would block a producer scheduled on a later row of the same Core.
 
 | Kernel call | Effect |
 | ----------- | ------ |
-| `sa.init(key, initial_arrival = 0)` | Set the uint32 arrival count. Have one coordinator initialize before any use. Reset only after all producers finish and all subscribers consume their events. |
-| `sa.publish(key, arrival_count = 1)` | Release earlier stores and add arrivals. Overflow raises an error without changing the count. |
-| `sa.subscribe(key, expected, event_id)` | Arm a Core-local event for an absolute cumulative target. Earlier publications count toward the target. |
-| `sa.wait(event_id)` | Wait for the count to reach or exceed the target, acquire the stores and consume the event. The counter retains its value. |
+| `sa.init(key, initial_bytes = 0)` | Allocate a local counter or reset the existing one. Reset only after all producers finish and all events have been consumed. |
+| `sa.publish(key, bytes)` | Release earlier stores and add their valid payload bytes. Exclude padding and stride gaps. Overflow leaves the count unchanged. |
+| `sa.subscribe(key, expected, event_id)` | Arm a local event for an absolute cumulative byte target. Earlier publications count toward the target. |
+| `sa.wait(event_id)` | Wait until the count reaches or exceeds the target, acquire the stores and consume the event. The counter retains its value. |
 
 The Platform owns one [`SyncAgent`](../platform/include/wse/host/sync_agent.h)
-per Device Run. It exposes the port to the executor, applies the wait timeout
-and checks departing tasks. Its [`NotificationState`](../platform/include/wse/host/notification_state.h)
-binds a new key to a [`WseCounterRef`](../platform/include/common/hardware_spec.h)
-containing the first initializer's Core ID and a counter ID local to that Core.
-`publish(key)` looks up this pair and increments the count on the owning Core.
-Multiple Cores can subscribe to that same remote counter. For example, each
-AllGather sender publishes once per round and all four receivers observe
-the same cumulative count through their own local events.
+per Device Run. Its [`NotificationState`](../platform/include/wse/host/notification_state.h)
+binds each key to a [`WseCounterRef`](../platform/include/common/hardware_spec.h)
+containing the receiver's Core ID and local counter ID. The graph takes
+the first IDs in each [Core's budget](sram.md). Each new SA key takes
+one remaining ID on its owner. A reset reuses the same ID. Another
+Device or a new Run starts with independent state.
 
 Keys are opaque 8-byte-aligned addresses at or above 4096. The simulator
-never dereferences them. A second `init` resets the shared count in place
-and fails while any subscription is live. Use distinct keys for independent
-protocols. Another Device or a new Run starts with independent state.
-The simulator protects key bindings, counts and subscriptions with one
-mutex so that a reset cannot race a subscription. Each owning Core has a
-separate condition variable. A publication wakes waiters for that Core's
-counters, and each waiter rechecks its own threshold.
+never dereferences them. Keep distinct keys for independent protocols.
+The simulator serializes registration, publication and subscription.
+A publication wakes waiters on the destination Core, and each waiter
+rechecks its own threshold.
 
 Event IDs 0 through 6 are available. ID 7 is reserved. PEs on one Core share
 the slots. Only the subscribing task can consume its event on that Core.
@@ -217,19 +218,24 @@ intact. Run cancellation wakes all SA waiters. An unsatisfied wait times out
 after 15 seconds and leaves the event claimed until Run teardown.
 
 The [teaching kernels](../../../examples/wse/host_build_graph/sa_collectives/kernels/collectives.cpp)
-use an [explicit Group](groups-and-peer-dma.md) with one PE on each of four
-Cores. Core 3 initializes the keys. All members call `group.sync()` before
-any publication or subscription. In the two-producer example, each producer
-stores a sum in its own slot and publishes once. Core 2 waits for two
-arrivals before loading both sums.
+use two ordinary SPMD tasks with one PE per Core. In the
+[setup task](../../../examples/wse/host_build_graph/sa_collectives/kernels/setup.cpp),
+each receiver initializes its own keys. The communication task depends
+on setup and needs no Group or synchronized start. Each sender stores a
+4,096-byte FP32 tile in its own slot in the receiver's SRAM. Core 2 waits
+for 8,192 bytes from the two producers. In ReduceSum only the root waits
+for the three remote tiles.
 
-The two AllGather rounds wait for 4 and 8 arrivals respectively. These
-counts establish when stores are visible. After reading the slots, all
-members call `group.sync()` so that the next round can safely overwrite them.
-ReduceSum counts the three non-root contributions. All-to-All uses one
-counter per destination and counts all four senders, including the
-destination itself. SA arrivals are independent of DMA byte notifications.
-Finish any asynchronous DMA separately before publishing its results.
+AllGather and All-to-All copy the local tile synchronously and count
+only the three remote contributions. Each AllGather receiver uses a
+separate key and four SRAM slots per round. Both rounds wait for 12,288
+bytes each. An early second-round write cannot overwrite first-round
+data or count toward the first wait.
+
+A notifying DMA updates its destination SRAM counter. Use
+`dma_wait_notify` to wait on that counter. An `sa.wait` observes only
+SA publications. If a consumer uses SA for a DMA result, publish the
+valid bytes to its SA key once the copy has completed.
 
 Run the examples from the repository root after building `wsesim`.
 
