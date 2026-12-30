@@ -181,20 +181,130 @@ transfer request in its [descriptor flags](#remotetensordesc). The receiver
 restores both for execution or forwarding. Explicit task dependencies and
 `no_dep` stay with the submitting scheduler.
 
-Local and remote Direct MPI CPU SubWorkers use the standard TASK payload with
-inline Host staging. The parent Scheduler copies readable views at dispatch, once
-their dependencies are ready. Views of the same backing share staged bytes,
-including overlapping imports and ordinary views of the owner allocation.
-Each mapping keeps its own access grant and window-relative offsets.
-The parent rejects overlapping `INPUT` and writable bytes for each CPU
-SubWorker task before submission, including across imports of one allocation.
-On success, the completion carries writable
-views back to the parent, which applies them before releasing dependent tasks.
-A failed task returns an error without Host writes. The staged arena and the
-writeback payload each have a 1 MiB per-task limit. The arena counts each
-mapping from its origin through its highest referenced byte. Overlapping
-bytes count once, and gaps between disjoint mappings consume no space.
-Writeback counts each writable view separately.
+Direct MPI CPU SubWorkers use the same Host transport planner as NEXT_LEVEL.
+Each hop selects the transport independently, including in a nested L3.
+A Worker cannot mix MPI and Mailbox endpoints in one SUB pool. It can mix
+same-host and remote MPI ranks. The callable signature and target IDs do
+not depend on the transport.
+
+For a same-host endpoint with a connected descriptor socket, eligible
+Host views use the original backing. The parent sends its descriptor with
+`IMPORT_HOST_FD` once per endpoint, storage identity and generation.
+Only an acknowledged import can be reused. TASK then carries view metadata
+including bounds, offset, shape, strides and access. `RELEASE_HOST_FD`
+retires the mapping after use. These views incur no upload, writeback or
+staging charge, including for small tensors and large offsets.
+
+Both paths check INPUT against writable elements in owner coordinates
+before pinning. Stride gaps do not count as elements. Use only declared
+elements and release callback views before returning. The planner keeps
+aliases together. If a writable span could expose INPUT through a gap,
+or an alias lacks an exportable FD, that storage uses copies. A task can
+mix shared and copied storage.
+
+Only copied views count toward the 512 MiB limits on arena and writeback
+per task. The arena includes each mapping through its last referenced byte,
+counts overlapping prefixes once and omits gaps between disjoint mappings.
+Writeback counts each writable extent. When both totals fit in 1 MiB,
+TASK carries the inline arena and COMPLETION returns writable views in
+argument order. Otherwise the copied views use `HOST_STAGED`. OPEN names
+each connected set of mapping prefixes by its first copied tensor index,
+with the union of its directions. The stage covers the lowest view offset
+through the last referenced byte. Each descriptor supplies its view extent,
+stage token and mapping origin in the arena (`inline_payload_offset`).
+The receiver validates this layout and restores omitted prefixes privately.
+
+Before pinning, admission checks every member and whether the pool can fit
+the entire request. Dispatch accounts for the chosen endpoints against
+the Worker's 2 GiB in-flight staging budget. A temporary shortage waits.
+A group that cannot fit even in an idle pool is rejected. After dependencies
+retire, the parent uploads readable elements only. Keep pinned sources
+stable through preparation, including any wait for send credit. A retry
+reuses the encoded frame. For staged dense input the parent can encode
+directly from the source in chunks of at most 4 MiB. No group member starts
+until all required imports and uploads have succeeded.
+
+For all staged Host views, the parent merges adjacent and overlapping element
+intervals separately for upload and readback within each region. Skipping
+an output-only prefix or suffix advances the upload cursor without sending
+its contents when the receiver guarantees fresh zeros. Otherwise the sender
+fills holes with zeros in bounded frames. Each progress turn uploads at most one chunk
+or advances over one hole. Readback can jump directly to the next interval.
+Holes remain private zeros, even when restoring an omitted leading prefix.
+The planning budget is 4096 runs per task before merging, reserving one
+entry per tensor. A view that exceeds the remaining budget uses its full span in the
+declared direction and an element mask. One helper per active endpoint builds
+these masks and gathers data after OPEN while other routes can progress.
+Both paths retain the full logical reservation and group preparation barrier.
+
+After success, result validation and any required CLOSE acknowledgment,
+the parent publishes only writable elements of copied views. Failure or
+cancellation discards unpublished copies. Already successful group members
+are not rolled back. Shared writes can be visible even on failure. A failed
+producer blocks pending dependents and invalidates dependent results.
+Drain running accesses before release. If completion cannot be confirmed,
+retain the backing until teardown. Restore or overwrite any affected shared
+data before reusing it in a later Run.
+
+On the copy path, SUB images up to 4 MiB use fresh heap storage initialized
+from the incoming data or zero-filled. Larger images use lazy private mappings. At 128 MiB or above the SUB can use its own
+memfd, never exported to the parent, to release consumed pages in place.
+If unavailable, anonymous storage retains the full image until CLOSE. The
+parent endpoint can retain one empty vector of up to 4 MiB for a single
+backing. For a larger single backing it can retain a private scratch memfd
+and mapping up to 512 MiB. On the MPI path this file stays in the parent. Truncation
+to zero releases the pages on success, failure or cancellation. If allocation
+or truncation fails the endpoint drops the mapping. Hosts without a runtime
+`memfd_create` symbol also use ordinary private storage. Each new image
+starts zeroed, including gaps.
+
+Native MPI can have up to four matched receives in flight, each bounded by
+the wire frame limit. Replies from independent ranks can progress separately.
+Each slot keeps a separate buffer for frames up to 4096 bytes so that
+short acknowledgments do not shrink the larger chunk buffer.
+For large CONTROL replies the native receiver transfers ownership of the
+completed frame to the route. Only after validation and use can the endpoint
+return its buffer. One idle receive allocation bounded by the frame limit
+may be retained across routes. When a single dense INOUT range of at
+least 128 MiB uses MPI chunks, a private result mapping and the receiver
+advertises page reclamation, the parent uses
+`TAKE_HOST_CHUNK` (53) with the same coordinates as `READ_HOST_STAGE`.
+Each request consumes the next contiguous range. Its arrival acknowledges
+the preceding synchronous send. The SUB can punch holes in the private
+file for whole pages before the new range. Its size and virtual addresses
+do not change. If reclamation fails, CLOSE still releases the image. Replaying consumed bytes is invalid. Ordinary reads
+without a consuming transfer remain repeatable.
+
+On this MPI readback path, the parent allocates result pages only as
+validated chunks arrive. Each
+mapping can have one outstanding private copy of at most 4 MiB while the
+next request is in flight. The parent polls for completion before consuming
+the next reply or committing. After the final outcome, truncation can also
+run off the scheduler. It holds the mapping and reservation until retirement.
+One task reuses its helper across chunks and truncation. A readback helper
+never accesses MPI or the caller's buffer. The 2 GiB Worker budget permits
+at most 16 concurrent readback helpers. If the readback helper cannot
+start, the parent copies the validated chunk inline. Failure to start a
+fragmented-view preparation helper aborts preparation and triggers release.
+Frames from a given source are dispatched in probe order across all tags.
+Each ordered command retains its original completion deadline.
+
+Native MPI may reuse a completed send allocation on its own route. Only
+frames larger than 1 MiB and allocations no larger than a full 4 MiB
+WRITE_HOST_STAGE including its frame, control and chunk headers qualify.
+Each route retains at most one such allocation. The hub caps total idle
+send capacity at the configured pending frame byte limit, separately
+from the wire credit for queued and in-flight frames.
+
+Each CPU SUB reuses one frame buffer on its serialized command lane. The buffer
+grows to the largest observed frame within the wire limit. Uploads borrow a
+read-only slice until the stage copy completes. Readback copies the requested
+range into the frame before sending. Heartbeats use separate storage.
+During coordinated job failure a SUB stops polling a pending MPI request,
+drops its private stages and reports local cleanup. The isolated rank keeps
+the unfinished request and its wire storage alive until supervisor teardown.
+A cleanup report does not confirm task completion or authorize writeback.
+
 The ordered `MPI_SUB_CONTROL` command carries the Python callable registration or
 unregistration before dispatch. CPU ranks may run on a different host from
 their direct parent. They own no devices and do not participate in Fabric domains.
@@ -274,7 +384,8 @@ the upper bound of the permitted range and the view geometry, including its byte
 extent must fit both the backing and the descriptor range. A process-local
 pointer cannot identify storage in another rank.
 
-Direct MPI selects a Host transport on each L4-to-L3 and L3-to-L2 hop.
+Direct MPI selects a Host transport on each L4-to-L3 and L3-to-L2 hop,
+including hops to CPU SubWorkers.
 On Linux, ordinary `Worker.create_buffer()` arguments use anonymous memory
 files. [Explicit remote allocations](#resident-buffer-controls) have a
 separate registry and support named peer imports.
@@ -320,14 +431,26 @@ through teardown. The session retains at most 32 slots and 16 MiB. Excess
 views use per-task storage. Caller-owned buffers and imported FDs keep their
 original lifetimes.
 
-The 1 MiB inline budget covers existing inline payload bytes and copied
-view extents. Descriptors and CallConfig are encoded separately. Larger transfers
-use the ordered chunk protocol. A mixed group waits for both descriptor
-imports and uploads before posting any TASK.
-Explicit inline sidecars and CPU SubWorker
-arguments retain their 1 MiB limits. DAG dependencies still use the original
-Buffer identities. The scheduler admits up to 512 MiB of logical views per
-endpoint task and 2 GiB across active staged tasks per Worker. A group
+NEXT_LEVEL and SUB use one planner for preflight and dispatch. For each
+storage identity, count the union of overlapping copied ranges once. Count
+each writable extent separately for writeback. A task stays inline when
+the arena plus existing inline bytes and the total writeback each fit in
+1 MiB. For example, two identical zero-offset 768 KiB inputs take 768 KiB
+inline. Two identical 300 MiB inputs reserve one 300 MiB stage.
+Descriptors and CallConfig are encoded separately.
+
+SUB callbacks retain mapping prefixes and original offsets. Ordinary Worker
+copies use compact regions. Overlapping read-only views bind to a single
+Buffer with relative offsets and any required element alignment padding.
+A read-only H2D snapshot that overlaps a Host control writer gets a separate
+copy. Program inputs already bound to a snapshot use their heap offsets
+for admission. Exact repeats share a slot, while separate snapshots are
+charged separately even when their original views overlap. Other overlapping
+writable Worker copies remain invalid. A mixed
+group waits for both descriptor imports and uploads before posting any TASK.
+Explicit inline sidecars retain their 1 MiB limit. DAG dependencies still
+use the original Buffer identities. The scheduler admits up to 512 MiB of
+logical copies per endpoint task and 2 GiB across active staged tasks per Worker. A group
 reserves its aggregate budget before preparation. Every member must finish
 input preparation before the first TASK can be posted.
 
@@ -336,7 +459,11 @@ Each command starts with a little-endian uint64 stage token scoped to this
 endpoint. One generation is active at a time.
 
 - `OPEN_HOST_STAGE` (43) declares the tensor indices, byte extents,
-  and read/write directions. The receiver allocates private scratch.
+  and read/write directions. Each region uses its first tensor index.
+  The receiver allocates private scratch. Empty success enables ordinary
+  chunks. A one-byte result advertises optional capabilities for this
+  allocation. Bit 0 guarantees zeroed gaps. Bit 1 allows consuming reads
+  with page reclamation. All other bits are reserved.
   Error 2 means the token was refused. Return the budget without CLOSE.
   Error 3 means the receiver adopted the token and may hold partial
   allocations. Send CLOSE for that generation before returning the budget.
@@ -354,6 +481,28 @@ endpoint. One generation is active at a time.
   the views. The parent keeps their bytes charged until teardown and
   fails the task without publishing outputs. Only confirmed release after
   complete readback permits publication.
+
+`ZERO_HOST_RANGE` (55) uses the same token, index, offset and byte count as
+`WRITE_HOST_STAGE` with no trailing data. A positive count can span the
+remaining region, including holes larger than 4 MiB. Only a stage advertising
+zeroed gaps accepts it, at its exact input cursor before TASK.
+The command advances that cursor and returns an empty acknowledgment.
+Reusable Worker buffers and single-chunk INOUT reject it.
+
+For one dense, MPI-staged Host tensor with both read and write access and an
+extent of at most 4 MiB, the ordered lane combines each pair of controls.
+The same preparation barrier and writeback rules apply.
+
+- `OPEN_HOST_INOUT` (51) carries the token followed by 1 byte to 4 MiB of
+  input. It creates a private copy for tensor zero. The length is the
+  declared extent. OPEN errors have the
+  same ownership semantics as command 43.
+- `CLOSE_HOST_INOUT` (52) carries just the token. After successful TASK
+  completion the receiver retires the stage and returns its full byte range.
+  Only a successful reply with the exact expected length confirms the
+  result and release. The parent keeps the private reply until the final
+  writeback check. Failure or cancellation before readback uses command
+  46 to discard the stage. A late result cannot commit a cancelled task.
 
 ## RemoteTensorDesc
 
@@ -403,13 +552,16 @@ Rules:
   The executor checks that the two offsets agree and subtracts the window
   origin when constructing the local view. For a window starting at byte
   2048, wire byte 2052 becomes byte 4 in the receiving orchestration.
-- For `HOST_INLINE`, `inline_payload_offset + inline_payload_len` must fit
-  inside `inline_payload_bytes_len`. Ordinary staged views require
-  `inline_payload_len == nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
+- For `HOST_INLINE` without `HOST_STAGED` or `HOST_FD`, the range
+  `inline_payload_offset + inline_payload_len` must fit inside
+  `inline_payload_bytes_len` and `inline_payload_len == nbytes`.
+  Remote handle fields (`owner_worker_id`, `buffer_id`,
   `remote_addr`, `rkey_or_token`, `generation`) are reserved and must be zero.
   Bit 8 (`HOST_STAGED`) instead identifies an out-of-line view by its TASK
-  tensor index and nonzero stage token in `generation`. Both inline fields
-  are zero. The declared direction and extent must match the open stage.
+  tensor index and nonzero stage token in `generation`. Its inline length is
+  zero. The inline offset locates the copied mapping in the logical arena.
+  Worker views in one region use the same origin and backing size. Validate directions and extents against
+  the open stage, combining overlapping prefixes as described above.
   Bit 0 (`HOST_INLINE_WRITEBACK`) must match whether the invocation tag
   permits writes. Writable staged arguments copy back on success.
   A Direct MPI `host_build_graph` L2 on A2/A3 or A5 accepts `NONE` so
@@ -417,8 +569,8 @@ Rules:
   TMR device orchestration requires an uploaded or mapped view.
 - Bit 7 (`HOST_FD`) references an imported backing by identity. The TASK
   carries the view offset, shape, strides, tag and transfer mode without
-  inline data. Host writes are directly visible, including writes made
-  before failure. Device transfer (`H2D`, `NONE` or `MAP`) is independent
+  inline data. Both inline fields are zero. Host writes are directly visible,
+  including writes made before failure. Device transfer (`H2D`, `NONE` or `MAP`) is independent
   of Host sharing and subject to the target runtime's checks.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` and bits 0, 7
   and 8 must be zero.
@@ -590,8 +742,12 @@ Rules:
   Host writeback follows this field or, on other routes, the message.
   The tail concatenates the views marked
   `HOST_INLINE_WRITEBACK` without `HOST_STAGED` or `HOST_FD` in TASK tensor order. There is no
-  separate tail length field. The receiver requires exactly the sum of those
-  views' `nbytes`, bounded by the 1 MiB inline limit, before copying any output.
+  separate tail length field. The receiver checks the exact sum of writable
+  view extents against the tail and the 1 MiB inline limit before copying any
+  output. For NEXT_LEVEL this is the sum of the descriptors' `nbytes`.
+  A SUB inline descriptor counts a mapping prefix in `nbytes`, but its
+  writeback starts at the tensor offset and includes only the view extent,
+  including any stride gaps. Only writable elements are committed.
   With an empty message and no writeback, success is 20 bytes with
   capacity reporting and 16 bytes otherwise. A four-byte writeback
   increases those sizes to 24 and 20 bytes respectively.
@@ -1019,7 +1175,8 @@ The frame codec must reject:
 - truncated frame headers or payloads;
 - tensor, scalar or callable reference counts that exceed limits or available bytes
 - descriptor offsets outside the referenced handle;
-- `HOST_INLINE` payload offsets or lengths outside the inline byte arena;
+- ordinary inline payload ranges outside the inline byte arena, or
+  `HOST_STAGED` views outside the corresponding logical stage arena;
 - non-`HOST_INLINE` descriptors with non-zero inline payload lengths;
 - a remote TASK argument that carries a local backing (any `backend_kind` other
   than `REMOTE_SIDECAR`), or a Tensor whose `byte_offset + extent` exceeds

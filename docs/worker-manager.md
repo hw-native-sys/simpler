@@ -41,8 +41,10 @@ route each ID to the matching child endpoint.
 - **Directed NEXT_LEVEL lookup**: `get_worker_by_id` resolves the exact stable
   target selected by the user; the Scheduler never asks the manager to choose
   another NEXT_LEVEL worker
-- **SUB-only idle selection**: `pick_idle_sub_excluding` chooses an idle SUB
-  worker not already used by the same SUB group
+- **SUB-only idle selection**: `select_sub_workers` chooses distinct idle
+  workers in declaration order. If that assignment exceeds the copy budget,
+  a mixed MPI pool gives local FD lanes to mandatory imports and then to
+  the members that save the most staging bytes.
 - **Scheduler-owned progress**: `progress()` advances every endpoint lane from
   the single Scheduler thread
 - **Two-step stop**: `stop_workers()` marks lanes stopping while retaining their

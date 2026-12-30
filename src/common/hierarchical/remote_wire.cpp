@@ -15,6 +15,9 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace remote_l3 {
 namespace {
@@ -174,6 +177,10 @@ bool valid_control_name(uint32_t v) {
     case ControlName::WRITE_HOST_STAGE:
     case ControlName::READ_HOST_STAGE:
     case ControlName::CLOSE_HOST_STAGE:
+    case ControlName::OPEN_HOST_INOUT:
+    case ControlName::CLOSE_HOST_INOUT:
+    case ControlName::TAKE_HOST_CHUNK:
+    case ControlName::ZERO_HOST_RANGE:
     case ControlName::RETIRE_L3_DEVICE_EXPORT:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
@@ -281,8 +288,9 @@ void validate_desc_against_inline_payload(
         ensure(
             tensor.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) && desc.generation != 0 &&
                 desc.offset == 0 && desc.nbytes == tensor_extent_bytes(tensor) && desc.nbytes > 0 &&
-                desc.nbytes <= MAX_STAGE_BYTES && desc.inline_payload_len == 0 && desc.inline_payload_offset == 0 &&
-                desc.owner_worker_id == 0 && !desc.buffer_id && !desc.remote_addr && !desc.rkey_or_token &&
+                desc.nbytes <= MAX_STAGE_BYTES && desc.inline_payload_len == 0 &&
+                desc.inline_payload_offset <= MAX_STAGE_BYTES - desc.nbytes && desc.owner_worker_id == 0 &&
+                !desc.buffer_id && !desc.remote_addr && !desc.rkey_or_token &&
                 !(desc.flags & ~(valid_flags | HOST_STAGED)),
             "remote_wire: invalid staged Host descriptor"
         );
@@ -314,23 +322,180 @@ void validate_desc_against_inline_payload(
     }
 }
 
+// An alias without an eligible FD forces its storage onto one copy route.
+void select_host_imports(const TaskArgs &args, std::vector<HostStagingRange> &ranges) {
+    if (ranges.size() < 2) return;
+    std::unordered_set<CanonicalIdentity, CanonicalIdentityHash> copy;
+    const auto storage = [&](int32_t i) -> const CanonicalIdentity & {
+        const auto *ref = args.storage_reference(i);
+        return ref ? ref->identity : args.tensor(i).buffer.identity;
+    };
+    for (int32_t i = 0; i < args.tensor_count(); ++i)
+        if (ranges[i].fd < 0) copy.insert(storage(i));
+    for (int32_t i = 0; i < args.tensor_count(); ++i)
+        if (copy.count(storage(i))) ranges[i].fd = -1;
+}
+
+void plan_host_copies(
+    const TaskArgs &args, size_t inline_bytes, const std::vector<uint64_t> &snapshot_offsets, HostCopyLayout &layout
+) {
+    auto &ranges = layout.ranges;
+    const bool preserve = layout.view_layout == HostViewLayout::PRESERVE_OFFSETS;
+    constexpr auto limit = remote_l3::MAX_STAGE_BYTES;
+    constexpr auto limit_error = "Direct MPI Host arguments exceed the 512 MiB staging or writeback limit";
+    layout.mapping.resize(args.tensor_count());
+    std::unordered_map<CanonicalIdentity, size_t, CanonicalIdentityHash> mappings;
+    std::unordered_map<CanonicalIdentity, std::vector<size_t>, CanonicalIdentityHash> groups;
+    decltype(groups) snapshots, heap;
+    size_t writeback_size = 0;
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        const auto &tensor = args.tensor(i);
+        const auto &desc = tensor.buffer;
+        const auto &view = ranges[i];
+        ranges[i].offset = preserve ? tensor.byte_offset : 0;
+        const auto extent = view.size;
+        if (!extent) continue;
+        const auto *ref = args.storage_reference(i);
+        const auto &storage = ref ? ref->identity : desc.identity;
+        const auto window = host_window_origin(desc);
+        const auto base = ref ? ref->byte_origin : 0;
+        const auto capacity = ref ? ref->nbytes : UINT64_MAX;
+        if (base > capacity || window > capacity - base || desc.nbytes > capacity - base - window)
+            throw std::invalid_argument("Direct MPI Host window exceeds the original storage");
+        const auto origin = window + base + (preserve ? 0 : tensor.byte_offset);
+        if (view.fd >= 0) continue;
+        const auto end = (preserve ? tensor.byte_offset : 0) + extent;
+        if (end > limit) throw HostStageLimit(limit_error);
+        if (view.writes) {
+            if (extent > limit - writeback_size) throw HostStageLimit(limit_error);
+            writeback_size += extent;
+        }
+        if (args.tensor_count() == 1) {
+            // A single view has no aliases to merge or order.
+            layout.backings.push_back({desc, storage, origin, static_cast<size_t>(end)});
+            layout.regions.emplace_back();
+            layout.arena_size = static_cast<size_t>(end);
+            continue;
+        }
+        if (!preserve) {
+            // HBG captures a read-only H2D snapshot before a NONE writer can
+            // modify the same bytes. Keep those two images independent.
+            const bool bound = !snapshot_offsets.empty() && snapshot_offsets[i] != UINT64_MAX;
+            auto &group = bound ? heap : (view.snapshot ? snapshots : groups);
+            layout.mapping[i] = layout.backings.size();
+            group[storage].push_back(layout.mapping[i]);
+            layout.backings.push_back({desc, storage, origin, static_cast<size_t>(end)});
+            layout.backings.back().tensor_index = i;
+            if (bound) layout.backings.back().origin = snapshot_offsets[i];
+            continue;
+        }
+        const auto [it, inserted] = mappings.try_emplace(desc.identity, layout.backings.size());
+        const size_t index = it->second;
+        layout.mapping[i] = index;
+        if (inserted) {
+            layout.backings.push_back({desc, storage, origin, static_cast<size_t>(end)});
+            groups[storage].push_back(index);
+        } else {
+            auto &backing = layout.backings[index];
+            if (backing.descriptor != desc || backing.storage != storage || backing.origin != origin)
+                throw std::invalid_argument("MPI SubWorker arguments disagree about their shared Host backing");
+            backing.size = std::max(backing.size, static_cast<size_t>(end));
+        }
+    }
+
+    // Each mapping exposes only its own prefix. Overlapping prefixes share arena bytes,
+    // while gaps between windows of a large allocation consume no staging space.
+    for (auto *partition : {&groups, &snapshots, &heap}) {
+        for (auto &[storage, indices] : *partition) {
+            std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+                return layout.backings[a].origin < layout.backings[b].origin;
+            });
+            for (size_t first = 0; first < indices.size();) {
+                // Identify one connected component. Compact Worker views share
+                // a read-only Buffer, with a minimal pad for mixed element widths.
+                const auto start = layout.backings[indices[first]].origin;
+                auto end = start;
+                size_t alignment = 1;
+                size_t last = first;
+                do {
+                    const auto &b = layout.backings[indices[last++]];
+                    end = std::max(end, b.origin + b.size);
+                    if (!preserve)
+                        alignment = std::max(
+                            alignment, static_cast<size_t>(get_element_size(args.tensor(b.tensor_index).dtype))
+                        );
+                } while (last < indices.size() && layout.backings[indices[last]].origin < end);
+                const auto begin = start - start % alignment;
+                if (end - begin > limit - layout.arena_size) throw HostStageLimit(limit_error);
+                for (; first < last; ++first) {
+                    auto &b = layout.backings[indices[first]];
+                    b.region = layout.regions.size();
+                    b.inline_offset = layout.arena_size;
+                    if (preserve) {
+                        b.inline_offset += b.origin - begin;
+                    } else {
+                        ranges[b.tensor_index].offset = b.origin - begin;
+                        b.size = end - begin;
+                    }
+                }
+                layout.regions.emplace_back();
+                layout.arena_size += end - begin;
+            }
+        }
+    }
+    if (std::max(layout.arena_size + inline_bytes, writeback_size) > remote_l3::MAX_INLINE_PAYLOAD_BYTES) {
+        layout.stage_bytes = layout.arena_size;
+        // Upload only the span touched within each connected set of mapping prefixes.
+        for (int32_t i = 0; i < args.tensor_count(); ++i) {
+            auto &view = ranges[i];
+            if (!view.size || view.fd >= 0) continue;
+            const auto &backing = layout.backings[layout.mapping[i]];
+            auto &region = layout.regions[backing.region];
+            const size_t start = backing.inline_offset + view.offset;
+            region.first = std::min(region.first, static_cast<uint32_t>(i));
+            region.begin = std::min(region.begin, preserve ? start : backing.inline_offset);
+            region.end = std::max(region.end, start + view.size);
+        }
+    }
+}
+
 }  // namespace
 
-std::vector<HostStagingRange> plan_host_staging(
+HostCopyLayout plan_host_staging(
     const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool nested_orchestration, bool allow_host_none,
-    bool local_host
+    bool local_host, HostViewLayout view_layout, const std::vector<uint64_t> &snapshot_offsets
 ) {
-    std::vector<HostStagingRange> ranges;
+    HostCopyLayout layout;
+    layout.view_layout = view_layout;
+    auto &ranges = layout.ranges;
+    const bool callback = view_layout == HostViewLayout::PRESERVE_OFFSETS;
+    if (!snapshot_offsets.empty() && snapshot_offsets.size() != static_cast<size_t>(args.tensor_count()))
+        throw std::invalid_argument("Direct MPI snapshot offset count mismatch");
+    if (callback) {
+        if (!args.callable_refs().empty())
+            throw std::invalid_argument("SubWorker arguments cannot carry callable references");
+        if (!args.ccu_bindings().empty()) throw std::invalid_argument("MPI SubWorker requires Host arguments");
+        if (static_cast<uint32_t>(args.tensor_count()) > MAX_TENSORS || !sidecar.tensors.empty() ||
+            !sidecar.inline_payload.empty() || !sidecar.domain_contexts.empty())
+            throw std::invalid_argument("invalid MPI SubWorker task metadata");
+        if (static_cast<uint32_t>(args.scalar_count()) > MAX_SCALARS)
+            throw std::invalid_argument("MPI SubWorker scalar count exceeds maximum");
+        ranges.resize(args.tensor_count());
+    }
     const bool has_storage_references = args.has_storage_references();
-    size_t inline_size = sidecar.inline_payload.size();
-    size_t ordinary_size = 0;
+    if (!sidecar.tensors.empty() && sidecar.tensors.size() != static_cast<size_t>(args.tensor_count()))
+        throw std::invalid_argument("Direct MPI tensor count mismatch");
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         const auto index = static_cast<size_t>(i);
         const Tensor &ref = args.tensor(i);
         if (!sidecar.tensors.empty() && sidecar.tensors[index].present) continue;
         const auto transfer = args.transfer(i);
         const int fd = local_host && index < sidecar.host_fds.size() ? sidecar.host_fds[index] : -1;
-        if (transfer == TensorTransfer::MAP) {
+        if (callback) {
+            if (ref.buffer.address_space != static_cast<uint8_t>(AddressSpace::HOST) ||
+                (transfer != TensorTransfer::NONE && transfer != TensorTransfer::H2D))
+                throw std::invalid_argument("MPI SubWorker requires Host tensor arguments with NONE or H2D transfer");
+        } else if (transfer == TensorTransfer::MAP) {
             if (nested_orchestration || fd < 0 ||
                 ref.buffer.backend_kind != static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
                 throw std::invalid_argument("Direct MPI MAP requires a local chip and a shared Host Buffer");
@@ -347,14 +512,15 @@ std::vector<HostStagingRange> plan_host_staging(
         if ((!reads && !writes) || (reads && access == AccessMode::WRITE) || (writes && access == AccessMode::READ)) {
             throw std::invalid_argument("Direct MPI Host tensor access does not cover the task argument direction");
         }
-        if (fd >= 0) {
-            if (sidecar.host_socket < 0) throw std::invalid_argument("Direct MPI Host FD link is unavailable");
+        if (size == 0 || ref.byte_offset > ref.buffer.nbytes || size > ref.buffer.nbytes - ref.byte_offset)
+            throw std::invalid_argument("MPI SubWorker tensor view exceeds its backing");
+        if (callback || fd >= 0) {
+            if (!callback && sidecar.host_socket < 0)
+                throw std::invalid_argument("Direct MPI Host FD link is unavailable");
             if (ranges.empty()) ranges.resize(static_cast<size_t>(args.tensor_count()));
-            ranges[index] = {0, static_cast<size_t>(size), reads, writes, false, fd};
+            ranges[index] = {0, static_cast<size_t>(size), reads, writes, fd};
             continue;
         }
-        if (size > MAX_STAGE_BYTES - ordinary_size)
-            throw std::invalid_argument("Direct MPI Host arguments exceed the per-task staging budget");
         uint64_t stride = 1;
         for (uint32_t k = ref.ndims; k != 0; --k) {
             const uint32_t dim = k - 1;
@@ -369,7 +535,9 @@ std::vector<HostStagingRange> plan_host_staging(
             throw std::invalid_argument("Direct MPI Host tensor address range overflows");
         }
         const auto address = static_cast<uintptr_t>(base + ref.byte_offset);
-        for (size_t j = 0; j < index && !ranges.empty(); ++j) {
+        if (ranges.empty()) ranges.resize(static_cast<size_t>(args.tensor_count()));
+        ranges[index] = {address, static_cast<size_t>(size), reads, writes};
+        for (size_t j = 0; j < index; ++j) {
             const auto &other = ranges[j];
             if (!other.size || other.fd >= 0 || !(writes || other.writes)) continue;
             // Separate mappings of one Host window can have disjoint virtual addresses.
@@ -382,33 +550,35 @@ std::vector<HostStagingRange> plan_host_staging(
             const auto prev = args.transfer(static_cast<int32_t>(j));
             if (allow_host_none && !nested_orchestration &&
                 ((transfer == TensorTransfer::H2D && !writes && prev == TensorTransfer::NONE) ||
-                 (prev == TensorTransfer::H2D && !other.writes && transfer == TensorTransfer::NONE)))
+                 (prev == TensorTransfer::H2D && !other.writes && transfer == TensorTransfer::NONE))) {
+                ranges[transfer == TensorTransfer::H2D ? index : j].snapshot = true;
                 continue;
+            }
             throw std::invalid_argument("Direct MPI Host tensor staging requires disjoint writable views");
         }
-        if (ranges.empty()) ranges.resize(static_cast<size_t>(args.tensor_count()));
-        ranges[index] = {address, static_cast<size_t>(size), reads, writes};
-        ordinary_size += static_cast<size_t>(size);
     }
-    if (ordinary_size + inline_size > MAX_INLINE_PAYLOAD_BYTES) {
-        for (auto &range : ranges)
-            range.staged = range.size != 0 && range.fd < 0;
-    }
-    return ranges;
+    if (callback && local_host && !sidecar.host_fds.empty()) select_host_imports(args, ranges);
+    if (!ranges.empty()) plan_host_copies(args, sidecar.inline_payload.size(), snapshot_offsets, layout);
+    return layout;
 }
 
-std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload) {
-    ensure(payload.size() <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: frame payload exceeds maximum");
+static std::vector<uint8_t> frame_prefix(const FrameHeader &header, size_t length, std::vector<uint8_t> out = {}) {
+    ensure(length <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: frame payload exceeds maximum");
     ensure((header.flags & ~FRAME_FLAGS_KNOWN) == 0, "remote_wire: unknown frame flags");
-    std::vector<uint8_t> out;
-    out.reserve(FRAME_HEADER_BYTES + payload.size());
+    out.clear();
+    out.reserve(FRAME_HEADER_BYTES + length);
     put_bytes(out, MAGIC, sizeof(MAGIC));
     put_u32(out, static_cast<uint32_t>(header.frame_type));
     put_u64(out, header.session_id);
     put_i32(out, header.worker_id);
     put_u64(out, header.sequence);
-    put_u32(out, static_cast<uint32_t>(payload.size()));
+    put_u32(out, static_cast<uint32_t>(length));
     put_u32(out, header.flags);
+    return out;
+}
+
+std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload) {
+    auto out = frame_prefix(header, payload.size());
     put_bytes(out, payload.data(), payload.size());
     return out;
 }
@@ -825,15 +995,36 @@ CompletionPayload decode_completion(
     return payload;
 }
 
-std::vector<uint8_t> encode_control(const ControlPayload &payload) {
+static void append_control(std::vector<uint8_t> &out, const ControlPayload &payload, size_t trailing_bytes) {
     ensure(valid_control_name(static_cast<uint32_t>(payload.control_name)), "remote_wire: unknown control name");
     ensure(payload.control_version != 0, "remote_wire: control version must be non-zero");
     ensure(payload.command_bytes.size() <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: control payload too large");
-    std::vector<uint8_t> out;
     put_u32(out, static_cast<uint32_t>(payload.control_name));
     put_u32(out, payload.control_version);
-    put_u32(out, static_cast<uint32_t>(payload.command_bytes.size()));
+    put_u32(out, static_cast<uint32_t>(payload.command_bytes.size() + trailing_bytes));
     put_bytes(out, payload.command_bytes.data(), payload.command_bytes.size());
+}
+
+std::vector<uint8_t> encode_control(const ControlPayload &payload) {
+    std::vector<uint8_t> out;
+    append_control(out, payload, 0);
+    return out;
+}
+
+std::vector<uint8_t> encode_control_frame(
+    const FrameHeader &header, const ControlPayload &payload, size_t trailing_bytes, const uint8_t *trailing_data,
+    std::vector<uint8_t> storage
+) {
+    ensure(header.frame_type == FrameType::CONTROL, "remote_wire: expected control frame");
+    ensure(
+        payload.command_bytes.size() <= MAX_FRAME_PAYLOAD_BYTES && trailing_bytes <= MAX_FRAME_PAYLOAD_BYTES,
+        "remote_wire: control payload too large"
+    );
+    auto out =
+        frame_prefix(header, 3 * sizeof(uint32_t) + payload.command_bytes.size() + trailing_bytes, std::move(storage));
+    append_control(out, payload, trailing_bytes);
+    if (trailing_data) put_bytes(out, trailing_data, trailing_bytes);
+    else out.resize(out.size() + trailing_bytes);
     return out;
 }
 
@@ -1139,7 +1330,7 @@ std::vector<uint8_t> encode_control_reply(const ControlReplyPayload &payload) {
 
 ControlReplyPayload decode_control_reply(
     const uint8_t *data, size_t size, uint64_t expected_sequence, ControlName expected_control_name,
-    uint32_t expected_control_version
+    uint32_t expected_control_version, uint8_t *destination, size_t expected_bytes
 ) {
     size_t offset = 0;
     ControlReplyPayload payload;
@@ -1156,9 +1347,13 @@ ControlReplyPayload decode_control_reply(
     uint32_t result_len = get_u32(data, size, offset);
     ensure(result_len <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: control reply result too large");
     ensure_available(size, offset, result_len, "control reply result");
-    payload.result_bytes.assign(data + offset, data + offset + result_len);
-    offset += result_len;
-    ensure(offset == size, "remote_wire: trailing bytes after control reply");
+    ensure(offset + result_len == size, "remote_wire: trailing bytes after control reply");
+    if (!destination && !expected_bytes) {
+        payload.result_bytes.assign(data + offset, data + offset + result_len);
+    } else if (!payload.error_code) {
+        ensure(result_len == expected_bytes, "Host stage chunk size mismatch");
+        if (destination) std::memcpy(destination, data + offset, result_len);
+    }
     return payload;
 }
 

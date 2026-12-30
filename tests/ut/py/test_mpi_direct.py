@@ -49,7 +49,7 @@ from simpler.mpi_direct_topology import (
     load_runtime_manifest_data,
 )
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
-from simpler.orchestrator import Orchestrator
+from simpler.orchestrator import Orchestrator, _callback_frame_for
 from simpler.task_interface import (
     AddressSpace,
     ChipCallable,
@@ -1446,8 +1446,64 @@ def test_subworker_rejects_oversized_inline_input_before_calling_python():
         runtime_mod._execute_subworker_task(lambda _: pytest.fail("oversized input reached callback"), args)
 
 
+@pytest.mark.parametrize(
+    ("generation", "direction", "upload", "copies"),
+    [(6, 3, True, 1), (7, 1, True, 1), (7, 3, False, 1), (7, 3, True, 2)],
+    ids=["stale", "wrong-direction", "incomplete", "alias-writeback-over-limit"],
+)
+def test_subworker_rejects_invalid_stage_before_callback(monkeypatch, generation, direction, upload, copies):
+    from simpler.buffer import remote_sidecar_tensor  # noqa: PLC0415
+
+    monkeypatch.setattr(wire, "MAX_STAGE_BYTES", 4)
+    stage = remote_l3_session._ChunkStage()
+    cmd = wire.ControlName
+    stage.control(cmd.OPEN_HOST_STAGE, struct.pack("<QIIQI", 7, 1, 0, 4, direction))
+    chunk = struct.pack("<QIQI", 7, 0, 0, 4)
+    if upload:
+        stage.control(cmd.WRITE_HOST_STAGE, chunk + b"abcd")
+    flags = wire.HOST_STAGED | wire.HOST_INLINE_WRITEBACK | wire.TENSOR_ARG_PRESENT | (TensorArgType.INOUT.value << 4)
+    desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, generation, 0, 0, flags)
+    tensor = remote_sidecar_tensor((4,), DataType.UINT8.value, 4, 0, 1, 1, AddressSpace.HOST)
+    args = wire.RemoteTaskArgsWire((tensor,) * copies, (wire.RemoteTensorSidecar(True, desc),) * copies, (), b"")
+    with pytest.raises(ValueError, match="writeback" if copies > 1 else "SubWorker stage"):
+        runtime_mod._execute_subworker_task(lambda _: pytest.fail("invalid stage reached callback"), args, stage)
+    with pytest.raises(ValueError, match="readback"):
+        stage.control(cmd.READ_HOST_STAGE, chunk)
+    stage.control(cmd.CLOSE_HOST_STAGE, struct.pack("<Q", 7))
+    assert not stage.views
+
+
+@pytest.mark.parametrize("kind", ["before-open", "after-close", "shared", "short"])
+def test_subworker_requires_matching_host_storage_before_callback(kind):
+    from simpler.buffer import remote_sidecar_tensor  # noqa: PLC0415
+
+    stage = remote_l3_session._SubHostStage(local=False)
+    cmd = wire.ControlName
+    if kind == "after-close":
+        stage.control(cmd.OPEN_HOST_STAGE, struct.pack("<QIIQI", 7, 1, 0, 4, 1))
+        stage.control(cmd.CLOSE_HOST_STAGE, struct.pack("<Q", 7))
+    tensor = remote_sidecar_tensor((4,), DataType.UINT8.value, 4, 0, 1, 1, AddressSpace.HOST)
+    flags = wire.TENSOR_ARG_PRESENT | (TensorArgType.INPUT.value << 4)
+    inline = wire.RemoteTensorDesc(wire.RemoteAddressSpace.HOST_INLINE, 0, 0, 0, 4, 0, 0, 0, 0, 4, flags)
+    desc = inline
+    if kind == "shared":
+        desc = replace(inline, flags=flags | wire.HOST_FD, inline_payload_len=0)
+    elif kind != "short":
+        desc = replace(inline, flags=flags | wire.HOST_STAGED, generation=7, inline_payload_len=0)
+    args = wire.RemoteTaskArgsWire((tensor,), (wire.RemoteTensorSidecar(True, desc),), (), b"")
+    callback = Mock(return_value=None)
+    with pytest.raises(ValueError, match="inline Host"):
+        runtime_mod._execute_subworker_task(callback, args, stage)
+    callback.assert_not_called()
+    args = replace(args, remote_desc=(wire.RemoteTensorSidecar(True, inline),), inline_payload=b"abcd")
+    assert runtime_mod._execute_subworker_task(callback, args, stage) == b""
+    callback.assert_called_once()
+
+
 def _update_subworker_host_views(args):
-    first, second, output, overlap = args
+    first, second, output, overlap, *tail = args
+    if tail:
+        assert tail[0].buffer.readonly
     assert overlap.buffer.readonly
     assert (struct.unpack_from("B", overlap.buffer)[0], struct.unpack_from("B", overlap.buffer, 4995)[0]) == (3, 42)
     assert first.byte_offset == 0
@@ -1497,13 +1553,9 @@ def _cpu_subworker_transport_case(*, automatic, platform, transport, mpi):
                 orch.submit_sub(handle, run_args)
 
             submit_entry = worker.register(submit, kind="orch")
-            if mpi:
-                with pytest.raises(ValueError, match='1 MiB per-task.*transport="mailbox"'):
-                    worker.run(submit_entry, args=args)
-            else:
-                worker.run(submit_entry, args=args)
+            worker.run(submit_entry, args=args)
             with large.host_view() as view:
-                assert struct.unpack_from("<q", view, limit) == (31 if mpi else 33,)
+                assert struct.unpack_from("<q", view, limit) == (33,)
 
             with small.host_view() as view:
                 struct.pack_into("<q", view, 0, 17)
@@ -1530,15 +1582,9 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
         worker.init()
         assert worker._mpi_direct_session is not None
         assert not worker._sub_shms
-        host = worker.create_buffer(40)
-        oversize = worker.create_buffer(wire.MAX_INLINE_PAYLOAD_BYTES + 8)
+        size = 40 if automatic else wire.MAX_INLINE_PAYLOAD_BYTES + 1
+        host = worker._create_exportable_host_buffer(size)
         try:
-            oversized_args = TaskArgs()
-            oversized_args.add_tensor(oversize.tensor((1,), DataType.INT64, byte_offset=wire.MAX_INLINE_PAYLOAD_BYTES))
-            with pytest.raises(ValueError, match="1 MiB per-task"):
-                worker.run(
-                    worker.register(lambda orch, _args, _cfg: orch.submit_sub(update, oversized_args), kind="orch")
-                )
             with host.host_view() as data:
                 struct.pack_into("<5q", data, 0, 3, 5, -7, 19, -11)
 
@@ -1561,6 +1607,8 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
                 )
                 view = worker.make_tensor_arg(overlap, shapes=(1000,) * 5, dtype=DataType.UINT8, strides=(1,) * 5)
                 args.add_tensor(view, TensorArgType.INPUT, no_dep=True)
+                if not automatic:
+                    args.add_tensor(host.tensor((1,), DataType.UINT8, byte_offset=size - 1), TensorArgType.INPUT)
                 args.add_scalar(fail)
                 orch.submit_sub(update, args)
                 if nested and not fail:
@@ -1586,8 +1634,407 @@ def _subworker_host_copy_case(*, nested, platform, automatic=False):
             with host.host_view() as data:
                 assert struct.unpack_from("<5q", data) == (3, 13 if nested else 11, 17, 19, 23)
         finally:
-            worker.release_buffer(oversize)
             worker.release_buffer(host)
+
+
+def _update_sparse_sub_view(args):
+    view = args[0]
+    with view.buffer as data:
+        stride = view.strides[0]
+        assert view.byte_offset == 17
+        assert (data[0], data[1], data[stride]) == (3, 0, 5)
+        data[0], data[1], data[stride] = 7, 11, 13
+    if args.scalar(0):
+        raise ValueError("injected sparse SUB failure")
+
+
+def _sparse_subworker_case():
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        handle = worker.register(_update_sparse_sub_view, kind="sub")
+        worker.init()
+        stride = 16 << 20
+        host = worker._create_exportable_host_buffer(stride + 18)
+        try:
+            with host.host_view() as data:
+                data[17], data[18], data[-1] = 3, 19, 5
+
+            def graph(orch, run_args, _cfg):
+                args = TaskArgs()
+                tensor = host.tensor((2,), DataType.UINT8, strides=(stride,), byte_offset=17)
+                args.add_tensor(tensor, TensorArgType.INOUT)
+                args.add_scalar(run_args.scalar(0))
+                orch.submit_sub(handle, args)
+
+            entry = worker.register(graph, kind="orch")
+            fail = TaskArgs()
+            fail.add_scalar(1)
+            with pytest.raises(RuntimeError, match="injected sparse SUB failure"):
+                worker.run(entry, args=fail)
+            with host.host_view() as data:
+                assert (data[17], data[18], data[-1]) == (3, 19, 5)
+            retry = TaskArgs()
+            retry.add_scalar(0)
+            worker.run(entry, args=retry)
+            with host.host_view() as data:
+                assert (data[17], data[18], data[-1]) == (7, 19, 13)
+        finally:
+            worker.release_buffer(host)
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_sparse_view_preserves_prefix_and_gaps_after_failure(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_sparse_subworker_case()")
+
+
+def _check_sub_directions(args):
+    source, target = args
+    assert source.buffer.readonly and not target.buffer.readonly
+    assert struct.unpack_from("<Q", source.buffer) == (7,)
+    struct.pack_into("<Q", target.buffer, 0, 11)
+
+
+def _check_sub_gap(args):
+    with args[0].buffer.cast("B") as source, args[1].buffer.cast("B") as target:
+        assert source.readonly and not target.readonly
+        if args[0].shapes[0] == 2:
+            assert (source[0], source[-1]) == (7, 9)
+            target[0] = 11
+        else:
+            # Even a raw write into the writable view's gap must not change INPUT.
+            assert source[0] == 11
+            target[:] = b"abc"
+
+
+def _subworker_gap_case():
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        handle = worker.register(_check_sub_gap, kind="sub")
+        worker.init()
+        stride = wire.MAX_STAGE_BYTES
+        host = worker.create_buffer(stride + 1)
+        try:
+            with host.host_view() as data:
+                data[0], data[-1] = 7, 9
+
+            def graph(orch, _args, _cfg):
+                # The one writable byte lies between the two INPUT elements.
+                # Copying the read view would exceed the staging limit.
+                source = host.tensor((2,), DataType.UINT8, strides=(stride,))
+                for offset in (stride, 1):
+                    args = TaskArgs()
+                    args.add_tensor(source, TensorArgType.INPUT)
+                    args.add_tensor(host.tensor((1,), DataType.UINT8, byte_offset=offset), TensorArgType.INOUT)
+                    if offset == stride:
+                        with pytest.raises(ValueError, match="INPUT"):
+                            orch.submit_sub(handle, args)
+                    else:
+                        orch.submit_sub(handle, args)
+
+                inverse = TaskArgs()
+                inverse.add_tensor(host.tensor((1,), DataType.UINT8, byte_offset=1), TensorArgType.INPUT)
+                inverse.add_tensor(host.tensor((2,), DataType.UINT8, strides=(2,)), TensorArgType.INOUT)
+                orch.submit_sub(handle, inverse)
+
+            worker.run(worker.register(graph, kind="orch"))
+            with host.host_view() as data:
+                assert bytes(data[:3]) == b"a\x0bc"
+                assert data[-1] == 9
+        finally:
+            worker.release_buffer(host)
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_shares_sparse_input_and_protects_writable_gaps(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_subworker_gap_case()")
+
+
+def _subworker_direction_case():
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(2)])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        handle = worker.register(_check_sub_directions, kind="sub")
+        worker.init()
+        limit = wire.MAX_INLINE_PAYLOAD_BYTES
+        buffers = [worker.create_buffer(limit + extra) for extra in (0, 64)]
+        try:
+
+            def member(buf, *, conflict, strided):
+                args = TaskArgs()
+                if strided:
+                    source = buf.tensor((2,), DataType.UINT64, strides=(2,), byte_offset=buf.nbytes - 24)
+                    offset = buf.nbytes - (8 if conflict else 16)
+                else:
+                    source = buf.tensor((buf.nbytes if conflict else buf.nbytes - 8,), DataType.UINT8)
+                    offset = buf.nbytes - 8
+                args.add_tensor(source, TensorArgType.INPUT)
+                args.add_tensor(buf.tensor((1,), DataType.UINT64, byte_offset=offset), TensorArgType.INOUT, no_dep=True)
+                return args
+
+            def graph(orch, run_args, _cfg):
+                strided = bool(run_args.scalar(0))
+                valid = [member(buf, conflict=False, strided=strided) for buf in buffers]
+                for index, buf in enumerate(buffers):
+                    invalid = member(buf, conflict=True, strided=strided)
+                    with pytest.raises(ValueError, match="INPUT"):
+                        orch.submit_sub(handle, invalid)
+                    group = valid.copy()
+                    group[index] = invalid
+                    with pytest.raises(ValueError, match="INPUT"):
+                        orch.submit_sub_group(handle, group)
+                frame = _callback_frame_for(worker)
+                assert frame is not None and not frame.has_submitted_task
+                resources = worker._building_run_resources
+                assert resources is not None and not resources.mpi_host_views
+                orch.submit_sub_group(handle, valid)
+
+            entry = worker.register(graph, kind="orch")
+            for strided in (False, True):
+                for buf in buffers:
+                    with buf.host_view() as view:
+                        struct.pack_into("<Q", view, 0, 7)
+                        struct.pack_into("<3Q", view, buf.nbytes - 24, 7, 8, 9)
+                args = TaskArgs()
+                args.add_scalar(int(strided))
+                worker.run(entry, args=args)
+                for buf in buffers:
+                    with buf.host_view() as view:
+                        expected = (7, 11, 9) if strided else (7, 8, 11)
+                        assert struct.unpack_from("<3Q", view, buf.nbytes - 24) == expected
+        finally:
+            for buf in buffers:
+                worker.release_buffer(buf)
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_checks_elements_before_group_admission(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_subworker_direction_case()")
+
+
+def _subworker_budget_rejection_case():
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub") for _ in range(5)])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        handle = worker.register(_increment_subworker_host_value, kind="sub")
+        worker.init()
+        large = worker._create_exportable_host_buffer(wire.MAX_STAGE_BYTES + 8)
+        small = worker.create_buffer(8)
+
+        def member(buf, offset):
+            args = TaskArgs()
+            args.add_tensor(buf.tensor((1,), DataType.INT64, byte_offset=offset), TensorArgType.INOUT)
+            return args
+
+        def graph(orch, _args, _cfg):
+            last = member(large, wire.MAX_STAGE_BYTES - 8)
+            over = member(large, wire.MAX_STAGE_BYTES)
+            valid = member(small, 0)
+            with pytest.raises(ValueError, match="512 MiB"):
+                orch.submit_sub(handle, over)
+            with pytest.raises(ValueError, match="512 MiB"):
+                orch.submit_sub_group(handle, [valid] * 4 + [over])
+            with pytest.raises(ValueError, match="staging budget"):
+                orch.submit_sub_group(handle, [last] * 5)
+            too_many = member(small, 0)
+            for _ in range(wire.MAX_SCALARS):
+                valid.add_scalar(0)
+                too_many.add_scalar(0)
+            too_many.add_scalar(0)
+            with pytest.raises(ValueError, match="scalar count"):
+                orch.submit_sub_group(handle, [valid, too_many])
+            resources = worker._building_run_resources
+            assert resources is not None
+            assert not resources.touched_identities
+            assert not resources.mpi_host_views
+            frame = _callback_frame_for(worker)
+            assert frame is not None and not frame.has_submitted_task
+            orch.submit_sub(handle, valid)
+
+        run = worker.submit(worker.register(graph, kind="orch"))
+        try:
+            worker.release_buffer(large)
+        finally:
+            run.wait()
+        with small.host_view() as data:
+            assert struct.unpack_from("<q", data) == (2,)
+        worker.release_buffer(small)
+
+
+@pytest.mark.direct_mpi
+def test_mpi_subworker_rejects_budget_before_pinning_or_admission(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_subworker_budget_rejection_case()")
+
+
+def _share_or_copy(args):
+    with args[0].buffer.cast("B") as shared, args[1].buffer.cast("B") as private:
+        assert shared[0] == private[0] == 7
+        shared[0] = private[0] = 31
+        if args.scalar(0):
+            raise ValueError("injected mixed SUB failure")
+
+
+def _mark_dependent(args):
+    args[0].buffer.cast("B")[0] = 99
+
+
+def _mixed_sub_storage_case():
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub")])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        fn = worker.register(_share_or_copy, kind="sub")
+        dependent = worker.register(_mark_dependent, kind="sub")
+        worker.init()
+        offset = wire.MAX_STAGE_BYTES + 7
+        host = worker.create_buffer(offset + 1)
+        try:
+            for n in (8, 16 << 20):
+                copy = worker._create_exportable_host_buffer(n)
+                try:
+
+                    def graph(orch, run_args, _cfg, copy=copy, n=n):
+                        args = TaskArgs()
+                        args.add_tensor(host.tensor((1,), DataType.UINT8, byte_offset=offset), TensorArgType.INOUT)
+                        args.add_tensor(copy.tensor((n,), DataType.UINT8), TensorArgType.INOUT)
+                        args.add_scalar(run_args.scalar(0))
+                        orch.submit_sub(fn, args)
+                        if run_args.scalar(0):
+                            after = TaskArgs()
+                            after.add_tensor(host.tensor((1,), DataType.UINT8, byte_offset=offset), TensorArgType.INOUT)
+                            orch.submit_sub(dependent, after)
+
+                    entry = worker.register(graph, kind="orch")
+                    with copy.host_view() as data:
+                        data[0] = 7
+                    for fail in (1, 0):
+                        with host.host_view() as data:
+                            data[offset] = 7
+                        args = TaskArgs()
+                        args.add_scalar(fail)
+                        if fail:
+                            with pytest.raises(RuntimeError, match="injected mixed SUB failure"):
+                                worker.run(entry, args=args)
+                        else:
+                            worker.run(entry, args=args)
+                        with host.host_view() as data:
+                            assert data[offset] == 31
+                        with copy.host_view() as data:
+                            assert data[0] == (7 if fail else 31)
+                finally:
+                    worker.release_buffer(copy)
+        finally:
+            worker.release_buffer(host)
+
+
+@pytest.mark.direct_mpi
+def test_sub_mixed_shared_and_private_failure(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_mixed_sub_storage_case()")
+
+
+def _check_and_fill_subworker(args):
+    data = args[0].buffer.cast("B")
+    assert bytes(data) == b"\x11" * len(data)
+    data[:] = b"\x22" * len(data)
+    if args.scalar(0):
+        raise ValueError("injected large SUB failure")
+
+
+def _large_subworker_group_case(size=16 << 20):
+    spec = WorkerSpec(3, children=[WorkerSpec(kind="sub", worker_id=i) for i in (8, 3)])
+    with Worker(spec, platform="a2a3sim", transport="mpi") as worker:
+        handle = worker.register(_check_and_fill_subworker, kind="sub")
+        worker.init()
+        buffers = [worker.create_buffer(n) for n in (wire.MAX_INLINE_PAYLOAD_BYTES, size)]
+        try:
+            members = []
+            for buf in buffers:
+                with buf.host_view() as data:
+                    data[:] = b"\x11" * buf.nbytes
+                args = TaskArgs()
+                args.add_tensor(buf.tensor((buf.nbytes,), DataType.UINT8), TensorArgType.INOUT)
+                args.add_scalar(0)
+                members.append(args)
+            large = buffers[1]
+            fail = TaskArgs()
+            fail.add_tensor(large.tensor((large.nbytes,), DataType.UINT8), TensorArgType.INOUT)
+            fail.add_scalar(1)
+            with pytest.raises(RuntimeError, match="injected large SUB failure"):
+                worker.run(
+                    worker.register(lambda orch, _args, _cfg: orch.submit_sub(handle, fail, worker=3), kind="orch")
+                )
+            with large.host_view() as data:
+                assert bytes(data) == b"\x22" * large.nbytes
+                data[:] = b"\x11" * large.nbytes
+            worker.run(worker.register(lambda orch, _args, _cfg: orch.submit_sub_group(handle, members), kind="orch"))
+            for buf in buffers:
+                with buf.host_view() as data:
+                    assert bytes(data) == b"\x22" * buf.nbytes
+        finally:
+            for buf in buffers:
+                worker.release_buffer(buf)
+
+
+@pytest.mark.direct_mpi
+@pytest.mark.parametrize("size", [2 << 20, 16 << 20])
+def test_mpi_subworker_mixed_group_after_large_failure(require_mpi, size):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case(f"_large_subworker_group_case({size})")
+
+
+def _forward_large_group(orch, args, _cfg):
+    members = []
+    for i in range(args.tensor_count()):
+        member = TaskArgs()
+        member.add_tensor(args.tensor(i), TensorArgType.INOUT)
+        member.add_scalar(int(args.scalar(0) == i))
+        members.append(member)
+    orch.submit_sub_group(args.handle(0), members)
+
+
+def _nested_large_group_case():
+    ids = list(range(4))
+    stage = WorkerSpec(3, name="stage", children=[WorkerSpec(kind="sub") for _ in ids])
+    with Worker(WorkerSpec(4, children=[stage]), platform="a2a3sim", transport="mpi") as worker:
+        scope = worker.child("stage")
+        update = scope.register(_check_and_fill_subworker, kind="sub")
+        forward = scope.register("tests.ut.py.test_mpi_direct:_forward_large_group", kind="orch")
+        worker.init()
+        buffers = [worker.create_buffer((5 + i) << 20) for i in ids]
+        try:
+
+            def graph(orch, _args, cfg):
+                child = TaskArgs()
+                for buf in buffers:
+                    child.add_tensor(buf.tensor((buf.nbytes,), DataType.UINT8), TensorArgType.INOUT)
+                child.add_handle(update)
+                child.add_scalar(failed)
+                orch.submit_next_level(forward, child, cfg, worker=0)
+
+            entry = worker.register(graph, kind="orch")
+            for failed in (0, len(ids), 3, len(ids)):
+                for buf in buffers:
+                    with buf.host_view() as data:
+                        data[:] = b"\x11" * buf.nbytes
+                if failed < len(ids):
+                    with pytest.raises(RuntimeError, match="injected large SUB failure"):
+                        worker.run(entry)
+                    with buffers[failed].host_view() as data:
+                        assert bytes(data) == b"\x22" * len(data)
+                else:
+                    worker.run(entry)
+                    for buf in buffers:
+                        with buf.host_view() as data:
+                            assert bytes(data) == b"\x22" * len(data)
+        finally:
+            for buf in buffers:
+                worker.release_buffer(buf)
+
+
+@pytest.mark.direct_mpi
+def test_nested_large_group_reuses_routes_after_member_failure(require_mpi):
+    require_mpi(native=True, default_mpich=True)
+    _run_mpi_subworker_case("_nested_large_group_case()")
 
 
 def _a5_subworker_pool_case(directory):
@@ -1640,7 +2087,7 @@ def _subworker_disconnect_case():
     try:
         target = worker.register(_exit_after_subworker_update, children=[worker.topology.subworkers[1]])
         worker.init()
-        host = worker.create_buffer(8)
+        host = worker._create_exportable_host_buffer(8)
         try:
             with host.host_view() as data:
                 struct.pack_into("<q", data, 0, 41)
@@ -1800,7 +2247,7 @@ def test_mpi_subworker_writes_back_private_file_views_only_on_success(tmp_path, 
         pytest.param("a2a3sim", "mailbox", False, id="mailbox-override"),
     ],
 )
-def test_cpu_subworker_default_transport_and_host_limit(automatic, platform, transport, mpi, require_mpi):
+def test_cpu_subworker_default_transport_and_large_offset(automatic, platform, transport, mpi, require_mpi):
     if mpi:
         require_mpi(native=True, default_mpich=True)
     _run_mpi_subworker_case(
@@ -1834,10 +2281,10 @@ def _rejected_sub_submission_case(directory, grouped):
     ):
         handle = worker.register(transfer, kind="sub")
         worker.init()
-        limit = wire.MAX_INLINE_PAYLOAD_BYTES
+        limit = wire.MAX_STAGE_BYTES
         active = worker.create_buffer(8)
         unused = worker.create_buffer(8)
-        large = worker.create_buffer(limit + 8)
+        large = worker._create_exportable_host_buffer(limit + 8)
 
         def graph(orch, _args, _config):
             command = task_args(dict(result=str(root / "result"), value=3, gate=str(gate)))
@@ -1852,21 +2299,21 @@ def _rejected_sub_submission_case(directory, grouped):
             first.add_tensor(unused.tensor((1,), DataType.INT64), TensorArgType.INPUT)
             last = TaskArgs() if grouped else first
             last.add_tensor(large.tensor((1,), DataType.INT64, byte_offset=limit), TensorArgType.INPUT)
-            with pytest.raises(ValueError, match="1 MiB per-task"):
+            with pytest.raises(ValueError, match="512 MiB"):
                 if grouped:
                     orch.submit_sub_group(handle, [first, last])
                 else:
                     orch.submit_sub(handle, first)
 
-        run = worker.submit(worker.register(graph, kind="orch"))
         try:
+            run = worker.submit(worker.register(graph, kind="orch"))
             worker.release_buffer(unused)
             worker.release_buffer(large)
             with pytest.raises(BufferError, match="live CPU exports"):
                 active.close()
         finally:
             release.write(b"x")
-            run.result()
+        run.result()
         worker.release_buffer(active)
 
 
@@ -2074,7 +2521,7 @@ def test_executor_drains_queued_cancels_during_task_before_first_heartbeat(monke
     waits = Mock(wraps=channel._health_activity.wait)
     monkeypatch.setattr(channel._health_activity, "wait", waits)
 
-    def receive(_mpi, _world, _source, tag=None):
+    def receive(_mpi, _world, _source, tag=None, _frames=None):
         if tag is None:
             return SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG), task
         return (None, pending.pop(0)) if pending else None
@@ -2237,7 +2684,7 @@ def test_health_timeout_is_independent_of_native_command_timeout():
 def _copy_window_bytes(args):
     source, *owner_views, target = args
     assert source.buffer.readonly
-    assert source.byte_offset == target.byte_offset == 1
+    assert source.byte_offset == target.byte_offset == args.scalar(1) + 1
     assert struct.unpack_from("BB", source.buffer) == (2, 3)
     struct.pack_into("<H", target.buffer, 0, struct.unpack_from("<H", source.buffer)[0])
     assert struct.unpack_from("BB", source.buffer) == (2, 3)
@@ -2252,12 +2699,12 @@ def _forward_peer_windows(orch, args, _config):
     source, target = args.tensor(0), args.tensor(args.tensor_count() - 1)
     assert source.buffer.access == AccessMode.READ and target.buffer.access == AccessMode.WRITE
     assert args.tag(args.tensor_count() - 1) == TensorArgType.OUTPUT_EXISTING
-    assert source.buffer.nbytes == target.buffer.nbytes == 4
-    assert source.byte_offset == target.byte_offset == 1
+    assert source.buffer.nbytes == target.buffer.nbytes == args.scalar(1) + 4
+    assert source.byte_offset == target.byte_offset == args.scalar(1) + 1
     windows = orch._worker._mpi_host_windows
     origin = windows[source.buffer.identity].origin
     assert (source.buffer.window_origin, target.buffer.window_origin) == (1, args.scalar(0))
-    assert origin[2:] == (0, 10)
+    assert origin[2:] == (0, args.scalar(1) + 10)
     assert windows[target.buffer.identity].origin == origin
     orch.set_tensor_data(target, (0,), 2)
     if args.tensor_count() == 3:
@@ -2289,13 +2736,17 @@ def _forward_peer_windows(orch, args, _config):
     if args.tensor_count() == 3:
         child.add_tensor(args.tensor(1), TensorArgType.INPUT)
     child.add_tensor(target, TensorArgType.OUTPUT_EXISTING)
+    child.add_scalar(target.buffer.window_origin)
+    child.add_scalar(args.scalar(1))
     orch.submit_sub(copy, child, worker=15)
 
 
 @pytest.mark.direct_mpi
 @pytest.mark.parametrize("owner_id", [0, 1])
-@pytest.mark.parametrize("dst_start", [5, 3], ids=["disjoint", "overlapping-windows"])
-def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, dst_start):
+@pytest.mark.parametrize(
+    ("dst_start", "pad"), [(5, 0), (3, 0), (3, 1 << 20)], ids=["disjoint", "overlap", "chunked-overlap"]
+)
+def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, dst_start, pad):
     require_mpi(native=True, default_mpich=True)
     with Worker(WorkerSpec(4, children=[_cpu_stage(), _cpu_stage(15)]), platform="a2a3sim", transport="mpi") as worker:
         copy = worker.register(_copy_window_bytes, kind="sub", level=2)
@@ -2303,17 +2754,20 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
             "tests.ut.py.test_mpi_direct:_forward_peer_windows", kind="orch"
         )
         worker.init()
-        owner = worker.remote_malloc(worker=owner_id, nbytes=10)
-        data = (ctypes.c_ubyte * 10)(*range(10))
-        worker.remote_copy_to(owner, data, 10)
-        src = worker.remote_import(worker.remote_export(owner, offset=1, nbytes=4), worker=1, access="read")
-        dst = worker.remote_import(worker.remote_export(owner, offset=dst_start, nbytes=4), worker=1, access="write")
+        owner = worker.remote_malloc(worker=owner_id, nbytes=pad + 10)
+        data = (ctypes.c_ubyte * (pad + 10))()
+        data[pad:] = range(10)
+        worker.remote_copy_to(owner, data, len(data))
+        src = worker.remote_import(worker.remote_export(owner, offset=1, nbytes=pad + 4), worker=1, access="read")
+        dst = worker.remote_import(
+            worker.remote_export(owner, offset=dst_start, nbytes=pad + 4), worker=1, access="write"
+        )
 
         def dispatch(orch, _args, config):
-            source = RemoteTensorRef(src, offset=1, shape=(2,), dtype=DataType.UINT8)
+            source = RemoteTensorRef(src, offset=pad + 1, shape=(2,), dtype=DataType.UINT8)
             if dst_start == 3:
-                # Owner byte 3 belongs to both imports. Only the actual Tensor views must be disjoint.
-                conflict = RemoteTensorRef(dst, offset=0, shape=(2,), dtype=DataType.UINT8)
+                # Owner byte pad + 3 belongs to both imports. Only the actual Tensor views must be disjoint.
+                conflict = RemoteTensorRef(dst, offset=pad, shape=(2,), dtype=DataType.UINT8)
                 operands = [(source, TensorArgType.INPUT), (conflict, TensorArgType.OUTPUT_EXISTING)]
                 for order in (operands, reversed(operands)):
                     invalid = TaskArgs()
@@ -2327,21 +2781,22 @@ def test_forward_windows_of_one_allocation_to_subworker(require_mpi, owner_id, d
             task = TaskArgs()
             task.add_tensor(source)
             if owner_id == 1:
-                task.add_tensor(RemoteTensorRef(owner, offset=2, shape=(2,), dtype=DataType.UINT8))
+                task.add_tensor(RemoteTensorRef(owner, offset=pad + 2, shape=(2,), dtype=DataType.UINT8))
             task.add_tensor(
-                RemoteTensorRef(dst, offset=1, shape=(2,), dtype=DataType.UINT8), TensorArgType.OUTPUT_EXISTING
+                RemoteTensorRef(dst, offset=pad + 1, shape=(2,), dtype=DataType.UINT8), TensorArgType.OUTPUT_EXISTING
             )
             task.add_handle(copy)
             task.add_scalar(dst_start)
+            task.add_scalar(pad)
             orch.submit_next_level(forward, task, config, worker=1)
 
         worker.run(worker.register(dispatch, kind="orch"))
         worker.remote_release_import(src)
         worker.remote_release_import(dst)
-        worker.remote_copy_from(owner, data, 10)
+        worker.remote_copy_from(owner, data, len(data))
         expected = list(range(10))
         expected[dst_start + 1 : dst_start + 3] = [2, 3]
-        assert list(data) == expected
+        assert bytes(data) == bytes(pad) + bytes(expected)
         worker.remote_free(owner)
 
 

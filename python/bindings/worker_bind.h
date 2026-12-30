@@ -51,6 +51,8 @@
 #include "ring.h"
 #include "mpi_direct_transport.h"
 #include "orchestrator.h"
+#include "remote_endpoint.h"
+#include "remote_wire.h"
 #include "types.h"
 #include "worker.h"
 #include "worker_manager.h"
@@ -91,6 +93,7 @@ public:
 
     const void *data() const { return view_.buf; }
     Py_ssize_t size() const { return view_.len; }
+    bool readonly() const { return view_.readonly != 0; }
 
 private:
     Py_buffer view_{};
@@ -238,6 +241,13 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
         sidecar.host_fds.push_back(nb::cast<int>(fd));
     }
     return sidecar;
+}
+
+inline std::vector<RemoteTaskArgsSidecar> sub_host_sidecars(std::vector<std::vector<int>> fds) {
+    std::vector<RemoteTaskArgsSidecar> sidecars(fds.size());
+    for (size_t i = 0; i < fds.size(); ++i)
+        sidecars[i].host_fds = std::move(fds[i]);
+    return sidecars;
 }
 
 inline std::vector<RemoteTaskArgsSidecar> parse_remote_task_args_sidecars(nb::handle obj) {
@@ -545,24 +555,39 @@ inline void bind_worker(nb::module_ &m) {
             "workers= selects one exact stable NEXT_LEVEL worker id per member."
         )
         .def(
+            "_validate_sub_hosts",
+            [](Orchestrator &self, const std::vector<TaskArgs> &members, std::vector<std::vector<int>> fds,
+               std::optional<int32_t> worker) {
+                auto sidecars = sub_host_sidecars(std::move(fds));
+                self.plan_sub_hosts(members, worker, sidecars);
+            },
+            nb::arg("members"), nb::arg("host_fds"), nb::arg("worker") = nb::none()
+        )
+        .def(
             "submit_sub",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
-               const TaskArgs &args, std::optional<int32_t> worker, std::shared_ptr<TaskCompletion> completion) {
+               const TaskArgs &args, std::optional<int32_t> worker, std::shared_ptr<TaskCompletion> completion,
+               std::vector<std::vector<int>> fds) {
                 self.submit_sub(
-                    make_callable_identity(digest, kind, target_namespace), args, worker, std::move(completion)
+                    make_callable_identity(digest, kind, target_namespace), args, worker, std::move(completion),
+                    sub_host_sidecars(std::move(fds))
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args"),
             nb::arg("worker") = nb::none(), nb::arg("completion").none() = nb::none(),
+            nb::arg("host_fds") = std::vector<std::vector<int>>{},
             "Submit a SUB task by registered callable digest. Tags drive dependency inference."
         )
         .def(
             "submit_sub_group",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
-               const std::vector<TaskArgs> &args_list) {
-                self.submit_sub_group(make_callable_identity(digest, kind, target_namespace), args_list);
+               const std::vector<TaskArgs> &args_list, std::vector<std::vector<int>> fds) {
+                self.submit_sub_group(
+                    make_callable_identity(digest, kind, target_namespace), args_list, sub_host_sidecars(std::move(fds))
+                );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args_list"),
+            nb::arg("host_fds") = std::vector<std::vector<int>>{},
             "Submit a group of SUB tasks: N args -> N workers, 1 DAG node."
         )
         .def(
@@ -1122,14 +1147,16 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"),
             "Send a Global CommDomain or delegated Region control to a Direct MPI endpoint."
         )
+        .def("set_sub_host_socket", &Worker::set_sub_host_socket)
         .def(
             "local_host_control",
-            [](Worker &self, int worker_id, uint32_t name, nb::bytes command) {
+            [](Worker &self, int worker_id, uint32_t name, nb::bytes command, bool sub) {
                 const auto *begin = reinterpret_cast<const uint8_t *>(command.c_str());
                 const std::vector<uint8_t> data(begin, begin + command.size());
                 nb::gil_scoped_release release;
-                self.local_host_control(worker_id, static_cast<remote_l3::ControlName>(name), data);
-            }
+                return self.local_host_control(worker_id, static_cast<remote_l3::ControlName>(name), data, sub);
+            },
+            nb::arg("worker_id"), nb::arg("name"), nb::arg("command"), nb::arg("sub") = false
         )
         .def(
             "remote_l2_memory_control",

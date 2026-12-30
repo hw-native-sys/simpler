@@ -467,13 +467,19 @@ void DirectedSubReadyQueues::push_single(int32_t worker_id, RunId run_id, TaskSl
     }
 }
 
-bool DirectedSubReadyQueues::try_pop_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out) {
+bool DirectedSubReadyQueues::try_front_single(int32_t worker_id, std::optional<RunId> run_id, TaskSlot &out) {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = pending_.find(worker_id);
     if (it == pending_.end()) return false;
-    const bool found = run_id ? it->second.try_pop(*run_id, out) : it->second.try_pop(out);
+    return run_id ? it->second.try_front(*run_id, out) : it->second.try_front(out);
+}
+
+bool DirectedSubReadyQueues::pop_single_if_front(int32_t worker_id, std::optional<RunId> run_id, TaskSlot expected) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = pending_.find(worker_id);
+    if (it == pending_.end() || !it->second.pop_if_front(run_id, expected)) return false;
     if (it->second.empty()) pending_.erase(it);
-    return found;
+    return true;
 }
 
 std::vector<int32_t> DirectedSubReadyQueues::pending_worker_ids() const {

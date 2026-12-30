@@ -14,6 +14,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -52,19 +53,59 @@ inline constexpr uint64_t tensor_arg_flags(TensorArgType tag, TensorTransfer tra
            (static_cast<uint64_t>(tag) << TENSOR_TAG_SHIFT);
 }
 
+// Optional OPEN_HOST_STAGE reply bits, valid only for this allocation.
+inline constexpr uint8_t STAGE_ZEROED = 1;
+inline constexpr uint8_t STAGE_RECLAIM = 2;
+inline constexpr uint8_t STAGE_CAPS = STAGE_ZEROED | STAGE_RECLAIM;
+
+struct HostStageLimit : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 struct HostStagingRange {
     uintptr_t address{0};
     size_t size{0};
     bool reads{false};
     bool writes{false};
-    bool staged{false};
     int fd{-1};
+    bool snapshot{false};
+    size_t offset{0};
 };
 
-// Validate the local views without reading them. The scheduler copies inputs once ready.
-std::vector<HostStagingRange> plan_host_staging(
+// Callbacks expose original byte offsets. Worker buffers start at the copied
+// view. Both layouts merge overlapping storage and exclude shared FDs.
+enum class HostViewLayout { COMPACT, PRESERVE_OFFSETS };
+struct HostCopyLayout {
+    struct Backing {
+        const BufferDescriptor &descriptor;
+        const CanonicalIdentity &storage;
+        uint64_t origin;
+        size_t size;
+        size_t inline_offset{0};
+        uint8_t *base{nullptr};
+        size_t region{0};
+        int32_t tensor_index{0};
+    };
+    struct Region {
+        uint32_t first{UINT32_MAX};
+        size_t begin{SIZE_MAX};
+        size_t end{0};
+    };
+    std::vector<HostStagingRange> ranges;
+    HostViewLayout view_layout{HostViewLayout::COMPACT};
+    std::vector<Region> regions;
+    size_t stage_bytes{0};
+    std::vector<Backing> backings;
+    std::vector<size_t> mapping;
+    size_t arena_size{0};
+};
+
+// Validate without reading inputs. Program preflight can supply final heap
+// offsets, with UINT64_MAX for views that keep their original storage.
+HostCopyLayout plan_host_staging(
     const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool nested_orchestration, bool allow_host_none,
-    bool local_host
+    bool local_host, HostViewLayout view_layout = HostViewLayout::COMPACT,
+    const std::vector<uint64_t> &snapshot_offsets = {}
 );
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
@@ -140,6 +181,10 @@ enum class ControlName : uint32_t {
     IMPORT_HOST_FD = 48,
     RELEASE_HOST_FD = 49,
     ALLOC_SHARED_L2_DEVICE_BUFFER = 50,
+    OPEN_HOST_INOUT = 51,
+    CLOSE_HOST_INOUT = 52,
+    TAKE_HOST_CHUNK = 53,
+    ZERO_HOST_RANGE = 55,
 };
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;
@@ -282,6 +327,10 @@ CompletionPayload decode_completion(
 );
 
 std::vector<uint8_t> encode_control(const ControlPayload &payload);
+std::vector<uint8_t> encode_control_frame(
+    const FrameHeader &header, const ControlPayload &payload, size_t trailing_bytes,
+    const uint8_t *trailing_data = nullptr, std::vector<uint8_t> storage = {}
+);
 ControlPayload decode_control(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_register_callable_command(
@@ -306,9 +355,12 @@ std::vector<uint8_t> encode_release_import_request(const ReleaseImportRequest &r
 ReleaseImportRequest decode_release_import_request(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_control_reply(const ControlReplyPayload &payload);
+// With a private destination, validate the entire reply and copy exactly once on success.
+// With a positive expected size, validate the exact result at the end of the
+// supplied frame. A null destination leaves that result in the caller's frame.
 ControlReplyPayload decode_control_reply(
     const uint8_t *data, size_t size, uint64_t expected_sequence, ControlName expected_control_name,
-    uint32_t expected_control_version
+    uint32_t expected_control_version, uint8_t *destination = nullptr, size_t expected_bytes = 0
 );
 
 class OrderedCommandLane {

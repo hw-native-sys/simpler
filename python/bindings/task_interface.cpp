@@ -3329,6 +3329,28 @@ NB_MODULE(_task_interface, m) {
             "__getitem__", &index_tensor, nb::arg("key"),
             "Return a view over the same Buffer using integer indices, positive-step slices and ellipsis."
         )
+        .def(
+            "_with_mpi_host_pin",
+            [](Tensor view, nb::handle pin, const CanonicalIdentity &identity) {
+                auto &desc = view.buffer;
+                const auto kind = static_cast<BackendKind>(desc.backend_kind);
+                if (kind != BackendKind::POSIX_SHM && kind != BackendKind::SHARED_FD_SLICE)
+                    throw std::invalid_argument("MPI Host pin requires a shared backing");
+                // The submitting Run owns this export until all native uses retire.
+                if (!PyMemoryView_Check(pin.ptr())) throw std::invalid_argument("MPI Host pin requires a memoryview");
+                PyBufferView mapping(pin);
+                if (mapping.readonly() || !mapping.data() || static_cast<uint64_t>(mapping.size()) != desc.nbytes)
+                    throw std::invalid_argument("MPI Host pin requires the complete writable mapping");
+                const uint64_t address = reinterpret_cast<uintptr_t>(mapping.data());
+                desc.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
+                desc.identity = identity;
+                desc.body_len = sizeof(address);
+                std::memset(desc.body, 0, sizeof(desc.body));
+                std::memcpy(desc.body, &address, sizeof(address));
+                validate_tensor(view);
+                return view;
+            }
+        )
         .def_ro("buffer", &Tensor::buffer)
         .def_ro("byte_offset", &Tensor::byte_offset)
         .def_ro("ndims", &Tensor::ndims)
@@ -3836,7 +3858,6 @@ NB_MODULE(_task_interface, m) {
             }
         )
         .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
-        .def("_validate_mpi_subworker", &RemoteL3Endpoint::validate_sub_task_args)
         .def(
             "_with_storage_references",
             [](const TaskArgs &self, const nb::dict &references) {

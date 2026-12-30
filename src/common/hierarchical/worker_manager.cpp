@@ -1021,7 +1021,8 @@ bool WorkerThread::can_stage_in_run(const TaskSlotState &next, uint32_t depth) c
         // Compare pinned sender addresses even when the wire uses an FD.
         // MAP has no such local alias and stays on the ordinary lane.
         ranges =
-            remote_l3::plan_host_staging(task.task_args, task.remote_sidecar, false, caps().supports_host_none, false);
+            remote_l3::plan_host_staging(task.task_args, task.remote_sidecar, false, caps().supports_host_none, false)
+                .ranges;
         return ranges.size() == static_cast<size_t>(task.task_args.tensor_count()) &&
                std::all_of(ranges.begin(), ranges.end(), [](const auto &r) {
                    return r.size != 0;
@@ -2039,8 +2040,19 @@ void WorkerManager::add_next_level_endpoint(std::unique_ptr<WorkerEndpoint> endp
     next_level_endpoint_entries_.push_back(std::move(endpoint));
 }
 
+void WorkerManager::validate_sub_transport(WorkerEndpointKind kind) const {
+    // Untargeted SUB work can run on any lane in the pool.
+    const bool mpi = kind == WorkerEndpointKind::MPI_SUB;
+    if ((mpi && !sub_entries_.empty()) ||
+        (!sub_endpoint_entries_.empty() &&
+         (sub_endpoint_entries_.front()->caps().kind == WorkerEndpointKind::MPI_SUB) != mpi)) {
+        throw std::invalid_argument("WorkerManager: cannot mix MPI and local SubWorkers");
+    }
+}
+
 void WorkerManager::add_sub_endpoint(std::unique_ptr<WorkerEndpoint> endpoint) {
     if (!endpoint) throw std::invalid_argument("WorkerManager::add_sub_endpoint: null endpoint");
+    validate_sub_transport(endpoint->caps().kind);
     sub_endpoint_entries_.push_back(std::move(endpoint));
 }
 
@@ -2048,6 +2060,7 @@ void WorkerManager::add_sub(void *mailbox, size_t mailbox_bytes, int child_pid) 
     // A SUB endpoint takes the default grant, and its region carries the same
     // entry table at the same offsets, so it is held to the same extent.
     validate_mailbox_region("WorkerManager::add_sub", mailbox, mailbox_bytes, /*granted_sets=*/1);
+    validate_sub_transport(WorkerEndpointKind::LOCAL_MAILBOX);
     sub_entries_.push_back(LocalSubEntry{mailbox, mailbox_bytes, child_pid});
 }
 
@@ -2221,19 +2234,55 @@ std::vector<int32_t> WorkerManager::next_level_worker_ids() const {
     return worker_ids;
 }
 
-WorkerThread *WorkerManager::pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const {
-    for (const auto &wt : sub_threads_) {
-        if (!wt->idle()) continue;
-        bool excluded = false;
-        for (auto *ex : exclude) {
-            if (ex == wt.get()) {
-                excluded = true;
-                break;
-            }
-        }
-        if (!excluded) return wt.get();
+size_t WorkerManager::sub_host_fd_count() const {
+    return std::count_if(sub_threads_.begin(), sub_threads_.end(), [](const auto &worker) {
+        return worker->supports_sub_host_fd();
+    });
+}
+
+std::optional<size_t> WorkerManager::select_sub_workers(
+    const RemoteTaskArgsSidecar &plan, size_t available, std::vector<WorkerThread *> &workers
+) const {
+    // Preserve the usual first-idle order whenever it fits.
+    size_t count = 0;
+    for (const auto &worker : sub_threads_) {
+        if (count == workers.size()) break;
+        if (worker->idle()) workers[count++] = worker.get();
     }
-    return nullptr;
+    if (count != workers.size()) return std::nullopt;
+    if (plan.sub_costs.empty()) return plan.stage_bytes;
+
+    size_t used = 0;
+    for (const auto &cost : plan.sub_costs) {
+        const auto bytes = workers[cost.member]->supports_sub_host_fd() ? cost.local : cost.copy;
+        if (bytes > available - used) {
+            used = available + 1;
+            break;
+        }
+        used += bytes;
+    }
+    if (used <= available) return used;
+
+    // The plan orders mandatory imports before the largest savings. Two
+    // disjoint cursors choose the minimum-cost assignment in a linear scan.
+    size_t local = 0, copy = 0;
+    auto next = [&](size_t &cursor, bool shared) -> WorkerThread * {
+        while (cursor < sub_threads_.size()) {
+            auto *worker = sub_threads_[cursor++].get();
+            if (worker->supports_sub_host_fd() == shared && worker->idle()) return worker;
+        }
+        return nullptr;
+    };
+    used = 0;
+    for (const auto &cost : plan.sub_costs) {
+        auto *worker = next(local, true);
+        const auto charge = worker ? cost.local : cost.copy;
+        if (!worker) worker = next(copy, false);
+        if (!worker || charge > available - used) return std::nullopt;
+        workers[cost.member] = worker;
+        used += charge;
+    }
+    return used;
 }
 
 // =============================================================================

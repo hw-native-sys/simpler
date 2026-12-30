@@ -221,10 +221,11 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
     require_mpi(native=True, default_mpich=True)
 
     def increment(args):
-        value = struct.unpack_from("<q", args[0].buffer)[0]
-        struct.pack_into("<q", args[0].buffer, 0, value + 1)
+        for arg in args:
+            value = struct.unpack_from("<q", arg.buffer)[0]
+            struct.pack_into("<q", arg.buffer, 0, value + 1)
         if args.scalar(0):
-            raise ValueError("injected error after private update")
+            raise ValueError("injected error after counter update")
 
     gate, entered = tmp_path / "gate", tmp_path / "entered"
     for path in (gate, entered):
@@ -250,21 +251,29 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
         fast = worker.child("increment").register(increment, kind="sub")
         worker.init()
 
-        counter = worker.create_buffer(8)
-        with counter.host_view() as data:
-            struct.pack_into("<q", data, 0, 41)
+        shared = worker.create_buffer(8)
+        # A named backing exercises the copy path on the very same SUB.
+        copied = worker._create_exportable_host_buffer(8)
+        for counter in (shared, copied):
+            with counter.host_view() as data:
+                struct.pack_into("<q", data, 0, 41)
 
         def update(fail):
             args = TaskArgs()
-            args.add_tensor(counter.tensor((1,), DataType.INT64), TensorArgType.INOUT)
+            for counter in (shared, copied):
+                args.add_tensor(counter.tensor((1,), DataType.INT64), TensorArgType.INOUT)
             args.add_scalar(fail)
             return args
 
-        with pytest.raises(RuntimeError, match="injected error after private update"):
+        with pytest.raises(RuntimeError, match="injected error after counter update"):
             worker.run(
                 worker.register(lambda orch, _args, _cfg: orch.submit_sub(fast, update(1), worker=1), kind="orch")
             )
-        with counter.host_view() as data:
+        with shared.host_view() as data:
+            assert struct.unpack_from("<q", data) == (42,)
+            # Restore the visible write before reusing this counter.
+            struct.pack_into("<q", data, 0, 41)
+        with copied.host_view() as data:
             assert struct.unpack_from("<q", data) == (41,)
 
         shape = (N_ROWS, N_COLS)
@@ -295,11 +304,12 @@ def test_direct_mpi_subworker_does_not_block_other_ranks(st_platform, st_device_
 
         worker.run(worker.register(graph, kind="orch"))
         assert (tmp_path / "result").read_text() == "3"
-        with counter.host_view() as data:
-            assert struct.unpack_from("<q", data) == (42,)
+        for counter in (shared, copied):
+            with counter.host_view() as data:
+                assert struct.unpack_from("<q", data) == (42,)
         with out.host_view() as data:
             assert data == struct.pack("f", 5.0) * count
-        for buffer in (counter, lhs, rhs, out):
+        for buffer in (shared, copied, lhs, rhs, out):
             worker.release_buffer(buffer)
 
 

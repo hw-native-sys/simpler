@@ -72,7 +72,9 @@ public:
     std::vector<uint8_t> next_control_result_bytes;
     std::vector<uint8_t> next_host_writeback;
     std::vector<uint8_t> last_frame;
+    int readbacks{0};
     int progress_polls_before_ready{0};
+    bool zeroed{false};
     bool deferred{false};
     bool supports_deferred_progress() const override { return deferred; }
     remote_l3::ControlName last_control_name{remote_l3::ControlName::PREPARE_CALLABLE};
@@ -103,6 +105,9 @@ public:
             EXPECT_EQ(frame_type, remote_l3::FrameType::CONTROL_REPLY);
             auto control = remote_l3::decode_control(submitted.payload.data(), submitted.payload.size());
             last_control_name = control.control_name;
+            if (last_control_name == remote_l3::ControlName::TAKE_HOST_CHUNK ||
+                last_control_name == remote_l3::ControlName::READ_HOST_STAGE)
+                ++readbacks;
             if (control.control_name == remote_l3::ControlName::PREPARE_REGISTER_CALLABLE ||
                 control.control_name == remote_l3::ControlName::PREPARE_CALLABLE) {
                 if (control.command_bytes.size() < 8u) {
@@ -127,6 +132,8 @@ public:
             payload.error_code = next_error_code;
             payload.error_message = next_error_message;
             payload.result_bytes = next_control_result_bytes;
+            if (zeroed && last_control_name == remote_l3::ControlName::OPEN_HOST_STAGE)
+                payload.result_bytes = {remote_l3::STAGE_ZEROED};
             remote_l3::FrameHeader header;
             header.frame_type = remote_l3::FrameType::CONTROL_REPLY;
             header.session_id = submitted.header.session_id;
@@ -221,11 +228,11 @@ TEST(MpiDirectTransport, DefersWithoutCreditAndReservesShutdown) {
     dispatch.dispatch_id = 7;
     WorkerEndpointProgress progress;
     MpiDirectTransport closing(hub, 2, 1.0, 1.0);
-    const auto large =
+    auto large =
         remote_l3::encode_frame({FrameType::TASK, 17, 0, 1}, std::vector<uint8_t>(remote_l3::MAX_FRAME_PAYLOAD_BYTES));
     const auto shutdown = remote_l3::encode_frame({FrameType::SHUTDOWN, 17, 2, 1}, {});
 
-    ASSERT_TRUE(first.try_submit_progress_frame(large));
+    ASSERT_TRUE(first.try_submit_progress_frame(std::move(large)));
     const auto first_send = hub->poll_outbound(0.0);
     ASSERT_TRUE(first_send);
     endpoint.submit_progress(&ring, dispatch);
@@ -311,31 +318,47 @@ Tensor staged_tensor(std::vector<uint8_t> &storage) {
 }
 
 TEST(RemoteEndpoint, SubWorkerCountsOverlappingStorageOnceButEachWritebackSeparately) {
-    constexpr uint64_t limit = remote_l3::MAX_INLINE_PAYLOAD_BYTES;
-    std::vector<uint8_t> storage(3 * limit / 4);
-    auto view = staged_tensor(storage);
-    view.shapes[0] = static_cast<uint32_t>(storage.size());
-    view.byte_offset = 0;
-    const auto owner = view.buffer.identity;
-    TaskArgs args;
-    for (int i = 0; i < 2; ++i) {
-        ++view.buffer.identity.buffer_id;
-        args.add_tensor(view, TensorArgType::INPUT);
+    // Planning only reads metadata. Model large buffers without allocating their payloads.
+    std::vector<uint8_t> storage(3);
+    for (const uint64_t limit : {uint64_t{remote_l3::MAX_INLINE_PAYLOAD_BYTES}, uint64_t{remote_l3::MAX_STAGE_BYTES}}) {
+        auto view = staged_tensor(storage);
+        view.buffer.nbytes = 3 * limit / 4;
+        view.shapes[0] = static_cast<uint32_t>(view.buffer.nbytes);
+        view.byte_offset = 0;
+        const auto owner = view.buffer.identity;
+        TaskArgs args;
+        for (int i = 0; i < 2; ++i) {
+            ++view.buffer.identity.buffer_id;
+            args.add_tensor(view, TensorArgType::INPUT);
+        }
+        const bool inline_limit = limit == remote_l3::MAX_INLINE_PAYLOAD_BYTES;
+        // Reverse input order. The union fits exactly, although neither mapping contains the other.
+        args.set_storage_reference(0, owner, 0, limit / 4, 2 * limit);
+        args.set_storage_reference(1, owner, 0, 0, 2 * limit);
+        EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), inline_limit ? 0 : limit);
+        args.set_storage_reference(0, owner, 0, limit / 4 + 1, 2 * limit);
+        if (inline_limit) {
+            EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), limit + 1);
+        } else {
+            EXPECT_THROW(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), std::invalid_argument);
+        }
+        auto other = owner;
+        ++other.owner_instance_id[0];
+        args.set_storage_reference(0, other, 0, 0, 2 * limit);
+        if (inline_limit) {
+            EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), 3 * limit / 2);
+        } else {
+            EXPECT_THROW(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), std::invalid_argument);
+        }
+        args.set_storage_reference(0, owner, 0, 0, 2 * limit);
+        args.set_tag(0, TensorArgType::INOUT);
+        args.set_tag(1, TensorArgType::INOUT);
+        if (inline_limit) {
+            EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), 3 * limit / 4);
+        } else {
+            EXPECT_THROW(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), std::invalid_argument);
+        }
     }
-    // Reverse input order. The union fits exactly, although neither mapping contains the other.
-    args.set_storage_reference(0, owner, 0, limit / 4, 2 * limit);
-    args.set_storage_reference(1, owner, 0, 0, 2 * limit);
-    EXPECT_NO_THROW(RemoteL3Endpoint::validate_sub_task_args(args));
-    args.set_storage_reference(0, owner, 0, limit / 4 + 1, 2 * limit);
-    EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
-    auto other = owner;
-    ++other.owner_instance_id[0];
-    args.set_storage_reference(0, other, 0, 0, 2 * limit);
-    EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
-    args.set_storage_reference(0, owner, 0, 0, 2 * limit);
-    args.set_tag(0, TensorArgType::INOUT);
-    args.set_tag(1, TensorArgType::INOUT);
-    EXPECT_THROW(RemoteL3Endpoint::validate_sub_task_args(args), std::invalid_argument);
 }
 
 TEST(RemoteEndpoint, MixedGroupUsesOneInlineLimitForExternalHostViews) {
@@ -367,8 +390,9 @@ TEST(RemoteEndpoint, MixedGroupUsesOneInlineLimitForExternalHostViews) {
         ref.shapes[0] = bytes;
         TaskArgs input;
         input.add_tensor(ref, TensorArgType::INPUT, TensorTransfer::H2D);
+        input.add_tensor(ref, TensorArgType::INPUT, TensorTransfer::H2D);
         RemoteTaskArgsSidecar sidecar;
-        sidecar.tensors.resize(1);
+        sidecar.tensors.resize(2);
         // Both members have the same eligible list, but only the second target is local.
         auto result =
             orch.submit_next_level_group({}, {input, input}, {}, {0, 1}, {{0, 1}, {0, 1}}, {sidecar, sidecar});
@@ -376,6 +400,69 @@ TEST(RemoteEndpoint, MixedGroupUsesOneInlineLimitForExternalHostViews) {
     };
     EXPECT_EQ(reserved(1024 * 1024), 0u);
     EXPECT_EQ(reserved(1024 * 1024 + 1), 2 * (1024 * 1024 + 1u));
+    manager.stop();
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, ProgramSnapshotsReserveTheirDispatchLayoutBeforePublication) {
+    Ring ring;
+    ring.init(8ULL << 20);
+    WorkerManager manager;
+    for (int id : {0, 1}) {
+        auto transport = std::make_unique<FakeRemoteTransport>();
+        transport->deferred = true;
+        manager.add_next_level_endpoint(
+            std::make_unique<RemoteL3Endpoint>(id, 99, "fake", std::move(transport), WorkerEndpointKind::REMOTE_L2)
+        );
+    }
+    manager.start(&ring, {}, {});
+    TensorMap tm;
+    Scope scope;
+    NextLevelReadyQueues next;
+    next.reset({0, 1});
+    ReadyQueue sub;
+    Orchestrator orch;
+    orch.init(&tm, &ring, &scope, &sub, &next, &manager);
+    orch.begin_run();
+    constexpr uint32_t extent = 768 << 10;
+    std::vector<uint8_t> storage(1 << 20, 17);
+    auto tensor = staged_tensor(storage);
+    tensor.shapes[0] = extent;
+    const ProgramHostInputs host{
+        [identity = tensor.buffer.identity](int32_t ring_id) {
+            auto heap = identity;
+            heap.buffer_id = 1000 + ring_id;
+            return heap;
+        },
+        {}
+    };
+    RemoteTaskArgsSidecar sidecar;
+    sidecar.tensors.resize(2);
+    for (const auto shift : {0u, 128u << 10}) {
+        TaskArgs args;
+        tensor.byte_offset = 0;
+        args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::H2D);
+        tensor.byte_offset = shift;
+        args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::H2D);
+        for (const bool group : {false, true}) {
+            const auto result = group ? orch.submit_next_level_group(
+                                            {}, {args, args}, {}, {0, 1}, {{0}, {1}}, {sidecar, sidecar}, {}, host
+                                        ) :
+                                        orch.submit_next_level({}, args, {}, 0, {0}, sidecar, {}, host);
+            auto &slot = *ring.slot_state(result.task_slot);
+            const auto &plan = slot.remote_sidecar_for(0);
+            size_t bytes = 0;
+            for (int member = 0; member < (group ? 2 : 1); ++member) {
+                const auto actual = remote_l3::plan_host_staging(
+                    slot.args(member), slot.remote_sidecar_for(member), false, false, false
+                );
+                EXPECT_EQ(actual.stage_bytes, shift ? 2 * extent : 0u);
+                bytes += actual.stage_bytes;
+            }
+            EXPECT_EQ(plan.stage_bytes, bytes);
+            EXPECT_EQ(plan.prepare_host, bytes != 0);
+        }
+    }
     manager.stop();
     ring.shutdown();
 }
@@ -651,7 +738,7 @@ TEST(RemoteEndpoint, HbgAllowsAnInputSnapshotBeforeAnOverlappingHostWrite) {
         );
         ASSERT_NO_THROW(validate_write_overlaps({args}));
         RemoteTaskArgsSidecar sidecar;
-        EXPECT_EQ(remote_l3::plan_host_staging(args, sidecar, false, true, true).size(), 2u);
+        EXPECT_EQ(remote_l3::plan_host_staging(args, sidecar, false, true, true).ranges.size(), 2u);
         EXPECT_THROW(remote_l3::plan_host_staging(args, sidecar, false, false, true), std::invalid_argument);
         args.set_tag(input, TensorArgType::OUTPUT_EXISTING);
         EXPECT_THROW(validate_write_overlaps({args}), std::invalid_argument);
@@ -722,7 +809,12 @@ TEST(RemoteEndpoint, StridedHostControlCopiesOnlyElementsAcrossChunkBoundary) {
         if (bytes > remote_l3::STAGE_CHUNK_BYTES) {
             ASSERT_FALSE(endpoint.poll_progress(progress));
             for (auto n : {remote_l3::STAGE_CHUNK_BYTES, size_t{3}}) {
-                ASSERT_FALSE(endpoint.poll_progress(progress));
+                // Highly fragmented views prepare their mask off the progress thread.
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                do {
+                    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+                    ASSERT_FALSE(endpoint.poll_progress(progress));
+                } while (transport->last_control_name == Name::OPEN_HOST_STAGE);
                 ASSERT_EQ(transport->last_control_name, Name::WRITE_HOST_STAGE);
                 const auto frame = remote_l3::decode_frame(transport->last_frame);
                 auto upload = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
@@ -754,19 +846,854 @@ TEST(RemoteEndpoint, StridedHostControlCopiesOnlyElementsAcrossChunkBoundary) {
     }
 }
 
-TEST(RemoteEndpoint, RetainedOrCancelledHostStageDiscardsOutput) {
-    for (bool cancel : {false, true}) {
+TEST(RemoteEndpoint, SubWorkerRegistrationRejectsMixedTransportsInEitherOrder) {
+    auto mpi = [](int32_t id) {
+        return std::make_unique<RemoteL3Endpoint>(
+            id, 99, "fake", std::make_unique<FakeRemoteTransport>(), WorkerEndpointKind::MPI_SUB
+        );
+    };
+    std::vector<char> mailbox(mailbox_size(1));
+    WorkerManager local;
+    local.add_sub(mailbox.data(), mailbox.size());
+    EXPECT_THROW(local.add_sub_endpoint(mpi(1)), std::invalid_argument);
+
+    WorkerManager remote;
+    remote.add_sub_endpoint(mpi(0));
+    EXPECT_THROW(remote.add_sub(mailbox.data(), mailbox.size()), std::invalid_argument);
+    EXPECT_THROW(
+        remote.add_sub_endpoint(std::make_unique<LocalMailboxEndpoint>(1, mailbox.data(), mailbox.size())),
+        std::invalid_argument
+    );
+    remote.add_sub_endpoint(mpi(1));
+}
+
+TEST(RemoteEndpoint, SubWorkerStagesOnEitherInlineLimitAndBoundsTheArena) {
+    std::vector<uint8_t> storage(remote_l3::MAX_INLINE_PAYLOAD_BYTES + 1);
+    auto tensor = staged_tensor(storage);
+    TaskArgs args;
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), 0u);
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, {}, false), remote_l3::MAX_INLINE_PAYLOAD_BYTES);
+
+    tensor.buffer.nbytes = remote_l3::MAX_STAGE_BYTES + 1;
+    tensor.byte_offset = remote_l3::MAX_STAGE_BYTES;
+    tensor.shapes[0] = 1;
+    TaskArgs oversized;
+    oversized.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::NONE);
+    EXPECT_THROW(RemoteL3Endpoint::sub_host_staging_bytes(oversized, {}, false), std::invalid_argument);
+}
+
+struct RemoteEndpointTestPeer {
+    static void wait_for_masks(RemoteL3Endpoint &endpoint) {
+        auto &future = endpoint.pending_task_.stage.preparation;
+        if (future.valid()) future.wait();
+    }
+
+    // Hold private mapping I/O until the test releases its completion.
+    static bool hold_io(RemoteL3Endpoint &endpoint, std::future<void> done) {
+        auto &mapping = endpoint.pending_task_.stage.views.at(0).mapping;
+        if (!mapping || mapping->io.valid()) return false;
+        mapping->closing = true;
+        mapping->io = std::move(done);
+        return true;
+    }
+};
+
+void check_reused_subworker_image(size_t size) {
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+    );
+    std::vector<uint8_t> storage(size + 2, 17);
+    for (bool sparse : {false, true}) {
+        auto tensor = staged_tensor(storage);
+        if (sparse) {
+            tensor.shapes[0] = (size + 1) / 2;
+            tensor.strides[0] = 2;
+            std::fill(storage.begin(), storage.end(), 34);
+        }
+        TaskArgs args;
+        args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::NONE);
+        endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, args), 0});
+        WorkerEndpointProgress progress;
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // OPEN
+        RemoteEndpointTestPeer::wait_for_masks(endpoint);
+        for (size_t offset = 0; offset < size; offset += remote_l3::STAGE_CHUNK_BYTES) {
+            const auto n = std::min(size - offset, remote_l3::STAGE_CHUNK_BYTES);
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_EQ(transport->last_control_name, remote_l3::ControlName::WRITE_HOST_STAGE);
+            auto frame = remote_l3::decode_frame(transport->last_frame);
+            auto upload = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+            ASSERT_EQ(upload.command_bytes.size(), 24 + n);
+            // A sparse gather must clear the gaps even after a failed dense upload.
+            for (size_t i = 0; i + 1 < n; i += 2u << 20) {
+                EXPECT_EQ(upload.command_bytes[24 + i], sparse ? 34 : 17);
+                EXPECT_EQ(upload.command_bytes[25 + i], sparse ? 0 : 17);
+            }
+            EXPECT_EQ(upload.command_bytes.back(), sparse ? (n % 2 ? 34 : 0) : 17);
+        }
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // end upload
+        transport->next_error_code = sparse ? 0 : 1;
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK
+        transport->next_error_code = 0;
+        if (sparse) ASSERT_FALSE(endpoint.poll_progress(progress));  // no download
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        EXPECT_EQ(progress.completion.outcome, sparse ? EndpointOutcome::SUCCESS : EndpointOutcome::TASK_FAILURE);
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, ReusedSubWorkerImageDoesNotExposeGapsAfterFailure) {
+    check_reused_subworker_image((2u << 20) + 1);
+    check_reused_subworker_image(2 * remote_l3::STAGE_CHUNK_BYTES + 3);
+}
+
+TEST(RemoteEndpoint, AdjacentSubViewsTransferOnlyInTheirDeclaredDirection) {
+    using Name = remote_l3::ControlName;
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+    );
+    transport->zeroed = true;
+    constexpr size_t large = 2 * remote_l3::MAX_INLINE_PAYLOAD_BYTES;
+    for (bool input_first : {false, true}) {
+        std::vector<uint8_t> storage(large + 10, 13);
+        auto tensor = staged_tensor(storage);
+        TaskArgs args;
+        tensor.shapes[0] = large;
+        args.add_tensor(
+            tensor, input_first ? TensorArgType::INPUT : TensorArgType::OUTPUT_EXISTING, TensorTransfer::NONE
+        );
+        tensor.byte_offset += large;
+        tensor.shapes[0] = 8;
+        args.add_tensor(
+            tensor, input_first ? TensorArgType::OUTPUT_EXISTING : TensorArgType::INPUT, TensorTransfer::NONE
+        );
+        const size_t up = input_first ? large : 8;
+        const size_t down = input_first ? 8 : large;
+        WorkerEndpointProgress event;
+        endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, args), 0});
+        auto check = [&](Name name, size_t offset, size_t size) {
+            ASSERT_FALSE(endpoint.poll_progress(event));
+            const auto frame = remote_l3::decode_frame(transport->last_frame);
+            const auto cmd = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+            ASSERT_EQ(cmd.control_name, name);
+            std::vector<uint8_t> expected;
+            append_u64(expected, offset);
+            append_i32(expected, static_cast<int32_t>(size));
+            ASSERT_EQ(cmd.command_bytes.size(), 24 + (name == Name::WRITE_HOST_STAGE ? size : 0));
+            EXPECT_TRUE(std::equal(expected.begin(), expected.end(), cmd.command_bytes.begin() + 12));
+        };
+        ASSERT_FALSE(endpoint.poll_progress(event));  // OPEN
+        if (!input_first) check(Name::ZERO_HOST_RANGE, 0, down);
+        check(Name::WRITE_HOST_STAGE, input_first ? 0 : down, up);
+        if (input_first) check(Name::ZERO_HOST_RANGE, up, down);
+        ASSERT_FALSE(endpoint.poll_progress(event));  // end upload
+        ASSERT_FALSE(endpoint.poll_progress(event));  // TASK
+        transport->next_control_result_bytes.assign(down, 23);
+        check(Name::READ_HOST_STAGE, input_first ? up : 0, down);
+        transport->next_control_result_bytes.clear();
+        ASSERT_FALSE(endpoint.poll_progress(event));  // end download
+        ASSERT_TRUE(endpoint.poll_progress(event));
+        EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+        EXPECT_EQ(storage[1], input_first ? 13 : 23);
+        EXPECT_EQ(storage[large + 1], input_first ? 23 : 13);
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, SparseSubTurnsYieldToAnotherRouteAndCommitOnlyAfterClose) {
+    using Name = remote_l3::ControlName;
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+    );
+    RemoteL3Endpoint other(4, 99, "other", std::make_unique<FakeRemoteTransport>());
+    transport->zeroed = true;
+    constexpr size_t stride = 3 * remote_l3::STAGE_CHUNK_BYTES;
+    std::vector<uint8_t> storage(stride + 10, 13);
+    TaskArgs args;
+    auto tensor = staged_tensor(storage);
+    tensor.shapes[0] = 2;
+    tensor.strides[0] = stride;
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    tensor.strides[0] = 1;
+    tensor.shapes[0] = 8;
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    WorkerEndpointProgress progress;
+    auto advance_other = [&] {
+        WorkerEndpointProgress event;
+        other.submit_progress(&ring, WorkerDispatch{make_slot(ring, scalar_args()), 0});
+        ASSERT_TRUE(other.poll_progress(event));
+        ASSERT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+    };
+    auto check_frame = [&](Name name, size_t offset, size_t count) {
+        auto frame = remote_l3::decode_frame(transport->last_frame);
+        auto control = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+        ASSERT_EQ(control.control_name, name);
+        const auto &bytes = control.command_bytes;
+        ASSERT_EQ(bytes.size(), 24 + (name == Name::WRITE_HOST_STAGE ? count : 0));
+        for (size_t i = 0; i < 8; ++i)
+            EXPECT_EQ(bytes[12 + i], (offset >> (8 * i)) & 255);
+        for (size_t i = 0; i < 4; ++i)
+            EXPECT_EQ(bytes[20 + i], (count >> (8 * i)) & 255);
+        if (name == Name::WRITE_HOST_STAGE)
+            EXPECT_TRUE(std::all_of(bytes.begin() + 24, bytes.end(), [](auto b) {
+                return b == 13;
+            }));
+    };
+    for (bool cancel : {true, false}) {
+        const auto slot = make_slot(ring, args);
+        ring.slot_state(slot)->run_id = 42;
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+        transport->progress_polls_before_ready = 1;
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        advance_other();
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        ASSERT_EQ(transport->last_control_name, Name::OPEN_HOST_STAGE);
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        check_frame(Name::WRITE_HOST_STAGE, 0, 8);
+        transport->progress_polls_before_ready = 1;
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        check_frame(Name::ZERO_HOST_RANGE, 8, stride - 8);
+        advance_other();
+        if (cancel) endpoint.request_peer_cancel(42);
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // consume the pending gap acknowledgment
+        if (!cancel) {
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            check_frame(Name::WRITE_HOST_STAGE, stride, 1);
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // end upload
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK
+            transport->next_control_result_bytes.assign(8, 17);
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            check_frame(Name::READ_HOST_STAGE, 0, 8);
+            advance_other();
+            transport->next_control_result_bytes.assign(1, 23);
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            check_frame(Name::READ_HOST_STAGE, stride, 1);
+            transport->next_control_result_bytes.clear();
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // end download
+        }
+        EXPECT_EQ(storage[1], 13);
+        EXPECT_EQ(storage[1 + stride], 13);
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        EXPECT_EQ(transport->last_control_name, Name::CLOSE_HOST_STAGE);
+        EXPECT_EQ(progress.completion.outcome, cancel ? EndpointOutcome::TASK_FAILURE : EndpointOutcome::SUCCESS);
+        EXPECT_EQ(storage[1], cancel ? 13 : 17);
+        EXPECT_EQ(storage[8], cancel ? 13 : 17);
+        EXPECT_EQ(storage[9], 13);
+        EXPECT_EQ(storage[1 + stride], cancel ? 13 : 23);
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, PendingSubMappingAllowsOtherRoutesToProgress) {
+    using Name = remote_l3::ControlName;
+    Ring ring;
+    ring.init(1ULL << 20);
+    std::vector<uint8_t> storage(remote_l3::STAGE_CHUNK_BYTES + 3, 13);
+    TaskArgs args;
+    args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::NONE);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+    );
+    RemoteL3Endpoint other(4, 99, "other", std::make_unique<FakeRemoteTransport>());
+    enum class Exit { CANCEL, DOWNLOAD, STOP };
+    for (auto exit : {Exit::CANCEL, Exit::DOWNLOAD, Exit::STOP}) {
+        auto slot = make_slot(ring, args);
+        ring.slot_state(slot)->run_id = 42;
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+        WorkerEndpointProgress progress;
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        ASSERT_EQ(transport->last_control_name, Name::OPEN_HOST_STAGE);
+        for (int i = 0; i < 4; ++i)
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // upload through TASK
+        ASSERT_EQ(remote_l3::decode_frame(transport->last_frame).header.frame_type, remote_l3::FrameType::TASK);
+        for (const size_t n : {remote_l3::STAGE_CHUNK_BYTES, size_t{1}}) {
+            transport->next_control_result_bytes.assign(n, 23);
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_EQ(transport->last_control_name, Name::READ_HOST_STAGE);
+        }
+        transport->next_control_result_bytes.clear();
+        std::promise<void> done;
+        if (!RemoteEndpointTestPeer::hold_io(endpoint, done.get_future()))
+            GTEST_SKIP() << "Requires private memfd storage";
+        if (exit == Exit::CANCEL) endpoint.request_peer_cancel(42);
+        if (exit == Exit::STOP) endpoint.request_progress_stop();
+        auto poll = std::async(std::launch::async, [&] {
+            EXPECT_FALSE(endpoint.poll_progress(progress));
+            const auto last = transport->last_frame;
+            EXPECT_FALSE(endpoint.poll_progress(progress));
+            EXPECT_EQ(transport->last_frame, last);
+            other.submit_progress(&ring, WorkerDispatch{make_slot(ring, scalar_args()), 0});
+            WorkerEndpointProgress event;
+            EXPECT_TRUE(other.poll_progress(event));
+            EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+        });
+        const auto status = poll.wait_for(std::chrono::seconds(5));
+        done.set_value();
+        poll.get();
+        ASSERT_EQ(status, std::future_status::ready);
+        const auto last = transport->last_frame;
+        if (exit == Exit::DOWNLOAD) {
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            EXPECT_EQ(transport->last_frame, last);
+            EXPECT_EQ(storage[1], 13);
+        }
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        EXPECT_EQ(
+            progress.completion.outcome, exit == Exit::STOP     ? EndpointOutcome::ENDPOINT_FAILURE :
+                                         exit == Exit::DOWNLOAD ? EndpointOutcome::SUCCESS :
+                                                                  EndpointOutcome::TASK_FAILURE
+        );
+        if (exit != Exit::DOWNLOAD) EXPECT_EQ(transport->last_frame, last);
+        if (exit != Exit::STOP) {
+            EXPECT_EQ(transport->last_control_name, Name::CLOSE_HOST_STAGE);
+            EXPECT_EQ(progress.completion.retained_stage_bytes, 0u);
+        } else {
+            EXPECT_GT(progress.completion.retained_stage_bytes, 0u);
+        }
+        EXPECT_FALSE(endpoint.poll_progress(progress));
+        EXPECT_EQ(storage.front(), 13);
+        EXPECT_EQ(storage.back(), 13);
+        EXPECT_TRUE(std::all_of(storage.begin() + 1, storage.end() - 1, [exit](uint8_t value) {
+            return value == (exit == Exit::DOWNLOAD ? 23 : 13);
+        }));
+        std::fill(storage.begin(), storage.end(), 13);
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, StreamedSubWorkerKeepsReadbackPrivateAcrossSizeChanges) {
+    using Name = remote_l3::ControlName;
+    constexpr size_t chunk = remote_l3::STAGE_CHUNK_BYTES;
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+    );
+    for (size_t size : {2 * chunk + 3, 32 * chunk + 1, chunk + 1, 3 * chunk + 7}) {
+        std::vector<uint8_t> storage(size + 2, 13);
+        TaskArgs args;
+        args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::NONE);
+        WorkerEndpointProgress progress;
+        if (size > 32 * chunk) {
+            auto slot = make_slot(ring, args);
+            ring.slot_state(slot)->run_id = 42;
+            endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_EQ(transport->last_control_name, Name::OPEN_HOST_STAGE);
+            transport->progress_polls_before_ready = 2;
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            const auto frame = remote_l3::decode_frame(transport->last_frame);
+            ASSERT_EQ(
+                remote_l3::decode_control(frame.payload.data(), frame.payload.size()).control_name,
+                Name::WRITE_HOST_STAGE
+            );
+            // Hold the first upload acknowledgement while the same thread drives an independent route.
+            RemoteL3Endpoint other(4, 99, "other", std::make_unique<FakeRemoteTransport>());
+            other.submit_progress(&ring, WorkerDispatch{make_slot(ring, scalar_args()), 0});
+            WorkerEndpointProgress event;
+            ASSERT_TRUE(other.poll_progress(event));
+            EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+            ASSERT_EQ(transport->progress_polls_before_ready, 1);
+            endpoint.request_peer_cancel(42);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!endpoint.poll_progress(progress))
+                ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            ASSERT_EQ(transport->last_control_name, Name::CLOSE_HOST_STAGE);
+            ASSERT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+            EXPECT_EQ(progress.completion.retained_stage_bytes, 0u);
+            EXPECT_TRUE(std::all_of(storage.begin(), storage.end(), [](uint8_t value) {
+                return value == 13;
+            }));
+        }
+        endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, args), 0});
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        ASSERT_EQ(transport->last_control_name, Name::OPEN_HOST_STAGE);
+        for (size_t offset = 0; offset < size; offset += chunk) {
+            transport->progress_polls_before_ready = 1;
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_EQ(transport->last_control_name, Name::WRITE_HOST_STAGE);
+            EXPECT_EQ(storage[offset + 1], 13);
+            const auto frame = remote_l3::decode_frame(transport->last_frame);
+            const auto upload = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+            ASSERT_EQ(upload.command_bytes.size(), 24 + std::min(chunk, size - offset));
+            EXPECT_EQ(upload.command_bytes[24], 13);
+            EXPECT_EQ(upload.command_bytes.back(), 13);
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        do {
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+        } while (remote_l3::decode_frame(transport->last_frame).header.frame_type != remote_l3::FrameType::TASK);
+        for (size_t offset = 0; offset < size; offset += chunk) {
+            transport->next_control_result_bytes.assign(std::min(chunk, size - offset), 7 + offset / chunk);
+            const auto before = transport->readbacks;
+            while (before == transport->readbacks) {
+                ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+                ASSERT_FALSE(endpoint.poll_progress(progress));
+            }
+            EXPECT_EQ(storage[offset + 1], 13);
+        }
+        transport->next_control_result_bytes.clear();
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // drain final chunk
+        EXPECT_TRUE(std::all_of(storage.begin(), storage.end(), [](uint8_t value) {
+            return value == 13;
+        }));
+        while (!endpoint.poll_progress(progress))
+            ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+        ASSERT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+        EXPECT_EQ(storage.front(), 13);
+        EXPECT_EQ(storage.back(), 13);
+        for (size_t offset = 0; offset < size; offset += chunk) {
+            EXPECT_EQ(storage[offset + 1], 7 + offset / chunk);
+            EXPECT_EQ(storage[std::min(size, offset + chunk)], 7 + offset / chunk);
+        }
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, LocalSubWorkerImportsOnceAndPreservesViewsWithoutStaging) {
+    using Name = remote_l3::ControlName;
+    struct Pair {
+        int fd[2]{-1, -1};
+        ~Pair() {
+            for (int f : fd)
+                if (f >= 0) close(f);
+        }
+    } link;
+    const int rc = socketpair(AF_UNIX, SOCK_SEQPACKET, 0, link.fd);
+    const int error = errno;
+    if (rc < 0 &&
+        (error == EPROTONOSUPPORT || error == ESOCKTNOSUPPORT || error == EAFNOSUPPORT || error == EPROTOTYPE))
+        GTEST_SKIP() << "Unix sequenced-packet sockets unavailable";
+    ASSERT_EQ(rc, 0) << std::strerror(error);
+    Ring ring;
+    ring.init(1ULL << 20);
+    struct GatedTransport : FakeRemoteTransport {
+        bool blocked = false;
+        int resets = 0;
+        int tasks = 0;
+        bool try_submit_progress_frame(std::vector<uint8_t> &&frame) override {
+            if (remote_l3::decode_frame(frame).header.frame_type == remote_l3::FrameType::TASK) {
+                if (blocked) return false;
+                ++tasks;
+            }
+            return FakeRemoteTransport::try_submit_progress_frame(std::move(frame));
+        }
+        void cancel_credit_wait() override { ++resets; }
+    };
+    auto *transport = new GatedTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB, false, false, true
+    );
+    RemoteL3Endpoint remote(4, 99, "fake", std::make_unique<FakeRemoteTransport>(), WorkerEndpointKind::MPI_SUB);
+    EXPECT_THROW(remote.set_sub_host_socket(link.fd[0]), std::invalid_argument);
+    endpoint.set_sub_host_socket(link.fd[0]);
+    EXPECT_THROW(endpoint.set_sub_host_socket(link.fd[0]), std::invalid_argument);
+    std::vector<uint8_t> storage(64, 17);
+    auto tensor = staged_tensor(storage);
+    tensor.shapes[0] = 2;
+    tensor.strides[0] = 4;
+    tensor.byte_offset = 7;
+    TaskArgs args;
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    tensor.byte_offset = 19;
+    args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::NONE);
+    const auto slot = make_slot(ring, args);
+    ring.slot_state(slot)->run_id = 42;
+    auto &sidecar = ring.slot_state(slot)->remote_sidecar;
+    sidecar.host_fds = {link.fd[0], link.fd[0]};
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+        WorkerEndpointProgress event;
+        ASSERT_FALSE(endpoint.poll_progress(event));
+        std::array<uint8_t, 20> key{};
+        const auto bytes = recv(link.fd[1], key.data(), key.size(), MSG_DONTWAIT);
+        if (!attempt) {
+            ASSERT_EQ(bytes, 20);
+            ASSERT_EQ(transport->last_control_name, Name::IMPORT_HOST_FD);
+        } else {
+            ASSERT_EQ(bytes, -1);
+            EXPECT_EQ(errno, EAGAIN);
+        }
+        if (attempt < 2) {
+            // Cancel after IMPORT, then with an encoded TASK waiting for credit.
+            if (attempt == 1) {
+                transport->blocked = true;
+                ASSERT_FALSE(endpoint.poll_progress(event));
+                transport->blocked = false;
+            }
+            endpoint.request_peer_cancel(42);
+            ASSERT_TRUE(endpoint.poll_progress(event));
+            EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+            EXPECT_EQ(transport->tasks, 0);
+            EXPECT_EQ(transport->resets, attempt);
+            continue;
+        }
+        transport->progress_polls_before_ready = 1;
+        ASSERT_FALSE(endpoint.poll_progress(event));
+        const auto frame = remote_l3::decode_frame(transport->last_frame);
+        ASSERT_EQ(frame.header.frame_type, remote_l3::FrameType::TASK);
+        const auto task = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
+        EXPECT_TRUE(task.args.inline_payload.empty());
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_TRUE(task.args.remote_desc[i].desc.flags & remote_l3::HOST_FD);
+            EXPECT_EQ(task.args.tensors[i].byte_offset, i ? 19u : 7u);
+            EXPECT_EQ(task.args.tensors[i].strides[0], 4u);
+        }
+        ASSERT_TRUE(endpoint.poll_progress(event));
+        EXPECT_EQ(event.completion.outcome, EndpointOutcome::SUCCESS);
+    }
+    EXPECT_EQ(transport->tasks, 2);
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, SubWorkerChargesOnlyCopiesAtTheSelectedEndpoint) {
+    std::vector<uint8_t> storage(10);
+    auto tensor = staged_tensor(storage);
+    tensor.buffer.nbytes = remote_l3::MAX_STAGE_BYTES + 8;
+    tensor.byte_offset = remote_l3::MAX_STAGE_BYTES;
+    TaskArgs args;
+    args.add_tensor(tensor, TensorArgType::INOUT, TensorTransfer::NONE);
+    tensor = staged_tensor(storage);
+    tensor.buffer.identity.buffer_id++;
+    args.add_tensor(tensor, TensorArgType::INPUT, TensorTransfer::NONE);
+    RemoteTaskArgsSidecar sidecar;
+    sidecar.host_fds = {42, -1};
+    EXPECT_EQ(RemoteL3Endpoint::sub_host_staging_bytes(args, sidecar, true), 0u);
+    EXPECT_THROW(RemoteL3Endpoint::sub_host_staging_bytes(args, sidecar, false), std::invalid_argument);
+}
+
+class HostCopyTest : public testing::TestWithParam<WorkerEndpointKind> {};
+
+TEST_P(HostCopyTest, RepeatedReadOnlyInputIsChargedOnce) {
+    using namespace remote_l3;
+    constexpr size_t mib = 1u << 20;
+    std::vector<uint8_t> storage(3);
+    auto view = staged_tensor(storage);
+    view.byte_offset = 0;
+    const bool callback = GetParam() == WorkerEndpointKind::MPI_SUB;
+    const auto policy = callback ? HostViewLayout::PRESERVE_OFFSETS : HostViewLayout::COMPACT;
+    for (size_t n : {3 * mib / 4, mib, mib + 1, 300 * mib, MAX_STAGE_BYTES, MAX_STAGE_BYTES + 1}) {
+        view.shapes[0] = n;
+        view.buffer.nbytes = n;
+        TaskArgs args;
+        for (int i = 0; i < 2; ++i)
+            args.add_tensor(view, TensorArgType::INPUT, TensorTransfer::H2D);
+        if (n > MAX_STAGE_BYTES) {
+            EXPECT_THROW(plan_host_staging(args, {}, false, false, false, policy), HostStageLimit);
+            continue;
+        }
+        const auto plan = plan_host_staging(args, {}, false, false, false, policy);
+        ASSERT_EQ(plan.regions.size(), 1u);
+        EXPECT_EQ(plan.arena_size, n);
+        EXPECT_EQ(plan.stage_bytes, n > mib ? n : 0);
+    }
+}
+
+TEST_P(HostCopyTest, GroupReservesMergedInputsAtWorkerLimit) {
+    // Metadata-only admission. No scheduler reads these modelled 512 MiB views.
+    Ring ring;
+    ring.init(1ULL << 20);
+    WorkerManager manager;
+    const bool callback = GetParam() == WorkerEndpointKind::MPI_SUB;
+    for (int id = 0; id < 5; ++id) {
+        auto transport = std::make_unique<FakeRemoteTransport>();
+        transport->deferred = true;
+        auto endpoint = std::make_unique<RemoteL3Endpoint>(
+            id, 99, "fake", std::move(transport), GetParam(), GetParam() == WorkerEndpointKind::REMOTE_L3
+        );
+        if (callback) manager.add_sub_endpoint(std::move(endpoint));
+        else manager.add_next_level_endpoint(std::move(endpoint));
+    }
+    manager.start(&ring, {}, {});
+    TensorMap tm;
+    Scope scope;
+    NextLevelReadyQueues next;
+    next.reset({0, 1, 2, 3, 4});
+    ReadyQueue sub;
+    Orchestrator orch;
+    orch.init(&tm, &ring, &scope, &sub, &next, &manager);
+    orch.begin_run();
+    std::vector<uint8_t> storage(3);
+    auto view = staged_tensor(storage);
+    view.byte_offset = 0;
+    view.buffer.nbytes = view.shapes[0] = remote_l3::MAX_STAGE_BYTES;
+    TaskArgs args;
+    for (int i = 0; i < 2; ++i)
+        args.add_tensor(view, TensorArgType::INPUT, TensorTransfer::H2D);
+    auto reserve = [&](int count) {
+        std::vector<TaskArgs> members(count, args);
+        if (callback) {
+            std::vector<RemoteTaskArgsSidecar> sidecars;
+            orch.plan_sub_hosts(members, std::nullopt, sidecars);
+            return sidecars.at(0).stage_bytes;
+        }
+        std::vector<int32_t> targets;
+        std::vector<std::vector<int32_t>> eligible;
+        std::vector<RemoteTaskArgsSidecar> sidecars(count);
+        for (int i = 0; i < count; ++i) {
+            targets.push_back(i);
+            eligible.push_back({i});
+            sidecars[i].tensors.resize(2);
+        }
+        const auto result = orch.submit_next_level_group({}, members, {}, targets, eligible, sidecars);
+        return ring.slot_state(result.task_slot)->remote_sidecar_for(0).stage_bytes;
+    };
+    EXPECT_EQ(reserve(4), RemoteTaskArgsSidecar::STAGE_BUDGET);
+    EXPECT_THROW(reserve(5), std::invalid_argument);
+    manager.stop();
+    ring.shutdown();
+}
+
+TEST_P(HostCopyTest, SparseViewsFollowDirectionAndAllocationCapabilities) {
+    using Name = remote_l3::ControlName;
+    constexpr size_t stride = remote_l3::MAX_INLINE_PAYLOAD_BYTES;
+    Ring ring;
+    ring.init(1ULL << 20);
+    std::vector<uint8_t> storage(stride + 1);
+    auto tensor = staged_tensor(storage);
+    tensor.byte_offset = 0;
+    tensor.shapes[0] = 2;
+    tensor.strides[0] = stride;
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), GetParam(),
+        GetParam() == WorkerEndpointKind::REMOTE_L3, true
+    );
+    for (bool zeroed : {false, true}) {
+        transport->zeroed = zeroed;
+        for (auto tag : {TensorArgType::INPUT, TensorArgType::OUTPUT_EXISTING, TensorArgType::INOUT}) {
+            std::fill(storage.begin(), storage.end(), 7);
+            TaskArgs args;
+            args.add_tensor(tensor, tag, TensorTransfer::NONE);
+            endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, args), 0});
+            WorkerEndpointProgress progress;
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_EQ(transport->last_control_name, Name::OPEN_HOST_STAGE);
+            if (tag != TensorArgType::OUTPUT_EXISTING) {
+                ASSERT_FALSE(endpoint.poll_progress(progress));
+                ASSERT_EQ(transport->last_control_name, Name::WRITE_HOST_STAGE);
+                auto frame = remote_l3::decode_frame(transport->last_frame);
+                auto upload = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+                const auto &bytes = upload.command_bytes;
+                ASSERT_EQ(bytes.size(), 24 + (zeroed ? 1 : storage.size()));
+                EXPECT_EQ(bytes[24], 7);
+                if (zeroed) {
+                    ASSERT_FALSE(endpoint.poll_progress(progress));
+                    ASSERT_EQ(transport->last_control_name, Name::ZERO_HOST_RANGE);
+                    ASSERT_FALSE(endpoint.poll_progress(progress));
+                    ASSERT_EQ(transport->last_control_name, Name::WRITE_HOST_STAGE);
+                } else {
+                    EXPECT_EQ(bytes.back(), 7);
+                    EXPECT_TRUE(std::all_of(bytes.begin() + 25, bytes.end() - 1, [](auto v) {
+                        return v == 0;
+                    }));
+                }
+            }
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // end upload
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK
+            const bool write = tag != TensorArgType::INPUT;
+            if (write) {
+                for (int i = 0; i < 2; ++i) {
+                    transport->next_control_result_bytes = {9};
+                    ASSERT_FALSE(endpoint.poll_progress(progress));
+                    ASSERT_EQ(transport->last_control_name, Name::READ_HOST_STAGE);
+                }
+                transport->next_control_result_bytes.clear();
+            }
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // end download
+            EXPECT_EQ(storage.front(), 7);
+            ASSERT_TRUE(endpoint.poll_progress(progress));
+            ASSERT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+            EXPECT_EQ(storage.front(), write ? 9 : 7);
+            EXPECT_EQ(storage.back(), storage.front());
+            EXPECT_EQ(storage[1], 7);
+        }
+    }
+    ring.shutdown();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DirectMpi, HostCopyTest,
+    testing::Values(WorkerEndpointKind::MPI_SUB, WorkerEndpointKind::REMOTE_L2, WorkerEndpointKind::REMOTE_L3)
+);
+
+TEST_P(HostCopyTest, SingleChunkRequiresAnExactResultAndReleaseBeforeCommit) {
+    using Name = remote_l3::ControlName;
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), GetParam(),
+        GetParam() == WorkerEndpointKind::REMOTE_L3, true
+    );
+    const auto size = remote_l3::STAGE_CHUNK_BYTES;
+    std::vector<uint8_t> storage(size + 2, 17);
+    TaskArgs args;
+    args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::NONE);
+    enum class Result { SHORT, CANCEL_TASK, CANCEL, SUCCESS };
+    for (auto result : {Result::SHORT, Result::CANCEL, Result::CANCEL_TASK, Result::SUCCESS}) {
+        auto slot = make_slot(ring, args);
+        ring.slot_state(slot)->run_id = 42;
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+        WorkerEndpointProgress progress;
+        ASSERT_FALSE(endpoint.poll_progress(progress));
+        ASSERT_EQ(transport->last_control_name, Name::OPEN_HOST_INOUT);
+        auto frame = remote_l3::decode_frame(transport->last_frame);
+        auto upload = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+        ASSERT_EQ(upload.command_bytes.size(), 8 + size);
+        EXPECT_EQ(upload.command_bytes[8], 17);
+        EXPECT_EQ(upload.command_bytes.back(), 17);
+        if (result == Result::CANCEL_TASK) {
+            transport->progress_polls_before_ready = 1;
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            endpoint.request_peer_cancel(42);
+        }
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK
+        if (result == Result::CANCEL_TASK) {
+            ASSERT_TRUE(endpoint.poll_progress(progress));
+            EXPECT_EQ(transport->last_control_name, Name::CLOSE_HOST_STAGE);
+            EXPECT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+            EXPECT_EQ(storage[1], 17);
+            continue;
+        }
+        transport->next_control_result_bytes.assign(result == Result::SHORT ? size - 1 : size, 9);
+        if (result == Result::CANCEL) {
+            transport->progress_polls_before_ready = 1;
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            endpoint.request_peer_cancel(42);
+        }
+        if (result == Result::SHORT) {
+            ASSERT_FALSE(endpoint.poll_progress(progress));
+            ASSERT_EQ(transport->last_control_name, Name::CLOSE_HOST_INOUT);
+            transport->next_control_result_bytes.clear();
+        }
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        EXPECT_EQ(
+            transport->last_control_name, result == Result::SHORT ? Name::CLOSE_HOST_STAGE : Name::CLOSE_HOST_INOUT
+        );
+        EXPECT_EQ(
+            progress.completion.outcome,
+            result == Result::SUCCESS ? EndpointOutcome::SUCCESS : EndpointOutcome::TASK_FAILURE
+        );
+        EXPECT_EQ(progress.completion.retained_stage_bytes, 0u);
+        EXPECT_EQ(storage.front(), 17);
+        EXPECT_EQ(storage.back(), 17);
+        EXPECT_EQ(storage[1], result == Result::SUCCESS ? 9 : 17);
+        EXPECT_EQ(storage[size], storage[1]);
+        transport->next_control_result_bytes.clear();
+    }
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, SubWorkerUnconfirmedCloseRetainsTheFullBackingReservation) {
+    Ring ring;
+    ring.init(1ULL << 20);
+    std::vector<uint8_t> storage(remote_l3::MAX_INLINE_PAYLOAD_BYTES + 1);
+    auto tensor = staged_tensor(storage);
+    tensor.byte_offset = storage.size() - 1;
+    tensor.shapes[0] = 1;
+    TaskArgs args;
+    args.add_tensor(tensor, TensorArgType::OUTPUT_EXISTING, TensorTransfer::NONE);
+    auto *transport = new FakeRemoteTransport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+    );
+    endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, args), 0});
+    WorkerEndpointProgress progress;
+    ASSERT_FALSE(endpoint.poll_progress(progress));  // OPEN
+    ASSERT_FALSE(endpoint.poll_progress(progress));  // no upload
+    ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK
+    transport->next_control_result_bytes = {9};
+    ASSERT_FALSE(endpoint.poll_progress(progress));  // one-byte READ
+    ASSERT_FALSE(endpoint.poll_progress(progress));  // end download
+    transport->next_control_result_bytes = {1};
+    ASSERT_TRUE(endpoint.poll_progress(progress));
+    EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::CLOSE_HOST_STAGE);
+    EXPECT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+    EXPECT_EQ(progress.completion.retained_stage_bytes, storage.size());
+    EXPECT_EQ(storage.back(), 0);
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, SubWorkerDrainsCancelledCallbackWithoutPublishingWrites) {
+    for (size_t size : {size_t{8}, remote_l3::MAX_INLINE_PAYLOAD_BYTES + size_t{8}}) {
         Ring ring;
         ring.init(1ULL << 20);
-        std::vector<uint8_t> storage(remote_l3::MAX_INLINE_PAYLOAD_BYTES + 3);
+        std::vector<uint8_t> storage(size + 2);
         TaskArgs args;
-        args.add_tensor(staged_tensor(storage), TensorArgType::OUTPUT_EXISTING, TensorTransfer::H2D);
+        args.add_tensor(staged_tensor(storage), TensorArgType::OUTPUT_EXISTING, TensorTransfer::NONE);
         auto slot = make_slot(ring, args);
         ring.slot_state(slot)->run_id = 42;
         auto *transport = new FakeRemoteTransport();
         transport->deferred = true;
         RemoteL3Endpoint endpoint(
-            3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::REMOTE_L2
+            3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::MPI_SUB
+        );
+        endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
+        WorkerEndpointProgress progress;
+        const bool staged = size > remote_l3::MAX_INLINE_PAYLOAD_BYTES;
+        if (staged) {
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // OPEN
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // no upload
+        } else {
+            transport->next_host_writeback.assign(size, 9);
+        }
+        transport->progress_polls_before_ready = 1;
+        ASSERT_FALSE(endpoint.poll_progress(progress));  // TASK awaiting completion
+        endpoint.request_peer_cancel(42);
+        if (staged) ASSERT_FALSE(endpoint.poll_progress(progress));
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        if (staged) EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::CLOSE_HOST_STAGE);
+        EXPECT_TRUE(transport->cancellations.empty());
+        EXPECT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+        EXPECT_EQ(storage[1], 0);
+        transport->next_host_writeback.clear();
+        endpoint.submit_progress(&ring, WorkerDispatch{make_slot(ring, scalar_args()), 0});
+        ASSERT_TRUE(endpoint.poll_progress(progress));
+        EXPECT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+        ring.shutdown();
+    }
+}
+
+TEST_P(HostCopyTest, RetainedOrCancelledHostStageDiscardsOutput) {
+    for (bool cancel : {false, true}) {
+        Ring ring;
+        ring.init(1ULL << 20);
+        std::vector<uint8_t> storage(remote_l3::MAX_INLINE_PAYLOAD_BYTES + 3);
+        TaskArgs args;
+        auto tensor = staged_tensor(storage);
+        tensor.byte_offset = 0;
+        args.add_tensor(tensor, TensorArgType::OUTPUT_EXISTING, TensorTransfer::H2D);
+        auto slot = make_slot(ring, args);
+        ring.slot_state(slot)->run_id = 42;
+        auto *transport = new FakeRemoteTransport();
+        transport->deferred = true;
+        RemoteL3Endpoint endpoint(
+            3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), GetParam(),
+            GetParam() == WorkerEndpointKind::REMOTE_L3
         );
         endpoint.submit_progress(&ring, WorkerDispatch{slot, 0});
         WorkerEndpointProgress progress;
@@ -777,6 +1704,8 @@ TEST(RemoteEndpoint, RetainedOrCancelledHostStageDiscardsOutput) {
         ASSERT_FALSE(endpoint.poll_progress(progress));  // READ
         ASSERT_FALSE(endpoint.poll_progress(progress));  // end download
         if (cancel) {
+            transport->progress_polls_before_ready = 1;
+            ASSERT_FALSE(endpoint.poll_progress(progress));  // CLOSE in flight
             endpoint.request_peer_cancel(42);
             transport->next_control_result_bytes.clear();
         } else {
@@ -1619,7 +2548,7 @@ TEST(RemoteEndpoint, SingleSlotRouteLossProtectsOnlyDispatchedTasks) {
     public:
         bool sent{false};
         bool supports_deferred_progress() const override { return true; }
-        bool try_submit_progress_frame(const std::vector<uint8_t> &) override { return sent; }
+        bool try_submit_progress_frame(std::vector<uint8_t> &&) override { return sent; }
         bool poll_progress_reply(remote_l3::FrameType, uint64_t, std::vector<uint8_t> &) override {
             throw std::runtime_error("completion lost");
         }

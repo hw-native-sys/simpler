@@ -91,12 +91,18 @@ public:
                                           const CallConfig &config,
                                           const std::vector<std::vector<int32_t>> &eligible_worker_ids,
                                           std::shared_ptr<TaskCompletion> completion = {});
-    SubmitResult submit_sub(const CallableIdentity &callable,
-                            const TaskArgs &args,
-                            std::optional<int32_t> worker_id = std::nullopt,
-                            std::shared_ptr<TaskCompletion> completion = {});
-    SubmitResult submit_sub_group(const CallableIdentity &callable,
-                                   const std::vector<TaskArgs> &args_list);
+    void plan_sub_hosts(
+        const std::vector<TaskArgs> &members, std::optional<int32_t> worker_id,
+        std::vector<RemoteTaskArgsSidecar> &sidecars
+    ) const;
+    SubmitResult submit_sub(
+        const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id = std::nullopt,
+        std::shared_ptr<TaskCompletion> completion = {}, std::vector<RemoteTaskArgsSidecar> sidecars = {}
+    );
+    SubmitResult submit_sub_group(
+        const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+        std::vector<RemoteTaskArgsSidecar> sidecars = {}
+    );
 
     // --- Intermediate-buffer allocation (runtime-owned lifetime) ---
     uint64_t alloc(const std::vector<uint32_t> &shape, DataType dtype,
@@ -520,18 +526,32 @@ for overlapping Groups as well as overlapping runs.
 
 ## 4. `submit_sub` — Python callable leaf
 
-Sub tasks resolve a Python function by callable digest in the SUB child:
+The SUB child resolves the Python function by callable digest. In Direct
+MPI, Python calls `plan_sub_hosts` before pinning any Host mappings.
+Native admission repeats the check with pinned views. The sidecars carry
+eligible FDs and the costs of feasible placements. The scheduler charges
+the copy budget for the actual endpoints. A group waits for all required
+imports and uploads before publishing any TASK. See the
+[Host transfer and failure rules](direct-mpi/protocol.md#task-payload).
 
 ```cpp
 SubmitResult Orchestrator::submit_sub(
     const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
-    std::shared_ptr<TaskCompletion> completion
+    std::shared_ptr<TaskCompletion> completion, std::vector<RemoteTaskArgsSidecar> sidecars
 ) {
     std::vector<int32_t> targets;
     if (worker_id) targets.push_back(*worker_id);
     return submit_impl(
-        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, {}, std::move(completion)
+        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, std::move(sidecars),
+        std::move(completion)
     );
+}
+
+SubmitResult Orchestrator::submit_sub_group(
+    const CallableIdentity &callable, const std::vector<TaskArgs> &args_list,
+    std::vector<RemoteTaskArgsSidecar> sidecars
+) {
+    return submit_impl(WorkerType::SUB, callable, CallConfig{}, args_list, {}, {}, std::move(sidecars));
 }
 ```
 

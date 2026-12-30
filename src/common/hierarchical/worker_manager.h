@@ -727,6 +727,8 @@ public:
     virtual void control_remote_release_import(const RemoteBufferHandle &handle);
     virtual std::vector<uint8_t>
     control_remote_domain(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes);
+    virtual bool supports_sub_host_fd() const { return false; }
+    virtual void set_sub_host_socket(int) { throw std::invalid_argument("expected a local MPI SubWorker"); }
     virtual void check_control_payload_retired() {}
     virtual std::vector<uint8_t>
     control_payload(uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s, bool retiring);
@@ -1050,6 +1052,8 @@ public:
     }
     const char *task_publication_blocker() { return endpoint_->task_publication_blocker(); }
     const WorkerEndpointCaps &caps() const;
+    bool supports_sub_host_fd() const { return endpoint_->supports_sub_host_fd(); }
+    void set_sub_host_socket(int fd) { endpoint_->set_sub_host_socket(fd); }
     int32_t worker_id() const;
 
     void stop();
@@ -1303,10 +1307,16 @@ public:
     WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
     std::vector<int32_t> next_level_worker_ids() const;
 
-    // Pick an idle SUB worker for an untargeted task or group member.
-    WorkerThread *pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const;
+    // SUB membership and Host FD availability remain fixed while tasks can run.
+    size_t sub_count() const { return sub_threads_.size(); }
+    size_t sub_host_fd_count() const;
+    std::optional<size_t>
+    select_sub_workers(const RemoteTaskArgsSidecar &plan, size_t available, std::vector<WorkerThread *> &workers) const;
 
     bool any_busy() const;
+    bool mpi_sub_pool() const {
+        return !sub_threads_.empty() && sub_threads_.front()->caps().kind == WorkerEndpointKind::MPI_SUB;
+    }
     bool has_staged_run(RunId run_id) const;
     void cancel_staged_run(RunId run_id);
     bool authorize_preparation(RunId run_id);
@@ -1388,6 +1398,8 @@ public:
     );
 
 private:
+    void validate_sub_transport(WorkerEndpointKind kind) const;
+
     GroupTemplatePool *templates_;
     struct LocalNextLevelEntry {
         int32_t worker_id{-1};

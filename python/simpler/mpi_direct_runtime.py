@@ -252,7 +252,30 @@ def _pre_mpi_gate(
             continue
 
 
-def _receive_frame(MPI, world, source: int, tag: int | None = None):
+def _wait_subworker_transfer(request, frame, failure: _RankFailureDrain) -> None:
+    while not request.Test():
+        if failure.requested.is_set():
+            failure.interrupted_transfer = (request, frame)
+            raise RuntimeError(_RUNTIME_FAILURE)
+
+
+class _SubworkerFrames:
+    """The serialized command loop borrows one wire buffer. Heartbeats use independent storage."""
+
+    def __init__(self, failure: _RankFailureDrain | None) -> None:
+        self.failure = failure
+        self._storage = bytearray()
+
+    def reserve(self, size: int) -> memoryview:
+        if size > len(self._storage):
+            self._storage = bytearray(size)
+        return memoryview(self._storage)[:size]
+
+
+def _receive_frame(MPI, world, source: int, tag: int | None = None, frames: _SubworkerFrames | None = None):
+    failure = frames.failure if frames is not None else None
+    if failure is not None and failure.requested.is_set():
+        raise RuntimeError(_RUNTIME_FAILURE)
     status = MPI.Status()
     message = world.improbe(source=source, tag=MPI.ANY_TAG if tag is None else tag, status=status)
     if message is None:
@@ -260,9 +283,12 @@ def _receive_frame(MPI, world, source: int, tag: int | None = None):
     count = int(status.Get_count(MPI.BYTE))
     if count < FRAME_HEADER_BYTES or count > MAX_FRAME_BYTES:
         raise RuntimeError(f"MPI frame length {count} is outside the SLR3 bounds")
-    frame = bytearray(count)
-    message.Recv([frame, MPI.BYTE])
-    return status, bytes(frame)
+    frame = frames.reserve(count) if frames is not None else bytearray(count)
+    if failure is None:
+        message.Recv([frame, MPI.BYTE])
+    else:
+        _wait_subworker_transfer(message.Irecv([frame, MPI.BYTE]), frame, failure)
+    return status, frame.toreadonly() if isinstance(frame, memoryview) else bytes(frame)
 
 
 def _native_progress_type():
@@ -416,18 +442,36 @@ class _ExecutorChannel:
         self.shutdown_observed = False
         self._shutdown_frame: bytes | None = None
         self._failure = failure
+        self._subworker_frames = _SubworkerFrames(failure) if spec.level == 0 else None
         self._task_sequence = 0
         self._queued_staging: deque[bytes] = deque()
         self._parent_progress = parent_progress
         self._session_timeout_s = session_timeout_s
 
-    def _send(self, data: bytes, tag: int) -> None:
+    def send_stage_read(self, sequence: int, name, chunk: memoryview) -> None:
+        from .remote_l3_protocol import FrameHeader, FrameType, stage_read_reply_prefix  # noqa: PLC0415
+
+        assert self._subworker_frames is not None
+        header = FrameHeader(FrameType.CONTROL_REPLY, self._session_id, self._spec.worker_id, sequence)
+        prefix = stage_read_reply_prefix(header, name, len(chunk))
+        frame = self._subworker_frames.reserve(len(prefix) + len(chunk))
+        frame[: len(prefix)] = prefix
+        frame[len(prefix) :] = chunk
+        self._send(frame, COMMAND_REPLY_TAG)
+
+    def _send(self, data: bytes | memoryview, tag: int) -> None:
         if self._parent_progress is not None:
-            self._parent_progress.send_to_parent(tag, data, self._session_timeout_s)
+            self._parent_progress.send_to_parent(tag, bytes(data), self._session_timeout_s)
             return
         with self._mpi_mu:
+            failure = self._subworker_frames.failure if self._subworker_frames is not None else None
+            if failure is not None and failure.requested.is_set():
+                raise RuntimeError(_RUNTIME_FAILURE)
             request = self._world.Isend([data, self._MPI.BYTE], dest=self._spec.parent_rank, tag=tag)
-            request.Wait()
+            if failure is None:
+                request.Wait()
+            else:
+                _wait_subworker_transfer(request, data, failure)
 
     def _start_health(self) -> None:
         if self._health_thread is not None:
@@ -472,13 +516,14 @@ class _ExecutorChannel:
                     self.cancellation.accept_frame(decode_frame(received[1]), self._session_id, self._spec.worker_id)
         except BaseException as exc:  # noqa: BLE001
             if (
-                self._parent_progress is not None
-                and self._parent_progress.draining_failure
+                (
+                    (self._parent_progress is not None and self._parent_progress.draining_failure)
+                    or (self._failure is not None and self._failure.requested.is_set())
+                )
                 and isinstance(exc, RuntimeError)
                 and str(exc) == _RUNTIME_FAILURE
             ):
-                # Native progress woke the heartbeat receiver as requested
-                # by the supervisor. Local resource cleanup still runs.
+                # The supervisor requested local resource cleanup.
                 return
             self._health_error = exc
 
@@ -537,7 +582,7 @@ class _ExecutorChannel:
             return None
         status, raw = received
         self._decode_request(int(status.Get_tag()), raw)
-        return raw
+        return bytes(raw)
 
     def defer_early_launch(self, token: int) -> bool:
         """Leave cancellation and ordered activation on the request FIFO."""
@@ -701,7 +746,9 @@ class _ExecutorChannel:
                 tag, frame = parent_frame
             else:
                 with self._mpi_mu:
-                    received = _receive_frame(self._MPI, self._world, self._spec.parent_rank)
+                    received = _receive_frame(
+                        self._MPI, self._world, self._spec.parent_rank, None, self._subworker_frames
+                    )
                 if received is None:
                     continue
                 status, frame = received
@@ -748,16 +795,94 @@ class _ExecutorChannel:
             self._shutdown_frame = None
 
 
-def _execute_subworker_task(function, args) -> bytes:
-    from ._registration_scope import check_callback_result  # noqa: PLC0415
-    from .buffer import AddressSpace, ImportedBuffer, MappedArg, MappedArgs  # noqa: PLC0415
+def _bind_subworker_stage(stage, tensors):
+    from .remote_l3_protocol import HOST_FD, HOST_STAGED, MAX_STAGE_BYTES  # noqa: PLC0415
+    from .task_interface import _required_remote_access_for_tag  # noqa: PLC0415
+
+    if stage.used or (stage.single_inout and len(tensors) != 1):
+        raise ValueError("MPI SubWorker expected one staged TASK")
+    stage.used = True
+    mappings = {}
+    writeback = 0
+    for i, (tensor, desc, tag, extent) in enumerate(tensors):
+        if desc.flags & HOST_FD:
+            continue
+        if not desc.flags & HOST_STAGED or desc.generation != stage.token or desc.nbytes != extent:
+            raise ValueError("invalid MPI SubWorker stage descriptor")
+        bits = _required_remote_access_for_tag(tag)
+        if bits & 2:
+            writeback += desc.nbytes
+            if writeback > MAX_STAGE_BYTES:
+                raise ValueError("MPI SubWorker stage exceeds the writeback limit")
+        origin = desc.inline_payload_offset
+        end = tensor.byte_offset + desc.nbytes
+        if end > tensor.buffer.nbytes or origin + tensor.buffer.nbytes > MAX_STAGE_BYTES:
+            raise ValueError("MPI SubWorker stage exceeds its backing")
+        key = tensor.buffer.identity
+        ref, start, views = mappings.setdefault(key, (tensor.buffer, origin, []))
+        if ref != tensor.buffer or origin != start:
+            raise ValueError("inconsistent MPI SubWorker backing")
+        views.append((i, origin + tensor.byte_offset, end, bits))
+
+    return _subworker_images(stage, mappings)
+
+
+def _subworker_images(stage, mappings):
+    from .remote_l3_session import _PrivateHostImage  # noqa: PLC0415
+
+    # The sidecars carry the same compact arena offsets as inline tasks. Connected
+    # prefixes share an image, but each mapping retains its own grant and origin.
+    regions = []
+    covered = 0
+    for ref, origin, views in sorted(mappings.values(), key=lambda entry: entry[1]):
+        if origin > covered or max(view[2] for view in views) != ref.nbytes:
+            raise ValueError("invalid MPI SubWorker stage layout")
+        if origin == covered:
+            regions.append([])
+        regions[-1].append((ref, origin, views))
+        covered = max(covered, origin + ref.nbytes)
+
+    images = {}
+    if len(regions) != len(stage.views):
+        raise ValueError("MPI SubWorker stage does not match TASK")
+    for region in regions:
+        start = region[0][1]
+        end = max(origin + ref.nbytes for ref, origin, _ in region)
+        members = [v for _, _, views in region for v in views]
+        first = min(v[0] for v in members)
+        begin = min(v[1] for v in members)
+        direction = 0
+        for _, _, _, bits in members:
+            direction |= bits
+        try:
+            view = stage.require_region(first, end - begin, direction)
+        except ValueError as exc:
+            raise ValueError("invalid or incomplete MPI SubWorker stage") from exc
+        if begin > start:
+            # The wire omits the leading gap. Restore it lazily for window-relative offsets.
+            image = _PrivateHostImage(end - start)
+            if direction & 1:
+                cursor = 0
+                for lo, hi in view.gaps or ():
+                    ctypes.memmove(image.base + begin - start + cursor, view.backing.base + cursor, lo - cursor)
+                    cursor = hi
+                ctypes.memmove(image.base + begin - start + cursor, view.backing.base + cursor, view.size - cursor)
+            view.backing = image
+            view.offset = begin - start
+        for ref, origin, _ in region:
+            images[ref.identity] = (view.backing, origin - start)
+    return images
+
+
+def _subworker_tensors(args):
+    from .buffer import AddressSpace  # noqa: PLC0415
     from .remote_l3_protocol import (  # noqa: PLC0415
-        HOST_INLINE_WRITEBACK,
         MAX_INLINE_PAYLOAD_BYTES,
         RemoteAddressSpace,
         decode_tensor_argument,
     )
     from .remote_l3_session import _tensor_extent_bytes  # noqa: PLC0415
+    from .task_interface import TensorTransfer  # noqa: PLC0415
 
     if args.callable_refs:
         raise ValueError("MPI SubWorker arguments cannot carry callable references")
@@ -767,12 +892,6 @@ def _execute_subworker_task(function, args) -> bytes:
         raise ValueError("MPI SubWorker descriptor count does not match tensor count")
     if len(args.inline_payload) > MAX_INLINE_PAYLOAD_BYTES:
         raise ValueError("MPI SubWorker Host tensor staging exceeds the inline byte limit")
-    arena = ctypes.create_string_buffer(args.inline_payload, len(args.inline_payload))
-    base = ctypes.addressof(arena)
-    arena_view = memoryview(arena)
-    views = []
-    writebacks = []
-    writeback_size = 0
     for tensor, sidecar in zip(args.tensors, args.remote_desc):  # noqa: B905 -- count validated above
         desc = sidecar.desc
         descriptor = tensor.buffer
@@ -783,34 +902,93 @@ def _execute_subworker_task(function, args) -> bytes:
             or descriptor.address_space != AddressSpace.HOST
         ):
             raise ValueError("MPI SubWorker requires inline Host tensor arguments")
-        extent = _tensor_extent_bytes(tensor)
+        tag, transfer = decode_tensor_argument(desc, descriptor)
+        if transfer not in (TensorTransfer.NONE, TensorTransfer.H2D):
+            raise ValueError("invalid MPI SubWorker Host transfer")
+        yield tensor, desc, tag, _tensor_extent_bytes(tensor)
+
+
+def _subworker_fd_view(stage, tensor, desc, extent):
+    from .remote_l3_protocol import HOST_STAGED  # noqa: PLC0415
+    from .remote_l3_session import _SubHostStage  # noqa: PLC0415
+
+    if not isinstance(stage, _SubHostStage) or not stage.fd.local:
+        raise ValueError("MPI SubWorker requires inline Host data without a local FD link")
+    end = tensor.byte_offset + extent
+    if (
+        desc.flags & HOST_STAGED
+        or desc.inline_payload_offset
+        or desc.inline_payload_len
+        or desc.nbytes != extent
+        or end > tensor.buffer.nbytes
+    ):
+        raise ValueError("invalid MPI SubWorker Host FD view")
+    buffer = stage.fd.resolve(tensor.buffer)
+    # MappedArg applies byte_offset at export. Keep the original geometry and
+    # pin the mapping through any escaped memoryview without exposing its tail.
+    with buffer._pin_host_mapping() as view:  # noqa: SLF001 -- direction checked against the owner grant
+        return buffer.base, view[:end]
+
+
+def _execute_subworker_task(function, args, stage=None) -> bytes:
+    from ._registration_scope import check_callback_result  # noqa: PLC0415
+    from .buffer import ImportedBuffer, MappedArg, MappedArgs  # noqa: PLC0415
+    from .remote_l3_protocol import (  # noqa: PLC0415
+        HOST_FD,
+        HOST_INLINE_WRITEBACK,
+        HOST_STAGED,
+        MAX_INLINE_PAYLOAD_BYTES,
+    )
+
+    tensors = list(_subworker_tensors(args))
+    staged = stage is not None and bool(stage.views)
+    if staged and args.inline_payload:
+        raise ValueError("MPI SubWorker expected one staged TASK")
+    images = _bind_subworker_stage(stage, tensors) if staged else {}
+    arena = ctypes.create_string_buffer(args.inline_payload, len(args.inline_payload))
+    base = ctypes.addressof(arena)
+    arena_view = memoryview(arena)
+    views = []
+    writebacks = []
+    writeback_size = 0
+    for tensor, desc, tag, extent in tensors:
+        descriptor = tensor.buffer
         byte_offset = tensor.byte_offset
-        if descriptor.nbytes != desc.nbytes or byte_offset + extent > desc.nbytes:
-            raise ValueError("MPI SubWorker tensor view exceeds its staged backing")
-        start = desc.inline_payload_offset
-        address = base + start
+        if desc.flags & HOST_FD:
+            address, view = _subworker_fd_view(stage, tensor, desc, extent)
+        elif staged:
+            image, delta = images[descriptor.identity]
+            address = image.base + delta
+            view = image.storage[delta : delta + descriptor.nbytes]
+        else:
+            start = desc.inline_payload_offset
+            if (
+                desc.flags & HOST_STAGED
+                or desc.inline_payload_len != desc.nbytes
+                or not 0 <= start <= len(args.inline_payload) - desc.nbytes
+            ):
+                raise ValueError("MPI SubWorker requires inline Host tensor arguments")
+            if descriptor.nbytes != desc.nbytes or byte_offset + extent > desc.nbytes:
+                raise ValueError("MPI SubWorker tensor view exceeds its staged backing")
+            address = base + start
+            view = arena_view[start : start + desc.nbytes]
+            if desc.flags & HOST_INLINE_WRITEBACK:
+                writeback_size += extent
+                if writeback_size > MAX_INLINE_PAYLOAD_BYTES:
+                    raise ValueError("MPI SubWorker Host tensor writeback exceeds the inline byte limit")
+                writebacks.append((address + byte_offset, extent))
         backing = ImportedBuffer(
-            descriptor.identity,
-            address,
-            desc.nbytes,
-            descriptor=descriptor,
-            staged_view=arena_view[start : start + desc.nbytes],
+            descriptor.identity, address, descriptor.nbytes, descriptor=descriptor, staged_view=view
         )
-        tag, _ = decode_tensor_argument(desc, descriptor)
         views.append(MappedArg(backing, byte_offset, tensor.shapes, tensor.strides, tensor.dtype, tag))
-        if desc.flags & HOST_INLINE_WRITEBACK:
-            writeback_size += extent
-            if writeback_size > MAX_INLINE_PAYLOAD_BYTES:
-                raise ValueError("MPI SubWorker Host tensor writeback exceeds the inline byte limit")
-            writebacks.append((address + byte_offset, extent))
 
     check_callback_result(function(MappedArgs(views, args.scalars)), "SubWorker callback")
+    if staged and stage is not None:
+        stage.complete = True
     return b"".join(ctypes.string_at(address, size) for address, size in writebacks)
 
 
-def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and shutdown share one rank loop
-    MPI, world, topology, session_id, spec, reporter, failure
-) -> int:
+def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, failure) -> int:
     from .remote_l3_protocol import (  # noqa: PLC0415
         ControlName,
         FrameHeader,
@@ -822,7 +1000,13 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
         encode_completion,
         encode_hello,
     )
-    from .remote_l3_session import _control_reply, _format_remote_error  # noqa: PLC0415
+    from .remote_l3_session import (  # noqa: PLC0415
+        _STAGE_COMMANDS,
+        _control_reply,
+        _control_result_reply,
+        _format_remote_error,
+        _SubHostStage,
+    )
     from .worker import (  # noqa: PLC0415
         _CTRL_IMPORT_RELEASE,
         CALLABLE_HASH_DIGEST_BYTES,
@@ -835,21 +1019,21 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
     references: dict[bytes, int] = {}
     manifest = {"session_id": session_id, "worker_id": spec.worker_id}
     label = f"MPI SubWorker worker_id={spec.public_worker_id} rank={spec.rank} host={spec.host}"
-    failures = []
-    try:
-        hello = HelloPayload(session_id, spec.worker_id, spec.comm_profile, 0, ReadyState.READY)
-        conn.send_frame(FrameHeader(FrameType.HELLO, session_id, spec.worker_id, 0), encode_hello(hello))
-        while True:
-            frame = conn.receive_frame()
-            header = frame.header
-            if header.frame_type == FrameType.SHUTDOWN:
-                break
-            if header.frame_type == FrameType.CONTROL:
-                control = decode_control(frame.payload)
-                error = ""
-                try:
-                    if control.control_name != ControlName.MPI_SUB_CONTROL or control.control_version != 1:
-                        raise ValueError("CPU SubWorker requires a version 1 MPI_SUB_CONTROL command")
+    stage = _SubHostStage(local=topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank))
+
+    def process_next() -> bool:
+        # A command owns its frame, decoded chunk and reply only until the synchronous send completes.
+        frame = conn.receive_frame()
+        header = frame.header
+        if header.frame_type == FrameType.SHUTDOWN:
+            return False
+        if header.frame_type == FrameType.CONTROL:
+            control = decode_control(frame.payload)
+            prior_token = stage.token
+            try:
+                if control.control_name in _STAGE_COMMANDS and control.control_version == 1:
+                    result = stage.control(control.control_name, control.command_bytes)
+                elif control.control_name == ControlName.MPI_SUB_CONTROL and control.control_version == 1:
                     data = control.command_bytes
                     command, digest = struct.unpack_from(f"<Q{CALLABLE_HASH_DIGEST_BYTES}s", data)
                     if command != _CTRL_IMPORT_RELEASE:
@@ -862,41 +1046,64 @@ def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and sh
                             data[8 + CALLABLE_HASH_DIGEST_BYTES :],
                             context="MPI SubWorker",
                         )
-                except Exception as exc:  # noqa: BLE001
-                    error = _format_remote_error(f"{label} control sequence={header.sequence}", exc)
+                    result = b""
+                else:
+                    raise ValueError("CPU SubWorker requires a version 1 MPI_SUB_CONTROL command")
+            except Exception as exc:  # noqa: BLE001
+                code = stage.open_error(control.control_name, prior_token)
                 _control_reply(
                     conn,
                     manifest,
                     header.sequence,
                     control.control_name,
                     control.control_version,
-                    int(bool(error)),
-                    error,
+                    code,
+                    _format_remote_error(f"{label} control sequence={header.sequence}", exc),
                 )
-                continue
-            error = ""
-            host_writeback = b""
-            try:
-                if header.frame_type != FrameType.TASK:
-                    raise ValueError("CPU SubWorker expected a task")
-                task = decode_task_payload(frame.payload)
-                function = registry[identities[task.callable_digest]]
-                host_writeback = _execute_subworker_task(function, task.args)
-            except Exception as exc:  # noqa: BLE001
-                error = _format_remote_error(f"{label} sequence={header.sequence}", exc)
-            conn.send_frame(
-                FrameHeader(FrameType.COMPLETION, session_id, spec.worker_id, header.sequence),
-                encode_completion(header.sequence, int(bool(error)), error, host_writeback),
-            )
+            else:
+                if isinstance(result, memoryview):
+                    with result:
+                        conn.send_stage_read(header.sequence, control.control_name, result)
+                else:
+                    _control_result_reply(conn, manifest, header.sequence, control.control_name, 1, result)
+            return True
+        error = ""
+        host_writeback = b""
+        try:
+            if header.frame_type != FrameType.TASK:
+                raise ValueError("CPU SubWorker expected a task")
+            task = decode_task_payload(bytes(frame.payload))
+            function = registry[identities[task.callable_digest]]
+            host_writeback = _execute_subworker_task(function, task.args, stage)
+        except Exception as exc:  # noqa: BLE001
+            error = _format_remote_error(f"{label} sequence={header.sequence}", exc)
+        conn.send_frame(
+            FrameHeader(FrameType.COMPLETION, session_id, spec.worker_id, header.sequence),
+            encode_completion(header.sequence, int(bool(error)), error, host_writeback),
+        )
+        return True
+
+    failures = []
+    try:
+        hello = HelloPayload(session_id, spec.worker_id, spec.comm_profile, 0, ReadyState.READY)
+        conn.send_frame(FrameHeader(FrameType.HELLO, session_id, spec.worker_id, 0), encode_hello(hello))
+        while process_next():
+            pass
     finally:
         try:
-            conn.close()
+            stage.shutdown()
         except Exception as exc:  # noqa: BLE001
-            failures.append(cleanup_failure("MPI SubWorker channel close", exc))
+            failures.append(cleanup_failure("MPI SubWorker Host release", exc))
             raise
         finally:
-            if reporter is not None:
-                reporter.finish(failures)
+            try:
+                conn.close()
+            except Exception as exc:  # noqa: BLE001
+                failures.append(cleanup_failure("MPI SubWorker channel close", exc))
+                raise
+            finally:
+                if reporter is not None:
+                    reporter.finish(failures)
     return 0
 
 

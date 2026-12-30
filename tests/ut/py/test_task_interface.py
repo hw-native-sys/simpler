@@ -2532,6 +2532,29 @@ class TestRemoteTaskArgsSidecar:
 
 
 class TestRemoteL3SessionTaskArgsMaterialization:
+    def test_mpi_host_pin_preserves_view_grant_and_rejects_partial_mapping(self):
+        host = create_host_shared_buffer(64, mint_owner_instance_id(), 9, access=AccessMode.READ)
+        try:
+            tensor = host.tensor((3,), DataType.INT32, strides=(2,), byte_offset=8)
+            with host._pin_host_mapping() as pin:
+                identity = CanonicalIdentity(mint_owner_instance_id(), 12, 3)
+                bound = tensor._with_mpi_host_pin(pin, identity)
+                assert bound.buffer.identity == identity and tensor.buffer.identity == host.identity
+                assert bound.buffer.backend_kind == BackendKind.FORK_SHM
+                assert bound.buffer.access == AccessMode.READ and bound.buffer.nbytes == 64
+                assert bound.byte_offset == 8 and bound.strides == (2,) and bound.shapes == (3,)
+                assert int.from_bytes(bound.buffer.body, "little") == ctypes.addressof(ctypes.c_char.from_buffer(pin))
+                with pytest.raises(ValueError, match="complete writable mapping"):
+                    tensor._with_mpi_host_pin(pin[1:], identity)
+                with pytest.raises(ValueError, match="complete writable mapping"):
+                    tensor._with_mpi_host_pin(pin.toreadonly(), identity)
+                with pytest.raises(ValueError, match="memoryview"):
+                    tensor._with_mpi_host_pin(bytearray(64), identity)
+                with pytest.raises(ValueError, match="shared backing"):
+                    bound._with_mpi_host_pin(pin, identity)
+        finally:
+            host.close()
+
     @pytest.mark.skipif(sys.platform != "linux", reason="Host memfd mapping")
     @pytest.mark.parametrize("transfer", [TensorTransfer.H2D, TensorTransfer.MAP])
     def test_forwarded_host_loan_pins_storage_and_rejects_stale_args(self, transfer, monkeypatch):
@@ -2770,6 +2793,58 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         finally:
             for backing in reversed(inline_backings):
                 backing.close()
+
+    @pytest.mark.parametrize("staged", [False, True])
+    def test_mpi_read_aliases_share_one_compact_image(self, staged):
+        import struct
+        from unittest.mock import Mock
+
+        from simpler import remote_l3_protocol as wire
+        from simpler.remote_l3_session import _HostStage, _materialize_task_args
+
+        worker = Mock(spec=Worker)
+        worker.create_buffer.side_effect = _session_buffer_minter()
+        worker.release_buffer.side_effect = lambda buf: buf.close()
+        stage = _HostStage(worker, False)
+        data = b"abcdef"
+        flags = wire.TENSOR_ARG_PRESENT | (TensorArgType.INPUT.value << 4) | (TensorTransfer.H2D.value << 2)
+        if staged:
+            flags |= wire.HOST_STAGED
+            stage.control(wire.ControlName.OPEN_HOST_STAGE, struct.pack("<QIIQI", 1, 1, 0, 6, 1))
+            stage.control(wire.ControlName.WRITE_HOST_STAGE, struct.pack("<QIQI", 1, 0, 0, 6) + data)
+        desc = wire.RemoteTensorDesc(
+            wire.RemoteAddressSpace.HOST_INLINE,
+            0,
+            0,
+            0,
+            4 if staged else 6,
+            0,
+            0,
+            int(staged),
+            0,
+            0 if staged else 6,
+            flags,
+        )
+        payload = wire.RemoteTaskArgsWire(
+            tuple(_remote_arg_tensor((4,), nbytes=6, byte_offset=offset) for offset in (2, 0, 2)),
+            (wire.RemoteTensorSidecar(True, desc),) * 3,
+            (),
+            b"" if staged else data,
+        )
+        owned = []
+        try:
+            args, owned = _materialize_task_args(payload, {}, 0, mint_inline_buffer=worker.create_buffer, stage=stage)
+            worker.create_buffer.assert_called_once_with(6)
+            assert [args.tensor(i).byte_offset for i in range(3)] == [2, 0, 2]
+            assert all(args.tensor(i).buffer.access == AccessMode.READ for i in range(3))
+            assert all(args.tensor(i).buffer.identity == args.tensor(0).buffer.identity for i in range(3))
+            backing = stage.views[0].backing if staged else owned[0]
+            assert ctypes.string_at(backing.base, 6) == data
+        finally:
+            stage.close()
+            for buf in owned:
+                worker.release_buffer(buf)
+        worker.release_buffer.assert_called_once()
 
     def test_mpi_stage_checks_generation_and_completeness_before_readback(self):
         import struct

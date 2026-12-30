@@ -101,6 +101,23 @@ to select a child. Read the resolved ID from `worker.topology` when needed.
 An omitted address inherits the parent's address. Use one IPv4 address per
 machine and install matching Linux MPICH, mpi4py and Simpler builds on both.
 
+Direct MPI selects Host storage per hop, including inside nested L3s.
+A same-host CPU SubWorker can reuse the original Host FD. Access only
+declared elements and release all callback views before returning. Shared
+writes may be visible even on failure or cancellation. Restore or fully
+overwrite those ranges before the next Run, or use independent outputs.
+A failed producer blocks pending dependents. Successful group members
+are not rolled back.
+
+Cross-host and unshareable views use copies. Only successful, uncancelled
+tasks with validated results and any required release acknowledgment
+publish writable elements. Each task may stage and return up to 512 MiB
+each, excluding shared views. Staging includes leading offsets and counts
+overlapping prefixes once. Writeback counts each writable extent including
+stride gaps. If either total exceeds 1 MiB, the Worker reserves the arena
+against its 2 GiB staging budget and transfers chunks of at most 4 MiB.
+See the [Direct MPI protocol](../../direct-mpi/protocol.md#task-payload).
+
 ```python
 from simpler import Worker, WorkerSpec
 
