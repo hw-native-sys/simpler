@@ -258,6 +258,7 @@ struct WseRun {
     std::map<uint64_t, std::unique_ptr<wse::ReusableBarrier>> start_barriers;
     std::map<std::pair<uint64_t, uint32_t>, uint32_t> start_ranks;
     wse::GroupPort groups{};
+    wse::SaPort sa{};
     wse::BarrierTracePort trace{};
     void barrier_event(
         wse::BarrierKind kind, wse::BarrierEventPhase phase, uint32_t worker, uint64_t task, uint32_t block,
@@ -322,6 +323,7 @@ struct WseRun {
             barrier->abort();
         for (auto &[_, barrier] : start_barriers)
             barrier->abort();
+        if (sa.context) sa.abort(sa.context);
         if (groups.context) groups.abort(groups.context, reason);
         if (worker == UINT32_MAX) std::fprintf(stderr, "WSE run cancelled: %s\n", reason);
         else if (worker >= pe_streams())
@@ -528,6 +530,8 @@ struct WseRun {
         auto &task = *work.task;
         const uint32_t stream = executor_stream(core);
         const uint64_t retire_begin = event_time_ns(3);
+        // Only this Task's later rows on this Core can consume its Core-local subscriptions.
+        if (sa.context && task.entry && work.tick == task.last_tick) sa.depart(sa.context, task.ref, core);
         if (work.has_notify) {
             // Check the producer's byte contract after every participant has returned,
             // before publishing Block or Task completion.
@@ -612,7 +616,8 @@ struct WseRun {
         const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *storage, uint32_t region_count,
         const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding &binding,
         uint32_t level, const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows,
-        size_t global_window_count, const wse::GroupPort *group_port, const wse::BarrierTracePort *trace_port
+        size_t global_window_count, const wse::GroupPort *group_port, const wse::BarrierTracePort *trace_port,
+        const wse::SaPort *sa_port
     ) :
         core_count(cores),
         expected_tasks(d->expected_tasks),
@@ -627,6 +632,12 @@ struct WseRun {
         observe_event = binding.observe;
         for (uint32_t core = 0; core < cores; ++core)
             dispatch.push_back(std::make_unique<CoreDispatch>());
+        if (sa_port) {
+            if (!sa_port->context || !sa_port->init || !sa_port->publish || !sa_port->subscribe || !sa_port->wait ||
+                !sa_port->depart || !sa_port->abort)
+                throw std::invalid_argument("incomplete WSE SA port");
+            sa = *sa_port;
+        }
         if (group_port) groups = *group_port;
         if (trace_port) trace = *trace_port;
         auto bind_word = [&](uint32_t task, uint32_t block, uint32_t increments, WseSyncRole role) {
@@ -731,7 +742,8 @@ struct WseRun {
                 reinterpret_cast<uint64_t>(&c->access) - application_base,
                 {binding.memory.base, calendar_offset},
                 dma_ports ? dma_ports[core] : wse::DmaPort{},
-                groups
+                groups,
+                sa
             };
             if (dma_ports)
                 image.objects<wse::DmaDescriptor>(core, wse::DmaSlotsPerCore, WseSectionKind::DMA_DESCRIPTORS);
@@ -1157,6 +1169,7 @@ struct WseRun {
                     }
                 }
                 work.tick = rows[row].tick;
+                work.task->last_tick = std::max(work.task->last_tick, work.tick);
                 work.thread_num = placement.thread_num;
                 if (placement.group_count && (!groups.context || !groups.depart))
                     throw std::invalid_argument("WSE Group kernel requires a bound Group service");
@@ -1471,7 +1484,7 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
     uint32_t devices_per_gm_domain, const wse::SramAllocation *allocations, uint32_t allocation_count,
     const WseCalendarBinding *binding, uint32_t swimlane_level, char *error, size_t error_size,
     const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows, size_t global_window_count,
-    const wse::GroupPort *groups, const wse::BarrierTracePort *trace
+    const wse::GroupPort *groups, const wse::BarrierTracePort *trace, const wse::SaPort *sa
 ) {
     try {
         if (!d || !cores || cores > wse::MAX_CORE_COUNT || cores > region_count || region_count > UINT32_MAX ||
@@ -1488,7 +1501,7 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
         return new WseRun(
             d, cores, regions, static_cast<uint32_t>(region_count), allocations, allocation_count, *binding,
-            swimlane_level, dma_ports, global_windows, global_window_count, groups, trace
+            swimlane_level, dma_ports, global_windows, global_window_count, groups, trace, sa
         );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());

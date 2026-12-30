@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "device_runner.h"
+#include "wse/host/sync_agent.h"
 #include "dma_trace.h"
 #include "hardware_defaults.h"
 #include "sim_counter_bindings.h"
@@ -328,6 +329,7 @@ struct DeviceRunner::ActiveRun {
     std::vector<WseSyncWord> words;
     std::vector<uint32_t> ready_checks;
     wse::DmaTrace dma_trace;
+    wse::SyncAgent sa;
     SimThreadStartGate startup;
     WseRun *state{nullptr};
     const PreparedExecution *owner{nullptr};
@@ -576,12 +578,13 @@ int DeviceRunner::prepare_execution(
         }
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    const auto sa_port = run->sa.port();
     const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, regions.data(), regions.size(), wse::DEVICES_PER_GM_DOMAIN,
         allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port
+        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port, &sa_port
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
