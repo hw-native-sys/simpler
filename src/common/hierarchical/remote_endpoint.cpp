@@ -175,6 +175,22 @@ uint64_t get_u64(const std::vector<uint8_t> &data, size_t &offset) {
 bool can_retire_timed_out_control_reply(
     remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
 ) {
+    // Only the three idempotent barriers can be replayed with a new
+    // sequence. Registration can create a native owner and must fail closed.
+    if (control_name == remote_l3::ControlName::CHIP_CCU) {
+        // _CCU_DOMAIN_REQUEST: <QQI32si>, all fields except operation are zero.
+        constexpr size_t OP = 2 * sizeof(uint64_t);
+        constexpr size_t END_OP = OP + sizeof(uint32_t);
+        constexpr size_t HEADER = END_OP + 32 + sizeof(int32_t);
+        if (command_bytes.size() != HEADER) return false;
+        const auto operation = read_le_u32(command_bytes.data() + OP);
+        const auto zero = [](uint8_t b) {
+            return b == 0;
+        };
+        return (operation == 11 || operation == 12 || operation == 13) &&
+               std::all_of(command_bytes.begin(), command_bytes.begin() + OP, zero) &&
+               std::all_of(command_bytes.begin() + END_OP, command_bytes.end(), zero);
+    }
     // RELEASE can retire an exact lease token even if its RETAIN reply never arrives.
     if (control_name == remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER) return true;
     // The delegated-region request starts with magic/version, request size and operation.
@@ -320,8 +336,11 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     payload.config = slot.config;
 
     const TaskArgs &a = slot.args(group_index);
-    if (!a.ccu_bindings().empty())
-        throw std::invalid_argument("CCU bindings are local L3-to-CHIP metadata, not remote L3 arguments");
+    if (!a.ccu_bindings().empty()) {
+        if (caps_.kind != WorkerEndpointKind::REMOTE_L2 || !caps_.local_host)
+            throw std::invalid_argument("CCU bindings require a co-located MPI L2");
+        payload.args.ccu_bindings = a.ccu_bindings();
+    }
     if (!a.callable_refs().empty() && caps_.kind != WorkerEndpointKind::REMOTE_L3)
         throw std::invalid_argument("chip arguments cannot carry callable references");
     const RemoteTaskArgsSidecar &sidecar = slot.remote_sidecar_for(group_index);
@@ -1276,11 +1295,17 @@ bool RemoteL3Endpoint::progress_staged_task(WorkerEndpointProgress &progress) {
                         awaiting_retirement = true;
                         continue;
                     }
-                    if (static_cast<Ack>(ack) != Ack::CANCELLED) throw std::runtime_error("invalid MPI cancel receipt");
+                    // The failed run must settle before its L3 can coordinate CCU reclamation.
+                    // RETAINED proves no launch, but does not acknowledge resource release.
+                    if (static_cast<Ack>(ack) == Ack::RETAINED && caps_.kind == WorkerEndpointKind::REMOTE_L2) {
+                        error = "MPI prepared task retained for CCU terminal cleanup";
+                    } else if (static_cast<Ack>(ack) != Ack::CANCELLED) {
+                        throw std::runtime_error("invalid MPI cancel receipt");
+                    }
                     if (pending_task_.cancelling_promotion == staged.dispatch.dispatch_id)
                         pending_task_.cancelling_promotion = 0;
                 }
-                error = "MPI prepared task cancelled";
+                if (error.empty()) error = "MPI prepared task cancelled";
             } else if (awaiting_ack || staged.phase == Phase::QUEUED) {
                 if (staged.phase == Phase::QUEUED) {
                     // The preceding ACTIVATE must be on the same ordered MPI lane first.

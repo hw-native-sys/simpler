@@ -1616,12 +1616,13 @@ ChipRun ChipWorker::submit_chip_run(
 ChipRun ChipWorker::submit_chip_run(
     int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state,
     int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned,
-    std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch, uint64_t dispatch_id
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
     return run_lane_->submit(
         callable_id, args, config, accepted_state, accepted_value, caller_stream, prepared_out,
-        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane, std::move(peer_cancel), defer_launch
+        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane, std::move(peer_cancel), defer_launch,
+        dispatch_id
     );
 }
 

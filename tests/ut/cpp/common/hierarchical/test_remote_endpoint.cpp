@@ -1720,7 +1720,8 @@ TEST_P(HostCopyTest, RetainedOrCancelledHostStageDiscardsOutput) {
     }
 }
 
-std::unique_ptr<RemoteL3Transport> chip_transport(const std::shared_ptr<MpiDirectTransportHub> &hub, uint32_t limit) {
+std::unique_ptr<RemoteL3Transport>
+chip_transport(const std::shared_ptr<MpiDirectTransportHub> &hub, uint32_t limit, double timeout = 3.0) {
     using namespace remote_l3;
     hub->register_route(0, 1, 17, "sim", limit);
     HelloPayload hello;
@@ -1730,9 +1731,41 @@ std::unique_ptr<RemoteL3Transport> chip_transport(const std::shared_ptr<MpiDirec
     hello.comm_profile = "sim";
     hello.ready_state = ReadyState::READY;
     hub->deliver(1, MpiDirectTag::LIFECYCLE, encode_frame({FrameType::HELLO, 17, 0, 0}, encode_hello(hello)));
-    auto transport = std::make_unique<MpiDirectTransport>(hub, 0, 1.0, 3.0, true);
+    auto transport = std::make_unique<MpiDirectTransport>(hub, 0, 1.0, timeout, true);
     transport->expect_hello_ready(true);
     return transport;
+}
+
+TEST(RemoteEndpoint, OnlyCcuStopBarriersCanRetryAfterTimeout) {
+    using namespace remote_l3;
+    for (uint8_t operation : {5, 9, 11, 12, 13}) {
+        SCOPED_TRACE(static_cast<int>(operation));
+        auto hub = std::make_shared<MpiDirectTransportHub>(FRAME_HEADER_BYTES + MAX_FRAME_PAYLOAD_BYTES);
+        RemoteL3Endpoint endpoint(0, 17, "mpi-direct", chip_transport(hub, 1, 0.01), WorkerEndpointKind::REMOTE_L2);
+        std::vector<uint8_t> bytes(56);
+        bytes[16] = operation;
+        const auto command = ControlName::CHIP_CCU;
+        EXPECT_THROW(endpoint.control_remote_domain(command, bytes), std::runtime_error);
+        if (operation < 11) {
+            EXPECT_FALSE(hub->terminal_error().empty());
+            continue;
+        }
+        ASSERT_TRUE(hub->terminal_error().empty());
+        auto request = hub->poll_outbound(0.0);
+        ASSERT_TRUE(request);
+        ASSERT_EQ(decode_frame(request->frame).header.sequence, 1U);
+        hub->complete_outbound(request->ticket);
+        // Preload both responses. Only the reply for the retry can be consumed.
+        for (uint64_t seq : {1, 2}) {
+            auto reply = encode_control_reply({seq, command, 1, 0, "", bytes});
+            hub->deliver(1, MpiDirectTag::COMMAND_REPLY, encode_frame({FrameType::CONTROL_REPLY, 17, 0, seq}, reply));
+        }
+        EXPECT_EQ(endpoint.control_remote_domain(command, bytes), bytes);
+        auto retry = hub->poll_outbound(0.0);
+        ASSERT_TRUE(retry);
+        EXPECT_EQ(decode_frame(retry->frame).header.sequence, 2U);
+        hub->complete_outbound(retry->ticket);
+    }
 }
 
 TEST(RemoteEndpoint, SingleSlotAcceptsLaunchProgressAndSerialWriteback) {
@@ -1944,6 +1977,29 @@ TEST_F(StagedMpiRoute, ActiveCancellationGetsFirstReturnedSendCredit) {
     ASSERT_TRUE(endpoint.poll_progress(event));
     EXPECT_EQ(event.dispatch.dispatch_id, 2U);
     EXPECT_FALSE(hub->poll_outbound(0.0));
+}
+
+TEST_F(StagedMpiRoute, RetainedCancellationLeavesTerminalControlAvailable) {
+    using namespace remote_l3;
+    submit(1);
+    submit(2);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK, 1);
+    sent(FrameType::TASK_STAGE, 2);
+    reply(FrameType::TASK_STAGE_ACK, 2, {static_cast<uint8_t>(StageAck::PREPARED)});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    endpoint.request_peer_cancel(2);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    sent(FrameType::TASK_CANCEL, 2);
+    reply(FrameType::TASK_STAGE_ACK, 2, {static_cast<uint8_t>(StageAck::RETAINED)});
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.dispatch.dispatch_id, 2U);
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+    EXPECT_FALSE(event.completion.execution_unconfirmed);
+    EXPECT_NE(event.completion.error_message.find("retained"), std::string::npos);
+    reply(FrameType::COMPLETION, 1, encode_completion({1, 1, "front failed", {}}));
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
 }
 
 TEST_F(StagedMpiRoute, RetiresCancelledHeadBeforeStagingNextSuccessor) {

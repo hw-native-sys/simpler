@@ -18,6 +18,7 @@ from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArg
 from simpler.worker import Worker
 
 from tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.test_ccu_native_domain import _build_callable
+from tests.st.worker.test_a5_direct_mpi import _check_cleanup
 
 pytestmark = pytest.mark.manual(["a5"])
 
@@ -51,6 +52,18 @@ def test_ccu_partial_and_exit_only_requests_preserve_window(st_platform, st_devi
     _exercise_window_transfer(st_platform, st_device_ids[:2], tmp_path, request, (0, 1), masks=(1, 2, 0, 3))
 
 
+@pytest.mark.platforms(["a5"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.direct_mpi
+@pytest.mark.device_count(2)
+def test_mpi_ccu_window_transfer(st_platform, st_device_ids, tmp_path, request, require_mpi, capfd):
+    require_mpi(native=True, default_mpich=True)
+    _exercise_window_transfer(
+        st_platform, st_device_ids[:2], tmp_path, request, (1, 0), transport="mpi", masks=(3, 0, 1, 2)
+    )
+    _check_cleanup(capfd.readouterr().out, ["L3", "L2", "L2"])
+
+
 def _exercise_window_transfer(
     st_platform,
     devices,
@@ -60,6 +73,7 @@ def _exercise_window_transfer(
     runtime="tensormap_and_ringbuffer",
     member_sets=None,
     masks=(3,),
+    transport="mailbox",
 ):
     rounds = request.config.getoption("--rounds")
     assert rounds > 0
@@ -70,6 +84,7 @@ def _exercise_window_transfer(
         WorkerSpec(3, children=[WorkerSpec(2, device_id=int(d)) for d in devices]),
         platform=st_platform,
         runtime=runtime,
+        transport=transport,
     )
     retained = {}
     allocations = []
@@ -78,6 +93,8 @@ def _exercise_window_transfer(
         chip = worker.register(target)
         worker.init()
         child_pids = set(worker._chip_pids)
+        if transport == "mpi":
+            assert len(worker._mpi_direct_worker_ids) == len(devices)
         outputs = [[worker.create_buffer(64), worker.create_buffer(64), worker.create_buffer(32768)] for _ in members]
 
         def run(orch, _args, config):
@@ -100,15 +117,24 @@ def _exercise_window_transfer(
                 chip_id: tuple(domain.get_or_register_ccu(chip, ccu_id=i, worker=chip_id) for i in range(2))
                 for chip_id in members
             }
+            group = []
             for rank, chip_id in enumerate(members):
                 args = TaskArgs()
                 for index, output in enumerate(outputs[rank]):
                     args.add_tensor(
                         output.tensor((4096 if index == 2 else 8,), DataType.UINT64), TensorArgType.OUTPUT_EXISTING
                     )
-                args.add_scalar(domain.device_context(chip_id, workspace_engines=("ccu",)))
+                if transport == "mpi":
+                    args.add_domain_context(domain, rank)
+                else:
+                    args.add_scalar(domain.device_context(chip_id, workspace_engines=("ccu",)))
                 args.add_scalar(generation | ((mask + 1) << 32))
-                orch.submit_next_level(chip, args, config, worker=chip_id, ccu_bindings=bindings[chip_id])
+                if transport == "mpi" and generation % 2 == 0:
+                    group.append(args)
+                else:
+                    orch.submit_next_level(chip, args, config, worker=chip_id, ccu_bindings=bindings[chip_id])
+            if group:
+                orch.submit_next_level_group(chip, group, config, workers=members, ccu_bindings=bindings)
 
         run_entry = worker.register(run, kind="orch")
         for generation in range(1, rounds + 1):
@@ -136,7 +162,8 @@ def _exercise_window_transfer(
                 for index in range(2):
                     if (mask & (1 << (1 - index))) == 0:
                         continue
-                    audit = struct.unpack("8Q", bytes(outputs[rank][index].shm.buf))
+                    with outputs[rank][index].host_view() as view:
+                        audit = struct.unpack("8Q", view)
                     assert audit[4:] == (
                         length,
                         (rank - 1) % len(members),
@@ -150,7 +177,8 @@ def _exercise_window_transfer(
                     src = ccu_id * 8192 + displacement
                     dst = 16384 + src
                     expected[dst : dst + length] = payloads[(rank + 1) % len(members)][src : src + length]
-                actual = bytes(outputs[rank][2].shm.buf)
+                with outputs[rank][2].host_view() as view:
+                    actual = bytes(view)
                 assert actual == expected, f"W mismatch round={generation} rank={rank}"
             if generation in (1, rounds) or generation % 100 == 0:
                 print(f"CCU W round={generation}/{rounds}: bidirectional bytes and untouched ranges passed", flush=True)

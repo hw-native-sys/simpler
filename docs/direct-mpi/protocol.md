@@ -324,8 +324,8 @@ remote_desc: OptionalRemoteTensorDescWire[tensor_count]
 scalars: uint64[scalar_count]
 domain_count: uint32
 domain_contexts: DomainContextBindingWire[domain_count]
-callable_ref_count: uint32
-callable_refs: uint8[callable_ref_count][32]
+reference_count: uint32
+references: CallableRefWire[count] or CcuBindingWire[count]
 inline_payload_bytes_len: uint32
 inline_payload_bytes: uint8[inline_payload_bytes_len]
 ```
@@ -347,12 +347,22 @@ generation. `domain_rank` is in `[0, 64)`. Every `scalar_index` must fall within
 the scalar array, must occur once at most, and must reference a zero scalar. The
 target L2 resolves that placeholder to its device-local communication context.
 
+The low 31 bits of `reference_count` give the entry count. With bit 31 clear,
+each entry is a `CallableRefWire` (32 bytes). With bit 31 set, the list holds
+1 to 4,096 CCU bindings for a co-located A5 L2. Each `CcuBindingWire` is 20
+bytes packed in little-endian order, with a nonzero uint64 allocation ID,
+a nonzero uint64 registration ID and a uint32 definition ID below UINT32_MAX.
+L3 checks the registration handles and records their domains before submission.
+L2 checks each binding against its live registrations. Each (allocation ID,
+definition ID) pair occurs at most once.
+
 Each `TaskArgs.add_handle()` contributes one opaque 32-byte reference in
 insertion order. A nested scheduler resolves each reference against its
 live registrations and exposes the borrowed handle through `args.handle(i)`.
 The target set stays within the receiving subtree and the sender's grant.
 Repeated references retain their positions. The maximum is 4,096 references
-per task. L2 and CPU SubWorker tasks require `callable_ref_count = 0`.
+per task. Only scheduler tasks carry callable references. CPU SubWorker tasks
+require `reference_count = 0`.
 
 With no domain bindings, callable references or inline bytes, three zero
 `uint32` words follow the scalars. Binding one zero scalar gives this tail.
@@ -364,7 +374,7 @@ With no domain bindings, callable references or inline bytes, three zero
 02 00 00 00 00 00 00 00  generation = 2
 01 00 00 00              domain_rank = 1
 00 00 00 00              scalar_index = 0
-00 00 00 00              callable_ref_count = 0
+00 00 00 00              reference_count = 0
 00 00 00 00              inline_payload_bytes_len = 0
 ```
 
@@ -632,13 +642,18 @@ Progress reports use the active command sequence on the reply tag.
 | Frame | Value | Payload and ordering |
 | ----- | ----- | -------------------- |
 | `TASK_STAGE` | 12 | TASK payload for a ready successor. The executor returns a staging receipt. |
-| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means ready for launch (native preparation on L2, callback admission on L3), 3 confirms cancellation, 4 means queued for promotion, 5 confirms an FD import and 6 rejects it. |
+| `TASK_STAGE_ACK` | 13 | One byte on the reply tag. 1 means no native preparation, 2 means ready for launch (native preparation on L2, callback admission on L3), 3 confirms cancellation and retirement, 4 means queued for promotion, 5 confirms an FD import, 6 rejects it and 7 reports a retained L2 preparation. |
 | `TASK_PROGRESS` | 16 | Empty for native launch on L2 or graph submission on L3. A little-endian `uint64` token reports a validated successor promoted to native preparation. |
 | `TASK_PREPARE` | 15 | Empty. Promote the queued head after its predecessor's activation and return another receipt. |
 | `TASK_IMPORT_FD` | 17 | One to eight 29-byte `IMPORT_HOST_FD` records. Pair each record with one socket packet in order. A rejected batch rolls back new mappings. |
 | `TASK_LAUNCH` | 14 | Empty. Authorize the prepared L2 task or the next L3 graph in FIFO order. No separate reply. |
 | `TASK_ACTIVATE` | 9 | Little-endian `uint64` dispatch token. The head returns its result and writeback via the ordered COMPLETION. |
-| `TASK_CANCEL` | 10 | Empty. Retire the token without writeback and acknowledge only after safe retirement. |
+| `TASK_CANCEL` | 10 | Empty. Prevent writeback. Reply with `CANCELLED` after safe retirement or `RETAINED` for an unlaunched L2 task held for CCU cleanup. |
+
+Only an L2 that has closed admission may return `RETAINED`. The controller
+fails the task and can coordinate the CCU stop over the same route. The
+executor keeps the token, run and Host mappings until reclamation control
+13 succeeds. A retained receipt never confirms resource release.
 
 Each device reports launch independently, including devices without a
 successor. Completion also confirms acceptance for a fast task. Progress
@@ -800,6 +815,18 @@ domain requests and results. L2 borrows the mappings while serving a command.
 - `ALLOC_CHIP_DOMAIN` (41) allocates member windows and returns slice references.
 - `RELEASE_CHIP_DOMAIN` (42) revokes the references before backend release.
   If the reply is lost, L3 checks the release status in that request's mapping.
+- `CHIP_CCU` (56) carries a 56-byte header (allocation and generation as
+  uint64, operation as uint32, 32-byte callable digest, int32 result).
+  Operations 5 and 9 register a callable with the base communicator and
+  a definition with a specific domain, respectively. Both include a uint64
+  registration context, a uint32 member count and a uint32 member index.
+  Operation 9 adds a uint32 definition ID. A list of uint32 communicator
+  ranks follows in domain order.
+  Operations 11, 12 and 13 confirm producer stop, stop missions and reclaim
+  owners, respectively. These requests contain only the header with all
+  other fields zero. L3 collects every participant's acknowledgement before
+  advancing. A timed-out barrier can be replayed on a healthy route using a
+  new command sequence. A registration timeout leaves the outcome unknown.
 
 Direct MPI sends `DELEGATED_REGION` (29) to a single endpoint with
 `control_version = 1` and no frame flags. The command carries a DRCT v2

@@ -154,6 +154,10 @@ def _split_next_level_args(
 ) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
     if not isinstance(args, TaskArgs):
         raise TypeError("NEXT_LEVEL submit expects TaskArgs")
+    # Only _prepare_ccu_submission may encode references, after checking
+    # the handle and recording the owning domain for coordinated teardown.
+    if args.ccu_bindings():
+        raise ValueError("pre-encoded CCU references are not allowed. Pass registration handles via ccu_bindings")
     sidecar = _remote_sidecar_for(args)
     if chip is not None:
         if worker is not None and worker._host_buffers is not None:
@@ -710,7 +714,7 @@ class Orchestrator:
             expected_namespace=expected_namespace,
             ccu_bindings=ccu_bindings,
         )
-        if ccu_bindings is not None and (target_namespace != "LOCAL_CHIP" or remote_chip):
+        if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
             raise ValueError("ccu_bindings require a local CHIP submission")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
@@ -911,8 +915,6 @@ class Orchestrator:
             for worker_id in worker_ids:
                 self._worker._require_local_next_level_target(worker_id, api="submit_next_level_group")
         remote_chips = [self._worker is not None and self._worker._is_remote_chip(w) for w in worker_ids]
-        if ccu_bindings is not None and any(remote_chips):
-            raise ValueError("ccu_bindings require local CHIP submissions")
         context_domains = []
         frame = _callback_frame_for(self._worker)
         checked_members = None
@@ -1191,7 +1193,7 @@ class Orchestrator:
         the native communicator and require all members to reside on the L3 host.
         A5 Direct MPI uses the L3 host's communicator for Host windows and Device
         SDMA or URMA workspaces on TMR and HBG. A5 RDMA requires TMR.
-        A5 CCU workspaces require mailbox workers.
+        A5 CCU requires Device windows and members on the L3 host.
         Domains provide synchronous mapped-window communication by default.
         On A2/A3, L3 Device domains can request a dedicated RDMA workspace on
         TMR or HBG. Only TMR supports selecting SDMA on these domains.

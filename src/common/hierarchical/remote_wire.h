@@ -141,6 +141,7 @@ enum class StageAck : uint8_t {
     QUEUED = 4,
     IMPORTED = 5,
     IMPORT_REJECTED = 6,
+    RETAINED = 7,  // Launch denied. CCU terminal cleanup still owns the preparation.
 };
 
 enum class ControlName : uint32_t {
@@ -185,6 +186,7 @@ enum class ControlName : uint32_t {
     CLOSE_HOST_INOUT = 52,
     TAKE_HOST_CHUNK = 53,
     ZERO_HOST_RANGE = 55,
+    CHIP_CCU = 56,
 };
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;
@@ -240,6 +242,7 @@ struct RemoteTaskArgsWire {
     std::vector<uint8_t> inline_payload;
     std::vector<DomainContextBinding> domain_contexts;
     std::vector<CallableReference> callable_refs;
+    std::vector<CcuTaskBinding> ccu_bindings;
 };
 
 struct TaskPayloadWire {

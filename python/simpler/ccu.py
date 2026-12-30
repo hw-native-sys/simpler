@@ -145,6 +145,12 @@ class CcuRegistrationHandle:
             raise RuntimeError("CCU domain registration cleanup is unconfirmed")
         if (self.domain.allocation_id, self.domain.generation) != (self.allocation_id, self.generation):
             raise RuntimeError("CCU registration domain generation is stale")
+        # Native IDs are local to a chip. Equal numbers cannot prove that
+        # the domain issued this handle for this target and definition.
+        key = (self.worker, self.callable_handle.digest, self.ccu_id)
+        with self.domain._ccu_registration_lock:
+            if self.domain._ccu_registrations.get(key) is not self:
+                raise ValueError("CCU registration handle was not issued for this target and definition")
 
 
 class ChipCcuRunSet:

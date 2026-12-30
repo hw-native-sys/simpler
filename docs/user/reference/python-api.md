@@ -857,7 +857,9 @@ group = orch.submit_next_level_group(chip, args, config, workers=workers)
   submitting L3 and are independent of MPI ranks, physical device IDs and
   global device ranks. For an L4 domain borrowed with `orch.get_domain(ref)`, only chips
   granted to this L3 can participate. Each keeps its global domain rank.
-  Only local CHIP groups support `ccu_bindings`.
+  A5 CHIP groups accept `ccu_bindings` for Device windows on the submitting
+  L3's host, with either mailbox or Direct MPI. Pass registration handles
+  from `domain.get_or_register_ccu()` for each selected worker.
 - `add_dep(*handles)` and `add_dep_wait(*handles)` apply to the whole group.
   With either explicit dependency, even a consumer of just `outputs[0]` waits
   for every member to finish. Inferred Device dependencies can use

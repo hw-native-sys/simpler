@@ -1969,7 +1969,7 @@ ChipRun ChipRunLane::submit(
 ChipRun ChipRunLane::submit(
     int32_t callable_id, ChipArgsView args, const CallConfig &config, volatile int32_t *accepted_state,
     int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner,
-    std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel, bool defer_launch, uint64_t dispatch_id
 ) {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
@@ -2086,6 +2086,7 @@ ChipRun ChipRunLane::submit(
     run->caller_stream = caller_stream;
     run->owner = owner;
     run->pipeline_leased = false;
+    run->dispatch_id = dispatch_id;
     run->activated = !defer_launch;
     run->prepare_at_front = defer_launch;
     run->owned_peer_cancel = std::move(peer_cancel);

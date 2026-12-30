@@ -12,6 +12,7 @@
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import MagicMock
@@ -22,6 +23,7 @@ from simpler import WorkerSpec
 from simpler.buffer import wrap_device_malloc
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
 from simpler.orchestrator import Orchestrator, _callback_run
+from simpler.remote_l3_protocol import MAX_CALLABLE_REFERENCES
 from simpler.task_interface import ArgDirection, ChipCallable, CommDomainHandle, DataType, TaskArgs
 from simpler.worker import CallableHandle, RunHandle, Worker, _RunResources
 
@@ -49,17 +51,53 @@ def domain(allocation=7, members=(2, 0)):
     return result
 
 
-def registration(owner, dom, ccu_id=0, native_id=10, worker_id=2):
-    return CcuRegistrationHandle(
+def registration(owner, dom, ccu_id=0, native_id=10, worker_id=2, digest=b"a" * 32):
+    handle = CcuRegistrationHandle(
         dom,
         owner,
-        SimpleNamespace(digest=b"a" * 32),
+        SimpleNamespace(digest=digest),
         ccu_id,
         worker_id,
         native_id + worker_id,
         dom.allocation_id,
         dom.generation,
     )
+    dom._ccu_registrations[worker_id, digest, ccu_id] = handle
+    return handle
+
+
+@pytest.mark.parametrize("group", [False, True])
+@pytest.mark.parametrize("changed", ["worker", "registration_id"])
+def test_ccu_registration_must_match_issued_handle(group, changed):
+    owner = worker()
+    owner._mpi_direct_worker_ids = [0, 2]
+    dom = domain()
+    # Registration numbers are local to a chip. Both chips issued 12,
+    # but their callable definitions differ.
+    left = registration(owner, dom)
+    right = registration(owner, dom, worker_id=0, native_id=12, digest=b"b" * 32)
+    assert left.registration_id == right.registration_id
+    forged = replace(left, worker=0) if changed == "worker" else replace(right, registration_id=99)
+    slots = [2, 0] if group else [0]
+    plans = {0: [forged]}
+    if group:
+        plans[2] = [left]
+    with pytest.raises(ValueError, match="issued"):
+        Worker._prepare_ccu_submission(cast(Worker, owner), slots, [TaskArgs() for _ in slots], ccu_bindings=plans)
+    assert not owner._building_run_resources.ccu_domains
+
+
+def test_mpi_ccu_limit_applies_after_deduplication():
+    owner = worker()
+    owner._mpi_direct_worker_ids = [0, 2]
+    dom = domain()
+    bindings = [registration(owner, dom, ccu_id=i, native_id=10 + i) for i in range(MAX_CALLABLE_REFERENCES + 1)]
+    args, _ = Worker._prepare_ccu_submission(
+        cast(Worker, owner), [2], [TaskArgs()], ccu_bindings=[bindings[0]] * len(bindings)
+    )
+    assert args[0].ccu_bindings() == [(7, 12, 0)]
+    with pytest.raises(ValueError, match="too many"):
+        Worker._prepare_ccu_submission(cast(Worker, owner), [2], [TaskArgs()], ccu_bindings=bindings)
 
 
 def test_multidomain_bindings_ignore_repeated_scalar_contexts_and_preserve_arguments():
@@ -477,3 +515,24 @@ def test_registration_holds_worker_until_reply_and_cache_publication(monkeypatch
     assert binding.registration_id == 12
     with pytest.raises(RuntimeError, match="READY"):
         owner._get_or_register_domain_ccu(dom, target, ccu_id=0, worker=2)
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_raw_ccu_references_cannot_bypass_domain_tracking(group):
+    owner = Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]),
+        platform="a5",
+        runtime="host_build_graph",
+        transport="mpi",
+    )
+    handle = owner.register(ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[]))
+    native = MagicMock()
+    orch = Orchestrator(native, owner)
+    forged = TaskArgs().with_ccu_bindings([(7, 12, 0)])
+    with pytest.raises(ValueError, match="pre-encoded CCU"):
+        if group:
+            orch.submit_next_level_group(handle, [TaskArgs(), forged], workers=[0, 1])
+        else:
+            orch.submit_next_level(handle, forged, worker=1)
+    native.submit_next_level.assert_not_called()
+    native.submit_next_level_group.assert_not_called()

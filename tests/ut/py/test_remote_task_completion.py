@@ -13,6 +13,7 @@ import ctypes
 import socket
 import struct
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -22,7 +23,7 @@ from simpler import Worker, WorkerSpec, mpi_direct_runtime, remote_l3_session
 from simpler._parent_cancel import SessionCancellation, bind_parent_run
 from simpler.callable_identity import CallableHandle
 from simpler.mpi_direct_topology import MpiDirectExecutorSpec
-from simpler.remote_l3_protocol import Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
+from simpler.remote_l3_protocol import ControlName, Frame, FrameHeader, FrameType, StageAck, decode_frame, encode_frame
 from simpler.task_interface import CallConfig, TaskArgs
 
 
@@ -504,6 +505,430 @@ def _l2_executor_setup(monkeypatch, platform, runtime):
     )
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
     return worker, spec, topology
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "cancel"),
+    [(True, True, True), (True, True, False), (False, True, False), (False, True, True), (True, False, False)],
+)
+def test_ccu_prepares_successor_but_serializes_mission_ownership(monkeypatch, first, second, cancel):
+    worker, spec, _ = _l2_executor_setup(monkeypatch, "a5", "host_build_graph")
+    digest = _mock_chip_registration(monkeypatch)
+    if first:
+        commands, staging = _nested_commands("cancel_after" if cancel else "success")
+    else:
+        commands, staging = _nested_commands("cancel_before" if cancel else "serial")
+    events, replies = [], []
+
+    def decode(payload):
+        token = int(payload)
+        use_ccu = first if token == 16 else second
+        args = SimpleNamespace(ccu_bindings=((3, token, 0),) if use_ccu else (), token=token)
+        return SimpleNamespace(callable_digest=digest, args=args, config=CallConfig())
+
+    def prepare(bindings):
+        token = bindings[0][1]
+        events.append(("prepare", token))
+        return token, SimpleNamespace(
+            started=False,
+            begin=lambda: events.append(("begin", token)),
+            finish=lambda: events.append(("finish", token)),
+            discard=lambda: events.append(("discard", token)),
+        )
+
+    def submit(_target, args, _cfg, **kwargs):
+        if args.ccu_bindings:
+            assert kwargs["dispatch_id"] == args.token
+        return Mock(_run_id=args.token), Mock()
+
+    def native(token):
+        return SimpleNamespace(
+            launched=False,
+            preparation_disposition=SimpleNamespace(name="NATIVE_PREPARED"),
+            activate=lambda: events.append(("activate", token)),
+            abandon=lambda: events.append(("abandon", token)),
+        )
+
+    def run_task(_worker, _target, args, _cfg, sequence, *, stage_command, activate=None, **kwargs):
+        if activate:
+            activate()
+        if sequence == 16:
+            for frame in staging:
+                stage_command(frame)
+            assert ("activate", 17) not in events
+            assert ("begin", 17) not in events
+        events.append(("returned", args.token))
+
+    worker._prepare_mpi_ccu.side_effect = prepare
+    worker._submit_cancellable_l2.side_effect = submit
+    worker._chip_run_for.side_effect = native
+    monkeypatch.setattr(remote_l3_session, "decode_task_payload", decode)
+    monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda args, *a, **kw: (args, []))
+    remote_l3_session._run_command_loop(
+        _channel(iter(commands), replies),
+        {"session_id": 1, "worker_id": spec.worker_id, "local_mpi_chip": True, "staging_grant": 3},
+        worker,
+        run_task=run_task,
+        poll_staging=True,
+    )
+    if not first and cancel:
+        worker._prepare_mpi_ccu.assert_not_called()
+        return
+    if not first:
+        assert events.index(("returned", 16)) < events.index(("prepare", 17))
+    elif second:
+        assert events.index(("prepare", 17)) < events.index(("returned", 16))
+    if cancel:
+        assert events.index(("abandon", 17)) < events.index(("discard", 17))
+        assert ("begin", 17) not in events
+    else:
+        end = ("finish", 16) if first else ("returned", 16)
+        assert events.index(end) < events.index(("activate", 17))
+        if second:
+            assert events.index(end) < events.index(("begin", 17)) < events.index(("activate", 17))
+            assert events[-1] == ("finish", 17)
+
+
+def _mock_ccu_terminal_chip(monkeypatch, worker, fault, successor, events):
+    digest = _mock_chip_registration(monkeypatch)
+
+    def decode(payload):
+        token = int(payload)
+        plain = (fault == "ordinary_front" and token == 16) or (fault == "host_only" and token == 17)
+        args = SimpleNamespace(ccu_bindings=() if plain else ((3, token, 0),), token=token)
+        return SimpleNamespace(callable_digest=digest, args=args, config=CallConfig())
+
+    def prepare(bindings):
+        token = bindings[0][1]
+        if token == 17 and fault == "fenced":
+            worker._chip_worker.communication_cleanup_confirmed.return_value = False
+            raise RuntimeError("CCU run-set preparation failed")
+        if token == 17 and fault == "prepare":
+            raise RuntimeError("prepare failed")
+        ccu = Mock(started=False)
+        ccu.begin.side_effect = lambda: events.append(("begin", token))
+        if fault == "begin":
+
+            def fail_begin():
+                ccu.started = True
+                raise RuntimeError("partial begin")
+
+            ccu.begin.side_effect = fail_begin
+        if fault in ("finish", "host_only", "cached_refusal") and token == 16:
+            ccu.finish.side_effect = RuntimeError("CCU release fenced")
+        if fault in ("discard", "refusal") or (
+            token == 17 and fault in ("cancel", "ordinary_front", "cancel_refused", "cancel_cached")
+        ):
+            ccu.discard.side_effect = RuntimeError("discard failed")
+        return token, ccu
+
+    def submit(_target, args, _cfg, **_kwargs):
+        if fault == "unpublished":
+            worker._source_context_failed = True
+            raise RuntimeError("unpublished native failure")
+        if fault == "refusal" or (fault == "cancel_refused" and args.token == 17):
+            raise remote_l3_session.RunPreparationRefused("reservation refused")
+        run = Mock(_run_id=args.token, _terminal=False, finalized=True, _finalization_abandoned=False)
+        if fault in ("begin", "abandon", "front_prepare") or (
+            fault in ("cached_refusal", "cancel_cached") and args.token == 17
+        ):
+            run.finalized = False
+
+            def finalize():
+                events.append(("wait", args.token))
+                run._terminal = run.finalized = True
+                run._finalization_abandoned = False
+                if fault in ("cached_refusal", "cancel_cached"):
+                    run._finalization_error = remote_l3_session.RunPreparationRefused("native refusal")
+                    raise run._finalization_error
+
+            run.wait.side_effect = finalize
+        if args.token == 16 and successor:
+            run.wait.side_effect = [TimeoutError(), None]
+            if fault == "fenced":
+                run.finalized = False
+                run.wait.side_effect = [TimeoutError(), RuntimeError("reclamation fence")]
+            if fault == "ordinary_front":
+
+                def wait(**kwargs):
+                    if run.wait.call_count == 1:
+                        raise TimeoutError
+                    run._terminal = True
+                    run._finalization_abandoned = False
+                    run._finalization_error = RuntimeError("ordinary front failed")
+                    raise run._finalization_error
+
+                run.wait.side_effect = wait
+        return run, Mock()
+
+    def release(token):
+        events.append(("release", token))
+        if fault == "release" and token == 16 and events.count(("release", token)) <= 2:
+            raise RuntimeError("unmap failed")
+
+    def native(token):
+        handle = Mock(launched=False, _owner_recovery_required=False)
+        handle.preparation_disposition.name = "NATIVE_PREPARED"
+        if token == 17 and fault in ("cached_refusal", "cancel_cached"):
+            handle.preparation_disposition.name = "VALIDATED_ONLY"
+        handle.activate.side_effect = lambda: events.append(("activate", token))
+        if token == 17 and fault == "finish":
+            handle.abandon.side_effect = RuntimeError("reclamation fenced")
+        if fault == "abandon":
+            handle.abandon.side_effect = RuntimeError("native abandon failed")
+        if fault == "front_prepare":
+            handle.preparation_disposition.name = "VALIDATED_ONLY"
+            handle._prepare_front.side_effect = RuntimeError("native preparation failed")
+        return handle
+
+    worker._prepare_mpi_ccu.side_effect = prepare
+    worker._submit_cancellable_l2.side_effect = submit
+    worker._chip_run_for.side_effect = native
+    worker.release_buffer.side_effect = release
+    worker._chip_worker.control_ccu_terminal.side_effect = lambda op: events.append(("stop", op))
+    if fault == "fenced":
+
+        def stop_missions(op):
+            events.append(("stop", op))
+            if op == 12:
+                raise RuntimeError("CCU cleanup unconfirmed")
+
+        worker._chip_worker.control_ccu_terminal.side_effect = stop_missions
+    worker._chip_worker.reclaim_stopped_ccu_owners.side_effect = lambda: events.append(("stop", 13))
+    monkeypatch.setattr(remote_l3_session, "decode_task_payload", decode)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "_materialize_task_args",
+        lambda args, *a, **kw: (args, [args.token, 99] if fault == "release" else [args.token]),
+    )
+
+
+def test_ccu_rollback_cannot_interrupt_plain_run_host_lifetime(monkeypatch):
+    from simpler.worker import RunHandle  # noqa: PLC0415
+
+    worker, spec, _ = _l2_executor_setup(monkeypatch, "a5", "tensormap_and_ringbuffer")
+    _mock_ccu_terminal_chip(monkeypatch, worker, "ordinary_front", True, [])
+    commands, staging = _nested_commands("serial")
+    stage = encode_frame(staging[0].header, bytes(staging[0].payload))
+    channel = mpi_direct_runtime._ExecutorChannel(None, None, spec, 1, 1.0)
+    incoming = iter((None, stage))
+    monkeypatch.setattr(channel, "_poll_command", lambda: next(incoming, None))
+    staged, allow_retirement, completed = threading.Event(), threading.Event(), threading.Event()
+    front = Mock(_run_id=16, _terminal=False)
+
+    def wait(**kwargs):
+        if front.wait.call_count == 1:
+            raise TimeoutError
+        assert allow_retirement.wait(5)
+        front._terminal = True
+
+    def rollback_failed(bindings):
+        worker._chip_worker.communication_cleanup_confirmed.return_value = False
+        raise RuntimeError("CCU rollback unconfirmed")
+
+    front.wait.side_effect = wait
+    worker._submit_cancellable_l2.side_effect = None
+    worker._submit_cancellable_l2.return_value = (front, Mock())
+    worker._prepare_mpi_ccu.side_effect = rollback_failed
+    parent = Worker(WorkerSpec(3))
+    # Bridge the L2 completion to the real L3 RunHandle without a native MPI job.
+    parent._orch = Mock()
+    parent._orch._wait_run_for.side_effect = lambda task, timeout: completed.wait(timeout)
+    parent._mpi_direct_worker_ids = [3]
+    parent._mpi_direct_session = Mock()
+    parent._mpi_direct_session.topology.children_of.return_value = (spec,)
+    storage = parent._create_buffer_locked(8)
+    handle = RunHandle(parent, 16, ())
+    view = parent._pin_mpi_host_view_locked(storage.to_descriptor(), handle._resources)
+    parent._accepted_run_handles.add(handle)
+    replies, receipts = [], []
+
+    def send(header, payload):
+        if header.frame_type == FrameType.TASK_STAGE_ACK:
+            receipts.append(payload)
+            staged.set()
+        elif header.frame_type == FrameType.COMPLETION:
+            replies.append(payload)
+            if header.sequence == 16:
+                completed.set()
+
+    conn = _channel(iter(commands), [])
+    conn.send_frame = send
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(
+            remote_l3_session._run_command_loop,
+            conn,
+            {"session_id": 1, "worker_id": 3, "local_mpi_chip": True, "staging_grant": 3},
+            worker,
+            run_task=channel.run_l2_task,
+            poll_staging=True,
+        )
+        try:
+            assert staged.wait(5)
+            worker._prepare_mpi_ccu.assert_not_called()
+            assert receipts == [bytes([StageAck.VALIDATED])]
+            with pytest.raises(TimeoutError):
+                handle.wait(timeout=0)
+            assert view.nbytes == 8
+        finally:
+            allow_retirement.set()
+        handle.wait(timeout=5)
+        with pytest.raises(ValueError, match="released memoryview"):
+            _ = view.nbytes
+        storage.close()
+        result.result(timeout=5)
+
+    assert front._terminal
+    assert struct.unpack_from("<Qi", replies[0]) == (16, 0)
+    assert b"CCU rollback unconfirmed" in replies[1]
+
+
+def _ccu_drain_commands(fault, successor):
+    commands, staging = _nested_commands("shutdown")
+    shutdown = commands.pop()
+    polling = []
+
+    def stop(op, allocation=0, *, version=1, flags=0):
+        payload = struct.pack("<QQI32si", allocation, 0, op, bytes(32), 0)
+        wire = struct.pack("<III", ControlName.CHIP_CCU, version, len(payload)) + payload
+        commands.append(Frame(FrameHeader(FrameType.CONTROL, 1, 3, 30 + len(commands), flags=flags), wire))
+
+    if fault == "invalid":
+        commands.clear()
+        stop(11, 7)
+        stop(12)
+        stop(11, version=2)
+        stop(11, flags=1)
+    elif successor:
+        polling = [None, encode_frame(staging[0].header, bytes(staging[0].payload))]
+        if fault == "participant":
+            stop(11)
+        if fault == "prepare":
+            commands.append(Frame(FrameHeader(FrameType.TASK_ACTIVATE, 1, 3, 17), struct.pack("<Q", 41)))
+        else:
+            commands.append(Frame(FrameHeader(FrameType.TASK_CANCEL, 1, 3, 41), b""))
+    elif fault not in ("refusal", "begin", "front_prepare", "unpublished"):
+        polling.append(encode_frame(FrameHeader(FrameType.PEER_CANCEL, 1, 3, 16), b""))
+    commands.append(Frame(FrameHeader(FrameType.TASK, 1, 3, 39), b"18"))
+    if fault != "invalid":
+        for op in (11, 12, 13, 13):
+            stop(op)
+    commands.append(shutdown)
+    return commands, polling
+
+
+_CCU_SUCCESSOR_FAULTS = (
+    "finish",
+    "participant",
+    "cancel",
+    "ordinary_front",
+    "host_only",
+    "prepare",
+    "cached_refusal",
+    "fenced",
+    "cancel_refused",
+    "cancel_cached",
+)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        *_CCU_SUCCESSOR_FAULTS,
+        "discard",
+        "refusal",
+        "release",
+        "invalid",
+        "begin",
+        "abandon",
+        "front_prepare",
+        "unpublished",
+    ],
+)
+def test_ccu_terminal_drain_through_executor(monkeypatch, fault, caplog):
+    worker, spec, _ = _l2_executor_setup(monkeypatch, "a5", "host_build_graph")
+    worker._mpi_native_contexts = {1: (0, 1)}
+    worker._config = {"platform": "a5"}
+    worker._mpi_ccu_phase = 0
+    worker._mpi_ccu_control = Worker._mpi_ccu_control.__get__(worker)
+    worker._stop_mpi_ccu = Worker._stop_mpi_ccu.__get__(worker)
+    events, replies = [], []
+    channel = mpi_direct_runtime._ExecutorChannel(None, None, spec, 1, 1.0)
+    successor = fault in _CCU_SUCCESSOR_FAULTS
+    if fault == "host_only":
+        worker._chip_worker._admissible_run_resource_sets = 1
+    commands, polling = _ccu_drain_commands(fault, successor)
+    monkeypatch.setattr(channel, "_poll_command", lambda: polling.pop(0) if polling else None)
+
+    _mock_ccu_terminal_chip(monkeypatch, worker, fault, successor, events)
+    remote_l3_session._run_command_loop(
+        _channel(iter(commands), replies),
+        {"session_id": 1, "worker_id": 3, "local_mpi_chip": True, "staging_grant": 3},
+        worker,
+        run_task=channel.run_l2_task,
+        poll_staging=True,
+    )
+    results = [f.payload for f in replies if f.header.frame_type == FrameType.COMPLETION]
+    controls = [
+        struct.unpack_from("<i", f.payload, 16)[0] for f in replies if f.header.frame_type == FrameType.CONTROL_REPLY
+    ]
+    if fault == "invalid":
+        assert controls == [1, 1, 1, 1] and worker._mpi_ccu_phase == 0
+        assert ("activate", 18) in events and not any(event == "stop" for event, _ in events)
+        return
+    if fault == "fenced":
+        assert controls == [0, 1, 1, 1]
+        assert events == [("begin", 16), ("activate", 16), ("stop", 11), ("stop", 12)]
+        assert len(results) == 2 and b"admission is closed" in results[-1]
+        return
+    assert controls == ([0, 0, 1, 0] if fault == "release" else [0] * (4 + int(fault == "participant")))
+    assert [op for name, op in events if name == "stop"] == [11, 12, 13]
+    assert len(results) == (3 if fault == "prepare" else 2) and b"admission is closed" in results[-1]
+    assert ("activate", 18) not in events
+    if fault == "unpublished":
+        assert b"unpublished native failure" in results[0]
+        assert events[-2:] == [("stop", 13), ("release", 16)]
+    elif fault in ("begin", "front_prepare", "abandon"):
+        assert {
+            "begin": b"partial begin",
+            "front_prepare": b"native preparation failed",
+            "abandon": b"native abandon failed",
+        }[fault] in results[0]
+        assert events[-2:] == [("wait", 16), ("release", 16)]
+    elif successor:
+        assert ("begin", 17) not in events and ("activate", 17) not in events
+        assert events.count(("release", 17)) == 1
+        if fault == "finish":
+            assert b"CCU release fenced" in results[0]
+        if fault == "ordinary_front":
+            assert b"ordinary front failed" in results[0]
+        assert events.index(("stop", 13)) < events.index(("release", 17))
+        if fault == "prepare":
+            assert b"prepare failed" in results[1]
+            return
+        if fault in ("cached_refusal", "cancel_cached"):
+            assert events.count(("wait", 17)) == 1
+            assert "worker=3 token=41" in caplog.text and "native refusal" in caplog.text
+        if fault in ("cancel", "cancel_refused", "cancel_cached"):
+            assert "worker=3 token=41" in caplog.text and "discard failed" in caplog.text
+        if fault == "cancel_refused":
+            assert "reservation refused" in caplog.text
+        assert [f.payload for f in replies if f.header.frame_type == FrameType.TASK_STAGE_ACK] == [
+            bytes(
+                [
+                    StageAck.VALIDATED
+                    if fault in ("ordinary_front", "host_only", "cancel_refused", "cached_refusal", "cancel_cached")
+                    else StageAck.PREPARED
+                ]
+            ),
+            bytes([StageAck.RETAINED]),
+        ]
+    else:
+        assert (b"reservation refused" if fault == "refusal" else b"peer failed before CCU activation") in results[0]
+        assert (b"unmap failed" if fault == "release" else b"discard failed") in results[0]
+        if fault == "release":
+            assert events.count(("release", 99)) == 1
+        assert events[-1] == ("release", 16)
 
 
 def _l2_command_stream(monkeypatch, fault, handoff, cancelled, *, expect_host_none, staged_backing=None):

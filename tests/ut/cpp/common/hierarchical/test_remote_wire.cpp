@@ -140,6 +140,22 @@ TEST(RemoteWire, FrameRejectsBadFlagsAndUnknownType) {
     EXPECT_THROW((void)remote_l3::encode_frame(header, {}), std::runtime_error);
 }
 
+TEST(RemoteWire, CcuReferencesAreExclusiveToChipTasks) {
+    remote_l3::TaskPayloadWire task;
+    task.args.ccu_bindings = {{42, 99, 3}};
+    auto bytes = remote_l3::encode_task_payload(task);
+    auto decoded = remote_l3::decode_task_payload(bytes.data(), bytes.size());
+    ASSERT_EQ(decoded.args.ccu_bindings.size(), 1u);
+    EXPECT_EQ(decoded.args.ccu_bindings[0].allocation_id, 42u);
+    EXPECT_EQ(decoded.args.ccu_bindings[0].registration_id, 99u);
+    EXPECT_EQ(decoded.args.ccu_bindings[0].ccu_id, 3u);
+    task.args.callable_refs = {{7}};
+    EXPECT_ANY_THROW(remote_l3::encode_task_payload(task));
+    task.args.callable_refs.clear();
+    task.args.ccu_bindings[0].registration_id = 0;
+    EXPECT_ANY_THROW(remote_l3::encode_task_payload(task));
+}
+
 TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
     remote_l3::TaskPayloadWire payload;
     payload.callable_digest.fill(0xAB);

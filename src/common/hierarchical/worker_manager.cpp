@@ -3181,6 +3181,7 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::INIT_CHIP_COMM:
     case remote_l3::ControlName::ALLOC_CHIP_DOMAIN:
     case remote_l3::ControlName::RELEASE_CHIP_DOMAIN:
+    case remote_l3::ControlName::CHIP_CCU:
     case remote_l3::ControlName::ALLOC_DOMAIN:
     case remote_l3::ControlName::RELEASE_DOMAIN:
     case remote_l3::ControlName::UNMAP_DOMAIN:
