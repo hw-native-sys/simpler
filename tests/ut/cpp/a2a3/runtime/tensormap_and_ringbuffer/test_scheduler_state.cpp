@@ -420,6 +420,161 @@ TEST_F(SchedulerStateTest, GetReadyTasksBatchDrainsSharedQueue) {
     EXPECT_EQ(out[1], &slot_b);
 }
 
+TEST_F(SchedulerStateTest, FullSyncMixProtectsOrdinaryBatchAcrossPopAndRequeue) {
+    sched.cluster_count = 8;
+    alignas(64) ChipTaskSlotState first, second, ordinary, sibling;
+    for (auto *slot : {&first, &second, &ordinary, &sibling}) {
+        init_slot(*slot, CHIP_TASK_PENDING, 1, 1);
+        slot->active_mask = LaneMask::all();
+    }
+    for (auto *slot : {&first, &second}) {
+        slot->logical_block_num = sched.cluster_count;
+        slot->task_attrs.set_sync_start();
+    }
+
+    constexpr ResourceShape mix = ResourceShape::MIX;
+    auto &ready = sched.ready_queues[static_cast<int>(mix)];
+    auto &sync = sched.ready_sync_queues[static_cast<int>(mix)];
+    CapturedReadySlot batch[2];
+    auto pop = [&](ChipReadyQueue *queues) {
+        return sched.get_ready_tasks_batch(queues, mix, batch, 2);
+    };
+
+    sched.push_ready_routed(&ordinary);
+    ASSERT_TRUE(sched.release_fanin_and_check_ready(first));
+    sched.push_ready_routed(&second);
+    ASSERT_TRUE(sched.release_fanin_and_check_ready(sibling));
+    EXPECT_EQ(pop(sched.ready_queues), 0);
+    ASSERT_EQ(pop(sched.ready_sync_queues), 2);
+    ASSERT_EQ(batch[0].ptr(), &first);
+    ASSERT_EQ(batch[1].ptr(), &second);
+    EXPECT_EQ(sync.size(), 0u);
+    EXPECT_EQ(pop(sched.ready_queues), 0);
+    ASSERT_TRUE(sync.push_shaped(batch[1], mix));
+    EXPECT_TRUE(sched.finish_ready_sync(first));
+    ASSERT_EQ(pop(sched.ready_sync_queues), 1);
+    ASSERT_EQ(batch[0].ptr(), &second);
+    EXPECT_EQ(pop(sched.ready_queues), 0);
+    EXPECT_EQ(ready.size(), 2u);
+    EXPECT_EQ(ready.mix_demand(), LaneMask::all());
+
+    EXPECT_FALSE(sched.finish_ready_sync(second));
+    ASSERT_EQ(pop(sched.ready_queues), 2);
+    EXPECT_EQ(batch[0].ptr(), &ordinary);
+    EXPECT_EQ(batch[1].ptr(), &sibling);
+    EXPECT_EQ(ready.mix_demand(), LaneMask::none());
+}
+
+TEST_F(SchedulerStateTest, OnlyReadyFullWidthFullLaneSyncBlocksOrdinaryMix) {
+    sched.cluster_count = 8;
+    alignas(64) ChipTaskSlotState waiting, narrow, partial, ordinary;
+    for (auto *slot : {&waiting, &narrow, &partial, &ordinary}) {
+        init_slot(*slot, CHIP_TASK_PENDING, 1, 1);
+        slot->active_mask = LaneMask::all();
+    }
+    for (auto *slot : {&waiting, &narrow, &partial}) {
+        slot->logical_block_num = sched.cluster_count;
+        slot->task_attrs.set_sync_start();
+    }
+    waiting.fanin_count = 2;
+    narrow.logical_block_num = 4;
+    partial.active_mask = LaneMask(true, true, false);
+    ASSERT_FALSE(sched.release_fanin_and_check_ready(waiting));
+    sched.push_ready_routed(&narrow);
+    sched.push_ready_routed(&partial);
+    sched.push_ready_routed(&ordinary);
+    CapturedReadySlot entry;
+    ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::MIX, &entry, 1), 1);
+    EXPECT_EQ(entry.ptr(), &ordinary);
+}
+
+TEST_F(SchedulerStateTest, ReadyMixOwnsRemainderAcrossLateEarlyClaimAndSlotReuse) {
+    ChipTaskSlotState slot;
+    TaskDescriptor task{};
+    init_slot(slot, CHIP_TASK_PENDING, 1, FANOUT_SCOPE_BIT);
+    slot.task = &task;
+    task.task_id = TaskId::make(0, 0);
+    slot.active_mask = LaneMask::all();
+    slot.logical_block_num = 2;
+    slot.total_required_subtasks = 6;
+    const TaskId original = task.task_id;
+    sched.try_enqueue_early_dispatch_candidate(slot);
+    constexpr ResourceShape mix = ResourceShape::MIX;
+    auto &early = sched.early_dispatch_queues[static_cast<int>(mix)];
+    CapturedReadySlot candidate;
+    TaskId snapshot;
+    ASSERT_EQ(early.pop_shaped_batch(&candidate, &snapshot, 1, mix), 1);
+    ASSERT_EQ(candidate.ptr(), &slot);
+    ASSERT_EQ(snapshot, original);
+    ASSERT_EQ(slot.payload->early_dispatch_state.load(), EARLY_DISPATCH_STAGING);
+
+    // The early owner has observed STAGING. The last producer releases the task
+    // while the owner is still computing local capacity.
+    ASSERT_TRUE(sched.release_fanin_and_check_ready(slot));
+    int32_t start = 0;
+    int32_t claimed = 0;
+    EXPECT_FALSE(sched.try_claim_early_range(slot, snapshot, 2, start, claimed));
+    EXPECT_EQ(claimed, 0);
+    ASSERT_EQ(slot.next_block_idx.load(), 0);
+    CapturedReadySlot ready;
+    ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, mix, &ready, 1), 1);
+    ASSERT_EQ(ready.ptr(), &slot);
+    ASSERT_EQ(slot.claim_block_range(2, 2, start), 2);
+    EXPECT_EQ(start, 0);
+
+    // The same physical slot now contains another task with the same mask.
+    slot.mark_completed();
+    slot.fanout_refcount.store(FANOUT_SCOPE_BIT);
+    slot.lock_fanout();
+    EXPECT_TRUE(slot.try_consume_locked());
+    slot.reset_for_reuse(0);
+    slot.unlock_fanout();
+    task.task_id = TaskId::make(0, 8);
+    slot.fanin_count = 1;
+    slot.payload->early_dispatch_state.store(EARLY_DISPATCH_STAGING);
+    slot.payload->early_dispatch_launch_state.store(EARLY_DISPATCH_LAUNCH_NONE);
+    EXPECT_FALSE(sched.try_claim_early_range(slot, original, 2, start, claimed));
+    EXPECT_EQ(claimed, 0);
+    EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, mix, &ready, 1), 0);
+    EXPECT_EQ(slot.next_block_idx.load(), 0);
+    ASSERT_TRUE(sched.release_fanin_and_check_ready(slot));
+    ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, mix, &ready, 1), 1);
+    EXPECT_EQ(ready.ptr(), &slot);
+    EXPECT_EQ(slot.claim_block_range(2, 2, start), 2);
+    EXPECT_EQ(start, 0);
+    EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, mix, &ready, 1), 0);
+}
+
+TEST_F(SchedulerStateTest, ReadyMixOnlyReceivesTheUnclaimedEarlyTail) {
+    for (int staged : {1, 2}) {
+        ChipTaskSlotState slot;
+        TaskDescriptor task{};
+        init_slot(slot, CHIP_TASK_PENDING, 1, FANOUT_SCOPE_BIT);
+        slot.task = &task;
+        task.task_id = TaskId::make(0, staged);
+        slot.active_mask = LaneMask::all();
+        slot.logical_block_num = 2;
+        slot.total_required_subtasks = 6;
+        slot.payload->early_dispatch_state.store(EARLY_DISPATCH_STAGING);
+        int32_t start = 0;
+        int32_t claimed = 0;
+        ASSERT_TRUE(sched.try_claim_early_range(slot, task.task_id, staged, start, claimed));
+        ASSERT_EQ(claimed, staged);
+        EXPECT_EQ(start, 0);
+        ASSERT_TRUE(sched.release_fanin_and_check_ready(slot));
+        EXPECT_FALSE(sched.try_claim_early_range(slot, task.task_id, 1, start, claimed));
+        EXPECT_EQ(claimed, 0);
+        CapturedReadySlot ready;
+        ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::MIX, &ready, 1), 2 - staged);
+        if (staged == 1) {
+            ASSERT_EQ(ready.ptr(), &slot);
+            EXPECT_EQ(slot.claim_block_range(2, 1, start), 1);
+            EXPECT_EQ(start, 1);
+        }
+        EXPECT_EQ(slot.next_block_idx.load(), 2);
+    }
+}
+
 TEST(CoreTrackerTest, ReusePublishesOnlyTheNewClusterMap) {
     CoreTracker tracker;
     tracker.set_cluster(0, 2, 7, 8);

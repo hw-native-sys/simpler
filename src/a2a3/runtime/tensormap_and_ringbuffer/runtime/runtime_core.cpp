@@ -364,5 +364,7 @@ static const RuntimeOps s_runtime_ops = {
 void runtime_bind_execution(RuntimeContext *rt, int32_t aic_count, int32_t aiv_count) {
     rt->ops = &s_runtime_ops;
     rt->orchestrator.total_cluster_count = aic_count;
+    rt->scheduler.cluster_count = aic_count;
+    rt->scheduler.ready_full_mix_count.store(0, std::memory_order_relaxed);
     rt->orchestrator.total_aiv_count = aiv_count;
 }
