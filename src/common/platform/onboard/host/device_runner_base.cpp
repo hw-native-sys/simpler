@@ -3254,12 +3254,11 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     }
 
     // Only a device consumer needs a table after the aligned callable.
-    // The two 32-bit image extents and the bounded table fit in size_t.
+    // The storage extent includes the complete child images and CCU package.
     static_assert(sizeof(size_t) >= 8, "the chip-callable tail sizing below assumes a 64-bit size_t");
     static_assert(
-        static_cast<uint64_t>(offsetof(ChipCallable, storage_)) + UINT32_MAX + UINT32_MAX +
-                CoreCallable::binary_data_offset() + CALLABLE_ALIGN + CALLABLE_MAX_BINARY_ALIGN +
-                static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
+        static_cast<uint64_t>(offsetof(ChipCallable, storage_)) + UINT32_MAX + CALLABLE_ALIGN +
+                CALLABLE_MAX_BINARY_ALIGN + static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
             static_cast<uint64_t>(SIZE_MAX),
         "a ChipCallable plus alignment headroom and its object table must not overflow size_t"
     );
@@ -3288,10 +3287,34 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     std::vector<uint8_t> scratch(payload_size);
     std::vector<uint64_t> object_table(table_len, 0);
     std::vector<ArgsDumpSignature> dump_signatures;
+    std::vector<uint64_t> dump_signature_words;
     if constexpr (!Runtime::USES_DEVICE_CALLABLE_TABLE) {
         dump_signatures.resize(table_len);
-        for (int32_t i = 0; i < callable->child_count(); ++i)
-            dump_signatures[callable->child_func_id(i)] = ArgsDumpSignature::encode(callable->child(i));
+        // The last child for a repeated ID supplies both its entry and its signature.
+        for (int32_t i = 0; i < callable->child_count(); ++i) {
+            auto &entry = dump_signatures[callable->child_func_id(i)];
+            entry.word_offset = i;
+            entry.count = callable->child(i).sig_count();
+            if (entry.count < 0) return 0;
+        }
+        uint64_t words = 0;
+        for (const auto &entry : dump_signatures)
+            if (entry.count > CORE_MAX_TENSOR_ARGS) words += args_dump_signature_words(entry.count);
+        if (words > UINT32_MAX) return 0;
+        dump_signature_words.resize(words);
+        uint32_t cursor = 0;
+        for (auto &entry : dump_signatures) {
+            if (!entry.count) continue;
+            const auto &core = callable->child(entry.word_offset);
+            if (entry.count <= CORE_MAX_TENSOR_ARGS) {
+                entry = ArgsDumpSignature::encode(core);
+                if (entry.count < 0) return 0;
+                continue;
+            }
+            entry.word_offset = cursor;
+            if (!ArgsDumpSignature::pack(core, dump_signature_words.data() + cursor)) return 0;
+            cursor += args_dump_signature_words(entry.count);
+        }
     }
     auto input_cache_proofs = chip_callable_input_cache_proofs(callable, table_len);
 
@@ -3386,6 +3409,7 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     auto inserted = chip_callable_buffers_.emplace(layout.content_hash, std::move(retained));
     inserted.first->second.object_table = std::move(object_table);
     inserted.first->second.dump_signatures = std::move(dump_signatures);
+    inserted.first->second.dump_signature_words = std::move(dump_signature_words);
     inserted.first->second.input_cache_proofs = std::move(input_cache_proofs);
     published = true;
     LOG_DEBUG(
@@ -3933,7 +3957,9 @@ static void bind_runtime_callable_tables(RuntimeType &runtime, const Tables &tab
     if constexpr (RuntimeType::USES_DEVICE_CALLABLE_TABLE) {
         runtime.set_callable_tables(objects, tables.object_table_dev, 0, tables.table_len);
     } else {
-        runtime.set_host_callable_table(objects, tables.table_len, tables.dump_signatures.data());
+        runtime.set_host_callable_table(
+            objects, tables.table_len, tables.dump_signatures.data(), &tables.dump_signature_words
+        );
         bind_registered_input_cache_proofs(runtime, tables.input_cache_proofs);
     }
 }

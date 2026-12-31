@@ -105,6 +105,72 @@ TEST_F(HbgGraphRecordingBoundsTest, KernelVectorsRoundEachTaskIndependently) {
     EXPECT_EQ(layout.fanin_offsets_offset - layout.arguments_offset, 64 + 64 + 128 + 384);
 }
 
+TEST_F(HbgGraphRecordingBoundsTest, WideBodyUsesItsActualSpansAndCarriesTheSelectedHighSlots) {
+    uint32_t data[16]{};
+    const uint32_t shape[]{16};
+    const auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    orch.begin_scope();
+    GraphTaskArgs boundary;
+    boundary.add_input(input);
+    const auto call = orch.graph_begin(0xBEA2, boundary);
+    ASSERT_TRUE(call.recording);
+    ASSERT_TRUE(orch.graph_prepare(call.recording_handle, boundary));
+    CoreTaskArgs args;
+    args.add_input(call.params->tensor(0).ref());
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    ASSERT_TRUE(orch.submit_task(kernels, args).task_id().is_valid());
+
+    // Exercise the image boundary independently of the orchestration builder.
+    auto *recording = active_graph_recording(&orch);
+    ASSERT_NE(recording, nullptr);
+    auto &source = recording->tasks[0];
+    for (int i = 1; i < 65; ++i)
+        recording->task_tensor_pool[i].copy(recording->task_tensor_pool[0]);
+    source.tensor_count = recording->task_tensor_cursor = 65;
+    source.scalar_count = 17;
+    recording->scalars.assign(17, 99);
+    recording->scalar_inheritance.assign(17, GraphScalarInheritance::self_value());
+
+    const uint64_t selected[]{1, 1 | (UINT64_C(1) << 17)};
+    const uint64_t ambiguous[]{0, UINT64_C(1) << 17};
+    uint8_t types[17]{};
+    types[16] = static_cast<uint8_t>(DataType::UINT32);
+    const std::vector<ArgsDumpSourceView> sources{{selected, ambiguous, types, 2, 17}};
+    recording->dump_sources = sources;
+    recording->dump_sources[0].mask_words = 1;
+    EXPECT_FALSE(graph_layout_image(*recording));
+    recording->dump_sources = sources;
+    auto graph = graph_layout_image(*recording);
+    ASSERT_TRUE(graph.has_value());
+    EXPECT_EQ(graph->kernel_argument_words, 88);
+    GraphExecutionStorageLayout layout{};
+    ASSERT_TRUE(graph_kernel_execution_layout(*graph, &layout));
+    EXPECT_EQ(layout.fanin_offsets_offset - layout.arguments_offset, 704U);
+    std::vector<std::byte> bytes(graph->total_bytes);
+    ASSERT_TRUE(graph_pack_image(*recording, *graph, bytes.data()));
+    const auto *task = reinterpret_cast<const GraphSubTask *>(bytes.data() + graph->off_sub_tasks);
+    ASSERT_EQ(task->dump_source_offset, sizeof(Graph));
+    const auto *words = reinterpret_cast<const uint64_t *>(bytes.data() + task->dump_source_offset);
+    EXPECT_EQ(words[1], selected[1]);
+    EXPECT_EQ(words[3], ambiguous[1]);
+    EXPECT_EQ(reinterpret_cast<const uint8_t *>(words + 4)[16], types[16]);
+    EXPECT_EQ(graph->off_fanout_offsets, sizeof(Graph) + 56U);
+
+    recording->dump_sources.clear();
+    const auto plain = graph_layout_image(*recording);
+    ASSERT_TRUE(plain.has_value());
+    recording->dump_sources = sources;
+    EXPECT_FALSE(graph_pack_image(*recording, *plain, bytes.data()));
+    recording->dump_sources.clear();
+    source.tensor_offset = 1;
+    EXPECT_FALSE(graph_layout_image(*recording));
+    source.tensor_offset = 0;
+    source.scalar_count = 16;
+    EXPECT_FALSE(graph_layout_image(*recording));
+    orch.graph_abort(call.recording_handle);
+}
+
 TEST_F(HbgGraphRecordingBoundsTest, PackedImageIsIndependentOfPreviousBufferContents) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};

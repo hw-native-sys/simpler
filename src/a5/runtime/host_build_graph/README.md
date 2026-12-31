@@ -201,7 +201,9 @@ After START, each AICore lane reads the task table base once and adds the
 dispatch offset to find the vector. An ordinary Calendar can therefore
 replay without AICPU rebuilding these vectors in shared working memory.
 
-The RTS relocation count is 16 bits. If a launch needs more than 65,535
+The RTS relocation count is 16 bits. Count each ordinary address slot, even
+when several slots refer to the same descriptor. Graph boundary arguments
+belong to the invocation. If a launch needs more than 65,535
 ordinary Tensor pointers, the packet carries their descriptors and Scalar
 values. Host sizes a writable region after any Graph shells. AICPU writes
 the same aligned argument vectors there in task order before START, with
@@ -225,6 +227,11 @@ Each copy has its own Tensor descriptors immediately before the vector.
 The writer returns the device address of the first copied vector. The
 dispatch writer uses the required absolute or relative reference. Each
 nonempty Graph invocation's copy region begins on a 128-byte boundary.
+Each nonempty copy occupies `T * sizeof(Tensor) + 8 * kernel_argument_words(T, S)`
+bytes. Empty calls keep one line for the primary vector and require no copies.
+The eight-byte prefetch hint holds a 32-bit byte distance and two 16-bit
+counts for argument slots and descriptors. Only those hints saturate.
+All reservations, copy strides and dispatch locations use the full counts.
 
 At bind time Host resolves each active role's Kernel ID against the current
 registration. An A5 Graph template in this launch contains an 8-byte header
@@ -985,7 +992,7 @@ or rollback. A rejected bind leaves the pending entry intact.
 Cold binds with DFX record exact reference structures (covering
 cluster count, task counts, Graph invocation and shell positions, active kernel IDs,
 block/subtask counts, sync/predicate/defer/anchor flags, task timing slots,
-sub-Graph argument prefetch layout words, and dependencies before folding),
+sub-Graph Tensor and Scalar counts, and dependencies before folding),
 and warm hits report the first mismatching task and field and fail bind without
 corrupting the cached plan. Buckets for the same Config share an immutable
 reference. Both the initial lookup and the recheck after waiting for a builder

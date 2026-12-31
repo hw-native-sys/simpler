@@ -35,7 +35,7 @@ test_graph_writer(uint8_t *base, uint32_t rank, PercounterCounter *counters, uin
 
 inline bool test_write_graph(CalendarGraphWriter writer) {
     for (uint32_t i = 0; i < writer.graph.task_count; ++i)
-        if (!writer.write_task(i, 0, 0, 0, {}, [](uint32_t, uint32_t &, uint64_t &) {
+        if (!writer.write_task(i, 0, 0, 0, 0, {}, [](uint32_t, uint32_t &, uint64_t &) {
                 return true;
             }))
             return false;
@@ -68,9 +68,12 @@ inline std::vector<TestLaneSlice> test_lane_slices(const CalendarImage &image) {
 }
 
 inline bool bind_calendar(
-    CalendarImage &image, const PercounterLayout &layout, void *host, const std::vector<uint64_t> &notifications
+    CalendarImage &image, const PercounterLayout &layout, void *host, const std::vector<uint64_t> &notifications,
+    const ChipTaskStorage *tasks = nullptr
 ) {
-    return bind_calendar_to_buffer(image, layout, host, image.bytes.data(), image.bytes.size(), notifications);
+    return bind_calendar_to_buffer(
+        image, layout, host, image.bytes.data(), image.bytes.size(), notifications, 0, tasks
+    );
 }
 
 inline bool assemble_calendar(

@@ -241,18 +241,20 @@ inline bool graph_execution_storage_layout(
     return true;
 }
 
-template <uint32_t MaxTensors = MAX_TENSOR_ARGS, uint32_t MaxScalars = MAX_SCALAR_ARGS>
 inline bool graph_kernel_execution_layout(const Graph &graph, GraphExecutionStorageLayout *out) {
     constexpr int32_t line = ARG_POOL_ALIGN / sizeof(uint64_t);
     const int32_t words = graph.kernel_argument_words;
-    if (graph.task_count <= 0 || graph.task_count > SUB_TASK_MAX_NUM || graph.scalar_arg_count < 0 || words % line ||
-        words < graph.task_count * line || words < graph.scalar_arg_count ||
-        graph.tensor_arg_count > words - graph.scalar_arg_count ||
-        static_cast<uint64_t>(words) > graph.task_count * kernel_argument_words(MaxTensors, MaxScalars))
+    if (graph.task_count <= 0 || graph.task_count > SUB_TASK_MAX_NUM || graph.tensor_arg_count < 0 ||
+        graph.scalar_arg_count < 0 || words % line || words < graph.task_count * line ||
+        words < graph.scalar_arg_count || graph.tensor_arg_count > words - graph.scalar_arg_count)
         return false;
-    return graph_execution_storage_layout(
-        graph.task_count, graph.tensor_arg_count, graph.kernel_argument_words, graph.edge_count, out
-    );
+    // The largest layout puts all arguments in one vector and leaves each
+    // other task its mandatory empty line. The body walk checks exact usage.
+    const uint64_t upper =
+        kernel_argument_words(graph.tensor_arg_count, graph.scalar_arg_count) + (graph.task_count - 1) * line;
+    if (static_cast<uint64_t>(words) > upper) return false;
+    return graph_execution_storage_layout(graph.task_count, graph.tensor_arg_count, words, graph.edge_count, out) &&
+           out->total_bytes <= INT32_MAX;
 }
 
 inline bool graph_execution_storage_bytes(

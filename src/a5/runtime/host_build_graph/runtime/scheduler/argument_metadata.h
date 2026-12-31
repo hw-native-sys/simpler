@@ -13,36 +13,43 @@
 #include <cstring>
 
 #include "kernel_args.h"
-#include "host_build_graph/tensor.h"
+#include "host_build_graph/runtime_types.h"
 #include "scheduler/wire_types.h"
 #include "scheduler/scheduler_graph.h"
 
 namespace simpler::percounter {
 
+inline constexpr uint32_t calendar_prefetch_distance(uint64_t distance) {
+    return distance <= UINT32_MAX ? static_cast<uint32_t>(distance) : 0;
+}
+
 inline constexpr CalendarArgumentPrefetch
-calendar_argument_prefetch(uint32_t tensor_count, uint32_t scalar_count, uint32_t tensor_distance) {
-    constexpr uint32_t line = CALENDAR_PREFETCH_LINE_BYTES;
-    static_assert(CHIP_ALIGN_SIZE == line && sizeof(simpler::hbg::Tensor) % line == 0);
+calendar_argument_prefetch(uint32_t tensor_count, uint32_t scalar_count, uint64_t tensor_distance) {
     static_assert(
-        MAX_TENSOR_ARGS * sizeof(simpler::hbg::Tensor) <= UINT16_MAX &&
-        kernel_argument_words(MAX_TENSOR_ARGS, MAX_SCALAR_ARGS) * sizeof(uint64_t) <= UINT16_MAX
+        CHIP_ALIGN_SIZE == CALENDAR_PREFETCH_LINE_BYTES && sizeof(simpler::hbg::Tensor) % CHIP_ALIGN_SIZE == 0
     );
-    const auto argument_bytes =
-        tensor_count || scalar_count ? kernel_argument_words(tensor_count, scalar_count) * sizeof(uint64_t) : 0;
-    const uint32_t tensor_bytes = tensor_count * sizeof(simpler::hbg::Tensor);
-    return {tensor_distance, static_cast<uint16_t>(argument_bytes), static_cast<uint16_t>(tensor_bytes)};
+    const auto hint = [](uint64_t count) {
+        return static_cast<uint16_t>(count > UINT16_MAX ? UINT16_MAX : count);
+    };
+    return {
+        tensor_count ? calendar_prefetch_distance(tensor_distance) : 0, hint(uint64_t{tensor_count} + scalar_count),
+        hint(tensor_count)
+    };
 }
 
 // Each argument copy places its Tensor descriptors immediately before its vector.
-inline constexpr size_t calendar_argument_copy_bytes(CalendarArgumentPrefetch prefetch) {
-    return size_t{prefetch.tensor_bytes} + prefetch.argument_bytes;
+inline constexpr uint64_t calendar_argument_copy_bytes(uint32_t tensors, uint32_t scalars) {
+    if (!tensors && !scalars) return 0;
+    return uint64_t{tensors} * sizeof(simpler::hbg::Tensor) +
+           kernel_argument_words(tensors, scalars) * sizeof(uint64_t);
 }
 
 // The upload can have a shorter stride than the execution table. Only inline
 // waits move with the dispatch. A nonzero first_copy points past the descriptors.
 inline void emit_calendar_dispatches(
     void *first_record, uint32_t write_stride, uint32_t execution_offset, uint32_t execution_stride,
-    CalendarDispatch &dispatch, bool inline_wait, CalendarArgumentPrefetch prefetch, uint64_t first_copy
+    CalendarDispatch &dispatch, bool inline_wait, CalendarArgumentPrefetch prefetch, uint64_t first_copy,
+    const TaskPayload *copy_payload
 ) {
     auto *out = static_cast<uint8_t *>(first_record);
     dispatch.prefetch_word = calendar_argument_prefetch_word(prefetch);
@@ -50,10 +57,12 @@ inline void emit_calendar_dispatches(
         inline_wait ? execution_offset + offsetof(CalendarDispatch, inline_wait) : dispatch.waits_offset;
     dispatch.waits_offset = first_wait;
     std::memcpy(out, &dispatch, sizeof(dispatch));
-    size_t copy_stride = 0;
+    uint64_t copy_stride = 0;
     if (first_copy) {
-        copy_stride = calendar_argument_copy_bytes(prefetch);
-        prefetch.tensor_distance = prefetch.tensor_bytes;
+        const uint32_t tensors = copy_payload->tensor_count;
+        const uint32_t scalars = copy_payload->scalar_count;
+        copy_stride = calendar_argument_copy_bytes(tensors, scalars);
+        prefetch.tensor_distance = calendar_prefetch_distance(uint64_t{tensors} * sizeof(simpler::hbg::Tensor));
         dispatch.prefetch_word = calendar_argument_prefetch_word(prefetch);
     }
     // Update only the destination so each copy can read the same cache line
@@ -75,10 +84,10 @@ inline void emit_calendar_dispatches(
 // Validate the kernel argument binding before inserting it in the calendar.
 inline SchedulerGraphResult percounter_prepare_argument_metadata(
     PercounterCounter &counter, const uint64_t *functions, uint32_t mask, uint64_t arguments_address,
-    const uint64_t *arguments, uint32_t tensor_count, uint32_t scalar_count
+    const uint64_t *arguments, int32_t tensor_count, int32_t scalar_count
 ) {
     if (functions == nullptr || (mask & ~7U) != 0 || !kernel_argument_counts_valid(tensor_count, scalar_count) ||
-        ((mask != 0 || tensor_count + scalar_count != 0) &&
+        ((mask != 0 || tensor_count != 0 || scalar_count != 0) &&
          (arguments_address == 0 || arguments_address % CALENDAR_PREFETCH_LINE_BYTES != 0 ||
           arguments_address > UINT64_MAX - kernel_argument_words(tensor_count, scalar_count) * sizeof(uint64_t))))
         return SchedulerGraphResult::INVALID_ARGUMENTS;
@@ -87,8 +96,8 @@ inline SchedulerGraphResult percounter_prepare_argument_metadata(
     counter.arguments_address = arguments_address;
     // An in-packet vector gets its distance from the packed layout.
     // A separate working vector uses args[0] across address spaces.
-    const uint32_t distance =
-        tensor_count == 0 || !arguments ? 0 : static_cast<uint32_t>(arguments_address - arguments[0]);
+    const uint64_t distance =
+        tensor_count && arguments && arguments[0] <= arguments_address ? arguments_address - arguments[0] : 0;
     counter.prefetch = calendar_argument_prefetch(tensor_count, scalar_count, distance);
     for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
         counter.function_addresses[lane] = functions[lane];

@@ -613,6 +613,13 @@ ChipCallable.build(
 )
 ```
 
+A Core signature has one direction per declared argument. A5 HBG and its
+simulator can register wide Core signatures. Other runtimes accept up to 32
+entries per Core signature, including at most 16 Scalars. The runtime checks
+the target at registration, including for deserialized images. The public
+orchestration argument builders retain their existing limits.
+
+The following capacities apply to the parent `ChipCallable`.
 The scene compiler selects the platform automatically. For custom builds,
 omitting `platform` or selecting A2/A3, A5 or A6 reserves 384 signature slots
 for up to 256 Tensors and 128 Scalars together. Use `platform="wsesim"` for

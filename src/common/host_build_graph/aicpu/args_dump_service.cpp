@@ -33,16 +33,25 @@ struct DumpPayloadView {
     int32_t scalar_count{0};
     const simpler::hbg::Tensor *tensors{nullptr};
     const uint64_t *scalars{nullptr};
-    const simpler::hbg::Tensor *tensor_data() const { return tensors; }
-    const uint64_t *scalar_data() const { return scalars; }
+    const simpler::hbg::Tensor &observe_tensor(uint32_t slot) const {
+        cache_invalidate_range(tensors + slot, sizeof(*tensors));
+        rmb();
+        return tensors[slot];
+    }
+    uint64_t observe_scalar(uint32_t index) const {
+        cache_invalidate_range(scalars + index, sizeof(*scalars));
+        rmb();
+        return scalars[index];
+    }
 };
 
-bool observe_graph_arguments(const SchedulerArgsDumpTask &task, DumpPayloadView *payload) {
-    if (task.signature.count < 0 || task.signature.count > CORE_MAX_TENSOR_ARGS || !task.active_mask ||
-        (task.active_mask & ~UINT64_C(7)))
-        return false;
-    if (task.tensor_count > CORE_MAX_TENSOR_ARGS || task.scalar_count > CORE_MAX_SCALAR_ARGS ||
-        task.argument_region_base == 0 || task.argument_region_bytes > UINT64_MAX - task.argument_region_base)
+bool bind_dump_arguments(
+    const SchedulerArgsDumpHeader *image, const SchedulerArgsDumpTask &task, DumpPayloadView *payload,
+    ArgsDumpBoundTask *bound
+) {
+    const auto *outputs = scheduler_args_dump_outputs(image, &task);
+    if (!outputs || !task.active_mask || (task.active_mask & ~UINT64_C(7)) || task.argument_region_base == 0 ||
+        task.argument_region_bytes > UINT64_MAX - task.argument_region_base)
         return false;
     const auto valid_region = [&](uint64_t address, uint64_t bytes, uint64_t alignment) {
         return address % alignment == 0 && address >= task.argument_region_base &&
@@ -58,11 +67,22 @@ bool observe_graph_arguments(const SchedulerArgsDumpTask &task, DumpPayloadView 
     payload->scalar_count = task.scalar_count;
     payload->tensors = reinterpret_cast<const simpler::hbg::Tensor *>(task.tensors_address);
     payload->scalars = reinterpret_cast<const uint64_t *>(task.scalars_address);
-    // The materializer publishes child arguments before a request.
-    // Both complete source regions are bounded before either cache observation.
-    if (tensor_bytes != 0) cache_invalidate_range(payload->tensors, tensor_bytes);
-    if (scalar_bytes != 0) cache_invalidate_range(payload->scalars, scalar_bytes);
-    rmb();
+    // The materializer publishes child arguments before a request. Both regions
+    // are bounded before observing any selected descriptor or scalar.
+    const auto masks = static_cast<uint32_t>(args_dump_mask_words(task.tensor_count + task.scalar_count));
+    bound->count = task.signature.count;
+    if (task.metadata_offset) {
+        bound->directions = outputs + args_dump_mask_words(task.tensor_count);
+        const auto *selection = bound->directions + args_dump_signature_words(bound->count);
+        const auto *flags = selection + masks;
+        bound->source = {selection, flags, reinterpret_cast<const uint8_t *>(flags + masks), masks, task.scalar_count};
+    } else {
+        bound->directions = task.signature.directions;
+        bound->source = {
+            &task.dump_metadata.dump_arg_mask, &task.dump_metadata.dump_arg_flags, task.dump_metadata.scalar_dtypes,
+            masks, task.scalar_count
+        };
+    }
     return true;
 }
 
@@ -99,8 +119,9 @@ bool bind_calendar_args_dump_child(
     cache_invalidate_range(task, sizeof(*task));
     rmb();
     const auto &payload = child.payload;
-    if (task->task_ref != task_ref || task->task_id != child.task.task_id ||
-        task->tensor_count != payload.tensor_count || task->scalar_count != payload.scalar_count)
+    if (task->task_ref != task_ref || task->task_id != child.task.task_id || payload.tensor_count < 0 ||
+        payload.scalar_count < 0 || task->tensor_count != static_cast<uint32_t>(payload.tensor_count) ||
+        task->scalar_count != static_cast<uint32_t>(payload.scalar_count))
         return false;
     task->tensors_address = payload.tensor_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.tensor_data());
     task->scalars_address = payload.scalar_count == 0 ? 0 : reinterpret_cast<uint64_t>(payload.scalar_data());
@@ -159,8 +180,7 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
     const auto stage = static_cast<ArgsDumpStage>(request.stage);
     bool valid = task != nullptr && request.recording_key == image_->recording_key &&
                  request.stage <= static_cast<uint64_t>(ArgsDumpStage::AFTER_COMPLETION) &&
-                 request.publisher == scheduler_args_dump_publisher(worker) &&
-                 request.arg_index <= CORE_MAX_TENSOR_ARGS + CORE_MAX_SCALAR_ARGS;
+                 request.publisher == scheduler_args_dump_publisher(worker);
     if (task != nullptr) {
         // Observation only: AICPU never writes a cache line containing the
         // concurrently updated GM arrival/departure/abort words.
@@ -170,6 +190,7 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
             const uint64_t publisher =
                 stage == ArgsDumpStage::BEFORE_DISPATCH ? task->publisher_before : task->publisher_after;
             valid = publisher == request.publisher &&
+                    request.arg_index <= static_cast<uint64_t>(task->tensor_count) + task->scalar_count &&
                     (stage == ArgsDumpStage::BEFORE_DISPATCH ?
                          task->before_state == 1 :
                          task->returned_participants == task->expected_participants) &&
@@ -200,7 +221,8 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
             return false;
         }
         DumpPayloadView payload{};
-        if (!observe_graph_arguments(*task, &payload)) {
+        ArgsDumpBoundTask bound{};
+        if (!bind_dump_arguments(image_, *task, &payload, &bound)) {
             acknowledge(worker, request, SchedulerArgsDumpStatus::Aborted, request.arg_index, 0);
             return false;
         }
@@ -209,9 +231,7 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
             if ((task->active_mask & (UINT64_C(1) << slot)) != 0) lanes.activate(static_cast<SubtaskSlot>(slot));
         uint32_t cursor = static_cast<uint32_t>(request.arg_index);
         ArgsDumpInfo info{};
-        if (!next_dump_arg_for_task<SUBTASK_SLOT_COUNT>(
-                thread_, *task, payload, lanes, stage, task->signature, &cursor, &info, &task->dump_metadata
-            )) {
+        if (!next_dump_arg_for_task<SUBTASK_SLOT_COUNT>(thread_, *task, payload, lanes, stage, bound, &cursor, &info)) {
             const auto flushed = dump_args_try_flush(thread_);
             acknowledge(
                 worker, request,
@@ -239,9 +259,10 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
     constexpr uint64_t kCopyBytesPerStep = 64 * 1024;
     const auto copied = dump_arg_copy_chunk(&reservation_, kCopyBytesPerStep);
     const uint64_t after = reservation_.copied_bytes();
+    const uint64_t next = static_cast<uint64_t>(reservation_.info.arg_index) + 1;
     if (copied == DumpArgCopyResult::Complete && dump_arg_commit(&reservation_)) {
         owner_ = UINT32_MAX;
-        acknowledge(worker, request, SchedulerArgsDumpStatus::InProgress, request.arg_index + 1, 0);
+        acknowledge(worker, request, SchedulerArgsDumpStatus::InProgress, next, 0);
         return true;
     }
     if (copied == DumpArgCopyResult::Invalid || copied == DumpArgCopyResult::Complete) {

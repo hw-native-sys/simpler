@@ -201,7 +201,8 @@ struct alignas(64) SchedulerBootstrapInputs {
     uint64_t shared_state_generation;       // Host-assigned ID per RuntimeSharedState allocation
     uint64_t packet_calendar_offset{0};     // Calendar byte offset from the SM image base, zero for GM control
     uint32_t packet_requires_mix_init{0};
-    int32_t packet_timeout_ms{0};  // Same device-latched override as AICPU InitArgs, 0 selects the default
+    int32_t packet_timeout_ms{0};      // Same device-latched override as AICPU InitArgs, 0 selects the default
+    uint64_t packet_working_bytes{0};  // Writable packet workspace for Graph shells and fallback arguments.
 };
 
 static_assert(sizeof(SchedulerBootstrapInputs) == 64);
@@ -355,6 +356,7 @@ private:
         const uint64_t *callable_table_host_;
         uint32_t callable_table_len_{0};
         const ArgsDumpSignature *callable_signatures_{nullptr};
+        const std::vector<uint64_t> *callable_signature_words_{nullptr};
 
         // A5 simulator finalization passes the original staging bounds to its copy helper.
         void *retained_temp_base_{nullptr};
@@ -511,6 +513,7 @@ public:
         dev.scheduler_bootstrap.packet_calendar_offset = 0;
         dev.scheduler_bootstrap.packet_requires_mix_init = 0;
         dev.scheduler_bootstrap.packet_timeout_ms = 0;
+        dev.scheduler_bootstrap.packet_working_bytes = 0;
     }
     AicoreTeardownControl *get_teardown_gates() {
         return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->teardown_gates;
@@ -594,8 +597,12 @@ public:
     }
     const CoreInputCacheProof *get_function_input_cache_proof(int func_id) const;
     // Host-only object addresses and signatures are borrowed from this registration.
-    void set_host_callable_table(const uint64_t *objects, uint32_t length, const ArgsDumpSignature *signatures);
+    void set_host_callable_table(
+        const uint64_t *objects, uint32_t length, const ArgsDumpSignature *signatures,
+        const std::vector<uint64_t> *signature_words = nullptr
+    );
     const ArgsDumpSignature *callable_signatures() const { return host_.callable_signatures_; }
+    const std::vector<uint64_t> *callable_signature_words() const { return host_.callable_signature_words_; }
     friend void bind_registered_input_cache_proofs(Runtime &runtime, const std::vector<CoreInputCacheProof> &proofs);
 
     void clear_callable_tables();

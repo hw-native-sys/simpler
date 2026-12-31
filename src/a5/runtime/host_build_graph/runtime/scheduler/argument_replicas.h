@@ -17,8 +17,8 @@
 
 namespace simpler::percounter {
 
-inline constexpr size_t calendar_argument_copy_region_bytes(CalendarArgumentPrefetch prefetch) {
-    return (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(prefetch);
+inline constexpr uint64_t calendar_argument_copy_region_bytes(uint32_t tensors, uint32_t scalars) {
+    return (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors, scalars);
 }
 
 // Reserve all copies before writing. The Host stages bytes at a different
@@ -27,32 +27,33 @@ inline bool calendar_copy_arguments(
     uint8_t *write_base, uint64_t device_base, uint64_t capacity, uint64_t &cursor, const TaskPayload &payload,
     uint64_t &first_copy_address
 ) {
+    if (!kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count) || cursor > capacity) return false;
     const auto tensors = static_cast<uint32_t>(payload.tensor_count);
     const auto scalars = static_cast<uint32_t>(payload.scalar_count);
-    if (!kernel_argument_counts_valid(tensors, scalars) || cursor > capacity) return false;
     if (!tensors && !scalars) {
         first_copy_address = 0;
         return true;
     }
-    const auto prefetch = calendar_argument_prefetch(tensors, scalars, 0);
-    const auto bytes = calendar_argument_copy_region_bytes(prefetch);
-    if (bytes > capacity - cursor || !write_base || !device_base || capacity > UINT64_MAX - device_base) return false;
+    const auto bytes = calendar_argument_copy_region_bytes(tensors, scalars);
+    if (bytes > capacity - cursor || !write_base || !device_base || capacity > UINT64_MAX - device_base ||
+        capacity > UINTPTR_MAX - reinterpret_cast<uintptr_t>(write_base) || (device_base + cursor) % CHIP_ALIGN_SIZE)
+        return false;
 
     const auto *descriptors = payload.tensor_data();
     const auto *values = payload.scalar_data();
-    const auto stride = calendar_argument_copy_bytes(prefetch);
+    if ((tensors && !descriptors) || (scalars && !values)) return false;
+    const auto stride = calendar_argument_copy_bytes(tensors, scalars);
+    const uint64_t tensor_bytes = uint64_t{tensors} * sizeof(*descriptors);
     for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
         const uint64_t offset = cursor + n * stride;
         auto *destination = write_base + offset;
-        if (tensors) std::memcpy(destination, descriptors, prefetch.tensor_bytes);
-        const KernelArgumentVector replica(
-            reinterpret_cast<uint64_t *>(destination + prefetch.tensor_bytes), tensors, scalars
-        );
+        if (tensors) std::memcpy(destination, descriptors, tensor_bytes);
+        const KernelArgumentVector replica(reinterpret_cast<uint64_t *>(destination + tensor_bytes), tensors, scalars);
         replica.write_tensor_addresses(device_base + offset, sizeof(*descriptors));
         replica.copy_scalars(values, scalars);
         replica.clear_padding(scalars);
     }
-    first_copy_address = device_base + cursor + prefetch.tensor_bytes;
+    first_copy_address = device_base + cursor + tensor_bytes;
     cursor += bytes;
     return true;
 }

@@ -142,7 +142,7 @@ template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, 
 inline void for_each_dump_arg_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &pl, LaneMask active_mask,
     ArgsDumpStage stage, SignatureSource signature_source, Sink sink,
-    const ArgsDumpTaskMetadata *task_metadata = nullptr
+    const ArgsDumpTaskMetadata *task_metadata = nullptr, uint32_t first = 0
 ) {
     // The record's func_ids[] must hold every active subtask's id. MaxSubtaskSlots
     // is SUBTASK_SLOT_COUNT at every call site, so this ties the record array
@@ -150,14 +150,21 @@ inline void for_each_dump_arg_for_task(
     static_assert(MaxSubtaskSlots <= ARGS_DUMP_MAX_FUNC_IDS, "ARGS_DUMP_MAX_FUNC_IDS must cover MaxSubtaskSlots");
     ArgsDumpArgMask dump_arg_mask = ARGS_DUMP_ARG_MASK_NONE;
     ArgsDumpArgMask dump_arg_flags = ARGS_DUMP_ARG_MASK_NONE;
-    if (task_metadata != nullptr) {
-        dump_arg_mask = task_metadata->dump_arg_mask;
-        dump_arg_flags = task_metadata->dump_arg_flags;
-    } else if (should_load_dump_args_task_masks()) {
-        get_dump_args_task_masks(descriptor.task_id, &dump_arg_mask, &dump_arg_flags);
-    }
-    if (!should_dump_task(dump_arg_mask)) {
-        return;
+    constexpr bool calendar = std::is_same_v<SignatureSource, ArgsDumpBoundTask>;
+    const auto *selection = &dump_arg_mask;
+    const auto *ambiguity = &dump_arg_flags;
+    if constexpr (calendar) {
+        // Host selection covers every word. A resumed request only visits its suffix.
+        selection = signature_source.source.selection;
+        ambiguity = signature_source.source.ambiguity;
+    } else {
+        if (task_metadata != nullptr) {
+            dump_arg_mask = task_metadata->dump_arg_mask;
+            dump_arg_flags = task_metadata->dump_arg_flags;
+        } else if (should_load_dump_args_task_masks()) {
+            get_dump_args_task_masks(descriptor.task_id, &dump_arg_mask, &dump_arg_flags);
+        }
+        if (!should_dump_task(dump_arg_mask)) return;
     }
     // Gather the task's active-subtask set. The widest active subtask's (completed)
     // signature drives direction + positional slot mapping; active_fids is the
@@ -167,8 +174,8 @@ inline void for_each_dump_arg_for_task(
     int32_t active_count = 0;
     // Host-bound dumps already carry the widest signature. Other schedulers
     // still supply an object lookup for their active roles.
-    constexpr bool bound = std::is_same_v<SignatureSource, ArgsDumpSignature>;
-    using Signature = std::conditional_t<bound, ArgsDumpSignature, CoreCallable>;
+    constexpr bool bound = calendar || std::is_same_v<SignatureSource, ArgsDumpSignature>;
+    using Signature = std::conditional_t<bound, SignatureSource, CoreCallable>;
     const Signature *sig_src = nullptr;
     if constexpr (bound) sig_src = &signature_source;
 
@@ -191,10 +198,18 @@ inline void for_each_dump_arg_for_task(
     }
 
     // Reject negative too: tensor_count is signed and would wrap when cast below.
-    if (pl.tensor_count < 0 || pl.tensor_count > CORE_MAX_TENSOR_ARGS || pl.scalar_count < 0 ||
-        pl.scalar_count > CORE_MAX_SCALAR_ARGS || sig_src->sig_count() < 0 ||
-        sig_src->sig_count() > CORE_MAX_TENSOR_ARGS) {
-        return;
+    if (pl.tensor_count < 0 || pl.scalar_count < 0 || sig_src->sig_count() < 0) return;
+    const uint32_t tensors = static_cast<uint32_t>(pl.tensor_count);
+    const uint32_t scalars = static_cast<uint32_t>(pl.scalar_count);
+    if constexpr (calendar) {
+        if (!selection || !ambiguity || !signature_source.directions ||
+            signature_source.source.mask_words != args_dump_mask_words(tensors + scalars) ||
+            signature_source.source.scalar_count != scalars || (scalars && !signature_source.source.scalar_dtypes))
+            return;
+    } else {
+        if (tensors > CORE_MAX_TENSOR_ARGS || scalars > CORE_MAX_SCALAR_ARGS ||
+            sig_src->sig_count() > CORE_MAX_TENSOR_ARGS)
+            return;
     }
 
     rmb();
@@ -204,32 +219,22 @@ inline void for_each_dump_arg_for_task(
     // Every record carries the task's full active-subtask set in func_ids — the
     // slot's geometry is no longer duplicated per subtask; a mix is recoverable as
     // the func set on each slot.
-    bool covered[CORE_MAX_TENSOR_ARGS] = {};
     int32_t covered_count = 0;
     const auto &sig = *sig_src;
 
-    const auto *pl_tensors = pl.tensor_data();
-    for (int32_t sig_idx = 0; sig_idx < sig.sig_count(); sig_idx++) {
-        ArgDirection dir = sig.sig(sig_idx);
-        if (dir == ArgDirection::SCALAR) {
-            continue;
-        }
-        uint32_t slot = static_cast<uint32_t>(sig_idx);
-        if (slot >= static_cast<uint32_t>(pl.tensor_count)) {
-            // Slot not in this task's payload (a task that dispatched a prefix of
-            // a wider completed signature). Skip — memory safety.
-            continue;
-        }
-        if (!covered[slot]) {
-            covered[slot] = true;
-            covered_count++;
-        }
+    for (uint32_t slot = first; slot < tensors && slot < static_cast<uint32_t>(sig.sig_count()); ++slot) {
+        ArgDirection dir = sig.sig(slot);
+        if (dir == ArgDirection::SCALAR) continue;
+        ++covered_count;
         ArgsDumpRole role;
         if (!get_dump_arg_role_from_direction(dir, &role) || !should_dump_arg_at_stage(role, stage) ||
-            !should_dump_arg(dump_arg_mask, slot)) {
+            !should_dump_arg(selection[slot / 64], slot % 64)) {
             continue;
         }
-        const auto &t = pl_tensors[slot];
+        const auto &t = [&]() -> const auto & {
+            if constexpr (calendar) return pl.observe_tensor(slot);
+            else return pl.tensor_data()[slot];
+        }();
         ArgsDumpInfo info = {};
         info.buffer_addr = t.buffer.addr;
         info.dtype = static_cast<uint8_t>(t.dtype);
@@ -244,7 +249,7 @@ inline void for_each_dump_arg_for_task(
         info.role = role;
         info.stage = stage;
         info.kind = static_cast<uint8_t>(ArgsDumpKind::TENSOR);
-        info.capture_payload = has_dump_arg_flag(dump_arg_mask, static_cast<int32_t>(slot));
+        info.capture_payload = has_dump_arg_flag(selection[slot / 64], slot % 64);
         info.func_count = active_count;
         for (int32_t i = 0; i < active_count; i++) {
             info.func_ids[i] = active_fids[i];
@@ -252,7 +257,7 @@ inline void for_each_dump_arg_for_task(
         if (!sink(info)) return;
     }
 
-    if (covered_count != pl.tensor_count && try_log_dump_args_layout_mismatch()) {
+    if (first == 0 && covered_count != pl.tensor_count && try_log_dump_args_layout_mismatch()) {
         // Soft: some payload tensor slots are not covered by the signature (a
         // narrower-than-signature payload, or a signature shorter than the
         // payload), so they are not dumped.
@@ -266,30 +271,28 @@ inline void for_each_dump_arg_for_task(
     // Scalars are stored once in the task payload; dump them once with the task's
     // full active-subtask set (same func_ids as the tensor records).
     if (stage == ArgsDumpStage::BEFORE_DISPATCH && pl.scalar_count > 0) {
-        uint8_t scalar_dtypes[CORE_MAX_SCALAR_ARGS] = {};
-        uint32_t dtype_scalar_count = 0;
-        bool has_scalar_dtypes = false;
-        if (task_metadata != nullptr) {
-            dtype_scalar_count = static_cast<uint32_t>(pl.scalar_count);
-            memcpy(scalar_dtypes, task_metadata->scalar_dtypes, dtype_scalar_count * sizeof(uint8_t));
-            has_scalar_dtypes = true;
+        uint8_t loaded_dtypes[CORE_MAX_SCALAR_ARGS];
+        uint32_t dtype_scalar_count = scalars;
+        const uint8_t *scalar_dtypes = nullptr;
+        if constexpr (calendar) {
+            scalar_dtypes = signature_source.source.scalar_dtypes;
+        } else if (task_metadata != nullptr) {
+            scalar_dtypes = task_metadata->scalar_dtypes;
         } else {
-            has_scalar_dtypes =
-                get_dump_args_task_scalar_dtypes(descriptor.task_id, &dtype_scalar_count, scalar_dtypes);
+            if (get_dump_args_task_scalar_dtypes(descriptor.task_id, &dtype_scalar_count, loaded_dtypes))
+                scalar_dtypes = loaded_dtypes;
         }
-        const uint64_t *pl_scalars = pl.scalar_data();
-        for (int32_t scalar_index = 0; scalar_index < pl.scalar_count; scalar_index++) {
-            int32_t scalar_arg_index = pl.tensor_count + scalar_index;
-            if (!should_dump_arg(dump_arg_mask, scalar_arg_index)) {
+        for (uint32_t scalar_index = first > tensors ? first - tensors : 0; scalar_index < scalars; ++scalar_index) {
+            const uint32_t scalar_arg_index = tensors + scalar_index;
+            if (!should_dump_arg(selection[scalar_arg_index / 64], scalar_arg_index % 64)) {
                 continue;
             }
             ArgsDumpInfo info = {};
             info.task_id = descriptor.task_id;
             info.role = ArgsDumpRole::INPUT;
             info.stage = stage;
-            info.dtype = (has_scalar_dtypes && scalar_index < static_cast<int32_t>(dtype_scalar_count)) ?
-                             scalar_dtypes[scalar_index] :
-                             static_cast<uint8_t>(DataType::UINT64);
+            info.dtype = (scalar_dtypes && scalar_index < dtype_scalar_count) ? scalar_dtypes[scalar_index] :
+                                                                                static_cast<uint8_t>(DataType::UINT64);
             info.ndims = 0;
             info.arg_index = static_cast<uint32_t>(scalar_arg_index);
             info.kind = static_cast<uint8_t>(ArgsDumpKind::SCALAR);
@@ -297,8 +300,9 @@ inline void for_each_dump_arg_for_task(
             for (int32_t i = 0; i < active_count; i++) {
                 info.func_ids[i] = active_fids[i];
             }
-            info.scalar_value = pl_scalars[scalar_index];
-            if (has_dump_arg_flag(dump_arg_flags, scalar_arg_index)) {
+            if constexpr (calendar) info.scalar_value = pl.observe_scalar(scalar_index);
+            else info.scalar_value = pl.scalar_data()[scalar_index];
+            if (has_dump_arg_flag(ambiguity[scalar_arg_index / 64], scalar_arg_index % 64)) {
                 info.flags = ARGS_DUMP_RECORD_FLAG_ARG_INDEX_AMBIGUOUS;
             }
             if (!sink(info)) return;
@@ -313,18 +317,16 @@ inline bool next_dump_arg_for_task(
     const ArgsDumpTaskMetadata *task_metadata = nullptr
 ) {
     if (cursor == nullptr || out == nullptr) return false;
-    uint32_t visited = 0;
     bool found = false;
     for_each_dump_arg_for_task<MaxSubtaskSlots>(
         thread_idx, descriptor, payload, active_mask, stage, signature_source,
         [&](const ArgsDumpInfo &info) {
-            if (visited++ < *cursor) return true;
             *out = info;
-            ++*cursor;
+            *cursor = info.arg_index + 1;
             found = true;
             return false;
         },
-        task_metadata
+        task_metadata, *cursor
     );
     return found;
 }

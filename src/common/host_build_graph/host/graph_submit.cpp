@@ -113,6 +113,7 @@ bool graph_recording_reset(GraphRecording &recording, const GraphInflightRecordi
     recording.task_count = 0;
     recording.task_tensor_cursor = 0;
     recording.scalars.clear();
+    recording.dump_sources.clear();
     recording.scalar_inheritance.clear();
     recording.internal_fanins.clear();
     recording.predicates.clear();

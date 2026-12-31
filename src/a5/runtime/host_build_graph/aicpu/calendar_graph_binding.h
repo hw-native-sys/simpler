@@ -190,9 +190,10 @@ struct CalendarGraphWriter {
     // Generate the final four records at their actual addresses. No per-task patch table.
     template <typename ResolveKernel>
     bool write_task(
-        uint32_t local, uint64_t predicate, uint64_t original, uint64_t copies, CalendarArgumentPrefetch prefetch,
-        ResolveKernel resolve
+        uint32_t local, uint64_t predicate, uint64_t original, uint64_t copies, uint64_t tensor_distance,
+        const TaskPayload &payload, ResolveKernel resolve
     ) const {
+        const auto prefetch = calendar_argument_prefetch(payload.tensor_count, payload.scalar_count, tensor_distance);
         const auto &t = task(local);
         if (!init_counter(t, local) || !calendar_span<CalendarExecutionExtra>(t.extra, 1, graph.auxiliary_bytes) ||
             uint64_t{t.first_wait} + t.wait_count + t.barrier_count > graph.wait_count)
@@ -238,7 +239,7 @@ struct CalendarGraphWriter {
             dispatch.args_address = original;
             emit_calendar_dispatches(
                 execution + binding, header.replica_stride, binding, header.replica_stride, dispatch, t.inline_wait,
-                prefetch, copies
+                prefetch, copies, &payload
             );
         }
         return true;

@@ -749,6 +749,11 @@ locate its descriptors. The argument layout depends on the scheduler.
   still consumes 64 bytes. The materializer advances by each aligned span and
   binds the payload's Scalar reference to the tail of the same vector.
   The recorded `scalar_offset` indexes the constants and inheritance records.
+  The child counts partition the two source arrays in order, independently
+  of the Graph boundary signature. Host and AICPU check that both cursors
+  consume their arrays exactly and agree on the aligned word total.
+  Optional capture data follows the Graph header. Each child's nonzero
+  `dump_source_offset` is relative to the start of this Graph.
 
 The materializer copies the Graph's fanin CSR into the two regions following
 the argument pool. Other threads use that invocation's private copy. A child

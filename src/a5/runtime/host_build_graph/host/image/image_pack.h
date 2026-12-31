@@ -49,6 +49,7 @@ struct PacketLayout : sm_layout::SegmentOffsets {
 
 inline PacketLayout
 layout(const char *source, uint64_t capacity, const sm_layout::BindUsage &used, bool launch_image = false) {
+    always_assert(source && capacity <= static_cast<uint64_t>(TaskId::GLOBAL_TASK_MAX_NUM));
     const auto limits = sm_layout::mirror_extents(capacity);
     always_assert(
         used.submitted_tasks <= capacity && used.tensor_elems <= limits.tensor_elems &&
@@ -60,43 +61,53 @@ layout(const char *source, uint64_t capacity, const sm_layout::BindUsage &used, 
     extents.task_state_slots = 0;
     PacketLayout result{sm_layout::segment_offsets(extents)};
     const auto from = sm_layout::segment_offsets(capacity);
+    always_assert(from.end <= INT32_MAX && from.end <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(source));
     const auto *storage = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
     const auto *source_scalars = reinterpret_cast<const uint64_t *>(source + from.scalar_pool);
     const auto *source_fanins = reinterpret_cast<const int32_t *>(source + from.fanin_pool);
-    // Small launches cannot exceed the RTS slot count. For larger ones
-    // measure both layouts while validating the same task table.
-    const bool may_overflow = launch_image && used.submitted_tasks > UINT16_MAX / MAX_TENSOR_ARGS;
     KernelArgumentPool packed{UINT64_MAX};
-    KernelArgumentPool fallback{UINT64_MAX};
-    KernelArgumentPool scalar_only{UINT64_MAX};
     for (uint64_t i = 0; i < used.submitted_tasks; ++i) {
         const auto &payload = storage[i].payload;
+        always_assert(
+            !payload.image_arguments && kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count)
+        );
         always_assert(pool_contains(source_fanins, used.fanin_elems, payload.fanin_data(), payload.fanin_count));
         always_assert(pool_contains(source_tensors, used.tensor_elems, payload.tensor_data(), payload.tensor_count));
         always_assert(pool_contains(source_scalars, used.scalar_elems, payload.scalar_data(), payload.scalar_count));
         const bool graph = storage[i].slot.task_kind == TaskKind::GRAPH;
         if (graph) {
-            always_assert(static_cast<uint64_t>(payload.scalar_count) <= GRAPH_MAX_SCALAR_ARGS);
+            always_assert(
+                payload.tensor_count <= GRAPH_MAX_TENSOR_ARGS && payload.scalar_count <= GRAPH_MAX_SCALAR_ARGS
+            );
             // A Graph shell carries only its boundary Scalars, without an empty Kernel row.
             if (payload.scalar_count) always_assert(packed.reserve(0, payload.scalar_count));
             ++result.graph_count;
         } else {
-            always_assert(kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count));
             always_assert(packed.reserve(payload.tensor_count, payload.scalar_count));
             if (launch_image) result.tensor_slots += payload.tensor_count;
         }
-        if (may_overflow) {
+    }
+    result.argument_words = packed.used;
+    if (!result.relocatable()) {
+        // Only launches exceeding the RTS table need a scalar-only packet and writable vectors.
+        KernelArgumentPool scalar_only{UINT64_MAX};
+        KernelArgumentPool fallback{UINT64_MAX / sizeof(uint64_t)};
+        for (uint64_t i = 0; i < used.submitted_tasks; ++i) {
+            const auto &payload = storage[i].payload;
             if (payload.scalar_count) always_assert(scalar_only.reserve(0, payload.scalar_count));
-            if (!graph && !storage[i].slot.active_mask.is_empty()) {
+            if (storage[i].slot.task_kind != TaskKind::GRAPH && !storage[i].slot.active_mask.is_empty()) {
                 always_assert(fallback.reserve(
                     payload.tensor_count, payload.scalar_count, simpler::percounter::fallback_tail_words(storage[i])
                 ));
             }
         }
+        result.argument_words = scalar_only.used;
+        result.fallback_argument_words = fallback.used;
     }
-    result.argument_words = result.relocatable() ? packed.used : scalar_only.used;
-    if (!result.relocatable()) result.fallback_argument_words = fallback.used;
+    always_assert(
+        result.scalar_pool <= INT32_MAX && result.argument_words <= (INT32_MAX - result.scalar_pool) / sizeof(uint64_t)
+    );
     const uint64_t argument_bytes = result.argument_words * sizeof(uint64_t);
     result.end = CHIP_ALIGN_UP(result.scalar_pool + argument_bytes, HBG_SNAPSHOT_HEADER_BYTES);
     always_assert(result.end <= static_cast<uint64_t>(INT32_MAX));
@@ -110,6 +121,10 @@ inline uint64_t pack(
 ) {
     const auto from = sm_layout::segment_offsets(capacity);
     always_assert((relocations != nullptr) == (launch_image && to.relocatable()));
+    always_assert(to.end <= INT32_MAX && to.end <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(out));
+    always_assert(
+        (launch_image || to.end <= UINT64_MAX - device_base) && heap.used_bytes <= UINT64_MAX - heap.real_base
+    );
     always_assert(to.scalar_pool <= to.end && to.argument_words <= (to.end - to.scalar_pool) / sizeof(uint64_t));
     if (relocations) relocations->clear();
     const auto copy = [&](uint64_t destination, uint64_t origin, uint64_t bytes) {
@@ -168,6 +183,7 @@ inline uint64_t pack(
                     args.write_tensor_addresses(device_base + tensor_offset, sizeof(*task_tensors));
                 }
             }
+            dst.dump_source_offset = 0;  // Only the Host mirror contains the capture source.
             dst.bind_regions(
                 task_tensors, args.scalars, src.fanin_count == 0 ? nullptr : fanins + (input_fanins - source_fanins)
             );

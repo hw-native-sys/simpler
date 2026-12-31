@@ -21,8 +21,10 @@ namespace simpler::percounter {
 // Shells keep their original task ids. Only launches exceeding the RTS table
 // need space after the shells for writable argument vectors.
 inline constexpr uint64_t calendar_working_bytes(uint64_t shell_slots, uint64_t fallback_argument_words = 0) {
-    return sizeof(SharedMemoryHeader) + shell_slots * sizeof(ChipTaskStorage) +
-           fallback_argument_words * sizeof(uint64_t);
+    if (shell_slots > (UINT64_MAX - sizeof(SharedMemoryHeader)) / sizeof(ChipTaskStorage)) return 0;
+    const uint64_t prefix = sizeof(SharedMemoryHeader) + shell_slots * sizeof(ChipTaskStorage);
+    if (fallback_argument_words > (UINT64_MAX - prefix) / sizeof(uint64_t)) return 0;
+    return prefix + fallback_argument_words * sizeof(uint64_t);
 }
 
 inline void bind_calendar_graph_shell(ChipTaskStorage &shell, const ChipTaskStorage &source) {
@@ -49,6 +51,7 @@ inline bool bind_calendar_launch_arguments(KernelArgumentPool &pool, uint64_t *s
     if (!pool.reserve(storage, args, payload.tensor_count, payload.scalar_count, tail)) return false;
     args.write_tensor_addresses(reinterpret_cast<uint64_t>(payload.tensor_data()), sizeof(simpler::hbg::Tensor));
     args.copy_scalars(payload.scalar_data(), payload.scalar_count);
+    args.clear_padding(payload.scalar_count);
     if (tail) std::memcpy(args.next - tail, &payload.predicate, sizeof(payload.predicate));
     return true;
 }

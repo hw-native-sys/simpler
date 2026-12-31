@@ -1006,9 +1006,9 @@ inline int publish_calendar_state(
     }
     const auto &device_segments = plan.packet;
     CalendarArgsDumpPlan dump{};
-    if (!plan_calendar_args_dump(
+    if (!plan_calendar_args_dump<true>(
             runtime, host_sm_handle, image.data, device_segments, task_metadata, graph_plan,
-            GraphImageView{graph.section, graph.section_bytes}, address_space, &dump
+            GraphImageView{graph.section, graph.section_bytes}, address_space, &dump, layout.task_count
         )) {
         LOG_ERROR("A5 HBG calendar: could not plan argument capture");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1146,7 +1146,7 @@ inline int publish_calendar_state(
     for (const auto id : ordinary.kernel_tasks) {
         const auto &input = ordinary.shapes[id];
         const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
-        if (payload.tensor_count < 0 || payload.scalar_count < 0) return PTO_RUNTIME_ERR_INTERNAL;
+        if (!kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count)) return PTO_RUNTIME_ERR_INTERNAL;
         const uint32_t tensors = static_cast<uint32_t>(payload.tensor_count);
         const uint32_t scalars = static_cast<uint32_t>(payload.scalar_count);
         uint64_t arguments_address = 0;
@@ -1200,8 +1200,7 @@ inline int publish_calendar_state(
         if (plan.packet_arguments() && tensors != 0) {
             const uint64_t distance = host_image + device_segments.storage + arguments_address -
                                       reinterpret_cast<uint64_t>(payload.tensor_data());
-            always_assert(distance > 0 && distance <= UINT32_MAX);
-            counters[id].prefetch.tensor_distance = static_cast<uint32_t>(distance);
+            counters[id].prefetch.tensor_distance = calendar_prefetch_distance(distance);
         }
         if (!plan.launch_image && !calendar_copy_arguments(
                                       host_bytes, device_base, ordinary_copies_end, copy_cursor, payload,
@@ -1256,7 +1255,8 @@ inline int publish_calendar_state(
             );
         }
         if (!bind_calendar_to_buffer(
-                calendar, layout, host_base, host_calendar, calendar_upload, notify_addresses, 1
+                calendar, layout, host_base, host_calendar, calendar_upload, notify_addresses, 1,
+                reinterpret_cast<const ChipTaskStorage *>(host_image + device_segments.storage)
             )) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return PTO_RUNTIME_ERR_INTERNAL;

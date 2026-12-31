@@ -200,7 +200,9 @@ TEST(CoreInputCacheProof, PacksCompilerFooterWithoutChangingExecutableImage) {
     artifact.resize(5 + 40, 0);
     auto pack = [&](size_t bytes) {
         const int id = 3;
-        auto child = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, artifact.data(), bytes);
+        std::vector<ArgDirection> sig(65, ArgDirection::IN);
+        sig.back() = ArgDirection::INOUT;
+        auto child = make_core_callable(sig.data(), sig.size(), artifact.data(), bytes);
         return make_chip_callable(nullptr, 0, "orch", nullptr, 0, &id, &child, 1, "");
     };
     const auto original = pack(5);
@@ -208,7 +210,10 @@ TEST(CoreInputCacheProof, PacksCompilerFooterWithoutChangingExecutableImage) {
     ASSERT_EQ(original.size(), annotated.size());
     const auto &child = as_chip(annotated)->child(0);
     ASSERT_EQ(child.binary_size(), 5u);
+    ASSERT_EQ(CoreCallable::binary_data_offset(), 64u);
+    EXPECT_EQ(std::memcmp(reinterpret_cast<const uint8_t *>(&child) + 24, artifact.data() + 5, 40), 0);
     EXPECT_EQ(std::memcmp(child.binary_data(), artifact.data(), 5), 0);
+    EXPECT_EQ(child.sig(64), ArgDirection::INOUT);
     EXPECT_EQ(as_chip(original)->child_offset(0), as_chip(annotated)->child_offset(0));
     const auto raw_layout = compute_chip_callable_layout(as_chip(original));
     const auto proof_layout = compute_chip_callable_layout(as_chip(annotated));
@@ -280,7 +285,7 @@ TEST(CoreInputCacheProof, RegistrationChecksCurrentCodeAndLastChildForEachFuncti
         proof.mode = CoreInputCacheMode::NO_CACHED_READS;
         proof.core_mask = CORE_INPUT_CACHE_AIC;
         proof.digest = core_input_cache_proof_digest(proof, child.binary_data(), child.binary_size());
-        std::memcpy(child.storage_, &proof, sizeof(proof));
+        child.input_cache_proof_ = proof;
     }
     auto proofs = chip_callable_input_cache_proofs(chip, 5);
     ASSERT_EQ(proofs.size(), 5u);

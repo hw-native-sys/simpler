@@ -389,13 +389,13 @@ inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
 
 struct CalendarArgumentPrefetch {
     uint32_t tensor_distance;  // Backward distance, or zero to read the first descriptor address from args[0].
-    uint16_t argument_bytes;
-    uint16_t tensor_bytes;
+    uint16_t argument_count;   // Saturating hints, independent of the full vector and copy sizes.
+    uint16_t tensor_count;
 };
 
 inline constexpr uint64_t calendar_argument_prefetch_word(CalendarArgumentPrefetch prefetch) {
-    return uint64_t{prefetch.tensor_distance} | (uint64_t{prefetch.argument_bytes} << 32) |
-           (uint64_t{prefetch.tensor_bytes} << 48);
+    return uint64_t{prefetch.tensor_distance} | (uint64_t{prefetch.argument_count} << 32) |
+           (uint64_t{prefetch.tensor_count} << 48);
 }
 
 #if defined(__CCE_AICORE__)
@@ -586,6 +586,9 @@ static_assert(std::is_trivially_copyable_v<CalendarExecutionRow> && std::is_stan
 static_assert(sizeof(CalendarDispatch) == CALENDAR_PREFETCH_LINE_BYTES);
 static_assert(std::is_trivially_copyable_v<CalendarDispatch> && std::is_standard_layout_v<CalendarDispatch>);
 static_assert(sizeof(CalendarArgumentPrefetch) == 8);
+static_assert(
+    std::is_trivially_copyable_v<CalendarArgumentPrefetch> && std::is_standard_layout_v<CalendarArgumentPrefetch>
+);
 static_assert(sizeof(CalendarExecutionExtra) == 32);
 static_assert(
     std::is_trivially_copyable_v<CalendarExecutionExtra> && std::is_standard_layout_v<CalendarExecutionExtra>

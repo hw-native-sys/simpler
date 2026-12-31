@@ -116,7 +116,8 @@ check_graph_structure(CalendarDfxReference &reference, uint32_t clusters, const 
             field(i, "may_defer", task.may_defer);
             field(i, "phase_anchor", task.phase_anchor);
             field(i, "timing_slot", static_cast<uint32_t>(task.timing_slot));
-            field(i, "prefetch_word", calendar_argument_prefetch_word(task.prefetch));
+            field(i, "tensor_count", task.tensor_count);
+            field(i, "scalar_count", task.scalar_count);
             for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
                 if (task.active_mask & (1U << lane))
                     field(i, "kernel_id", static_cast<uint32_t>(task.kernel_ids[lane]));

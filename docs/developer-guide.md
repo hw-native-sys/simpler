@@ -194,10 +194,15 @@ Read the first `sig_count()` directions through `signature()` or `sig(i)`.
 Child and CCU offsets are relative to `storage_`. The device orchestration
 address is the image base plus `binary_data_offset()`.
 
+Each `CoreCallable` starts with a 64-byte header containing the input-cache
+proof. The code starts at byte 64. One direction byte per declared argument
+follows the code. Use `image_size()` when copying or hashing a child and
+`binary_size()` for the executable extent. Validate the complete child before
+reading its directions or the next child.
+
 Rebuild the Python bindings and runtimes together and regenerate serialized
-`ChipCallable` images on every platform. Readers reject earlier wire versions.
-The scene test cache fingerprints the serialized layout and automatically
-uses a new key. The `CoreCallable` layout is unchanged.
+`ChipCallable` images on every platform. The protocol version is unchanged.
+The scene test cache fingerprints the serialized layout and uses a new key.
 
 All four backends recognize bit 0 (`ORCH_CALENDAR_RESOURCES`). Only A5
 advertises it and accepts nonempty lists between outer kernels and Graph

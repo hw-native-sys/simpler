@@ -4276,10 +4276,13 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         std::fill_n(counters + 1, 2, PercounterCounter{});
         const std::vector<uint32_t> zero(h.completion_slots);
         CalendarGraphWriter writer{h, instance, base, counters + 1, 1, zero.data()};
+        TaskPayload payload{};
+        payload.tensor_count = 1;
+        payload.scalar_count = 1;
         for (uint32_t local = 0; local < 2; ++local) {
             auto replica = instance.argument_base + local * kSingleTensorReplicaBytes;
             ASSERT_TRUE(writer.write_task(
-                local, 0, 0, replica + sizeof(simpler::hbg::Tensor), {0, 64, sizeof(simpler::hbg::Tensor)},
+                local, 0, 0, replica + sizeof(simpler::hbg::Tensor), 0, payload,
                 [&](uint32_t, uint32_t &, uint64_t &entry) {
                     entry = entries[local];
                     return true;
@@ -5829,7 +5832,7 @@ enum class DfxMutationKind : uint64_t {
     OuterGraphPosition = 5,
     GraphBlockNum = 6,
     GraphTimingSlot = 7,
-    GraphPrefetch = 8,
+    GraphTensorCount = 8,
     Empty = 9,
     GraphKernelId = 10,
 };
@@ -5886,16 +5889,10 @@ void calendar_dfx_validation_orch_entry(const ChipTaskArgs &args) {
         ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
         CoreTaskArgs body_task;
         body_task.add_input(graph.params->tensor(0).ref());
-        if (mutation == DfxMutationKind::GraphPrefetch) {
+        if (mutation == DfxMutationKind::GraphTensorCount) {
             body_task.add_input(graph.params->tensor(0).ref());
         }
         body_task.add_scalar(graph.params->scalar(0));
-        if (mutation == DfxMutationKind::GraphPrefetch) {
-            body_task.add_scalar(uint64_t{7});
-            body_task.add_scalar(uint64_t{8});
-            body_task.add_scalar(uint64_t{9});
-            body_task.add_scalar(uint64_t{10});
-        }
         body_task.launch_spec.set_block_num(mutation == DfxMutationKind::GraphBlockNum ? 2 : 1);
         if (sync_task == DfxSyncTask::Graph) {
             body_task.launch_spec.set_block_num(2);
@@ -6131,7 +6128,7 @@ TEST_F(CalendarDfxTest, CalendarDfxEnvGatesOuterAndGraphReferenceValidationAndRe
         {Mutation::GraphBlockNum, "scope=graph Graph 880", "task=0 field=block_num expected=1 actual=2"},
         {Mutation::GraphKernelId, "scope=graph Graph 880", "task=0 field=kernel_id expected=0 actual=1"},
         {Mutation::GraphTimingSlot, "scope=graph Graph 880", "task=0 field=timing_slot "},
-        {Mutation::GraphPrefetch, "scope=graph Graph 880", "task=0 field=prefetch_word "},
+        {Mutation::GraphTensorCount, "scope=graph Graph 880", "task=0 field=tensor_count "},
         {Mutation::Empty, "scope=outer", "field=task_count expected=5 actual=0"},
     };
     for (const auto &item : cases) {
@@ -7696,6 +7693,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
             const auto tasks = runtime.dev.host_total_tasks;
             const auto working_bytes = sizeof(SharedMemoryHeader) + (graph ? sizeof(ChipTaskStorage) : 0);
             EXPECT_EQ(fake_.requested_arena_bytes, tasks ? working_bytes : pending.bytes);
+            if (tasks) EXPECT_EQ(runtime.dev.scheduler_bootstrap.packet_working_bytes, working_bytes);
             using namespace simpler::percounter;
             CalendarHeader header{};
             PercounterControl seed{};
@@ -7869,6 +7867,7 @@ TEST_F(HbgCalendarStorageTest, MixedFallbackReplaysHostBoundDispatchesAtBothPack
     auto *pool_base = reinterpret_cast<uint64_t *>(shell + 1);
     const auto base = reinterpret_cast<uint64_t>(pool_base);
     ASSERT_EQ(fake_.requested_arena_bytes, sizeof(*header) + sizeof(*shell) + words * 8);
+    ASSERT_EQ(runtime.dev.scheduler_bootstrap.packet_working_bytes, fake_.requested_arena_bytes);
     std::array<std::vector<uint8_t>, 2> copies;
     for (auto &copy : copies) {
         copy.resize(kAlign + hbg_execution_image_offset(0) + bytes);
@@ -7944,8 +7943,8 @@ TEST(ArgsDumpSignatureTest, PreservesDirectionsAcrossWordsAndCountsTrailingScala
     directions[31] = ArgDirection::INOUT;
     directions[32] = ArgDirection::OUT;
     directions[33] = ArgDirection::SCALAR;
-    auto storage = make_callable<34>(directions.data(), directions.size(), nullptr, 0);
-    auto &callable = *reinterpret_cast<Callable<void, 34, 0> *>(storage.data());
+    auto storage = make_core_callable(directions.data(), directions.size(), nullptr, 0);
+    auto &callable = *reinterpret_cast<CoreCallable *>(storage.data());
     const auto packed = Wide::encode(callable);
     ASSERT_EQ(packed.sig_count(), 34);
     EXPECT_EQ(packed.directions[0], (UINT64_C(3) << 62) | 1);
@@ -7954,7 +7953,7 @@ TEST(ArgsDumpSignatureTest, PreservesDirectionsAcrossWordsAndCountsTrailingScala
         EXPECT_EQ(packed.sig(i), directions[i]);
 
     EXPECT_EQ(args_dump_detail::PackedSignature<33>::encode(callable).sig_count(), -1);
-    callable.signature_[32] = static_cast<ArgDirection>(4);
+    storage[CoreCallable::binary_data_offset() + 32] = 4;
     EXPECT_EQ(Wide::encode(callable).sig_count(), -1);
 }
 

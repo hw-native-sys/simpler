@@ -319,13 +319,44 @@ struct IteratorPayload {
     int32_t scalar_count{1};
     IteratorTensor tensors[2]{};
     uint64_t scalars[1]{0x123456789abcdef0ULL};
-    const IteratorTensor *tensor_data() const { return tensors; }
-    const uint64_t *scalar_data() const { return scalars; }
+    mutable bool read{false};
+    const IteratorTensor *tensor_data() const {
+        read = true;
+        return tensors;
+    }
+    const uint64_t *scalar_data() const {
+        read = true;
+        return scalars;
+    }
 };
 struct IteratorDescriptor {
     TaskId task_id;
     int32_t kernel_id[3];
 };
+
+TEST_F(ResumableDumpTest, FixedSourcesRejectEitherColumnBeforeReadingArguments) {
+    const ArgDirection directions[] = {ArgDirection::IN};
+    const auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(directions, 1, nullptr, 0);
+    IteratorDescriptor descriptor{simpler::ut::test_task_id(44), {7, 8, 9}};
+    const auto lookup = [&](int32_t) {
+        return reinterpret_cast<uint64_t>(callable.data());
+    };
+    for (auto counts :
+         {std::array<int32_t, 2>{CORE_MAX_TENSOR_ARGS + 1, 1}, {1, CORE_MAX_SCALAR_ARGS + 1}, {-1, 1}, {1, -1}}) {
+        IteratorPayload payload;
+        payload.tensor_count = counts[0];
+        payload.scalar_count = counts[1];
+        uint32_t cursor = 0;
+        ArgsDumpInfo info{};
+        EXPECT_FALSE(
+            next_dump_arg_for_task<3>(
+                0, descriptor, payload, LaneMask::all(), ArgsDumpStage::BEFORE_DISPATCH, lookup, &cursor, &info
+            )
+        );
+        EXPECT_EQ(cursor, 0u);
+        EXPECT_FALSE(payload.read);
+    }
+}
 
 TEST_F(ResumableDumpTest, ResumableEnumerationAndBlockingWrapperShareSelectionAndScalarBits) {
     const ArgDirection directions[] = {ArgDirection::IN, ArgDirection::OUT};
@@ -353,6 +384,7 @@ TEST_F(ResumableDumpTest, ResumableEnumerationAndBlockingWrapperShareSelectionAn
     );
     EXPECT_EQ(info.kind, static_cast<uint8_t>(ArgsDumpKind::SCALAR));
     EXPECT_EQ(info.arg_index, 2u);
+    EXPECT_EQ(cursor, 3u);
     EXPECT_EQ(info.scalar_value, payload.scalars[0]);
     EXPECT_FALSE(
         next_dump_arg_for_task<3>(
@@ -371,6 +403,7 @@ TEST_F(ResumableDumpTest, ResumableEnumerationAndBlockingWrapperShareSelectionAn
         )
     );
     EXPECT_EQ(info.arg_index, 1u);
+    EXPECT_EQ(cursor, 2u);
     EXPECT_FALSE(
         next_dump_arg_for_task<3>(
             0, descriptor, payload, LaneMask::all(), ArgsDumpStage::AFTER_COMPLETION, get_bin, &cursor, &info

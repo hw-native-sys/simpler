@@ -17,6 +17,7 @@
 
 #include "common/args_dump_task_metadata.h"
 #include "common/lane_mask.h"
+#include "host_build_graph/constants.h"
 #include "host_build_graph/tensor_data.h"
 
 inline constexpr int32_t SUB_TASK_MAX_NUM = 1024;
@@ -113,6 +114,7 @@ struct GraphSubTask {
     // that count's type.
     int32_t tensor_offset;
     int32_t scalar_offset;
+    uint32_t dump_source_offset;  // Relative to this Graph. Zero selects inline metadata.
     ArgsDumpTaskMetadata dump_metadata;
 };
 
@@ -210,6 +212,32 @@ struct Graph {
     int32_t kernel_argument_words;
 };
 static_assert(sizeof(Graph) == 104);
+
+// Task spans partition both source arrays and consume one independently
+// aligned argument vector per task in the execution image.
+struct GraphArgumentPartition {
+    int32_t tensor_end{0};
+    int32_t scalar_end{0};
+    KernelArgumentPool words;
+
+    explicit GraphArgumentPartition(const Graph &graph) :
+        words{static_cast<uint64_t>(graph.kernel_argument_words)} {}
+
+    bool consume(const Graph &graph, const GraphSubTask &task) {
+        if (task.tensor_offset != tensor_end || task.scalar_offset != scalar_end || task.tensor_count < 0 ||
+            task.scalar_count < 0 || task.tensor_count > graph.tensor_arg_count - tensor_end ||
+            task.scalar_count > graph.scalar_arg_count - scalar_end ||
+            !words.reserve(task.tensor_count, task.scalar_count))
+            return false;
+        tensor_end += task.tensor_count;
+        scalar_end += task.scalar_count;
+        return true;
+    }
+
+    bool complete(const Graph &graph) const {
+        return tensor_end == graph.tensor_arg_count && scalar_end == graph.scalar_arg_count && words.full();
+    }
+};
 
 static_assert(std::is_trivially_copyable_v<GraphScalarInheritance>);
 static_assert(std::is_standard_layout_v<GraphScalarInheritance>);

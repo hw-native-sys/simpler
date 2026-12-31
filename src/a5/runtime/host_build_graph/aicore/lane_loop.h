@@ -392,16 +392,18 @@ inline __aicore__ uint64_t percounter_launch_argument_base(const __gm__ Percount
 inline __aicore__ void percounter_prefetch_arguments(__gm__ uint64_t *args, uint64_t prefetch_word) {
     const auto prefetch = calendar_decode_argument_prefetch(prefetch_word);
 #pragma clang loop unroll(disable)
-    for (uint32_t offset = 0; offset < prefetch.argument_bytes; offset += CALENDAR_PREFETCH_LINE_BYTES)
+    for (uint32_t offset = 0; offset < prefetch.argument_count * sizeof(uint64_t);
+         offset += CALENDAR_PREFETCH_LINE_BYTES)
         dc_preload(args, offset);
 
-    if (prefetch.tensor_bytes == 0) return;
+    if (prefetch.tensor_count == 0) return;
     // Packet descriptors need not lie within 4 GiB of the working vector.
     auto *tensors = reinterpret_cast<__gm__ uint64_t *>(
         prefetch.tensor_distance ? reinterpret_cast<uint64_t>(args) - prefetch.tensor_distance : args[0]
     );
 #pragma clang loop unroll(disable)
-    for (uint32_t offset = 0; offset < prefetch.tensor_bytes; offset += sizeof(simpler::hbg::Tensor))
+    for (uint32_t offset = 0; offset < prefetch.tensor_count * sizeof(simpler::hbg::Tensor);
+         offset += sizeof(simpler::hbg::Tensor))
         dc_preload(tensors, offset);
 }
 

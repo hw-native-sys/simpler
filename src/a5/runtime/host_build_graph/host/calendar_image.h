@@ -23,6 +23,7 @@
 #include "scheduler/calendar_wire.h"
 
 struct SchedulerTaskMetadata;
+struct ChipTaskStorage;
 
 namespace simpler::percounter {
 
@@ -275,7 +276,8 @@ bool write_calendar(
 // Resolve invocation-specific addresses in the caller's upload buffer.
 bool bind_calendar_to_buffer(
     const CalendarImage &image, const PercounterLayout &layout, void *host, std::byte *host_calendar,
-    size_t calendar_upload, const std::vector<uint64_t> &notifications, size_t first_notification = 0
+    size_t calendar_upload, const std::vector<uint64_t> &notifications, size_t first_notification,
+    const ChipTaskStorage *tasks
 );
 
 CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t task);

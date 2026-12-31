@@ -2964,6 +2964,7 @@ protected:
         std::vector<uint64_t> object_table;
         // On HBG the original Host callable can expire before a dump-enabled run.
         std::vector<ArgsDumpSignature> dump_signatures;
+        std::vector<uint64_t> dump_signature_words;
         std::vector<CoreInputCacheProof> input_cache_proofs;
         uint64_t object_table_dev{0};
         uint32_t table_len{0};

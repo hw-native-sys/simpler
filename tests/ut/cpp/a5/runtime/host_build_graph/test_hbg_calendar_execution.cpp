@@ -912,6 +912,50 @@ TEST_F(CalendarIdleLaneTest, PartialDumpOfAnotherTaskKeepsLocalCompletion) {
     EXPECT_EQ(queues.cq_tail[4], 1U);
 }
 
+TEST_F(CalendarIdleLaneTest, HighOutputRefusesDeferredCompletionAndEveryParticipantChecksItsView) {
+    struct DumpRun {
+        PercounterControl control;
+        alignas(64) uint8_t dump[2048];
+    } run{};
+    const auto bytes = scheduler_args_dump_metadata_bytes(65, 0, 65);
+    SchedulerArgsDumpLayout layout{};
+    ASSERT_TRUE(scheduler_args_dump_plan_layout(1, 1, 3, true, &layout, bytes));
+    ASSERT_TRUE(scheduler_args_dump_init_image(run.dump, sizeof(run.dump), layout, DumpArgsLevel::PARTIAL));
+    std::array<simpler::hbg::Tensor, 65> tensors{};
+    tensors[64].buffer.addr = reinterpret_cast<uint64_t>(&done);
+    tensors[64].buffer.size = sizeof(done);
+    tensors[64].dtype = DataType::UINT32;
+    tensors[64].ndims = tensors[64].shapes[0] = tensors[64].strides[0] = 1;
+    tensors[64].is_contiguous = true;
+    SchedulerArgsDumpTask selected{};
+    selected.active_mask = 2;
+    selected.expected_participants = 3;
+    selected.before_state = 2;
+    selected.tensor_count = selected.signature.count = 65;
+    selected.argument_region_base = selected.tensors_address = reinterpret_cast<uint64_t>(tensors.data());
+    selected.argument_region_bytes = sizeof(tensors);
+    selected.metadata_offset = layout.metadata_offset;
+    ASSERT_TRUE(scheduler_args_dump_select_task(run.dump, selected));
+    auto *task = scheduler_args_dump_task(run.dump, 0);
+    auto *outputs = reinterpret_cast<uint64_t *>(run.dump + layout.metadata_offset);
+    outputs[1] = 1;
+    run.control.image_bytes = sizeof(run);
+    run.control.args_dump_offset = offsetof(DumpRun, dump);
+    producer.control = &run.control;
+    producer.cluster_count = 1;
+    ASSERT_TRUE(calendar_args_dump_boundary(producer, 0, ArgsDumpStage::BEFORE_DISPATCH));
+    EXPECT_EQ(
+        cluster.contexts[producer.cluster_lane].value.global.async_output_capture_refused,
+        SCHEDULER_ARGS_DUMP_ASYNC_OUTPUT_REFUSED
+    );
+    ASSERT_TRUE(calendar_args_dump_boundary(producer, 0, ArgsDumpStage::AFTER_COMPLETION));
+    EXPECT_EQ(task->returned_participants, 1u);
+    tensors[64].buffer.size = 0;
+    EXPECT_FALSE(calendar_args_dump_boundary(producer, 0, ArgsDumpStage::AFTER_COMPLETION));
+    EXPECT_EQ(task->returned_participants, 1u);
+    EXPECT_EQ(task->aborted, 1u);
+}
+
 TEST_F(CalendarIdleLaneTest, PhaseExitStillObservesItsOwnDeferredRecord) {
     queues.set_cqe(4, 0, true);
     ASSERT_TRUE(execute(1, true));
@@ -3187,7 +3231,7 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
                 return true;
             };
             ASSERT_TRUE(writer.write_task(
-                i, reinterpret_cast<uint64_t>(&predicate), reinterpret_cast<uint64_t>(i ? &consumer : &mix), 0, {},
+                i, reinterpret_cast<uint64_t>(&predicate), reinterpret_cast<uint64_t>(i ? &consumer : &mix), 0, 0, {},
                 resolve
             ));
             EXPECT_EQ(roles, i ? 1U : 3U);

@@ -40,7 +40,6 @@ inline constexpr uint32_t SCHEDULER_GRAPH_KERNEL_IDS_OFFSET = 8;
 inline constexpr uint32_t SCHEDULER_GRAPH_FANIN_COUNT_OFFSET = 8;
 inline constexpr uint32_t SCHEDULER_GRAPH_PREDICATE_OFFSET = 128;
 inline constexpr int32_t SCHEDULER_GRAPH_MAX_FANIN = 128;
-inline constexpr uint32_t SCHEDULER_CORE_CALLABLE_RESOLVED_ADDR_OFFSET = 136;
 inline constexpr int32_t SCHEDULER_GRAPH_INVALID_KERNEL_ID = -1;
 
 enum class SchedulerGraphResult : uint64_t {

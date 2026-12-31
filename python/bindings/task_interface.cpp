@@ -4334,8 +4334,6 @@ NB_MODULE(_task_interface, m) {
         .def_static(
             "build",
             [](std::vector<ArgDirection> signature, nb::bytes binary) -> PyCoreCallable {
-                if (binary.size() > std::numeric_limits<uint32_t>::max())
-                    throw std::invalid_argument("CoreCallable binary exceeds wire size limit");
                 uint32_t binary_align = CALLABLE_BINARY_ALIGN_UNKNOWN;
                 if (!PyBytes_CheckExact(binary.ptr())) {
                     const nb::object extracted_type =
@@ -4344,11 +4342,8 @@ NB_MODULE(_task_interface, m) {
                         binary_align = nb::cast<uint32_t>(nb::getattr(binary, "alignment"));
                     }
                 }
-                auto bin_ptr = reinterpret_cast<const void *>(binary.c_str());
-                auto bin_size = static_cast<uint32_t>(binary.size());
-                auto buf = make_callable<CORE_MAX_TENSOR_ARGS>(
-                    signature.data(), static_cast<int32_t>(signature.size()), bin_ptr, bin_size, binary_align
-                );
+                auto buf =
+                    make_core_callable(signature.data(), signature.size(), binary.c_str(), binary.size(), binary_align);
                 return PyCoreCallable{std::move(buf)};
             },
             nb::arg("signature"), nb::arg("binary"),
@@ -4427,6 +4422,10 @@ NB_MODULE(_task_interface, m) {
                std::vector<std::tuple<int32_t, PyCoreCallable>> children, std::string config_name,
                std::vector<nb::bytes> ccu_modules, const std::string &platform) -> PyChipCallable {
                 const bool wse_target = platform == "wsesim";
+                if (signature.size() > std::numeric_limits<int32_t>::max())
+                    throw std::invalid_argument("ChipCallable signature exceeds wire size limit");
+                if (children.size() > ChipCallable::MAX_CHILDREN)
+                    throw std::invalid_argument("make_callable: child_count exceeds MaxChildren");
                 if (wse_target)
                     wse::ChipArgLimits::validate_signature(
                         signature.size(), std::count(signature.begin(), signature.end(), ArgDirection::SCALAR)
@@ -4456,6 +4455,9 @@ NB_MODULE(_task_interface, m) {
                     func_ids.data(), child_bufs.data(), child_count, config_name.c_str(), module_bytes,
                     wse_target ? wse::ChipArgLimits::kMaxSignatureArgs : CHIP_MAX_SIGNATURE_ARGS
                 );
+                // The runtime is known only at registration. A5 supports both HBG and TMR.
+                if (!platform.empty() && platform != "a5" && platform != "a5sim")
+                    validate_fixed_child_signatures(*reinterpret_cast<const ChipCallable *>(buf.data()));
                 return PyChipCallable{std::move(buf)};
             },
             nb::arg("signature"), nb::arg("func_name"), nb::arg("binary"), nb::arg("children"),
@@ -4519,8 +4521,8 @@ NB_MODULE(_task_interface, m) {
                     std::memcpy(&proof, artifact.c_str() + size, sizeof(proof));
                     if (!core_input_cache_proof_matches_text(proof, text, size)) continue;
                     if (!copy) copy.emplace(self);
-                    const size_t offset =
-                        offsetof(ChipCallable, storage_) + parent.child_offset(i) + offsetof(CoreCallable, storage_);
+                    const size_t offset = offsetof(ChipCallable, storage_) + parent.child_offset(i) +
+                                          offsetof(CoreCallable, input_cache_proof_);
                     std::memcpy(copy->buffer_.data() + offset, &proof, sizeof(proof));
                 }
                 return copy;
@@ -4620,7 +4622,7 @@ NB_MODULE(_task_interface, m) {
                 // Reconstruct a PyCoreCallable by copying the child's raw bytes
                 auto offset = parent.child_offset(i);
                 const uint8_t *child_start = reinterpret_cast<const uint8_t *>(parent.storage_ + offset);
-                const size_t child_size = CoreCallable::binary_data_offset() + c.binary_size();
+                const size_t child_size = c.image_size();
                 std::vector<uint8_t> child_buf(child_start, child_start + child_size);
                 return PyCoreCallable{std::move(child_buf)};
             },
