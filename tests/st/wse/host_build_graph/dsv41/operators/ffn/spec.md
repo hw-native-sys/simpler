@@ -68,10 +68,13 @@ Other arguments cover the local inputs, outputs and workspace sections.
 The projection uses the same arithmetic for resident and preloaded inputs.
 
 For the backbone, Gate and expert ranks share a Core. The Host budgets
-the entire stage by role. Routed and shared roots receive 905 and 742 KiB.
-Other selection owners receive 379 KiB. Down-only ranks receive 289 KiB
-for routed Down or 161 KiB for shared Down. Remaining ranks receive 373
-or 245 KiB respectively. C++ reserves private intermediate results, then
+the entire stage by role. Routed and shared roots receive 908 and 825 KiB.
+Other selection owners receive 382 KiB. Down-only ranks receive 292 or
+161 KiB. Shared Up ranks receive 459 or 328 KiB and routed Up ranks
+receive 376 or 245 KiB, respectively for routed or shared Down.
+C++ prepares all shared dispatch frames from one request and reserves
+the routed packed rows for K136. Packed shared rows remain observable
+for bytewise comparison at the receiving Cores. The orchestration then
 checks that the exact Gate and expert scratch fits. Unused capacity stays
 outside the leaf arguments.
 

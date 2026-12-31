@@ -104,16 +104,16 @@ def score_plan(inputs, owners, *, standalone=False):
     records, sizes = {}, {}
     for rank, core in enumerate(owners):
         score = scores.get(core, 127)
+        if score < 80:
+            records[core] = weights[64 * score : 64 * (score + 1)].tobytes()
+            if score < 8:
+                records[core] += bias
+        if inputs.get("graph_inputs"):
+            continue
         root = rank in (0, 30, 60)
         size = 228992 if root else 226240 if rank == 90 else 18432
         if score < 80:
-            if core != sources[score]:
-                size += 1024
-            records[core] = weights[64 * score : 64 * (score + 1)].tobytes()
-            size += 12288 * 2 + 24576 + 3264
-            if score < 8:
-                records[core] += bias
-                size += 6464
+            size += 1024 * (core != sources[score]) + 12288 * 2 + 24576 + 3264 + 6464 * (score < 8)
         if root or rank in EXPERT_UP[3]:
             size += 81920
         if root and not inputs.get("publish_layer_output", False):

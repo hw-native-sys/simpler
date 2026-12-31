@@ -127,10 +127,26 @@ def fa_plan(inputs):
     if sink.dtype.kind != "f" or sink.size != 64:
         raise ValueError("FA needs a floating-point sink per head")
     halves = sink.astype("<f4").reshape(2, 32)
-    return (
-        {core: halves[b // 5 % 2].tobytes() for b, core in enumerate(_fa_cores(inputs))},
-        {core: 209024 if b % 5 else 249984 for b, core in enumerate(_fa_cores(inputs))},
-    )
+    cores = _fa_cores(inputs)
+    weights = {core: halves[b // 5 % 2].tobytes() for b, core in enumerate(cores)}
+    if not inputs.get("publish_layer_output"):
+        return weights, {core: 209024 if b % 5 else 249984 for b, core in enumerate(cores)}
+
+    # Resident per-Core budgets include the layer's handoff on each head root.
+    opts = inputs["options"]
+    private_records = opts["layer"] >= 20 and not inputs.get("observe_fa_records")
+    budgets = {}
+    for b, core in enumerate(cores):
+        lane = b % 5
+        if not lane:
+            budgets[core] = 283392
+        elif private_records and opts["index_start"] > 8:
+            budgets[core] = 250112
+        elif private_records and lane == 1:
+            budgets[core] = 214272
+        else:
+            budgets[core] = 209664
+    return weights, budgets
 
 
 # ── Request Preparation ───────────────
@@ -151,7 +167,7 @@ def graph_fields(inputs, placement=None):
     """Encode the local row only. The graph owner allocates all generations of each column."""
     opts = inputs["options"]
     if opts["layer"] < 2:
-        columns = _swa_columns(inputs["attention"])
+        columns = _swa_columns(inputs["attention"], graph=True)
     else:
         columns = _fa_columns(inputs, None, None, None, c1=opts["layer"] >= 20, graph=True)
     return {
@@ -458,38 +474,58 @@ def _group_plan(inputs, mapping, dynamic, c2_reuse_mla, counts):
     return cores, roots
 
 
-def _swa_columns(attention):
+def _swa_columns(attention, *, graph=False):
     visible = np.asarray(attention["visible"])
     if visible.shape != (8, 128) or visible.dtype.kind not in "iu" or np.any(visible < -1) or np.any(visible >= 256):
         raise ValueError("invalid SWA window slots")
-    cols = dict(fa_result={}, fa_meta={}, fa_mask={}, swa_pos={})
+    cols = dict(swa_pos={}) if graph else dict(fa_result={}, fa_meta={}, fa_mask={}, swa_pos={})
     for t, row in enumerate(visible):
         segments = np.array_split(row.astype("<i4"), 5)
         for i in range(10):
             core = _FA_CORES[t * 10 + i]
             lane = i % 5
+            pos = segments[lane]
+            cols["swa_pos"][core] = pos
+            if graph:
+                continue
             if not lane:
                 cols["fa_result"][core] = (32768,)
-            pos = segments[lane]
             valid = np.zeros(128, bool)
             valid[: len(pos)] = pos >= 0
             cols["fa_meta"][core] = np.asarray([1, 1, 0, 0, 0, len(pos), 0, 0], "<u8")
             cols["fa_mask"][core] = np.where(valid, 0.0, -np.inf).astype("<f4")
-            cols["swa_pos"][core] = pos
     return cols
+
+
+def _fa_fields(inputs, cpu, dynamic, graph):
+    columns = {} if graph else {"fa_result": {}}
+    if cpu or (dynamic and (not graph or inputs.get("observe_fa_records"))):
+        columns["fa_records"] = {}
+    if dynamic and (not graph or inputs.get("observe_fa_length")):
+        columns["fa_length"] = {}
+    if not graph:
+        columns.update(fa_meta={}, fa_mask={})
+    columns["page_pos"] = {}
+    return columns
+
+
+def _fa_outputs(columns, core, lane, count):
+    if not lane:
+        if "fa_result" in columns:
+            columns["fa_result"][core] = (32768,)
+    elif count:
+        if "fa_records" in columns:
+            columns["fa_records"][core] = (count, 320)
+        if "fa_length" in columns:
+            columns["fa_length"][core] = (4,)
 
 
 def _fa_columns(inputs, scan, main, device, *, c1=False, graph=False):
     visible, table, slots, ids = _fa_sources(inputs, scan, main, device, graph=graph)
     cpu = ids is not None
-    columns = {"fa_result": {}}
     dynamic = c1 and not cpu
-    if cpu or dynamic:
-        columns["fa_records"] = {}
-    if dynamic:
-        columns["fa_length"] = {}
+    columns = _fa_fields(inputs, cpu, dynamic, graph)
     pages = "FA.pages.CPU" if cpu else "FA.pages.C1" if c1 else "FA.pages.C2"
-    columns.update(fa_meta={}, fa_mask={}, page_pos={})
     columns[pages] = {}
     # Both halves need CPU record storage. Only the first half fetches pages and selection.
     segments = {}
@@ -519,13 +555,11 @@ def _fa_columns(inputs, scan, main, device, *, c1=False, graph=False):
                     words = (limit + 127) // 128
                 if not (dynamic and core == 6 and (graph or inputs["options"]["layer"] == 20)):
                     columns[pages][core] = table[:words].astype("<u4")
+            _fa_outputs(columns, core, lane, count)
             if not lane:
-                columns["fa_result"][core] = (32768,)
                 columns["page_pos"][core] = visible[t].astype("<i4")
-            elif (cpu or dynamic) and count:
-                columns["fa_records"][core] = (count, 320)
-                if dynamic:
-                    columns["fa_length"][core] = (4,)
+            if graph:
+                continue
             role = (t % 2) | half << 1 | reader << 2 | (cpu or dynamic or reader) << 7 | first << 8
             role |= (selected if cpu or dynamic else limit) << 18
             columns["fa_meta"][core] = np.asarray(
@@ -552,6 +586,8 @@ def _fa_sources(inputs, scan, main, device, *, graph):
     if graph:
         slots = len(attention["pool"])
         table = np.asarray(attention["table"])
+        if slots != 128 * table.size:
+            raise ValueError("resident FA pool capacity differs from the producer's page table")
     elif scan is None:
         incoming = inputs["incoming"]
         slots = len(incoming["pool"])

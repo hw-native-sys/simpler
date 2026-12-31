@@ -56,7 +56,6 @@ inline constexpr uint32_t COMM_SCRATCH = align_up(COMM_DST + QA_PAYLOAD);
 inline constexpr uint32_t TEMP_BYTES = 126976;
 static_assert(STAT_REQ.scratch_bytes <= TEMP_BYTES && COMM_DST + STAT_PAYLOAD * RANKS <= TEMP_BYTES);
 static_assert(COMM_SCRATCH + QA_REQ.scratch_bytes <= TEMP_BYTES);
-inline constexpr uint32_t COMM_READY = ARENA_BYTES;
 inline constexpr uint32_t COMM_NOTIFY = ARENA_BYTES + 64;
 inline constexpr uint32_t STAT_NOTIFY_OFF = COMM_NOTIFY;
 inline constexpr uint32_t STAT_BCAST_NOTIFY_OFF =

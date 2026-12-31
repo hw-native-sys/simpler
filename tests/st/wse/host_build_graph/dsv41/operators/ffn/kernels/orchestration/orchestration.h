@@ -279,9 +279,13 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
                     f.selected[b / 30] = reserve(384);
                 }
             }
-            if (gate::up_slot(b))
-                f.dispatch[gate::dispatch_index(b)] =
-                    gate::up_slot(b) == 4 ? row("Gate.dispatch.shared", g) : reserve(84616);
+            if (gate::up_slot(b)) {
+                auto &dispatch = f.dispatch[gate::dispatch_index(b)];
+                dispatch = reserve(84616);
+                if (gate::up_slot(b) == 4)
+                    gate::stage::initialize_shared(dispatch, g, row("Gate.requests[3]", f.core(90)), f.core(90));
+            }
+            if (b < 80) f.packed[b] = reserve(3072);
             const auto scratch = workspace_bytes(f, b);
             if (scratch > ws.nbytes() - cursor) throw std::invalid_argument("short Gate/FFN workspace");
             ws = ws.slice(0, cursor, cursor + scratch);
@@ -299,11 +303,12 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
                 }
             }
             f.local[b] = row(b < 80 ? "FFN.local.routed" : "FFN.local.shared", e);
+            if (b < 80) {
+                const uint32_t shape[] = {3072};
+                f.packed[b] = row("FFN.packed.routed", e).reshape(shape, 1);
+            }
         }
-        if (b < 80) {
-            const uint32_t shape[] = {3072};
-            f.packed[b] = row("FFN.packed.routed", e).reshape(shape, 1);
-        } else f.packed[b] = row("FFN.packed.shared", e);
+        if (b >= 80) f.packed[b] = row("FFN.packed.shared", e);
         if (f.score(b) < 8) f.selection[f.score(b)] = row("Gate.selection", g);
     }
     f.requests = {row("Gate.requests[0]", f.core(0)),    row("Gate.external_q[0]", f.core(0)),

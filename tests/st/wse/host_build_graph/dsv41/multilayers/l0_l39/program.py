@@ -125,8 +125,6 @@ def _specs(long_history):
     u, b, f, w = T.UINT8, T.BFLOAT16, T.FLOAT32, T.UINT32
     yield "Window", m, u, (256, 544)
     yield "layer_workspace", m, u, ()
-    yield "K221.gather_mask", m, w, ()
-    yield "HCQA.work", m, u, (215040,)
     for name, size in (
         ("Combine.x", 4096),
         ("Combine.pre_mix", 128),
@@ -144,35 +142,22 @@ def _specs(long_history):
             yield f"Gate.external_q[{j}]", i, u, (j + 1, 5120)
             yield f"Gate.external_s[{j}]", i, u, (j + 1, 160)
     yield "Gate.selection", o, u, (48,)
-    yield "Gate.dispatch.shared", m, u, (84616,)
-    yield "FFN.packed.routed", o, u, (3, 1024)
+    yield "Gate.requests[3]", i, u, (8, 8)
     yield "FFN.packed.shared", o, u, (2048,)
     yield "Engram.image_mask", i, u, (8,), 64
     for name, size in (
         ("windows", 32),
         ("multipliers", 32),
         ("buckets", 96),
-        ("offsets", 96),
-        ("count", 4),
         ("table_ids", 192),
     ):
         yield "Engram." + name, i, u, (size,)
-    yield "Indexer.QB.sine", i, u, (4096,)
-    yield "Indexer.QB.cosine", i, u, (4096,)
-    yield "Indexer.Post.angles", i, u, (512,)
-    yield "Indexer.Post.record", o, u, (2176,)
-    yield "Indexer.W.result", o, u, (512,)
-    yield "Indexer.Post.wrow", o, u, (64,)
+    yield "Indexer.cs", i, f, (8, 32, 2)
     yield "C2.rotation", i, f, (64,)
     yield "C2.carry", i, f, (2, 512)
-    yield "C2.kg", m, f, (2, 8, 512)
-    yield "C2.sin", i, f, (4, 64)
-    yield "C2.cos", i, f, (4, 64)
-    yield "C2.records", o, u, (4, 68), 384
     yield "C1.rotation", i, f, (64,)
-    yield "C1.sin", i, f, (8, 64)
-    yield "C1.cos", i, f, (8, 64)
-    yield "K.X", m, b, (128, 64)
+    yield "K.rotation_workspace", m, f, (1024,)
+    yield "K.workspace", m, b, (17 * 512,)
     for pages in (1, 6) if long_history else (1,):
         suffix = ".long" if pages == 6 else ""
         yield "Cache.split_k" + suffix, m, u, (128 * pages, 64)
@@ -183,11 +168,8 @@ def _specs(long_history):
     yield "Cache.main_pages", i, w, (2,), 128
     if long_history:
         yield "Cache.main_pages.long", i, w, (6,), 128
-    yield "fa_result", o, u, (32768,)
-    yield "fa_records", o, u, ()
-    yield "fa_length", o, u, (4,)
-    yield "fa_meta", i, T.UINT64, (8,)
-    yield "fa_mask", i, u, (512,)
+    if long_history:
+        yield "fa_records", o, u, (128, 320)
     yield "swa_pos", i, T.INT32, ()
     yield "page_pos", i, u, (512,)
     yield "FA.pages", i, u, (4,)
@@ -198,15 +180,12 @@ def _specs(long_history):
     if long_history:
         yield "Scan.pages.C1.long", i, u, (24,)
     yield "C2.root", m, u, (2052,)
-    yield "C2.fa", m, u, (2052,)
-    yield "C1.candidate", m, u, (8196,)
-    yield "C1.fa", o if long_history else m, u, (2052,)
-    yield "slots", i, w, (8,)
+    yield "C1.fa", o, u, (2052,)
+    yield "slots", i, u, (32,)
 
 
 def _order(name):
     if name in (
-        "HCQA.work",
         "Gate.selection",
         "Engram.image_mask",
         "first.x",
@@ -217,19 +196,16 @@ def _order(name):
     if name.startswith(("fa_", "FA.pages")) or name in ("swa_pos", "page_pos"):
         return FA
     if name.startswith(("Gate.", "FFN.")):
-        owners = ffn.expert_owners()
-        if name.startswith("Gate.dispatch"):
-            return tuple(owners[j] for group in ffn.EXPERT_UP for j in group)
-        return owners
+        return ffn.expert_owners()
     return CORES
 
 
 def _column(name, core, tag, dtype, shape, rows, long_history, pitch=None):
-    if name == "fa_records":
-        shape = (128 if long_history else 9 + FA.index(core) // 10, 320)
-        pitch = (prod(shape) + 127) // 128 * 128
     if name == "swa_pos":
-        shape = (26 if FA.index(core) % 5 <= 2 else 25,)
+        count, remainder = divmod(len(next(iter(rows.values()))), get_element_size(dtype))
+        if not count or remainder:
+            raise ValueError("invalid SWA position shard")
+        shape = (count,)
     if name == "Scan.pages.C1" and long_history and core % 36 in (26, 29):
         shape = (8,)
     if name.startswith("Cache.main_pages") and core == 6:
@@ -252,13 +228,18 @@ def _column(name, core, tag, dtype, shape, rows, long_history, pitch=None):
 # ── Request Preparation ───────────────
 
 
-def _layer(batch, step, sample, remote, table, capture):
+def _layer(batch, step, sample, remote, table, model):
     n = step.layer
     if sample.options["layer"] != n or remote.shape != (8, 3, 5120):
         raise ValueError(f"invalid L{n} sample or remote expert returns")
     inputs = dict(
         vars(sample),
         graph_inputs=True,
+        raw_index_angles=True,
+        observe_index_weights=False,
+        observe_roots=len(model.steps) == 40,
+        observe_stripes=(0,) if len(model.steps) == 40 else (0, 1) if model.long_history and n in (24, 36) else (),
+        observe_fa_records=model.long_history and n == 37,
         rotated_wo=True,
         publish_layer_output=True,
         pack_cores=_pack(n),
@@ -292,7 +273,7 @@ def _layer(batch, step, sample, remote, table, capture):
     fields["Combine.remote"] = {c: _bf16(remote[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
     for name in ("Combine.x", "Combine.pre_mix"):
         fields[name] = dict.fromkeys(DENSE)
-    if capture and n in hidden.FEATURE_LAYERS:
+    if model.capture and n in hidden.FEATURE_LAYERS:
         fields["Capture.F"] = dict.fromkeys(DENSE)
 
     def physical(rows, count):
@@ -326,9 +307,9 @@ def _columns(model, fields, plans):
     if fields:
         raise ValueError(f"unbound graph fields {tuple(fields)}")
     count = len(model.caches) + len(columns)
-    expected = {40: 2151 + 80 * model.capture, 7: 2121, 6: 2616}[len(model.steps)]
+    expected = {40: 1289 + 80 * model.capture, 7: 1255, 6: 1514}[len(model.steps)]
     if len(model.steps) == 40 and not model.engram:
-        expected -= 104
+        expected -= 96
     if count != expected:
         raise ValueError(f"backbone expected {expected} fields, got {count}")
     return columns
@@ -383,9 +364,7 @@ def _prepare(batch, model, samples, boundary):
             # Only the split page order travels with the borrowed K/S storage.
             history = (split_pages, *sample.index["history"][1:])
             sample = replace(sample, index=dict(sample.index, history=history))
-        data, plans[n], model.projections[n] = _layer(
-            batch, step, sample, remote, tables.get(step.cache), model.capture
-        )
+        data, plans[n], model.projections[n] = _layer(batch, step, sample, remote, tables.get(step.cache), model)
         if "Engram.image_mask" in data:
             if n not in (1, 14):
                 raise ValueError("Engram rows require L1 or L14")
@@ -603,8 +582,6 @@ def _publish_pools(model):
 
 
 def _geometry(col):
-    if col.name == "fa_length":
-        return (col.size,), (1,)
     shape = col.shape
     strides = tuple(prod(shape[k + 1 :]) for k in range(len(shape)))
     if len(col.layers) > 1 or not shape or col.name == "rotation" or col.name.startswith("Indexer."):

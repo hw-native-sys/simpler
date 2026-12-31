@@ -15,9 +15,9 @@
 #include <vector>
 #include <algorithm>
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
-#include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
+#include "../../../attention.h"
 #include "../../../../operators/c2_compressor/kernels/orchestration/orchestration.h"
-#include "../../../../operators/indexer_qw/kernels/orchestration/orchestration.h"
+#include "../../../index_scan.h"
 #include "../../../../operators/retrieval/kernels/orchestration/orchestration.h"
 #include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
 #include "../../../../operators/engram/kernels/orchestration/orchestration.h"
@@ -46,16 +46,32 @@ inline void bind_pool(Fields &f, const Tensor &pool) { f.cache.pool = pool; }
 inline const auto &selection(const Fields &f) { return f.scan.headers; }
 
 template <class Row>
-inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn::Activation &output) {
+inline void bind_graph(
+    Fields &f, const Row &row, const Residual *previous, ffn::Activation &output, const layers::ScanTargets &targets
+) {
     mla_prolog::bind_graph(f.front, row, previous);
-    c2_compressor::bind_graph(f.cache, row);
-    indexer_qw::bind_graph(f.index, row);
-    retrieval::bind_graph(f.scan, row);
+    // No history precedes the first C2 append. The layer lends K and Scan the same fresh split pages.
+    if (row.start != 1) throw std::invalid_argument("resident C2 requires the initial append");
+    std::array<Tensor, 8> local;
+    for (unsigned core = 0; core < 8; ++core) {
+        const auto storage = row.workspace("cache", core);
+        constexpr unsigned codes = 128 * 64, split = codes + 128 * 4, bytes = 2 * split;
+        if (storage.dtype != DataType::UINT8 || !storage.is_contiguous || storage.nbytes() <= bytes)
+            throw std::invalid_argument("short C2 page budget");
+        f.cache.split_k[core] = storage.slice(0, 0, codes);
+        f.cache.split_s[core] = storage.slice(0, codes, split);
+        f.cache.combined_k[core] = storage.slice(0, split, bytes);
+        std::memset(reinterpret_cast<void *>(storage.buffer.addr + storage.start_offset), 0xa5, bytes);
+        local[core] = storage.slice(0, bytes, storage.nbytes());
+    }
+    c2_compressor::bind_graph(f.cache, row, local);
+    layers::bind_index_scan(f.index, row);
+    retrieval::bind_graph(f.scan, row, targets);
     if (row.engram) {
         engram::bind_graph(f.lookup, row);
         mla_prolog::bind_engram(f.front, f.lookup.x, f.lookup.y);
     }
-    sparse_attn::bind_graph(f.fa, row);
+    layers::bind_attention(f.fa, row);
     ffn::bind_graph(f.tail, row, output);
 }
 

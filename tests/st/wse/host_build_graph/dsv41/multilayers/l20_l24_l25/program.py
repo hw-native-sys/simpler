@@ -164,8 +164,6 @@ def _specs(start):
     yield "Window", m, u, (256, 544)
     yield "layer_workspace", m, u, ()
     yield "compact", o, b, (32, 512)
-    yield "K221.gather_mask", m, w, ()
-    yield "HCQA.work", m, u, (215040,)
     yield "QANorm.packet", o, u, (132,), 256
     yield "MLA.hidden", o, u, (2048,)
     yield "MLA.qr", o, u, (10560,), 10624
@@ -194,13 +192,12 @@ def _specs(start):
     yield "FFN.packed.shared", o, u, (2048,)
     yield "Indexer.QB.sine", i, u, (4096,)
     yield "Indexer.QB.cosine", i, u, (4096,)
-    yield "Indexer.Post.record", o, u, (2176,)
     yield "Indexer.W.result", o, u, (512,)
     yield "Indexer.Post.wrow", o, u, (64,)
     yield "C1.rotation", i, f, (64,)
     yield "C1.sin", i, f, (8, 64)
     yield "C1.cos", i, f, (8, 64)
-    yield "K.X", m, b, (128, 64)
+    yield "K.workspace", m, b, (17 * 512,)
 
     pages = (start + 135) // 128
     yield "Cache.split_k", m, u, (128 * pages, 64)
@@ -209,11 +206,9 @@ def _specs(start):
     yield "Cache.split_pages", i, u, (4 * pages,)
     yield "Cache.combined_pages", i, w, (pages,)
     yield "Cache.main_pages", i, w, (max(2, pages),)
-    yield "fa_result", o, u, (32768,)
-    yield "fa_records", o, u, ()
-    yield "fa_length", o, u, (4,)
-    yield "fa_meta", i, T.UINT64, (8,)
-    yield "fa_mask", i, u, (512,)
+    if start == 1016:
+        yield "fa_records", o, u, (128, 320)
+        yield "fa_length", o, u, (4,)
     yield "page_pos", i, u, (512,)
     yield "FA.pages.C1", i, u, (4 * pages,)
     yield "Scan.pages.C1.F", i, u, ()
@@ -221,12 +216,11 @@ def _specs(start):
         yield "Scan.pages.C1.R", i, u, (32,)
     yield "C1.candidate", m, u, (8196,)
     yield "C1.fa", o if start == 1016 else m, u, (2052,)
-    yield "slots", i, w, (8,)
+    yield "slots", i, u, (32,)
 
 
 def _order(name, cores):
     if name in (
-        "HCQA.work",
         "QANorm.packet",
         "first.x",
         "first.pre_mix",
@@ -246,9 +240,6 @@ def _order(name, cores):
 
 
 def _column(name, core, tag, dtype, shape, rows, start, pitch=None):
-    if name == "fa_records":
-        shape = (128 if start == 1016 else 9 + FA.index(core) // 10, 320)
-        pitch = (prod(shape) + 127) // 128 * 128
     if name == "Scan.pages.C1.F":
         shape = (len(rows[20]),)
         if shape[0] not in (4, 8):
@@ -274,7 +265,18 @@ def _column(name, core, tag, dtype, shape, rows, start, pitch=None):
 
 
 def _layer(batch, values, number, sites):
-    inputs = dict(values, graph_inputs=False, publish_layer_output=True, rotated_wo=False, stage_placements=sites)
+    observe_fetch = values["options"]["index_start"] == 1016
+    inputs = dict(
+        values,
+        graph_inputs=False,
+        publish_layer_output=True,
+        rotated_wo=False,
+        stage_placements=sites,
+        raw_index_angles=False,
+        observe_index_weights=True,
+        observe_fa_records=observe_fetch,
+        observe_fa_length=observe_fetch,
+    )
     program = {20: full, 24: reindex, 25: reuse}[number]
     if "wo_input" in sites:
         inputs["pack_cores"] = tuple(sites["wo_input"][30 * (i // 16) + i % 16] for i in range(64))
@@ -322,10 +324,8 @@ def prepare(batch, model, values, placements):
     _append_transforms(model, fields)
     if fields:
         raise ValueError(f"unbound C1 graph fields {tuple(fields)}")
-    if model.columns[359].name != "HCQA.work":
-        raise ValueError("C1 column 360 must belong to HCQA")
-    if not model.remapped and model.start == 1016 and base != 2734:
-        raise ValueError(f"expected 2734 C1 SRAM columns, got {base}")
+    if not model.remapped and model.start == 1016 and base != 2382:
+        raise ValueError(f"expected 2382 C1 SRAM columns, got {base}")
     _allocate(batch, model)
     if model.transform:
         model.args.add_scalar(model.transform)
@@ -682,11 +682,10 @@ def _results(binding):
             return tuple(model.rows[number, name, c] for c in cores)
 
         stages["mla"] = dict(
-            hc_work=ordered("HCQA.work", DENSE),
             pack_cores=model.projections[n][2],
             roots={"QANorm.packet": ordered("QANorm.packet", DENSE), "MLA.qr": tuple(column("MLA.qr").values())},
         )
-        fa = {name: column(name) for name in ("fa_result", "fa_records", "fa_length", "fa_meta", "fa_mask", "page_pos")}
+        fa = {name: column(name) for name in ("fa_records", "fa_length", "page_pos")}
         fa["FA.pages.C1"] = column("FA.pages.C1", 20)
         fa["FA.pages.C1"][6] = model.rows[20, "Cache.main_pages", 6]
         stages["fa"] = dict(endpoints=fa)
@@ -696,19 +695,15 @@ def _results(binding):
             for key in ("split_k", "split_s", "combined_k", "main_pages", "combined_pages"):
                 stages["cache"][key] = layer.outputs[key] = ordered("Cache." + key, range(8))
         if n != 25:
-            records = column("Indexer.Post.record")
             rows = column("Indexer.Post.wrow")
             (result,) = column("Indexer.W.result").values()
-            q, w = {}, {}
+            weights = {}
             for token in range(8):
                 for stripe in range(15):
                     c = 36 * (token // 2) + 3 * (token % 2) + stripe // 5 + 6 * (stripe % 5)
-                    if c in records:
-                        q[token, stripe] = records[c]
-                        w[token, stripe] = result.slice(token * 64, 64) if c == result.core else rows[c]
-            stages["index"] = dict(
-                scan_q=q, scan_w=w, record=tuple(records.values()), wrow=tuple(rows.values()), result=(result,)
-            )
+                    if c in rows or c == result.core:
+                        weights[token, stripe] = result.slice(token * 64, 64) if c == result.core else rows[c]
+            stages["index"] = dict(scan_w=weights, wrow=tuple(rows.values()), result=(result,))
         layer.outputs["window"] = ordered("Window", sorted(FA))
         gates = ffn.expert_owners(placement=sites.get("gate"))
         experts = ffn.expert_owners(placement=sites.get("ffn"))

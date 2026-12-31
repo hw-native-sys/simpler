@@ -97,6 +97,15 @@ struct Fields {
 
 using Shards = std::array<Tensor, compact::RANKS>;
 
+inline void bind_outputs(const Fields &f, Shards &norm, Shards &qa, Shards &coefficients) {
+    for (unsigned r = 0; r < compact::RANKS; ++r) {
+        const auto &frame = f.frame[r];
+        norm[r] = frame.slice(0, compact::NORM, compact::NORM + 1024);
+        qa[r] = frame.slice(0, compact::QA, compact::QA + 20480);
+        coefficients[r] = frame.slice(0, compact::COEFFICIENTS, compact::COEFFICIENTS + 768);
+    }
+}
+
 template <class Row, class Residual>
 inline void bind_activation(Fields &f, const Row &row, const Residual *previous, Shards &residual) {
     // K201 imports x and pre_mix into the frame when the source is a resident Combine.
@@ -144,9 +153,9 @@ struct Communication {
     std::array<uint8_t *, compact::RANKS> packed_dests{};
     std::array<uint8_t *, compact::RANKS> input_dests{};
     std::array<uint32_t, compact::RANKS> input_notifies{};
-    bool need_init = false;
 
     void bind(unsigned rank, uint32_t device, unsigned core, uint32_t frame_off, uint64_t base);
+    void initialize_frames();
     void write_collectives();
     void write_inputs(unsigned mask, const RankViews &views);
 };
@@ -181,7 +190,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         workspace_offset(win, v[0], weight, compact::FRAME_BYTES, compact::WEIGHT_BYTES, 64);
         const auto addr = v[0].buffer.addr + v[0].start_offset;
         const auto frame_off = frame_offset(win.base, win.bytes, addr, v[0].nbytes(), compact::FRAME_BYTES, 64);
-        comm.bind(rank, device, core, frame_off, win.base);
+        if (normalizing) comm.bind(rank, device, core, frame_off, win.base);
 
         // K201 reads Engram x separately. K1 starts after Norm, which has independent readers.
         auto &block = blocks[rank];
@@ -227,8 +236,9 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
-    // K201 initializes the tables once per fresh frame. K1 reuses them with the same placement.
-    if (comm.need_init) {
+    // K1 reuses this Run's tables. Workspace contents from a previous Run have no meaning.
+    if (normalizing) {
+        comm.initialize_frames();
         comm.write_collectives();
         comm.write_inputs(mask, views);
     }
@@ -245,15 +255,12 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
 inline void Communication::bind(unsigned rank, uint32_t device, unsigned core, uint32_t frame_off, uint64_t base) {
     places[rank] = {device, core, frame_off};
     input_notifies[rank] = frame_off + compact::INPUT_NOTIFY_OFF;
-    frame_ptrs[rank] = reinterpret_cast<uint8_t *>(base + frame_off);
-    if (!frame_ptrs[rank][compact::COMM_READY]) {
-        need_init = true;
-        std::memset(frame_ptrs[rank] + compact::COMM_NOTIFY, 0, compact::COMM_NOTIFY_BYTES);
-        stat_dests[rank] = frame_ptrs[rank] + compact::STAT_TABLE_OFF;
-        stat_bcast_dests[rank] = frame_ptrs[rank] + compact::STAT_BCAST_TABLE_OFF;
-        packed_dests[rank] = frame_ptrs[rank] + compact::PACKED_TABLE_OFF;
-        input_dests[rank] = frame_ptrs[rank] + compact::INPUT_PLAN_OFF;
-    }
+    auto *frame = reinterpret_cast<uint8_t *>(base + frame_off);
+    frame_ptrs[rank] = frame;
+    stat_dests[rank] = frame + compact::STAT_TABLE_OFF;
+    stat_bcast_dests[rank] = frame + compact::STAT_BCAST_TABLE_OFF;
+    packed_dests[rank] = frame + compact::PACKED_TABLE_OFF;
+    input_dests[rank] = frame + compact::INPUT_PLAN_OFF;
 }
 
 template <class BufferFn>
@@ -271,10 +278,21 @@ inline void write_hc_table(
     }
     constexpr size_t BufOff = (sizeof(wse::CollectiveGroup<compact::RANKS>) + 3u) & ~3u;
     for (size_t r = 0; r < compact::RANKS; ++r) {
-        if (!dests[r]) continue;
         group.local_rank = static_cast<uint32_t>(r);
         std::memcpy(dests[r], &group, sizeof(group));
         std::memcpy(dests[r] + BufOff, bufs.data(), sizeof(bufs));
+    }
+}
+
+inline void Communication::initialize_frames() {
+    // K201 writes 64 codes and two scales per token. K1 loads complete K128 panels.
+    static_assert(compact::CUBE_A + 8 * 128 <= compact::CUBE_AS && compact::CUBE_AS + 8 * 4 <= compact::ARENA_BYTES);
+    for (auto *frame : frame_ptrs) {
+        for (unsigned token = 0; token < 8; ++token) {
+            std::memset(frame + compact::CUBE_A + 128 * token + 64, 0, 64);
+            std::memset(frame + compact::CUBE_AS + 4 * token + 2, 127, 2);
+        }
+        std::memset(frame + compact::COMM_NOTIFY, 0, compact::COMM_NOTIFY_BYTES);
     }
 }
 
@@ -350,7 +368,6 @@ inline void write_hc_inputs(
     for (size_t r = 0; r < compact::RANKS; ++r)
         group.members[r] = {places[r].device, places[r].core};
     for (size_t r = 0; r < compact::RANKS; ++r) {
-        if (!dests[r]) continue;
         const uint64_t needed =
             sizeof(wse::CollectiveGroup<compact::RANKS>) + 12 + sends[r].size() * sizeof(wse::AllToAllVSend);
         if (needed > capacity) throw std::invalid_argument("HC QA input plan exceeds capacity");
@@ -392,12 +409,8 @@ inline void Communication::write_inputs(unsigned mask, const RankViews &views) {
         }
     }
     write_hc_inputs(places, input_dests, input_notifies, edges, compact::INPUT_PLAN_CAPACITY);
-    // Publish each ready byte after its tables and remote-input mask are in place.
-    for (unsigned rank = 0; rank < compact::RANKS; ++rank) {
-        if (!stat_dests[rank]) continue;
+    for (unsigned rank = 0; rank < compact::RANKS; ++rank)
         std::memcpy(frame_ptrs[rank] + compact::INPUT_MASK_OFF, &remote_masks[rank], sizeof(uint32_t));
-        frame_ptrs[rank][compact::COMM_READY] = 1;
-    }
 }
 
 }  // namespace detail

@@ -66,7 +66,10 @@ struct Row : Deployment {
     static constexpr bool managed = true, rotated_wo = true;
     static constexpr unsigned transform = 0;
     bool engram = false;
+    static constexpr bool raw_index_angles = true;
+    static constexpr bool observe_index_weights = false;
     Fields values, weights, scratch;
+    bool has(std::string_view name, unsigned core) const { return values.find({name, core}) != values.end(); }
     explicit Row(const Deployment &deployment) :
         Deployment(deployment) {}
     unsigned rotation_offset() const { return 3 * layer % 10; }
@@ -89,7 +92,6 @@ private:
 };
 
 inline Tensor layer_view(const Tensor &column, const Column &spec, unsigned index) {
-    if (!std::strcmp(spec.name, "fa_length")) return column.slice(0, 4 * index, 4 * index + 4);
     // Sparse participation keeps an explicit leading dimension even for a single row.
     const std::string_view name = spec.name;
     const bool stacked = name.substr(0, 8) == "Indexer." || name == "rotation";

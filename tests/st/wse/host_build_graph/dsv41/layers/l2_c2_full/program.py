@@ -232,7 +232,7 @@ def plan_fields(inputs, placement):
     )
 
     if inputs["options"]["layer"] == 14 and engram.active(inputs["engram"]):
-        plans["engram"] = engram.engram_plan(inputs["engram"])
+        plans["engram"] = engram.engram_plan(inputs["engram"], resident=inputs.get("graph_inputs", False))
     return plans
 
 
@@ -277,7 +277,7 @@ def graph_fields(inputs):
     fields.update(attention.graph_fields(inputs, placement))
     fields.update(ffn.tail_graph_fields(inputs))
     if inputs["options"]["layer"] == 14 and engram.active(inputs["engram"]):
-        fields.update(engram.graph_fields(inputs["engram"]))
+        fields.update(engram.graph_fields(inputs["engram"], resident=True))
     return fields, plan_fields(inputs, placement), query, kv
 
 

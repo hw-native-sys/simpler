@@ -58,3 +58,9 @@ reuses the private seven-shard storage. The paired writeback uses fourteen Group
 Independent calls retain their single final latent and the 1024-byte backing contract.
 
 The standalone operator uses RMSNorm epsilon `1e-6`. [C2 Full](../../layers/l2_c2_full/spec.md) builds this kernel with `DSV41_LAYER_RMS_NORM_EPS=1e-20f` to match the Flash checkpoint.
+
+## Resident backbone
+
+In the backbone, C++ reserves the FP32 reduction payload and K records
+within the cache budget and passes the checked addresses at submission.
+The independent entry still accepts typed FP32 reduction tensors.

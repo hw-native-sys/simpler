@@ -207,7 +207,30 @@ def audit_receivers(directory, model):
 
 
 def _check_columns(model):
-    private = ("WO.", "HCFFN.", "QKV.", "Window.shard", "Combine.landing", "QANorm.packet")
+    private = (
+        "WO.",
+        "HCFFN.",
+        "QKV.",
+        "Window.shard",
+        "Combine.landing",
+        "QANorm.packet",
+        "Indexer.Post.record",
+        "Indexer.Post.wrow",
+        "Indexer.W.result",
+        "K221.gather_mask",
+        "HCQA.work",
+        "fa_result",
+        "fa_length",
+        "fa_meta",
+        "fa_mask",
+        "K.X",
+        "C2.kg",
+        "C2.records",
+        "Gate.dispatch.",
+        "FFN.packed.routed",
+        "C1.candidate",
+        "C2.fa",
+    )
     assert not any(column.name.startswith(private) for column in model.columns)
     assert model.args.tensor_count() == len(model.signature) == len(model.caches) + len(model.columns)
     for slot, col in enumerate(model.columns, len(model.caches)):
@@ -295,6 +318,109 @@ def _check_ffn_targets(model, layer, hc, gate, combine, workspaces, regions):
             np.testing.assert_array_equal(read(model.worker, target, "u1", (8, 128)), packed[:, half])
 
 
+def _target(block, view, size, workspaces, regions, alignment=128):
+    core = block["core"]
+    workspace = workspaces[core]
+    offset = view["offset"]
+    assert view["base"] == workspace.address.base and view["span"] == view["bytes"] == size
+    assert offset % alignment == 0 and 0 <= offset <= workspace.nbytes - size
+    regions[core].append((offset, offset + size))
+    return workspace.slice(offset, size)
+
+
+def _addr(view):
+    return view["base"] + view["offset"]
+
+
+def _norm_inputs(hc, readers, workspaces, regions):
+    inputs = {b["core"]: b["views"][1] for b in readers if b["views"][1]["bytes"] == 1024}
+    assert len(inputs) == len(hc) == 80
+    shards = []
+    for rank, block in enumerate(hc):
+        core = block["core"]
+        assert core == 36 * (rank % 4) + rank // 4
+        frame = block["views"][0]
+        view = inputs[core]
+        assert _addr(frame) <= _addr(view) <= _addr(frame) + frame["bytes"] - 1024
+        shards.append(_target(block, view, 1024, workspaces, regions, alignment=64))
+    return shards
+
+
+def _check_routed(experts, combine, workspaces, regions):
+    senders = {b["core"]: b for b in combine}
+    for core, writer in zip(expert_owners()[:80], experts[:80], strict=True):
+        assert writer["core"] == core
+        (packed,) = [v for v in writer["views"] if v["bytes"] == 3072]
+        source = _target(writer, packed, 3072, workspaces, regions)
+        base = source.address.base
+        slices = [(_addr(v) - base, v["bytes"]) for v in senders[core]["views"] if base <= _addr(v) < base + 3072]
+        cursor = 0
+        for offset, size in slices:
+            assert offset == cursor and size > 0
+            cursor += size
+        assert cursor == 3072
+        if core == 128:
+            assert slices == [(256 * part, 256) for part in range(12)]
+
+
+def _check_scan(post, scan, workspaces, regions, active):
+    writers = {b["core"]: b for b in post if b["views"][1]["bytes"] == 2176}
+    readers = {b["core"]: b for b in scan if b["views"][1]["bytes"] == 2176}
+    assert len(writers) == active and writers.keys() == readers.keys()
+    for core, writer in writers.items():
+        record, _, weight = writer["views"][1:4]
+        query, row = readers[core]["views"][1:3]
+        _target(writer, record, 2176, workspaces, regions)
+        _target(writer, weight, weight["bytes"], workspaces, regions)
+        assert (_addr(query), query["bytes"]) == (_addr(record), 2176)
+        assert weight["bytes"] in (64, 512) and row["bytes"] == 64
+        token = 2 * (core // 36) + (core % 6) // 3
+        assert _addr(row) == _addr(weight) + (64 * token if weight["bytes"] == 512 else 0)
+    return {b["core"]: b["views"][7] for b in scan}
+
+
+def _check_candidates(model, layer, scan, candidates, workspaces, regions):
+    assert len(scan) == 120
+    for block in scan:
+        core = block["core"]
+        token = 2 * (core // 36) + (core % 6) // 3
+        visible = (640 if model.long_history else 8) + token + 1
+        size = 4 * (1 + (visible + 7) // 8)
+        view = block["views"][6]
+        if layer == 20:
+            candidates[core] = _target(block, view, size, workspaces, regions)
+        source = candidates[core]
+        assert (_addr(view), view["bytes"], view["span"]) == (source.address.base, size, size)
+    assert len(candidates) == 120
+
+
+def _check_attention(model, step, heads, pack, headers, workspaces, regions):
+    assert len(heads) == 80
+    roots = []
+    for index, block in enumerate(heads):
+        token, lane = divmod(index, 10)
+        core = 36 * (token // 2) + 3 * (token % 2) + lane // 5 + 6 * (lane % 5)
+        assert block["core"] == core
+        views = block["views"]
+        _target(block, views[2], 64, workspaces, regions, alignment=8)
+        if lane % 5 == 0:
+            roots.append(_target(block, views[7], 32768, workspaces, regions))
+        lanes = 4 if model.long_history and step.layer >= 20 else 1
+        if step.cache is not None and 1 <= lane <= lanes:
+            assert _addr(views[5]) == model.caches[step.cache].address.base
+            header = headers[step.selection][core]
+            assert _addr(views[6]) == _addr(header) and views[6]["bytes"] == header["bytes"]
+        if step.layer >= 20 and 1 <= lane - 5 <= lanes:
+            assert (_addr(views[6]), views[6]["bytes"]) == (_addr(headers[step.selection][core]), 4)
+    assert len(pack) >= 64
+    for b, block in enumerate(pack[:64]):
+        rank = (b % 16 // 8) * 32 + (b // 16) * 8 + b % 8
+        for token, view in enumerate(block["views"][3:11]):
+            root = roots[2 * token + rank // 32]
+            assert (_addr(view), view["bytes"]) == (root.address.base + 1024 * (rank % 32), 1024)
+        assert len(block["views"][3:11]) == 8
+
+
 def _check_bindings(model, calendar):
     """Match actual task operands to the producer's physical row, including equal-content generations."""
 
@@ -317,6 +443,8 @@ def _check_bindings(model, calendar):
     previous = None
     last = -1
     captures = []
+    headers, candidates = {}, {}
+    model.norm_inputs = {}
     for step in model.steps:
         n = step.layer
         x = model.endpoints(n, "Combine.x")
@@ -328,12 +456,12 @@ def _check_bindings(model, calendar):
         _check_ffn_targets(
             model, n, bindings[gate - 1]["blocks"], bindings[gate]["blocks"], blocks, workspaces, regions
         )
-        # Core 128 supplies three ordered 1024-byte rows. Each row has four contiguous argument views.
-        (sender,) = (b for b in blocks[80:] if b["core"] == 128)
-        base = model.rows[n, "FFN.packed.routed", 128].address.base
-        assert [(v["base"] + v["offset"], v["bytes"]) for v in sender["views"]] == [
-            (base + 1024 * slot + 256 * part, 256) for slot in range(3) for part in range(4)
-        ]
+        _check_routed(bindings[combine - 1]["blocks"], blocks, workspaces, regions)
+        mix0 = model.rows[0, "first.pre_mix", 0] if not n else model.rows[previous, "Combine.pre_mix", 0]
+        front = min(i for i in owners[mix0.address.base] if i > last)
+        model.norm_inputs[n] = _norm_inputs(
+            bindings[front]["blocks"], bindings[front + 1]["blocks"], workspaces, regions
+        )
         for b, ep in zip(blocks[:80], x, strict=True):
             assert b["core"] == ep.core and ep.address.base in addresses(b)
         if previous is not None:
@@ -354,17 +482,15 @@ def _check_bindings(model, calendar):
             for b, src, dst in zip(bindings[capture]["blocks"], x, feature, strict=True):
                 assert b["core"] == src.core == dst.core
                 assert addresses(b) == {src.address.base, dst.address.base}
-        if step.cache is not None:
-            # The K134 block reading each selection must reference the right generation of the same pool.
-            result = model.rows[n, "fa_result", 0]
-            fa = min(owners[result.address.base])
-            all_views = set().union(*(addresses(b) for b in bindings[fa]["blocks"]))
-            assert model.caches[step.cache].address.base in all_views
-            name = "C2.fa" if n < 20 else "C1.fa"
-            for t in range(8):
-                for lane in range(1, 5 if model.long_history and n >= 20 else 2):
-                    c = 36 * (t // 2) + 3 * (t % 2) + 6 * lane
-                    assert model.rows[step.selection, name, c].address.base in all_views
+        fa = gate - 4
+        if step.selection == n:
+            if n >= 20:
+                _check_candidates(model, n, bindings[fa - 1]["blocks"], candidates, workspaces, regions)
+            active = 8 if n < 20 else 120 if model.long_history else 16
+            headers[n] = _check_scan(
+                bindings[fa - 2]["blocks"], bindings[fa - 1]["blocks"], workspaces, regions, active
+            )
+        _check_attention(model, step, bindings[fa]["blocks"], bindings[fa + 1]["blocks"], headers, workspaces, regions)
         previous, last = n, combine
     for core, ranges in regions.items():
         ranges.sort()
@@ -397,7 +523,7 @@ def _matched_reference(local, step, model, inp, remote):
     with patch.object(layer_math, hc.__name__, with_owner_norm):
         _, expected = local.advance(step, inp, remote)
     ((original, norm),) = norms
-    shards = [e.slice(5248, 1024) for e in model.endpoints(step.layer, "HCQA.work")]
+    shards = model.norm_inputs[step.layer]
     actual = np.concatenate([read(model.worker, shards[i], "bf16", (8, 64)) for i in range(80)], axis=1)
     np.testing.assert_array_equal(actual, norm, err_msg=f"L{step.layer} HC Norm")
     if np.array_equal(original, norm):
@@ -433,6 +559,7 @@ def _check(step, model, expected, independent, baseline=None):
         for root, ids in zip(roots, expected["ids"], strict=True):
             header = read(model.worker, root, "<i4", (513,))
             ids_ok &= bool(header[0] == len(ids) and np.array_equal(header[1 : 1 + len(ids)], ids))
+            np.testing.assert_array_equal(header[1 + len(ids) :], -1)
     owner_errors = np.array([nrms(actual, ref) for actual, ref in zip(x, expected["x"], strict=True)])
     worst_owner = int(owner_errors.argmax())
     max_owner_nrms = float(owner_errors[worst_owner])
@@ -502,7 +629,7 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
         submit.assert_called_once()
         assert (
             len(model.steps) == 40
-            and model.args.tensor_count() == 2151
+            and model.args.tensor_count() == 1289
             and not model.args.scalar_count()
             and len(model.peak_bytes) == 120
         )

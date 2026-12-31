@@ -113,7 +113,10 @@ void bind_columns(const ChipTaskArgs &root, Rows &rows) {
 template <class F>
 void connect(F &f, Layer &layer, const Row &row, const Residual *previous) {
     layer.engram = row.engram;
-    bind_graph(f, row, previous, layer.output);
+    if constexpr (std::is_same_v<F, l2_c2_full::Fields> || std::is_same_v<F, c1_full::Fields> ||
+                  std::is_same_v<F, c1_reindex::Fields>)
+        bind_graph(f, row, previous, layer.output, layers::plan_scan_targets(row));
+    else bind_graph(f, row, previous, layer.output);
     const auto n = row.layer;
     if constexpr (Capture)
         if (n >= 36 && n <= 38) {

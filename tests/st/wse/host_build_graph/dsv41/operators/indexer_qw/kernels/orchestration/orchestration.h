@@ -94,7 +94,7 @@ inline void finish_fields(IndexInputs &f) {
 }
 
 template <class Read>
-inline void bind_columns(IndexInputs &f, Read read) {
+inline void bind_inputs(IndexInputs &f, Read read) {
     if (f.c1) {
         for (unsigned o = 0; o < 120; ++o)
             if (f.rank[o] % 2) f.sine[o] = read("Indexer.QB.sine", o, 4096);
@@ -104,12 +104,13 @@ inline void bind_columns(IndexInputs &f, Read read) {
         for (unsigned o = 0; o < 120; ++o)
             if (f.token[o] < 8) f.angles[o] = read("Indexer.Post.angles", o, 512);
     }
-    for (unsigned o = 0; o < 120; ++o)
-        if (f.token[o] < 8) f.scan_q[o] = read("Indexer.Post.record", o, 2176);
+}
+
+template <class Read>
+inline void bind_weight_outputs(IndexInputs &f, Read read) {
     f.result = read("Indexer.W.result", f.w_owner, 512);
     for (unsigned o = 0; o < 120; ++o)
         if (f.token[o] < 8 && o != f.w_owner) f.scan_w[o] = read("Indexer.Post.wrow", o, 64);
-    finish_fields(f);
 }
 
 inline Tensor field(Tensor v, unsigned k, unsigned bytes) {
@@ -125,10 +126,15 @@ inline void decode_columns(IndexInputs &f, const ChipTaskArgs &root, unsigned fi
     if (first > root.tensor_count() || count > root.tensor_count() - first ||
         count != (f.c1 ? 64 + 2 * f.count : 3 * f.count) + (f.token[f.w_owner] >= 8))
         throw std::invalid_argument("invalid Indexer column count");
-    bind_columns(f, [&](const char *, unsigned o, unsigned bytes) {
+    auto read = [&](const char *, unsigned o, unsigned bytes) {
         if (first >= end) throw std::invalid_argument("short Indexer fields");
         return field(root.tensor(first++).ref(), core(o), bytes);
-    });
+    };
+    bind_inputs(f, read);
+    for (unsigned o = 0; o < 120; ++o)
+        if (f.token[o] < 8) f.scan_q[o] = read("Indexer.Post.record", o, 2176);
+    bind_weight_outputs(f, read);
+    finish_fields(f);
 }
 
 inline void decode_fields(
@@ -178,9 +184,16 @@ inline void bind_graph(IndexInputs &f, const Row &row) {
     f.managed = row.managed;
     f.fused_index = row.variant.fused_index();
     configure(f, row.variant.c1(), row.start, row.variant.rescan());
-    bind_columns(f, [&](const char *name, unsigned o, unsigned bytes) {
+    auto read = [&](const char *name, unsigned o, unsigned bytes) {
         return field(row(name, core(o)), core(o), bytes);
-    });
+    };
+    if constexpr (Row::raw_index_angles) {
+        f.cs = row("Indexer.cs", 0);
+        if (!f.cs.is_contiguous || f.cs.dtype != DataType::FLOAT32 || f.cs.ndims != 3 || f.cs.shapes[0] != 8 ||
+            f.cs.shapes[1] != 32 || f.cs.shapes[2] != 2)
+            throw std::invalid_argument("expected FP32 Indexer angles [8,32,2]");
+    } else bind_inputs(f, read);
+    if constexpr (Row::observe_index_weights) bind_weight_outputs(f, read);
     if (row.transform > 2 || (!f.c1 && row.transform)) throw std::invalid_argument("Invalid graph transform");
     f.transform = row.transform;
     if (f.transform == 2)
@@ -188,10 +201,8 @@ inline void bind_graph(IndexInputs &f, const Row &row) {
             if (f.token[o] < 8 || (row.variant.full_c1() && o == 0))
                 f.ht[o] =
                     transform_input(row("Indexer.Post.hadamard", core(o)), core(o), f.count == 16 && f.token[o] < 8);
-    for (unsigned o = 0; o < 120; ++o) {
+    for (unsigned o = 0; o < 120; ++o)
         if (weight_bytes(f, o)) f.models[o] = row.model("index", core(o));
-        if (workspace_bytes(f, o)) f.workspace[o] = row.workspace("index", core(o));
-    }
 }
 
 inline void decode_host(IndexInputs &f, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned home) {

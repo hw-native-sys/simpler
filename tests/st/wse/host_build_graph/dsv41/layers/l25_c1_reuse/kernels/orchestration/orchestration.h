@@ -12,7 +12,7 @@
 #pragma once
 #include "layout.h"
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
-#include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
+#include "../../../attention.h"
 #include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
 
 namespace dsv41::c1_reuse {
@@ -60,7 +60,7 @@ inline void validate_selection(const Fields &f, const Row &source) {
 template <class Row>
 inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn::Activation &output) {
     mla_prolog::bind_graph(f.front, row, previous);
-    sparse_attn::bind_graph(f.fa, row);
+    layers::bind_attention(f.fa, row);
     ffn::bind_graph(f.tail, row, output);
 }
 

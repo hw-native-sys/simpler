@@ -561,7 +561,7 @@ def _host_orders(binding, layer, combine):
         index = binding.stages["index"]
         orders[131] = dense
         orders["qb"] = orders[17]
-        posts = index["scan_q"]
+        posts = index["scan_w"]
         receivers = tuple(posts[key].core for key in sorted(posts))
         senders = {*orders["qb"], index["result"][0].core}
         orders["post"] = (*receivers, *sorted(senders - set(receivers)))

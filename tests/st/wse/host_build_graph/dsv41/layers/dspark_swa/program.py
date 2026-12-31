@@ -134,7 +134,6 @@ def plan_fields(params, rows, n):
         qkv=dict(params["qkv"], rotation=rotation[np.maximum(rows.query, 0)]),
     )
     model, _ = mla.mla_plan(inputs, query, (tuple(range(20, 30)),) * 4)
-    hc = hc_qa.hc_qa_request(front)[0]
     tail, _ = hc_ffn.wo_hc_plan(dict(wo=params["wo"], ffn=params["ffn"]), mla.mla_pack_cores(query), placement=OWNERS)
     fa = dict(zip(RECEIVERS, sparse.draft_request(visible, params["sink"]), strict=True))
     weights = []
@@ -151,7 +150,6 @@ def plan_fields(params, rows, n):
         weights.append(record)
     return dict(
         model=weights,
-        hc=hc,
         fa=fa,
         slots=stores.tobytes(),
         rot_h=rotation[np.maximum(rows.history, 0)].astype("<f4").tobytes(),
@@ -255,7 +253,7 @@ def bind_attention(c, plans):
         for key, size in (("x", 4096), ("mix", 128), ("c", 1024)):
             field(key, d, INPUT, size)
         field("slots", a, INPUT, (16,), lambda i, j: plans[i]["slots"], DataType.UINT32)
-    field("hc", d, INOUT, 215040, lambda i, j: plans[i]["hc"][36 * (j % 4) + j // 4])
+    field("hc", d, INOUT, hc_qa.FRAME_BYTES)
     field("qa", d, OUTPUT, 132)
     field("kv_h", v, INOUT, 70720, 0)
     field("kv_q", v, INOUT, 70720, 0)

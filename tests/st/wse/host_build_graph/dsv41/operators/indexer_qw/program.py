@@ -135,19 +135,37 @@ def index_plan(inputs, scan_plan, query_cores):
     rows = _rows(inputs, scan_plan)
     index = inputs["index"]
     panels = weights.index_weights(index["operands"][2])
-    home = next((k for k in panels if k in rows), 0)
-    workspace = {k: 17408 + 1024 * (k == home) for k in panels}
-    width = 128 * inputs["options"]["index_ratio"]
     query_ranks(query_cores)
-    for core, panel in q.index_panels(index["qweights"], query_cores).items():
+    query = q.index_panels(index["qweights"], query_cores)
+    for core, panel in query.items():
         panels[core] += panel
-        workspace[core] += 64 + width * (8 - int(core in rows))
     mode = transform_mode(inputs["options"])
-    fixed = hadamard(inputs["options"]).tobytes() if mode == 1 else None
-    for core in rows:
-        if fixed is not None:
+    ratio = inputs["options"]["index_ratio"]
+    if inputs.get("publish_layer_output"):
+        # Per-role resident budgets include the layer's handoff to Scan.
+        dense, receiver = (54, 35) if ratio == 1 and not mode else (64, 44)
+        workspace = {k: (dense if k in rows else 21) * 1024 for k in panels}
+        workspace.update({k: receiver * 1024 for k in rows if k not in panels})
+        if inputs.get("raw_index_angles"):
+            if ratio == 1:
+                for k in query_ranks(query_cores)[1::2]:
+                    workspace[k] = (62 if k in rows else 29) * 1024
+            else:
+                for k in rows:
+                    workspace[k] = (65 if k in panels else 45) * 1024
+    else:
+        # Single-layer entries decode sequential stages with fixed lengths.
+        home = next((k for k in panels if k in rows), 0)
+        workspace = {k: 17408 + 1024 * (k == home) for k in panels}
+        width = 128 * ratio
+        for core in query:
+            workspace[core] += 64 + width * (8 - int(core in rows))
+        for core in rows:
+            workspace[core] = workspace.get(core, 0) + 64 * width + 24576 + (8192 if mode else 0)
+    if mode == 1:
+        fixed = hadamard(inputs["options"]).tobytes()
+        for core in rows:
             panels[core] = panels.get(core, b"") + fixed
-        workspace[core] = workspace.get(core, 0) + 64 * width + 24576 + (8192 if mode else 0)
     return panels, workspace
 
 
@@ -156,11 +174,12 @@ def index_plan(inputs, scan_plan, query_cores):
 
 def graph_fields(inputs, scan_plan, query_cores=None):
     rows = _rows(inputs, scan_plan)
-    home = next((k for r in range(80) if (k := 36 * (r % 4) + r // 4) in rows), 0)
     cs = np.asarray(inputs["index"]["operands"][-1], dtype="<f4").reshape(8, 32, 2)
     mode = transform_mode(inputs["options"])
     columns = {}
-    if inputs["options"]["index_ratio"] == 1:
+    if inputs.get("raw_index_angles"):
+        columns["Indexer.cs"] = {0: cs.tobytes()}
+    elif inputs["options"]["index_ratio"] == 1:
         odd = query_ranks(query_cores)[1::2]
         for name, component in (("sine", 1), ("cosine", 0)):
             tile = np.zeros((16, 64), "<f4")
@@ -172,9 +191,13 @@ def graph_fields(inputs, scan_plan, query_cores=None):
         columns["Indexer.Post.angles"] = {
             k: np.repeat(cs[rows[k][0], :, ::-1].T, 2, axis=1).tobytes() for k in sorted(rows)
         }
-    columns["Indexer.Post.record"] = dict.fromkeys(sorted(rows))
-    columns["Indexer.W.result"] = {home: None}
-    columns["Indexer.Post.wrow"] = dict.fromkeys(sorted(rows.keys() - {home}))
+    single = not inputs.get("publish_layer_output")
+    if single:
+        columns["Indexer.Post.record"] = dict.fromkeys(sorted(rows))
+    if single or inputs["observe_index_weights"]:
+        home = next((k for r in range(80) if (k := 36 * (r % 4) + r // 4) in rows), 0)
+        columns["Indexer.W.result"] = {home: None}
+        columns["Indexer.Post.wrow"] = dict.fromkeys(sorted(rows.keys() - {home}))
     if mode == 2:
         readers = set(rows)
         if inputs["options"]["layer"] == 20:

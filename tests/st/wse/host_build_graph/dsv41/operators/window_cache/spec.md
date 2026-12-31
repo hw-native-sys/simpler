@@ -11,12 +11,17 @@ arguments are rank, the FP32 bits of 1e-20 and eight valid rows. Each
 K221 uses group 4 and four PEs on all 120 cores. The exchange tables address
 the original shard order within each region. Representatives gather,
 exchange four 1088-byte buffers and broadcast 4352 bytes per region.
-The 80 receivers update UINT8[256,544] windows using UINT32[8] slots.
+The 80 receivers update UINT8[256,544] windows using eight UINT32 slots.
 For repeated slots only the latest token writes. FA reads the updated windows.
 
 On each of the other 40 cores, slot 0 reads the receive flag at workspace
 offset 24572 and slot 1 reads an independent UINT32 gather mask. The
 orchestrator rebuilds the mask when it installs the exchange tables.
+K221 requires one dtype for slot 1 across all blocks. In the resident
+backbone and C1 chain the slot table is a contiguous 32-byte input
+and the mask is a four-byte view of MLA workspace, both UINT8 with
+four-byte alignment. Standalone and Draft use UINT32 views. Both forms
+address the same little-endian words with unit stride.
 Without a gather, slot 2 reads only the four-byte representative flag at
 18068. Participating cores include the selected table, gather size and
 required scratch and counters. Only relay cores need a writable slice.

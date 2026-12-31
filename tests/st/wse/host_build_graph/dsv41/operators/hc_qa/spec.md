@@ -49,13 +49,17 @@ starts at 81792 within this view. All blocks use the same dtype in each slot.
 
 K201 gathers and broadcasts FP32 statistics, writes the 1024-byte Norm shard
 at 5248 and publishes the local CUBE rows at 70592 and scales at 71616.
-The Host initializes the unused half of each 128-byte row to zero and the
-two unused scale bytes per row to 127. K1 reads these rows and statistics,
+Before submitting K201, HC QA orchestration zeros the unused half of each
+128-byte row, sets both unused scale bytes per row to 127, clears the
+notification counters and installs this Run's tables. It leaves Engram's
+input prefix untouched. K1 reads these rows and statistics,
 reduces FP32 projections, then writes 768 bytes of coefficients at 48832
 and 20480 bytes of BF16 QA at 49600. The frame remains live through the
 last consumers of residual, Norm, QA and coefficients. Communication tables
 and counters start at 71680. The 126976-byte temporary area begins at 88064.
-A new placement or set of resident endpoints requires fresh work frames.
+The resident MLA graph reserves the frame in its local workspace. K229
+reads the exact Norm shard, which remains available for post-Run checks.
+The standalone HC QA program retains its named observation views.
 
 ## Draft and resident readers
 

@@ -4,7 +4,7 @@ The L2 Full and L3 Reuse layer entries submit K134 once. Each of the 80 blocks s
 
 ## Storage and leaf arguments
 
-The layer reserves one 128-byte read-only FP32 sink record per participating core in ModelWeights. Half `h` uses heads `32h..32h+31`. Workspace occupies 209024 bytes on each compressed lane and 249984 on each window lane. Its initial Query padding is zero. The communication tables, notifications, FP32 partials, relay rows and gather destination stay live until publication.
+The layer reserves one 128-byte read-only FP32 sink record per participating core in ModelWeights. Half `h` uses heads `32h..32h+31`. The reduction uses 209024 bytes on each non-root lane and 249984 on each head root. Its initial Query padding is zero. The communication tables, notifications, FP32 partials, relay rows and gather destination stay live until publication.
 
 K134 binds nine tensors and fifteen scalars per block. Slots 0–3 hold writable Workspace, compact Query, eight UINT64 metadata words and 128 FP32 mask values. Slots 4–8 use byte views.
 
@@ -16,9 +16,25 @@ K134 binds nine tensors and fifteen scalars per block. Slots 0–3 hold writable
 
 Each PE loads eight FP32 values. Separate PE views are disjoint 32-byte slices. Slot 8 holds a separate output on nonempty CPU/file and dynamic C1 compressed lanes, where slot 0 spans the full workspace. Otherwise slot 0 ends at byte 77952 and slot 8 starts there. The layer supplies 16 distinct 32768-byte result outputs. Each contains 32 rows of 512 BF16 values, read directly by K26 in token and half order.
 
+## Resident layer graphs
+
+The layer reserves the sixteen K134 or K251 targets in its per-Core Attention
+budget before giving the remaining space to Attention. Each target stays
+live through the K26 reads. Attention bounds-checks each private slice and
+builds the eight metadata words from the actual pool, start and lane role.
+It derives each window mask from the supplied positions, preserving every
+masked slot. Compressed static masks use the lane capacity. Metadata and
+masks use U8 views with eight-byte and four-byte alignment respectively.
+The physical page prefixes and signed window positions remain inputs.
+
+Active C1 lanes use a length and record buffer on each half. Ordinary
+graphs keep both private. The three-layer fetch check reads both outputs.
+The six-layer generation check reads only the records of L37. An observed
+field replaces its private target and remains live through Host readback.
+
 ## Pages, selection and synchronization
 
-The layer passes K134 a `FaRange` with the first result slot, the first page slot read by K134, the exclusive end, the number of compressed lanes and the selection source. The prefix contains 16 results, optional CPU record outputs for both halves, 80 metadata rows, 80 masks and 16 position rows. The layer validates any intervening resident replicas. Each of the eight tokens contributes one page root per active reader in lane order.
+The independent C2 layer passes K134 a `FaRange` with the first result slot, the first page slot read by K134, the exclusive end, the number of compressed lanes and the selection source. The prefix contains 16 results, optional CPU record outputs for both halves, 80 metadata rows, 80 masks and 16 position rows. The layer validates any intervening resident replicas. Each of the eight tokens contributes one page root per active reader in lane order.
 
 `Source::Scan` receives headers from the graph producer outside this range. `Source::Resident` binds read-only U8 header prefixes after the pages in reader order. `Source::Cpu` binds read-only U8 ID segments after the pages in ascending core order. The layer supplies its pool separately from these columns. No operator reads an absolute pool slot.
 

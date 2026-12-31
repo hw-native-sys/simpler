@@ -21,8 +21,14 @@ selection, page and expert records belong to the request.
 
 The graph consumes eight tokens after 1,016 history positions. The caller
 supplies each layer's own remote expert results, window and weights.
-L20 writes the only GM pool in slot 0. Slot 360 is HC QA work on every
-deployment. The default layout has 2,735 tensors. MLA reserves the projected
+L20 writes the only GM pool in slot 0. The default layout has 2,383
+tensors. C++ initializes the HC frame and K221 masks and assigns the
+Indexer Post records consumed by Scan. The chain retains observed weight
+rows, candidate lists and selection replicas. Each layer reserves its
+16 Attention results for WO. The three-layer test reads fetched records
+and lengths on both halves. The single Combine case needs neither.
+K shapes and pads its projection inside typed BF16 workspace.
+MLA reserves the projected
 Query, KV reduction record and Window shard in its workspace. FFN assigns
 the HC outputs for Gate and Combine on the HC owner's Core. Each K136
 receiver has a 33 KiB budget per layer, including shared expert delivery.
@@ -56,16 +62,16 @@ The two K138 producers have distinct selection rows. K134 in L25 consumes
 the L24 row on every receiver, including the root. The index basis and page
 order must match L20. The main table on Core 6 and the split page tables
 are U8 views of little-endian four-byte words. The same allocations support
-K and the last Scan or FA read. Candidate headers preserve the host-owned
+K and the last Scan or FA read. Candidate headers preserve the initialized
 -1 tail beyond the 128 block IDs. Each layer has a separate K136 receiver
 workspace. The three outgoing 1024-byte transfers to a common destination
 retain slot order and their shared notification. Each next HC reads both
 x and pre-mix only after the preceding Combine barrier.
 
 The single L20 activation case uses the same call sequence through its
-first Combine, with 8 history positions and 2,247 tensors. The three-layer
+first Combine, with 8 history positions and 1,919 tensors. The three-layer
 remap test replaces Core 0 by 143 in the WO projection and Gate mapping
-and permutes the expert owners. That placement has 2,825 tensors.
+and permutes the expert owners. That placement has 2,473 tensors.
 WO attention uses 1,024 bytes per layer and rank
 on that path. The default placement keeps BF16[8,64].
 

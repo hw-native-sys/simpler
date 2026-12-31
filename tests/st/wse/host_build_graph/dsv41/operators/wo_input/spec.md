@@ -29,6 +29,12 @@ The local packet mode requires sixteen local roots and local rotation.
 A remote rotation or attention row follows the planned relay and
 notification sequence before consumption.
 
+In resident graphs the layer provides the sixteen K134 or K251 result
+views from its Workspace. For head `r` and token `t`, K26 slot `3+t`
+reads the 1024 bytes at row `r % 32` of the producer's slot 7 on
+block `5 * (2*t + r/32)` with integer division. The send plan uses
+the physical address of that view, including its parent offset.
+
 Inverse rotation of the last 64 channels rounds to BF16 before MX32
 quantization. PE 0 AllGathers eight packets of 4224 bytes in head
 order. All four PEs unpack the replicated results. The U8 frame holds

@@ -14,17 +14,35 @@ receiver pool per active Core. All four signatures have zero scalars.
 
 | Graph | Layers | GM homes | External tensors | Including pools |
 | ----- | ------ | -------: | ---------------: | --------------: |
-| Backbone | 0–39 | 4 | 2151 | 2271 |
-| Target | 0–39 | 4 | 2231 | 2351 |
-| Capture probe | 0, 2, 20, 36, 37, 38, 39 | 2 | 2121 | 2241 |
-| Generation probe | 0, 2, 20, 24, 36, 37 | 2 | 2616 | 2736 |
+| Backbone | 0–39 | 4 | 1289 | 1409 |
+| Target | 0–39 | 4 | 1369 | 1489 |
+| Capture probe | 0, 2, 20, 36, 37, 38, 39 | 2 | 1255 | 1375 |
+| Generation probe | 0, 2, 20, 24, 36, 37 | 2 | 1514 | 1634 |
 
-The MLA workspace owns the QA Norm packets. The expert workspace owns
-routed dispatch, pair, selected, local and full expert results. The host
-initializes shared dispatch with the requested token rows. It also observes
-Gate selection and the packed Down shards. The last 80 external tensors
-hold the Window slot indices. Each layer's deployment specifies Query,
-KV and pack sites. Only participating layers occupy rotation rows on a Core.
+The Host supplies weights, request data, initial cache state, per-Core
+budgets and observable outputs. Gate receives one 8-row shared request on
+Core 108. Engram receives the token mask, windows, multipliers, bucket
+sizes and resident table IDs. C++ fills each local dispatch frame and
+derives the lookup offsets and count. The last 80 inputs carry the eight
+U32 Window slots as 32 bytes so K221 can use the same byte-typed argument
+for a private gather mask on the other 40 Cores.
+
+The 1289 backbone arguments comprise 828 inputs, 108 cache-state
+tensors including four GM homes, 129 workspace budgets and 224
+observable results including the eight read-write C2 roots.
+The Host provides one FP32[8,32,2] query rotation row per Indexer
+layer on Core 0. Indexer expands the pairs locally for QB or Post.
+K uses the compressor's separate rotation rows and a 4 KiB FP32
+workspace on Core 0 per Full layer. SWA position shards and both
+copies of each visible window stay on their reader Cores.
+
+The full graph exposes eight C2 roots and eight C1 roots for numerical
+comparison, plus Gate selections, Combine outputs and packed shared
+expert rows. The six-layer probe instead observes the root and first
+compressed lane for each token at L24 and L36, and 64 L37 fetched
+records. The capture probe requires no selection output. Backbone
+attention uses the actual visible positions and page tables. C++
+derives the eight metadata words, mask and dynamic lengths.
 
 The Host supplies a zeroed INOUT workspace and separate IN weights per Core.
 Each C++ composition assigns disjoint targets before submitting its children.
@@ -33,6 +51,11 @@ reader. None consumes an application slot or a graph pool allocation.
 
 | Field | Writer | Reader | Target owner |
 | ----- | ------ | ------ | ------------ |
+| HC frame and Norm | K201, with K104 writing the input prefix when active | K229 and other front-end readers | HC QA within MLA. The test reads Norm from actual K229 inputs at L0–19 |
+| Index weights and Post query | K131 and Index Post | K138 | Indexer owns the reduction. The layer grants Post destinations and aliases local weight rows |
+| Scan candidates and FA replicas | K138 | Later rescans and K134 | MultiLayer grants distinct generations before binding each producer |
+| Attention result | K134 or its registered variant | K26 | Layer grants 16 head targets on the source Cores |
+| Routed packed Down rows | Expert stage | K136 | FFN reserves three rows per routed owner |
 | `QKV.query` | K17 or K137 | K216 via its gather table | MLA on each Query site |
 | `QKV.kv` | K18 projection and reduction | K20 reads the first 32 ranks' sums | MLA on each KV site |
 | `Window.shard` | K20 | K221 via its gather table | MLA on each shard writer |
@@ -73,8 +96,8 @@ selectors to those slots.
 | Layers | Program | Resident source |
 | ------ | ------- | --------------- |
 | 0, 1 | SWA | Private sliding window |
-| 2, 8, 14 | C2 Full | Publish a new compressed pool and eight selection roots |
-| 3–7, 9–13, 15–19 | C2 Reuse | Read the pool and roots of the preceding C2 Full |
+| 2, 8, 14 | C2 Full | Publish a new compressed pool and 80 FA replicas from eight selection roots |
+| 3–7, 9–13, 15–19 | C2 Reuse | Read the preceding C2 Full pool and its local FA replicas |
 | 20 | C1 Full | Publish the pool, index cache, candidate replicas and first selection |
 | 24, 28, 32, 36 | C1 Reindex | Rescore the original L20 candidates against the L20 index and publish a new selection |
 | 21–23, 25–27, 29–31, 33–35, 37–39 | C1 Reuse | Keep the L20 pool and read the most recent Full or Reindex selection |
@@ -92,7 +115,8 @@ with its pool, including when a rescan replaces the selection.
 | `x` | BF16 [8,4,5120] as 80 [32,64] shards | Combine to the next HC input, through Engram where active |
 | `pre_mix` | FP32 [8,4], 80 identical replicas | Combine to the next HC input |
 | Window | U8 [256,544] per receiver | Private per layer |
-| C2 roots | Eight I32 [513] headers | Shared by five consecutive readers |
+| C2 roots | Eight I32 [513] headers | K138 broadcast sources and numeric readback |
+| C2 FA replicas | I32 [513] on 80 Cores | Local K134 readers in Full and five following layers |
 | C1 candidates | I32 [2049] on 120 Cores | Original L20 records through the last rescan |
 | C1 selection | I32 [513] on 80 Cores | Three reuse layers per generation |
 | Remote expert returns | BF16 [8,3,5120] | Precomputed on CPU for each layer |
@@ -116,7 +140,12 @@ operands. Their byte columns preserve the four-byte alignment and little-endian
 I32 headers and positions, U32 pages and lengths, and FP32 masks.
 Only the split pages and the C1 main page on Core 6 are borrowed directly
 from those cache columns in byte form. Combined pages remain U32.
-A short header keeps its initialized tail. Readers use the count followed by
+C2 starts without prior index rows. The layer reserves fresh split and
+combined pages for K and Scan. L20 supplies real history for all three
+columns. K receives eight typed 17 KiB BF16 workspace grants because its
+compressor and projection require BF16 slices. C++ shapes each projection
+tile and zeroes its padding. The C2 reduction and K broadcast records
+stay in the cache workspace. A short header keeps its initialized tail. Readers use the count followed by
 that many IDs. The managed query receiver contains 32768 bytes of BF16 data.
 
 ### Placement and lifetime

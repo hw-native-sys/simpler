@@ -145,3 +145,9 @@ private read/write workspace holds the collective tables, counters and
 intermediates. K244 reads dispatch and packed, and K136 reads selected and
 dispatch. The Host checks each layer's selections against the EP returns
 after the final wait. See the [FFN handoff](../ffn/spec.md#draft-ep128).
+
+## Resident backbone
+
+In the backbone, the Host supplies the eight shared source rows once in
+request order. Gate prepares the local dispatch frames in C++ before
+submission. The C1 observation entry retains its readable dispatch rows.

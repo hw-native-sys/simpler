@@ -107,3 +107,10 @@ The Worker owns prepared data until completion. Replay retains immutable
 inputs and resets the communication state. Rebinding invalidates the old
 batch. A replacement of the cache invalidates the old generation before
 its first write.
+
+## Resident backbone
+
+MultiLayer grants Scan its exact scratch and the candidate and selection
+targets for each generation. A short header keeps a -1 tail. The backbone
+observes only numeric roots. The long-history probe also reads selected
+first-lane replicas. The C1 chain observes all candidate and FA replicas.

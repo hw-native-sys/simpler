@@ -315,7 +315,7 @@ def _audit(worker, case, work, binding, launch, inputs, expected):
             stage["candidate_replicas"] = verify_candidate_pool(child)
             stage["retrieve"] = verify_scan(child)
         if layer == 24:
-            stage["rescan_roles"] = len(child.stages["index"]["scan_q"])
+            stage["rescan_roles"] = len(child.stages["index"]["scan_w"])
         if stage:
             functional[str(layer)] = stage
         verify_c1_fetch(
@@ -528,7 +528,7 @@ def check_combine_columns(binding):
     assert not any(col.name.startswith(private) for col in model.columns)
     assert model.args.tensor_count() == 1 + len(model.columns)
     if not model.remapped and not model.transform:
-        assert model.args.tensor_count() == 2735
+        assert model.args.tensor_count() == 2383
     for index, col in enumerate(model.columns, 1):
         if col.name == "layer_workspace" and col.core in dense:
             assert model.args.tag(index) == TensorArgType.INOUT

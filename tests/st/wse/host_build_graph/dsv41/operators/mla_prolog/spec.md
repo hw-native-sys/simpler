@@ -40,9 +40,13 @@ Query or KV projection and cache gamma fields for that core's roles.
 The standalone 129024-byte workspace on each core contains 24576 bytes for Window
 communication, 100352 shared by QR and Query, and 4096 for Hidden.
 
-The resident backbone and C1 chain budget 135 KiB per dense Core and
+The resident backbone and C1 chain budget 345 KiB per dense Core and
 196 KiB per KV Core. MLA assigns 128-byte-aligned views after the
-communication regions. The projection writes 8192 bytes of BF16 data
+communication regions, including a private HC QA frame on each dense
+Core and a four-byte K221 mask on each non-receiver. Both stay inside
+the layer workspace. HC QA owns frame initialization. K229 reads the
+1024-byte Norm shard directly and its input view identifies the precise
+post-Run observation. The projection writes 8192 bytes of BF16 data
 per Query rank. K216 gathers from those fixed locations. K18 owns a
 70720-byte KV record on each KV rank, including its reduction tables
 and counters. K20 writes a separate 136-byte shard on each of the first

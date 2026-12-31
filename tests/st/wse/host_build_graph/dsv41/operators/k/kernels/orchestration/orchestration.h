@@ -61,6 +61,26 @@ inline uint64_t address(const Tensor &t, DataType type, unsigned bytes) {
     return t.buffer.addr + t.start_offset * get_element_size(type);
 }
 
+template <size_t Rows>
+inline void prepare_angles(KeyInputs &f, const std::array<Tensor, Rows> &rotation, const Tensor &budget) {
+    static_assert(Rows == 4 || Rows == 8);
+    constexpr unsigned width = Rows * 64;
+    if (!budget.is_contiguous || budget.ndims != 1 || budget.dtype != DataType::FLOAT32 || budget.numel() < 2 * width)
+        throw std::invalid_argument("short FP32 K angle workspace");
+    f.sine = budget.slice(0, 0, width);
+    f.cosine = budget.slice(0, width, 2 * width);
+    auto *sine = reinterpret_cast<float *>(address(f.sine, DataType::FLOAT32, Rows * 256));
+    auto *cosine = reinterpret_cast<float *>(address(f.cosine, DataType::FLOAT32, Rows * 256));
+    for (unsigned r = 0; r < Rows; ++r) {
+        const auto *cs = reinterpret_cast<const float *>(address(rotation[r], DataType::FLOAT32, 256));
+        for (unsigned j = 0; j < 32; ++j) {
+            const auto i = r * 64 + 2 * j;
+            sine[i] = sine[i + 1] = cs[2 * j + 1];
+            cosine[i] = cosine[i + 1] = cs[2 * j];
+        }
+    }
+}
+
 namespace stage {
 struct KeyFrames {
     std::array<uint8_t *, 8> frame_ptrs{};
@@ -144,10 +164,23 @@ inline std::vector<Tensor> delivery_targets(const ChipTaskArgs &args, unsigned f
 template <class Row>
 inline void bind_graph(KeyInputs &f, const Row &row) {
     for (unsigned core = 0; core < 8; ++core) {
-        f.x[core] = row("K.X", core);
-        f.split_k[core] = row("Cache.split_k", core);
-        f.split_s[core] = row("Cache.split_s", core);
-        f.combined_k[core] = row("Cache.combined_k", core);
+        const auto storage = row("K.workspace", core);
+        constexpr uint32_t tile[] = {128, 64};
+        if (!storage.is_contiguous || storage.ndims != 1 || storage.dtype != DataType::BFLOAT16 ||
+            storage.numel() < tile[0] * tile[1])
+            throw std::invalid_argument("short BF16 K workspace");
+        f.x[core] = storage.slice(0, 0, tile[0] * tile[1]).reshape(tile, 2);
+        // The compressor overwrites the live prefix. K projects all 128 rows.
+        const auto prefix = row.variant.c1() ? 8u : 4u;
+        const auto base = address(f.x[core], DataType::BFLOAT16, 16384);
+        const auto win = rt_wse_local_sram(core);
+        frame_offset(win.base, win.bytes, base, storage.nbytes(), 16384, 128);
+        std::memset(reinterpret_cast<void *>(base + prefix * 128), 0, (128 - prefix) * 128);
+        if (row.variant.c1()) {
+            f.split_k[core] = row("Cache.split_k", core);
+            f.split_s[core] = row("Cache.split_s", core);
+            f.combined_k[core] = row("Cache.combined_k", core);
+        }
         f.split_pages[core] = row("Cache.split_pages", core);
         f.combined_pages[core] = row("Cache.combined_pages", core);
     }

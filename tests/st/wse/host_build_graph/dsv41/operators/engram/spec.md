@@ -71,3 +71,9 @@ For a second Engram layer the six hash fields start at byte offsets
 T6 reads 64-bit multipliers. T5 and T7 through T10 use 32-bit scalar
 reads. Non-lookup ranks at these positions still require 64-byte
 alignment for their model panels.
+
+## Resident backbone
+
+In the backbone, the four lookup owners derive bucket offsets and the
+resident row count from the supplied bucket sizes and table IDs. Their
+workspace budgets include the directory and these two private fields.

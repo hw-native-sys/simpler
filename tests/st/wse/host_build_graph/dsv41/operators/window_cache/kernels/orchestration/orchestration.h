@@ -98,6 +98,8 @@ struct Fields {
     Deployment deployment;
     unsigned valid_rows = 8, replica_group = 4;
     float epsilon = 1e-20f;
+    // All K221 blocks share T1's dtype. Resident masks are byte views of the MLA workspace.
+    bool byte_slots = false;
     std::array<Tensor, 80> window, slots;
     std::array<Tensor, 40> mask;
     std::array<Tensor, 32> shard;
@@ -263,13 +265,16 @@ inline void Exchange::bind_workspace(const Fields &args) {
             const auto &window = args.window[index];
             const auto &slots = args.slots[index];
             if (window.dtype != DataType::UINT8 || !window.is_contiguous || window.nbytes() != 256 * 544 ||
-                slots.dtype != DataType::UINT32 || !slots.is_contiguous || slots.nbytes() != 32)
+                slots.dtype != (args.byte_slots ? DataType::UINT8 : DataType::UINT32) || slots.ndims != 1 ||
+                !slots.is_contiguous || slots.strides[0] != 1 || slots.nbytes() != 32)
                 throw std::invalid_argument("invalid Window Cache receiver buffers");
             const auto base = frame_offset(
                 win.base, win.bytes, window.buffer.addr + window.start_offset, window.nbytes(), 256 * 544, 4
             );
-            const auto table =
-                frame_offset(win.base, win.bytes, slots.buffer.addr + 4 * slots.start_offset, slots.nbytes(), 32, 4);
+            const auto table = frame_offset(
+                win.base, win.bytes, slots.buffer.addr + get_element_size(slots.dtype) * slots.start_offset,
+                slots.nbytes(), 32, 4
+            );
             if (wse::detail::overlaps(ws_offs[slot], ws_t.nbytes(), base, window.nbytes()) ||
                 wse::detail::overlaps(ws_offs[slot], ws_t.nbytes(), table, slots.nbytes()) ||
                 wse::detail::overlaps(base, window.nbytes(), table, slots.nbytes()))
@@ -456,10 +461,11 @@ inline void Exchange::publish_headers(const Fields &args, const std::array<Span,
         headers[slot].is_recv = receiver(local) ? 1u : 0u;
         if (!receiver(local)) {
             const auto &mask = args.mask[slot / 3];
-            if (headers[slot].is_rep || spans[slot].end > L::ReceiveFlag || mask.dtype != DataType::UINT32 ||
-                mask.nbytes() != 4)
+            if (headers[slot].is_rep || spans[slot].end > L::ReceiveFlag ||
+                mask.dtype != (args.byte_slots ? DataType::UINT8 : DataType::UINT32) || mask.ndims != 1 ||
+                !mask.is_contiguous || mask.nbytes() != 4)
                 throw std::invalid_argument("invalid non-receiver fields");
-            auto addr = mask.buffer.addr + 4 * mask.start_offset;
+            auto addr = mask.buffer.addr + get_element_size(mask.dtype) * mask.start_offset;
             const auto win = rt_wse_local_sram(cores[slot]);
             auto off = frame_offset(win.base, win.bytes, addr, 4, 4, 4);
             if (wse::detail::overlaps(off, 4, ws_offs[slot], L::WorkspaceBytes))

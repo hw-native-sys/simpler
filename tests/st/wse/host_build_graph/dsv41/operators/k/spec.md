@@ -100,3 +100,17 @@ use absolute tolerance 0.01, relative tolerance 1/128 and a 0.005 error
 fraction. Packed records and standalone payloads have separate 0.01
 byte budgets. Standalone scales are exact. The pipeline partial uses
 absolute and relative tolerances of 0.001 with no failing elements.
+
+## Resident backbone
+
+The resident entry accepts per-Core BF16 workspace budgets. K constructs
+the padded projection and clears the unused rows. The initial C2 append
+uses fresh local pages and C++-allocated broadcast records. C1 consumes
+the supplied split and combined cache histories.
+
+K reads the original FP32 rotation pairs of its own compressor in
+logical row order. The backbone grants a separate FP32 workspace
+of 4 KiB per Full layer on Core 0. C++ repeats each component twice
+and supplies exactly four or eight rows of 64 floats per component.
+The query rotations belong to Indexer. Standalone layers and the C1
+observation graph retain their explicit sine and cosine inputs.

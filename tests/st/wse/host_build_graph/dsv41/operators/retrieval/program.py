@@ -231,12 +231,11 @@ def graph_fields(inputs, placement):
     """Generate only the owning layer's page slices and writable header columns."""
     if inputs["options"]["index_ratio"] == 1:
         return _c1_fields(inputs, placement, graph=True)[1]
-    _, pages, roots, heads = _scan_fields(inputs, placement)
-    return {
-        "Scan.pages.C2": {c: v.tobytes() for c, v in pages.items()},
-        "C2.root": {c: _header_image(513, (placement.start + t + 1) // 2) for c, t in roots.items()},
-        "C2.fa": {c: _header_image(513, (placement.start + t + 1) // 2) for c, t in heads.items()},
-    }
+    _, pages, roots, _ = _scan_fields(inputs, placement)
+    fields = {"Scan.pages.C2": {c: v.tobytes() for c, v in pages.items()}}
+    if inputs["observe_roots"]:
+        fields["C2.root"] = dict.fromkeys(roots)
+    return fields
 
 
 def bind_scan_fields(batch, inputs, placement):
@@ -749,6 +748,42 @@ def _header_image(words, visible):
     return None if visible >= words - 1 else b"\xff" * (4 * words)
 
 
+def _candidate_image(inputs, t, blocks, incoming):
+    if incoming:
+        source = inputs["incoming"]
+        n = int(source["lengths"][t])
+        ids = np.asarray(source["candidates"][t])
+        if (
+            not 0 <= n <= min(2048, blocks)
+            or ids.shape != (2048,)
+            or ids.dtype.kind not in "iu"
+            or (
+                np.any(ids[:n] < 0)
+                or np.any(ids[:n] >= blocks)
+                or len(np.unique(ids[:n])) != n
+                or np.any(ids[n:] != -1)
+            )
+        ):
+            raise ValueError("invalid C1 candidate header")
+        candidate = np.concatenate(([n], ids)).astype("<i4").tobytes()
+    else:
+        candidate = _header_image(2049, blocks)
+    return candidate
+
+
+def _scan_budget(inputs, placement, parts, stripe, visible, core):
+    if not inputs.get("publish_layer_output"):
+        return _frame_size(parts, stripe, visible, placement.rescan) + (24576 if core < 8 else 0)
+    # Total grants include all published headers and local cache service for this role.
+    if placement.start == 8:
+        kib = 48 if not stripe else 56 if parts[stripe].rows else 17
+    else:
+        kib = 72 if not stripe else 57
+    if inputs.get("graph_inputs"):
+        kib += (0 if placement.rescan else 9) + (3 if stripe < 10 else 0)
+    return (kib + 24 * (core < 8)) * 1024
+
+
 def _c1_fields(inputs, placement, *, graph):
     start = placement.start
     rescan = placement.rescan
@@ -774,39 +809,26 @@ def _c1_fields(inputs, placement, *, graph):
         ):
             raise ValueError("C1 Scan placement differs from projection")
         blocks = (visible + 7) // 8
-        if rescan and not graph:
-            source = inputs["incoming"]
-            n = int(source["lengths"][t])
-            ids = np.asarray(source["candidates"][t])
-            if (
-                not 0 <= n <= min(2048, blocks)
-                or ids.shape != (2048,)
-                or ids.dtype.kind not in "iu"
-                or (
-                    np.any(ids[:n] < 0)
-                    or np.any(ids[:n] >= blocks)
-                    or len(np.unique(ids[:n])) != n
-                    or np.any(ids[n:] != -1)
-                )
-            ):
-                raise ValueError("invalid C1 candidate header")
-            candidate = np.concatenate(([n], ids)).astype("<i4").tobytes()
-        else:
-            candidate = _header_image(2049, blocks)
+        candidate = None if inputs.get("graph_inputs") else _candidate_image(inputs, t, blocks, rescan and not graph)
         for stripe, (_, core) in enumerate(slots):
-            sizes[core] = _frame_size(parts, stripe, visible, rescan) + (24576 if core < 8 else 0)
+            sizes[core] = _scan_budget(inputs, placement, parts, stripe, visible, core)
             if parts[stripe].rows and (core >= 8 or (rescan and not graph)):
                 span = slice(None) if rescan else scan_page_slice(start, 1, t, stripe)
                 pages[core] = table[span].tobytes()
-            if not graph or not rescan:
-                candidates[core] = candidate
-            if stripe < 10:
-                heads[core] = _header_image(513, visible)
+            if inputs.get("graph_inputs"):
+                if stripe in inputs["observe_stripes"]:
+                    heads[core] = None
+            else:
+                if not graph or not rescan:
+                    candidates[core] = candidate
+                if stripe < 10:
+                    heads[core] = _header_image(513, visible)
             live[core] = (4 * (1 + min(blocks, 2048)), 4 * (1 + min(visible, 512)))
     fields = {"Scan.pages.C1": pages}
     if candidates:
         fields["C1.candidate"] = candidates
-    fields["C1.fa"] = heads
+    if heads:
+        fields["C1.fa"] = heads
     return sizes, fields, live
 
 
@@ -890,7 +912,10 @@ def _scan_fields(inputs, placement):
             if remap:
                 sizes[0] = 24576
                 frame = 56960 if s in (0, 14) else 16512
-            sizes[core] = frame + (24576 if core < 8 else 0)
+            if inputs.get("graph_inputs"):
+                sizes[core] = ((61 if core == merge[1] else 20) + 24 * (core < 8)) * 1024
+            else:
+                sizes[core] = frame + (24576 if core < 8 else 0)
         for slot, (_, core) in enumerate(slots[:10]):
             if placement.receivers[t // 2][10 * (t % 2) + slot] != core:
                 raise ValueError("C2 Scan differs from FA placement")

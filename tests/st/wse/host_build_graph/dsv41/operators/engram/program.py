@@ -89,7 +89,7 @@ def build(platform="wsesim", *, build_dir):
 _LAYER_CORES = tuple(36 * (r % 4) + r // 4 for r in range(80))
 
 
-def engram_plan(inputs):
+def engram_plan(inputs, *, resident=False):
     """Pack one L14 generation of model data on its 80 HC owners."""
     codes, scales, gate = _prepare_weights(inputs)
     rows = tuple(_layer_rows(inputs))
@@ -103,8 +103,7 @@ def engram_plan(inputs):
         if rank < 4:
             parts.extend(field.tobytes() for field in rows[rank][1:])
         weights[core] = b"".join(parts)
-        # The directory follows the work slice at the next 128-byte boundary.
-        sizes[core] = (119808 if rank < 4 else 68608) + 4608
+        sizes[core] = (122 if rank < 4 else 72) * 1024 if resident else (124416 if rank < 4 else 73216)
     return weights, sizes
 
 
@@ -116,12 +115,14 @@ def active(inputs):
     return not image_mask(inputs).all()
 
 
-def graph_fields(inputs):
+def graph_fields(inputs, *, resident=False):
     columns = zip(*(row[0] for row in _layer_rows(inputs)), strict=True)
     fields = {"Engram.image_mask": dict.fromkeys(_LAYER_CORES, image_mask(inputs).astype("u1").tobytes())}
     for name, column in zip(
         ("windows", "multipliers", "buckets", "offsets", "count", "table_ids"), columns, strict=True
     ):
+        if resident and name in ("count", "offsets"):
+            continue
         fields["Engram." + name] = {core: data.tobytes() for core, data in zip(_LAYER_CORES[:4], column, strict=True)}
     return fields
 

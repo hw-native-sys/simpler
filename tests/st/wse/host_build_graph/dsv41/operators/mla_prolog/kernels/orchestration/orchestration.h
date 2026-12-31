@@ -180,13 +180,9 @@ inline const auto &bind_qr(MlaInputs &front, const std::array<unsigned, 64> &cor
 inline void bind_outputs(MlaInputs &f) {
     const auto &d = f.w.deployment;
     std::array<bool, 120> seen{};
+    hc_qa::bind_outputs(f.hc, f.norm, f.qa, f.coeff);
     for (unsigned r = 0; r < 80; ++r) {
-        const auto &frame = f.hc.frame[r];
-        using namespace hc_qa::compact;
         f.residual[r] = f.hc.x[r];
-        f.norm[r] = frame.slice(0, NORM, NORM + 1024);
-        f.qa[r] = frame.slice(0, QA, QA + 20480);
-        f.coeff[r] = frame.slice(0, COEFFICIENTS, COEFFICIENTS + 768);
         f.window[r] = f.w.window[receiver_index(r)];
     }
     for (unsigned r = 0; r < 64; ++r) {
@@ -253,6 +249,7 @@ inline void bind_graph(MlaInputs &f, const Row &row, const Residual *previous) {
     configure(f, C2);
     f.managed = row.managed;
     f.w.resident_norm = true;
+    f.w.byte_slots = true;
     f.w.compensated = row.variant.compensated_query();
     auto &d = f.w.deployment;
     auto owner = [](unsigned core) {
@@ -273,11 +270,11 @@ inline void bind_graph(MlaInputs &f, const Row &row, const Residual *previous) {
         f.workspace[o] = row.workspace("mla", c);
         ends[o] = workspace_bytes(o);
         if (ends[o] > f.workspace[o].nbytes()) throw std::invalid_argument("short MLA workspace");
-        if (o % 3 == 2) f.w.mask[o / 3] = row("K221.gather_mask", c);
+        if (!window_cache::receiver(o % 30)) f.w.mask[o / 3] = take(o, sizeof(uint32_t));
     }
     for (unsigned r = 0; r < 80; ++r) {
         const auto c = f.hc.cores[r];
-        f.hc.frame[r] = row("HCQA.work", c);
+        f.hc.frame[r] = take(owner(c), hc_qa::compact::FRAME_BYTES);
         if constexpr (Row::managed) f.w.packet[r] = take(owner(c), 132);
         else f.w.packet[r] = row("QANorm.packet", c);
         const auto j = receiver_index(r), receiver = d.cores[receiver_owner(j)];

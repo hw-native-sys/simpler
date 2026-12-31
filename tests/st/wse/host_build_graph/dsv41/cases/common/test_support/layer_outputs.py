@@ -330,7 +330,8 @@ def verify_indexer(binding):
     stages = binding.stages
     index = stages["index"]
     front = stages["mla"]
-    assert len(front["hc_work"]) == 80
+    if "hc_work" in front:
+        assert len(front["hc_work"]) == 80
     packets = front["roots"]["QANorm.packet"]
     assert len(packets) == 80
     for rank, ep in enumerate(packets):
@@ -340,22 +341,27 @@ def verify_indexer(binding):
     assert {ep.core for ep in qr} == set(front["pack_cores"])
     assert all(ep.nbytes == 10560 and ep.child == 0 for ep in qr)
 
-    records, rows = index["scan_q"], index["scan_w"]
-    assert records.keys() == rows.keys()
-    assert len(records) == len(index["record"]) == len({ep.core for ep in records.values()})
+    rows = index["scan_w"]
+    assert len(rows) == len({ep.core for ep in rows.values()})
+    if "scan_q" in index:
+        assert index["scan_q"].keys() == rows.keys()
+        assert len(rows) == len(index["record"])
+    else:
+        assert len(rows) == 120
     (result,) = index["result"]
     assert result.nbytes == 8 * 64
-    for (token, stripe), record in records.items():
-        weight = rows[token, stripe]
-        assert (record.child, record.core, record.nbytes) == (0, weight.core, 2176)
+    for (token, stripe), weight in rows.items():
+        if "scan_q" in index:
+            record = index["scan_q"][token, stripe]
+            assert (record.child, record.core, record.nbytes) == (0, weight.core, 2176)
+            assert record in index["record"]
         assert (weight.child, weight.nbytes) == (0, 64)
-        assert record in index["record"]
-        if record.core == result.core:
+        if weight.core == result.core:
             assert same_span(weight, result.slice(token * 64, 64))
         else:
             assert weight in index["wrow"]
         if "C1.fa" in stages["scan"]["roots"]:
-            assert record.core == physical_core_id(LI_GROUPS[token][stripe])
+            assert weight.core == physical_core_id(LI_GROUPS[token][stripe])
         np.testing.assert_array_equal(
             read(binding.worker, weight, "u1", (64,)), read(binding.worker, result.slice(token * 64, 64), "u1", (64,))
         )
@@ -363,7 +369,7 @@ def verify_indexer(binding):
     headers = stages["scan"]["headers"]
     assert len(headers) == 80
     assert all(header.nbytes == 2052 for header in headers)
-    return dict(planned_scan_members=120, active_post=len(records), weight_reductions=result.nbytes // 64)
+    return dict(planned_scan_members=120, active_post=len(rows), weight_reductions=result.nbytes // 64)
 
 
 def verify_candidate_pool(binding):
@@ -389,7 +395,7 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
     table = np.asarray(table, dtype="<u4").reshape(-1)
     values = np.asarray(pool, dtype="u1").reshape(-1, 320)
     dynamic = positions is not None
-    assert len(fields["fa_meta"]) == 80
+    owners = set()
     for token, group in enumerate(LI_GROUPS):
         if dynamic:
             header = np.asarray(positions[token]).view("<i4").reshape(-1)
@@ -400,8 +406,10 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
         for stripe, owner in enumerate(group[:10]):
             half, lane = divmod(stripe, 5)
             core = physical_core_id(owner)
-            meta = fields["fa_meta"][core]
-            assert (meta.child, meta.core, meta.nbytes) == (0, core, 64)
+            owners.add(core)
+            if "fa_meta" in fields:
+                meta = fields["fa_meta"][core]
+                assert (meta.child, meta.core, meta.nbytes) == (0, core, 64)
             if dynamic:
                 source = binding.headers[10 * token + stripe]
                 assert (source.child, source.core, source.nbytes) == (0, core, 2052)
@@ -432,4 +440,7 @@ def verify_c1_fetch(binding, layer, positions, pool, table):
             slots = table[chunk // 128].astype("i8") * 128 + chunk % 128
             rows = read(binding.worker, records, "u1", (cap, 320))
             np.testing.assert_array_equal(rows[: len(chunk)], values[slots])
-    return len(fields["fa_meta"])
+    assert len(owners) == 80
+    if "fa_meta" in fields:
+        assert set(fields["fa_meta"]) == owners
+    return len(owners)
