@@ -1,6 +1,6 @@
 # C2 cache writeback
 
-One single-Device root composes the Compressor, K and the original latest-record probe.
+One single-Device root composes the Compressor, K and optional distributed writeback.
 The Compressor writes four main-cache rows and supplies eight BF16 K64 shards directly in
 the K input allocations. Each shard has four valid rows and an initialized 124-row zero tail. K 132 uses eight Cores on the Device and one record owner.
 Fused K keeps the rotation angles in FP32 and selects the smaller
@@ -16,15 +16,12 @@ formats as [C2 Full](../../../layers/l2_c2_full/spec.md).
 | `delayed_index_writer` | Start 251, with the eighth local K writer delayed before publishing its replica. |
 
 The delayed case checks all eight copies of the split codes and scales,
-the latest-record probe, scan scores and selections. K62 probes the
-completed writes before K138. The [L2 regression](../../../layers/l2_c2_full/spec.md)
-checks the direct K132 to K138 dependency without the probe.
+scan scores and selections. As in the [L2 regression](../../../layers/l2_c2_full/spec.md),
+K138 reads the split replicas written by K132.
 
 In a double batch, K61 directly populates two separate K prefixes and forms the real
 second carry from the first projection. The two prefixes never share writable bytes.
-Each K publication completes before the 120-Block probe gathers the
-latest record on logical block 114. That read completes before the next
-batch writes the shared index pages.
+The two batches update disjoint cache rows.
 
 The three page maps are independent. Let `R` be 640 for `scan_top512`
 and 384 otherwise. All history and untouched slots compare exactly.
@@ -39,21 +36,14 @@ The caller may supply a permutation of all 120 physical owners as
 `30 * (owner // 30) + owner % 30`, where `owner = scope_owners[block]`.
 The compressor uses 80 interleaved projection sites. Four pool producers share
 the eight prefix sites. The remapped regression swaps owners 114 and 115,
-0 and 1, and 2 and 34. The latest record lands on Core 115.
-The distributed path calls the shared K record writer inside K62. It delivers each
-68-byte source once per receiver to the two local formats and drains before the probe.
-When the eight replica sites match the K132 Cores, each K132 writer binds the
-replica at its physical Core, even if the logical order differs. K62 only probes
-them. If a replica lies outside those Cores, K62 writes all eight replicas and
-synchronizes before probing. Each probe observes eight ordered groups of four
-spans with widths 64, 4, 64 and 4 bytes. The optional Scan waits for both the
-probe and the Q and Weight projections in the same invocation.
+0 and 1, and 2 and 34.
 
-The root owns one ordered set of 24 writable replica tensors for the whole chain.
-The probe resolves the last split and packed slots separately and reads four ranges
-per replica. Its eight or nine participants gather 136 bytes per replica owner.
-The K input roots also authorize the exact compressed prefixes. The second batch
-can reuse index rows only after the first probe completes.
+The root owns 24 writable replica tensors. When all eight replica sites
+match the K132 Cores, K132 writes the local replicas in place. Otherwise
+K62 broadcasts the records and writes all eight replicas. Scan reads the
+Post outputs and the split cache rows covered by the final score tile.
+A physical gap between nonconsecutive pages can cause a conservative
+TensorMap overlap. The graph check verifies the exact overlapping spans.
 
 ## Outputs
 
@@ -64,8 +54,21 @@ can reuse index rows only after the first probe completes.
 | `combined_k` | `[R/8,544]` | u8 |
 | `k_input_<batch>` | `[128,64]` on each of eight ranks | BF16 |
 | `records_<batch>` | `[4,68]` on the result owner | u8 |
-| `latest_<batch>` | `[16,68]` on the probe | u8 |
 | `key_rope_<batch>` | `[4,128]` for midpoints | BF16 |
 | `scan_q`, `scan_weights` | `[1,2176]`, `[1,32]` on all 120 owners | u8, BF16 |
 | `selected_positions` | Count plus 512 ordered indices on each of eight roots | int32 |
 | `scan_scores` | Live positions in each of 15 stripes per token | BF16 |
+
+## Distributed publication
+
+K62 uses 120 Blocks and Group 4. The record owner broadcasts to the
+eight replica owners in physical order. The source may also own a replica.
+Each writer stores two runs of split codes, split scales and packed
+codes and scales. The final group synchronization completes those stores.
+
+Each Block binds 12 U8 views and two scalar controls. All ranks consume
+the 12-byte role header in disjoint pieces. Active ranks read the
+broadcast table and use a local payload buffer. The source reads the
+K records and receivers update their notification state. Each writer
+binds eight outputs derived from the actual cache roots. The workspace
+occupies 1,152 bytes per Core.

@@ -382,12 +382,12 @@ def _entry_columns(query, kv, placements):
     hidden = tuple(30 * (k % 4) + 20 + k // 4 for k in range(40))
     yield "Window", m, u8, (256, 544), _WINDOW
     yield "layer_workspace", m, u8, None, _CORES
-    yield "compact", o, bf, (32, 512), _WINDOW
+    yield "compact", o, u8, (32768,), _WINDOW
     yield "slot_storage", i, u32, (8,), _WINDOW
     yield "K221.gather_mask", m, u32, (1,), tuple(c for c in _CORES if c not in _WINDOW)
     yield "HCQA.work", m, u8, (215040,), _DENSE
     yield "QANorm.packet", o, u8, (132,), _DENSE
-    yield "QKV.query", o, bf, (8, 512), queries
+    yield "QKV.query", o, u8, (8192,), queries
     yield "QKV.kv", m, u8, (70720,), hidden
     yield "Window.shard", o, u8, (136,), shards
     yield "MLA.hidden", o, u8, (2048,), hidden

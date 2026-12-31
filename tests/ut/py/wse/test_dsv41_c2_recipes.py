@@ -63,7 +63,7 @@ class C2Recipes(unittest.TestCase):
         import inspect  # noqa: PLC0415
         from unittest.mock import Mock  # noqa: PLC0415
 
-        from tests.st.wse.host_build_graph.dsv41.operators.k import program as key  # noqa: PLC0415
+        from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key  # noqa: PLC0415
 
         front_impl = full.mla_program.mla_children
         with (

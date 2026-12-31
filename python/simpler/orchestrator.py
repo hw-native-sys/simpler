@@ -42,7 +42,13 @@ import threading
 from collections.abc import Callable, Iterator, Sequence
 from typing import Any, NamedTuple, cast
 
-from _task_interface import _CompletionCallbackThread, _group_host_sources, _GroupArgsExpander, _RootTask
+from _task_interface import (
+    _CompletionCallbackThread,
+    _group_host_sources,
+    _GroupArgsExpander,
+    _HostCopyUnconfirmed,
+    _RootTask,
+)
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from ._callable_args import bind_arguments
@@ -1451,6 +1457,7 @@ class Orchestrator:
                 ranges.append((context.buffers[spec.name], begin - position, begin - absolute, stop - begin))
             position += spec.nbytes
         host = self._worker.create_buffer(size)
+        defer_close = False
         try:
             if writing:
                 host.shm.buf[:size] = data
@@ -1460,9 +1467,13 @@ class Orchestrator:
                 else:
                     self.copy_from(host, device, dst_offset=host_offset, src_offset=device_offset, nbytes=count)
             return None if writing else bytes(host.shm.buf[:size])
+        except _HostCopyUnconfirmed:
+            # Worker.close owns this private buffer until the peer has drained.
+            defer_close = True
+            raise
         finally:
-            # Control copies have finished and this private staging buffer was never submitted.
-            self._worker._close_owned_buffer(host, host.identity)
+            if not defer_close:
+                self._worker._close_owned_buffer(host, host.identity)
 
     def create_worker_chip_region(self, *, worker_id: int | WorkerTopology, payload_bytes: int, counter_bytes: int):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""

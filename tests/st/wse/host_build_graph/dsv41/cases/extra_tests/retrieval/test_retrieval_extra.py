@@ -28,7 +28,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_valida
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.sparse_attn.reuse_audit import check_scan_headers
 from tests.st.wse.host_build_graph.dsv41.cases.operators.retrieval import golden
 from tests.st.wse.host_build_graph.dsv41.cases.operators.retrieval import inputs as samples
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import RetrievalMode
 

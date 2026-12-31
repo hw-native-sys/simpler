@@ -9,12 +9,18 @@ All seven attend to 8 + n + 7 keys, including the last valid query. Logical
 
 - History uses K231, K18, K20 and K221. It updates n records of the
   private UINT8[256,544] window. The other records are preserved.
-  Before the first task, each layer prepares one K221 exchange for
-  History (4n shards) and one for Query (28 shards). Each shard is 136 B.
+  Each layer prepares separate K221 exchanges for History and Query.
+  Each exchange gathers 32 shards of 136 bytes. K20 writes 4n live
+  History shards and 28 live Query shards. K221 reads those shards
+  and fills the remaining gather positions from each source's pre-zeroed
+  workspace. Only the live prefixes are applied to the Window.
   Submission uses these two separate tables. Replay refreshes both
   tables and preserves the notification counters. Both K221 submissions use
   the same window view. Query replication waits for history replication
-  while K201 can start as soon as its activation is ready.
+  while K201 can start as soon as its activation is ready. K201 uses
+  group 1, independently of the shared group 4 of the two replications.
+  The local Query and gathered Query use U8[8192] and U8[32768] records
+  containing the original 8 and 32 rows of 512 BF16 values.
 - K201 reads X and pre_mix. K229 feeds the query stage, which writes seven temporary records outside that prefix.
   K134 publishes on Group 2 and runs 19 reduction rounds on each of
   Groups 32 through 47. The two PAD half-head groups still participate.

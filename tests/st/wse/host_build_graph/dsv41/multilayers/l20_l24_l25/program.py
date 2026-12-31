@@ -160,10 +160,10 @@ def _tail_groups(placements):
 def _specs(start):
     """The two searches share page words. Each has its own result and scan stripe pages."""
     i, m, o = Tag.INPUT, Tag.INOUT, Tag.OUTPUT_EXISTING
-    u, b, f, w = T.UINT8, T.BFLOAT16, T.FLOAT32, T.UINT32
+    u, f, w = T.UINT8, T.FLOAT32, T.UINT32
     yield "Window", m, u, (256, 544)
     yield "layer_workspace", m, u, ()
-    yield "compact", o, b, (32, 512)
+    yield "compact", o, u, (32768,)
     yield "QANorm.packet", o, u, (132,), 256
     yield "MLA.hidden", o, u, (2048,)
     yield "MLA.qr", o, u, (10560,), 10624
@@ -197,7 +197,7 @@ def _specs(start):
     yield "C1.rotation", i, f, (64,)
     yield "C1.sin", i, f, (8, 64)
     yield "C1.cos", i, f, (8, 64)
-    yield "K.workspace", m, b, (17 * 512,)
+    yield "K.workspace", m, u, (17 * 1024,)
 
     pages = (start + 135) // 128
     yield "Cache.split_k", m, u, (128 * pages, 64)

@@ -104,7 +104,6 @@ def reference(inputs):
         expected[f"records_{batch}"] = records[None, :, :]
         shards = normalized.reshape(4, 8, 64).transpose(1, 0, 2)
         expected[f"k_input_{batch}"] = np.pad(shards, ((0, 0), (0, 124), (0, 0)))
-        expected[f"latest_{batch}"] = np.broadcast_to(records[-1], (1, 16, 68))
     expected["compressed_pool"] = pool[None]
     for name in ("split_k", "split_s", "combined_k"):
         expected[name] = np.broadcast_to(caches[name], (8, *caches[name].shape))

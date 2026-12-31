@@ -41,17 +41,18 @@ extern "C" void kernel_entry(int64_t *args) {
     group.sync();
     const auto &frame = *reinterpret_cast<const Tensor *>(args[1]);
     auto *ws = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
-    const bool receiver = args[4];
+    const bool receiver = args[4] == 1;
     const auto &delivery = *reinterpret_cast<const Tensor *>(args[2]);
     const auto *remote = reinterpret_cast<const uint8_t *>(delivery.buffer.addr + delivery.start_offset);
-    const auto &hdr = *reinterpret_cast<const QrHeader *>(receiver ? ws + HeaderOff : remote);
+    const auto *hdr = receiver ? reinterpret_cast<const QrHeader *>(ws + HeaderOff) : nullptr;
+    const bool query = receiver ? hdr->is_query : *reinterpret_cast<const uint32_t *>(remote);
+    const auto *gather = args[4] == 2 ? ws : ws + GatherTblOff;
     if (pe == 0) {
-        const auto *g_grp = reinterpret_cast<const wse::CollectiveGroup<80> *>(ws + GatherTblOff);
+        const auto *g_grp = reinterpret_cast<const wse::CollectiveGroup<80> *>(gather);
         constexpr size_t GBufOff = (sizeof(wse::CollectiveGroup<80>) + 3u) & ~3u;
-        const auto *g_bufs =
-            reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(ws + GatherTblOff + GBufOff);
+        const auto *g_bufs = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(gather + GBufOff);
         wse::gather(args, *g_grp, *g_bufs, GatherPayload);
-        if (hdr.is_root) {
+        if (receiver && hdr->is_root) {
             const auto *perm = ws + PermOff;
             const uint8_t *src = ws + RootDstOff;
             uint8_t *dst = ws + RootReorderedOff;
@@ -67,7 +68,7 @@ extern "C" void kernel_entry(int64_t *args) {
                 );
             }
         }
-        if (hdr.is_query) {
+        if (query) {
             const auto *b_grp = reinterpret_cast<const wse::CollectiveGroup<64> *>(ws + BcastTblOff);
             constexpr size_t BBufOff = (sizeof(wse::CollectiveGroup<64>) + 3u) & ~3u;
             const auto *b_bufs =
@@ -77,7 +78,7 @@ extern "C" void kernel_entry(int64_t *args) {
     }
     pipe_sync();
     block.sync();
-    if (receiver && hdr.is_query && hdr.managed) {
+    if (receiver && query && hdr->managed) {
         const auto &out = *reinterpret_cast<const Tensor *>(args[2]);
         constexpr uint32_t Chunk = BcastPayload / 4u;
         wse::detail::tile_copy(

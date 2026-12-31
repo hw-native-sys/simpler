@@ -27,7 +27,8 @@ Indexer Post records consumed by Scan. The chain retains observed weight
 rows, candidate lists and selection replicas. Each layer reserves its
 16 Attention results for WO. The three-layer test reads fetched records
 and lengths on both halves. The single Combine case needs neither.
-K shapes and pads its projection inside typed BF16 workspace.
+K pads its BF16 projection in a 17 KiB byte workspace per Core. The compressor
+and K132 use slices of the same root for the live prefix and the full tile.
 MLA reserves the projected
 Query, KV reduction record and Window shard in its workspace. FFN assigns
 the HC outputs for Gate and Combine on the HC owner's Core. Each K136
@@ -40,15 +41,15 @@ with the corresponding half of the packed shared expert result. WO/HC allocates 
 results, projection scratch and attention views within the remaining
 per-Core workspace. Physical remapping changes column participation and
 can change the count. The direct path has no scalars or injected SRAM
-pool arguments. The table counts all Blocks in the default deployment,
+pool arguments. The table counts Blocks in both deployments,
 including sender-only Blocks.
 
-| Layer | Tasks | Blocks | Producer and consumer |
-| ----- | ----: | -----: | --------------------- |
-| L20 | 23 | 1952 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 21 | 1864 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 17 | 1480 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 61 | 5296 | One Host submission, one Device dispatch and one final wait |
+| Layer | Tasks | Default blocks | Remapped blocks | Producer and consumer |
+| ----- | ----: | -------------: | --------------: | --------------------- |
+| L20 | 23 | 1952 | 2012 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1864 | 1916 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1480 | 1528 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 5296 | 5456 | One Host submission, one Device dispatch and one final wait |
 
 | Producer and data | Producer device layout | Consumer and access method |
 | ----------------- | ---------------------- | -------------------------- |

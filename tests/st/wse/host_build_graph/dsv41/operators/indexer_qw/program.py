@@ -21,14 +21,14 @@ from simpler.wse import SramBinding
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
-from ..q import program as q
-from ..weights import program as weights
+from ..indexer_head_weights import program as weights
+from ..indexer_q import program as q
 
 # ── Program Build ─────────────────────
 
 
 def index_children(*, build_dir, mixed=False, fused_q=False, compiled=None):
-    """Build QB and Post with the same five slots. Mixed graphs bind the fused path to K249."""
+    """Build QB and Post with the same signature. Mixed graphs bind the fused path to K249."""
     root = Path(build_dir)
     result = [
         (130, q.build_core(build_dir=root / "q", fused_q=fused_q, compiled=compiled)),

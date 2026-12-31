@@ -201,10 +201,12 @@ bool MpiDirectTransportHub::enqueue(
         try {
             send_fd();
         } catch (...) {
-            const auto &queued = outbound_.back().frame;
-            route_it->second.staging_replies.erase(
-                remote_l3::decode_frame_header(queued.data(), queued.size()).sequence
-            );
+            if (staging_timeout_s > 0.0) {
+                const auto &queued = outbound_.back().frame;
+                route_it->second.staging_replies.erase(
+                    remote_l3::decode_frame_header(queued.data(), queued.size()).sequence
+                );
+            }
             outbound_.pop_back();
             throw;
         }
@@ -551,13 +553,18 @@ bool MpiDirectTransport::try_submit_staging_import(
 
 int32_t MpiDirectTransport::poll_staging_reply(uint64_t token) { return hub_->poll_staging_reply(worker_id_, token); }
 
-void MpiDirectTransport::submit_frame(const std::vector<uint8_t> &frame) {
+void MpiDirectTransport::submit_frame(const std::vector<uint8_t> &frame) { submit_control_import(frame, {}); }
+
+void MpiDirectTransport::submit_control_import(
+    const std::vector<uint8_t> &frame, const std::function<void()> &send_fd
+) {
     if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
     if (progress_active_.load(std::memory_order_acquire)) {
         throw std::logic_error("MpiDirectTransport: progress command is active");
     }
     auto decoded = remote_l3::decode_frame(frame);
-    hub_->enqueue(worker_id_, outbound_tag(decoded.header.frame_type), frame, runtime_timeout_s_);
+    if (!hub_->enqueue(worker_id_, outbound_tag(decoded.header.frame_type), frame, runtime_timeout_s_, 0.0, send_fd))
+        throw std::runtime_error("MpiDirectTransport: no outbound frame credit");
 }
 
 bool MpiDirectTransport::try_submit_lease_frame(const std::vector<uint8_t> &frame) {

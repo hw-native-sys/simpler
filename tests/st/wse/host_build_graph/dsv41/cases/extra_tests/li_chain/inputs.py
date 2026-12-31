@@ -13,9 +13,9 @@ import numpy as np
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import bf16_bits
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.index_projection import k_sylvester as sylvester
-from tests.st.wse.host_build_graph.dsv41.cases.operators.q.inputs import make_deployment_inputs
-from tests.st.wse.host_build_graph.dsv41.operators.q.program import default_plan
-from tests.st.wse.host_build_graph.dsv41.operators.q.program import make_q_inputs as q_make_inputs
+from tests.st.wse.host_build_graph.dsv41.cases.operators.indexer_q.inputs import make_deployment_inputs
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q.program import default_plan
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q.program import make_q_inputs as q_make_inputs
 
 
 def make_inputs(case="li_chain"):

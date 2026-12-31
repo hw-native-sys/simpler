@@ -72,6 +72,11 @@ class HostSharedMemory(SharedMemory):
             backing.release()
             self._export_count -= 1
 
+    def block_new_exports(self) -> None:
+        """Stop new views while a failed peer copy retains its existing pin."""
+        with self._export_lock:
+            self._closing = True
+
     def seal(self) -> None:
         """Reject live exports before permanently closing new export admission."""
         seal_host_mappings((self,))

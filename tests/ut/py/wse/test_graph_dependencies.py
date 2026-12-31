@@ -20,6 +20,25 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_depende
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.dispatch_counts import capture_counts, single_dispatch
 
 
+def _window_shards(ids):
+    return [
+        dict(
+            pred=ids["cache"],
+            succ=ids["window"],
+            source="tensormap",
+            tensor_id=str(i),
+            producer_shape=[136],
+            consumer_shape=[136],
+            producer_start_offset="0",
+            consumer_start_offset="0",
+            consumer_dtype="UINT8",
+            consumer_strides=[1],
+            producer_strides=[1],
+        )
+        for i in range(32)
+    ]
+
+
 @pytest.fixture
 def captured_graph(tmp_path):
     def write(q_kernel=17, extra_edges=()):
@@ -77,11 +96,11 @@ def captured_graph(tmp_path):
                 ("q", "query", "explicit"),
                 ("query", "join", "explicit"),
                 ("kv", "cache", "explicit"),
-                ("cache", "window", "explicit"),
                 ("window", "join", "explicit"),
                 *extra_edges,
             )
         ]
+        edges.extend(_window_shards(ids))
         path = tmp_path / "deps.json"
         path.write_text(json.dumps({"runtime": "host_build_graph", "tasks": tasks, "edges": edges}))
         return path, ids
@@ -141,9 +160,37 @@ def test_window_rejects_explicit_query_wait(captured_graph):
         assert_front_branch_independence(path)
 
 
-def test_window_allows_tensor_dependency(captured_graph):
+def test_window_rejects_unrelated_tensor_wait(captured_graph):
     path, _ = captured_graph(extra_edges=(("query", "window", "tensormap"),))
-    assert_front_branch_independence(path)
+    with pytest.raises(AssertionError, match="K221"):
+        assert_front_branch_independence(path)
+
+
+def test_window_requires_all_shards(captured_graph):
+    path, ids = captured_graph()
+    doc = json.loads(path.read_text())
+    doc["edges"] = [e for e in doc["edges"] if e["succ"] != ids["window"]]
+    shards = _window_shards(ids)
+    for edges in (
+        shards,
+        [dict(pred=ids["cache"], succ=ids["window"], source="explicit")],
+        shards[:-1],
+        [*shards[:-1], shards[0]],
+        [*shards[:-1], dict(shards[-1], consumer_start_offset="1")],
+    ):
+        path.write_text(json.dumps(dict(doc, edges=doc["edges"] + edges)))
+        if edges is shards:
+            assert_front_branch_independence(path)
+        else:
+            with pytest.raises(AssertionError, match="shard"):
+                assert_front_branch_independence(path)
+
+
+@pytest.mark.parametrize("direction", [("projection", "hidden"), ("hidden", "projection")])
+def test_shared_norm_readers_are_independent(captured_graph, direction):
+    path, _ = captured_graph(extra_edges=((*direction, "tensormap"),))
+    with pytest.raises(AssertionError, match="unexpected ancestor path"):
+        assert_front_branch_independence(path)
 
 
 @pytest.fixture
@@ -151,9 +198,18 @@ def index_graph():
     ids = {k: f"task-{k}" for k in (229, 18, 20, 60, 131, 132, 226, 216, "qb", "post")}
     edges = [
         dict(pred=ids[a], succ=ids[b], source="explicit")
-        for a, b in ((131, 216), ("qb", 216), (216, "post"), (131, "post"), ("qb", "post"), (60, 132))
+        for a, b in ((226, "qb"), (131, "post"), ("qb", "post"), (60, 132))
     ]
     return ids, edges
+
+
+@pytest.mark.parametrize("producer", [131, "qb"])
+def test_index_post_rejects_only_indirect_input(index_graph, producer):
+    ids, edges = index_graph
+    edges[:] = [e for e in edges if (e["pred"], e["succ"]) != (ids[producer], ids["post"])]
+    edges.extend(dict(pred=ids[a], succ=ids[b], source="explicit") for a, b in ((producer, 216), (216, "post")))
+    with pytest.raises(AssertionError, match="Post"):
+        assert_index_dependencies(ids, edges)
 
 
 @pytest.mark.parametrize("producer", [131, "qb"])
@@ -169,7 +225,9 @@ def test_index_post_requires_direct_producers(index_graph, producer):
         assert_index_dependencies(ids, edges)
 
 
-@pytest.mark.parametrize("source,target", [(132, 131), (18, "qb"), (131, 20), (60, 18), (229, 226)])
+@pytest.mark.parametrize(
+    "source,target", [(131, 216), ("qb", 216), (216, "post"), (132, 131), (18, "qb"), (131, 20), (60, 18), (229, 226)]
+)
 @pytest.mark.parametrize("kind", ["explicit", "tensormap"])
 def test_rejects_serialized_index_branches(index_graph, source, target, kind):
     ids, edges = index_graph

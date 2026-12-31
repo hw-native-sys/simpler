@@ -258,7 +258,9 @@ Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 | `remote_export` / `remote_import` / `remote_release_import` | Share a bounded window between children in the same POSIX shared memory namespace. See [remote buffer ownership](../../direct-mpi/buffers.md#resident-remote-buffers) for access and lifetime rules. |
 
 For [Direct MPI copies](../../direct-mpi/buffers.md), use Host and device
-buffers from the same Worker.
+buffers from the same Worker. Local copies can share the Host backing with
+the L2 rank. If completion is unconfirmed, leave the Buffer and its aliases
+untouched until the Worker confirms peer cleanup. Retry close if necessary.
 
 A partial update names the **whole allocation plus an offset** — `copy_to(dev, src,
 dst_offset=32, nbytes=16)`. A handle rebuilt at `base + 32` is not an interior view of that

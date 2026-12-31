@@ -29,7 +29,7 @@ from ..hc_qa.program import (
     physical_core_words,
     placement_override,
     preparation,
-    resident_dependencies,
+    wait_for_resident_inputs,
 )
 
 TOKENS = 8
@@ -162,9 +162,7 @@ def deploy(worker, inputs, *, owners=None, placement=None, lookup_outputs=False,
         if isinstance(source, dict):
             x = source["endpoints"]
             if not source.get("host_initialized"):
-                deps = resident_dependencies({"x": source})
-                if deps:
-                    args.add_dep(*deps)
+                wait_for_resident_inputs({"x": source})
             for ep, c in zip(x, cores, strict=True):
                 if ep.core != c or ep.nbytes != 4096:
                     raise ValueError("Engram requires a local residual")

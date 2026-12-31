@@ -646,8 +646,8 @@ inline unsigned physical_row(const Plan &plan, const uint32_t *pages, unsigned i
     const auto page = id / 16;
     if (page < plan.first_page || page - plan.first_page >= plan.page_count) __builtin_trap();
     const uint64_t row = uint64_t(pages[page - plan.first_page]) * 128 + (id % 16) * 8;
-    if (row + n > plan.cache_rows) __builtin_trap();
-    return static_cast<unsigned>(row);
+    if (row < plan.first_cache_row || row + n > plan.cache_rows) __builtin_trap();
+    return static_cast<unsigned>(row) - plan.first_cache_row;
 }
 
 inline void pad(uint8_t *codes, uint8_t *scales, unsigned rows, unsigned pe) {

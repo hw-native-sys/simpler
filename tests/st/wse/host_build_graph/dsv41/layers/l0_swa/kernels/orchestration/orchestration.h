@@ -47,10 +47,10 @@ inline void orchestrate(const Groups &graph, Fields &fields, bool use_engram) {
     if (use_engram) engram::orchestrate(graph, fields.lookup);
     auto &front = fields.front;
     fields.fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fields.fa));
-    const auto visible = mla_prolog::orchestrate(graph, front);
+    mla_prolog::orchestrate(graph, front);
     // K134 waits for both the gathered queries and this layer's newly replicated window.
     fields.fa.window = front.window;
-    sparse_attn::orchestrate(graph, fields.fa, visible);
+    sparse_attn::orchestrate(graph, fields.fa);
     ffn::orchestrate_tail(graph, fields.tail, front.rotation, front.residual, front.coeff, fields.fa.result);
 }
 

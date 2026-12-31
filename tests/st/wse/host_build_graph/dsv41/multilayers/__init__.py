@@ -117,8 +117,8 @@ def write_variants(out, variants):
             (244, f"ffn::kernel_id(ffn::graph_projection({name}.compensated_ffn))"),
             (17, f"window_qkv::kernel_id({name}.compensated_query())"),
             (134, f"sparse_attn::kernel_id({name}.reuse_attention())"),
-            (130, f"q::kernel_id({name}.fused_index())"),
-            (132, f"k::kernel_id({name}.fused_index())"),
+            (130, f"indexer_q::kernel_id({name}.fused_index())"),
+            (132, f"indexer_k::kernel_id({name}.fused_index())"),
         ):
             if slot in ids:
                 print(f"static_assert({selector} == {ids[slot]});", file=out)

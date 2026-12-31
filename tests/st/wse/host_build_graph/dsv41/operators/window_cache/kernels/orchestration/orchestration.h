@@ -109,12 +109,25 @@ struct Span {
     unsigned begin = layout::Representative;
     unsigned end = layout::Representative + 4;
     bool writable = false;
+    const Tensor *source = nullptr;
+    bool padding = false;
+    unsigned table_offset = 0;
 };
 
 // ── Leaf Tasks ────────────────────────
 
+// Native FP32 inputs and byte-addressed records have the same eight physical rows.
+inline Tensor input_row(const Tensor &field, unsigned row, uint32_t floats) {
+    if ((field.dtype != DataType::UINT8 && field.dtype != DataType::FLOAT32) || !field.is_contiguous ||
+        field.nbytes() != 8 * floats * sizeof(float))
+        throw std::invalid_argument("invalid Window Cache input rows");
+    const uint32_t width = floats * sizeof(float) / get_element_size(field.dtype);
+    const uint32_t elements = 8 * width;
+    return field.reshape(&elements, 1).slice(0, row * width, (row + 1) * width);
+}
+
 // K20 reads K18 sums and writes one 136-byte shard per writer for K221.
-inline TaskId compute(
+inline void compute(
     const Fields &fields, const std::array<Tensor, 32> &sums, const std::array<Tensor, 32> &rotations,
     const std::array<Tensor, 32> &gamma
 ) {
@@ -131,8 +144,28 @@ inline TaskId compute(
         v = {sums[rank], rotations[rank], gamma[rank], fields.shard[fields.deployment.shard_index(rank)]};
 
         auto &op = computation[rank];
-        op.add_input(v[0], v[1], v[2]);
-        op.add_output(v[3]);
+        const unsigned row = rank / 4;
+        if (row < fields.valid_rows) {
+            v[0] = input_row(sums[rank], row, 512);
+            if (rank % 4 == 3) {
+                v[1] = input_row(rotations[rank], row, 64);
+                op.add_input(v[0], v[1]);
+            } else if (v[0].dtype == v[1].dtype) {
+                const unsigned half = v[0].shapes[0] / 2;
+                v[1] = v[0].slice(0, half, 2 * half);
+                v[0] = v[0].slice(0, 0, half);
+                op.add_input(v[0], v[1]);
+            } else {
+                // Fixed byte sums with native FP32 rotation have no second FP32 read on these ranks.
+                op.add_input(v[0]);
+                op.add_no_dep(v[1]);
+            }
+            op.add_input(v[2]);
+            op.add_output(v[3]);
+        } else {
+            // Fixed prefix launches retain the four descriptors. K20 returns before any tensor access.
+            op.add_no_dep(v[0], v[1], v[2], v[3]);
+        }
         const float epsilon = fields.epsilon;
         uint32_t bits;
         std::memcpy(&bits, &epsilon, sizeof(bits));
@@ -143,22 +176,21 @@ inline TaskId compute(
     }
     CoreTaskArgs compute;
     compute.launch_spec.set_block_num(computation.size());
-    auto task = rt_submit_wse_task(20, compute, prepare);
+    rt_submit_wse_task(20, compute, prepare);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
-    return task.task_id();
 }
 
 inline void prepare_exchange(const Fields &args, std::array<Span, 120> &spans);
 
 // K221 synchronizes all 120 owners in group 4. The 80 receivers update the
 // eight requested slots in place. FA may read them only after K221 completes.
-inline void replicate(const Groups &graph, const Fields &args, TaskId shards) {
+inline void replicate(const Groups &graph, const Fields &args) {
     std::array<Span, 120> spans{};
     prepare_exchange(args, spans);
     const auto group = args.replica_group;
     const auto valid_rows = args.valid_rows;
     std::vector<CoreTaskArgs> replicas(120);
-    std::vector<std::array<Tensor, 3>> views(120);
+    std::vector<std::array<Tensor, 4>> views(120);
     std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -172,23 +204,42 @@ inline void replicate(const Groups &graph, const Fields &args, TaskId shards) {
         auto &v = views[slot];
         auto &op = replicas[slot];
         const auto &ws = args.workspace[slot];
-        // Non-receivers borrow a flag and mask. Only gather relays need
-        // writable scratch or counters in the third argument.
+        const auto &span = spans[slot];
+        const auto *source = span.source;
         if (receiver(local)) {
-            v = {args.window[receiver_idx], args.slots[receiver_idx], ws};
+            v[0] = args.window[receiver_idx];
+            const auto &slots = args.slots[receiver_idx];
+            v[1] = slots.slice(0, 0, valid_rows * sizeof(uint32_t) / get_element_size(slots.dtype));
+            // A receiver without a shard reads its broadcast table in the fourth slot.
+            constexpr auto end = layout::BcastTblOff + sizeof(layout::Table<20>);
+            v[2] = ws.slice(0, 0, source ? end : layout::BcastTblOff);
+            v[3] = source ? *source : ws.slice(0, layout::BcastTblOff, end);
+            op.add_inout(v[0]);
         } else {
-            v = {
-                ws.slice(0, layout::ReceiveFlag, layout::WorkspaceBytes), args.mask[slot / 3],
-                ws.slice(0, spans[slot].begin, spans[slot].end)
-            };
+            v[0] = ws.slice(0, layout::ReceiveFlag, layout::WorkspaceBytes);
+            v[1] = args.mask[slot / 3];
+            if (span.padding) {
+                // A relay's scratch-to-header span already contains its zero source.
+                if (span.begin <= layout::DummySrcOff) {
+                    v[2] = ws.slice(0, span.begin, span.table_offset);
+                    v[3] = ws.slice(0, span.table_offset, span.end);
+                } else {
+                    v[2] = ws.slice(0, span.begin, span.end);
+                    v[3] = ws.slice(0, layout::DummySrcOff, layout::DummySrcOff + layout::ShardBytes);
+                }
+            } else {
+                // Sync-only participants read the two halves of is_rep separately.
+                const auto mid = layout::Representative + 2;
+                v[2] = ws.slice(0, span.begin, source ? span.end : mid);
+                v[3] = source ? *source : ws.slice(0, mid, span.end);
+            }
+            op.add_input(v[0]);
         }
-
-        if (receiver(local)) op.add_inout(v[0]);
-        else op.add_input(v[0]);
         op.add_input(v[1]);
-        if (receiver(local) || spans[slot].writable) op.add_inout(v[2]);
+        if (receiver(local) || span.writable) op.add_inout(v[2]);
         else op.add_input(v[2]);
-        op.add_scalar(group, window_cache::receiver(local) ? 1u : 0u, valid_rows);
+        op.add_input(v[3]);
+        op.add_scalar(group, unsigned(receiver(local)), valid_rows);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&op);
     }
@@ -196,10 +247,16 @@ inline void replicate(const Groups &graph, const Fields &args, TaskId shards) {
     replicate.launch_spec.set_block_num(replicas.size());
     replicate.launch_spec.set_require_sync_start(true);
     graph(group, members, true);
-    // The gather tables carry the 32 shard offsets outside the Block argument list.
-    replicate.set_dependencies(&shards, 1);
     rt_submit_wse_task(221, replicate, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
+}
+
+inline void update(
+    const Groups &graph, const Fields &fields, const std::array<Tensor, 32> &sums,
+    const std::array<Tensor, 32> &rotations, const std::array<Tensor, 32> &gamma
+) {
+    compute(fields, sums, rotations, gamma);
+    replicate(graph, fields);
 }
 
 template <size_t N>
@@ -294,6 +351,10 @@ Exchange::plan_gathers(const Fields &args, std::array<Span, 120> &spans, std::ar
             const auto &shard = args.shard[args.deployment.shard_index(4 * local + ret)];
             if (shard.dtype != DataType::UINT8 || !shard.is_contiguous || shard.nbytes() != L::ShardBytes)
                 throw std::invalid_argument("invalid cache shard");
+            auto &span = spans[src_slot];
+            if (span.source || span.padding) throw std::invalid_argument("duplicate Window Cache source");
+            span.padding = local >= args.valid_rows;
+            if (!span.padding) span.source = &shard;
             writer_slots[local] = static_cast<unsigned>(src_slot);
             const auto win = rt_wse_local_sram(src);
             shard_offs[local] = frame_offset(
@@ -303,6 +364,7 @@ Exchange::plan_gathers(const Fields &args, std::array<Span, 120> &spans, std::ar
                     shard_offs[local], L::ShardBytes, ws_offs[src_slot], args.workspace[src_slot].nbytes()
                 ))
                 throw std::invalid_argument("invalid Window Cache shard");
+            if (span.padding) shard_offs[local] = ws_offs[src_slot] + L::DummySrcOff;
         }
         unsigned rep = 120;
         for (unsigned local = 0; local < 8; ++local) {
@@ -365,7 +427,8 @@ Exchange::plan_gathers(const Fields &args, std::array<Span, 120> &spans, std::ar
                     if (req.counter_count) span.begin = L::NotifyOff + ret * L::GatherNotifyStride;
                     if (req.scratch_bytes) span.begin = L::GatherScratchOff;
                     span.writable = req.counter_count || req.scratch_bytes;
-                    span.end = L::GatherTblBaseOff + ret * L::GatherTblStride + sizeof(L::Table<N>);
+                    span.table_offset = L::GatherTblBaseOff + ret * L::GatherTblStride;
+                    span.end = span.table_offset + sizeof(L::Table<N>);
                 }
                 bufs[i] = {
                     src_off_vec[i],

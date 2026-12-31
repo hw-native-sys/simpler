@@ -104,13 +104,14 @@ def _check_full_entry(binding, root, inputs, placement, remap):
         (meta, DataType.UINT64, (8,), 64, 8, TensorArgType.INPUT),
         (meta + 80, DataType.FLOAT32, (128,), 512, 4, TensorArgType.INPUT),
     ):
+        encoded = remap or first == 200
         for slot in range(first, first + 80):
             field = root.tensor(slot)
             address, length = native_span(field)
             assert length == size and address % align == 0 and root.tag(slot) == tag
-            assert DataType(field.dtype) == (DataType.UINT8 if remap else scalar)
-            assert tuple(field.shapes) == ((size,) if remap else shape)
-        if remap:
+            assert DataType(field.dtype) == (DataType.UINT8 if encoded else scalar)
+            assert tuple(field.shapes) == ((size,) if encoded else shape)
+        if encoded:
             field = root.tensor(first)
             strides = (512, 1) if first == 200 else (1,)
             typed = Tensor(field.buffer, field.byte_offset, shape, strides, scalar)
@@ -271,7 +272,7 @@ def _check_dispatch(binding, inputs, path, placements=None):
         key = SimpleNamespace(
             device_ids=binding.device_ids, cores=tuple(range(8)), outputs=cache, targets=cache["targets"]
         )
-        check_index_publication(kernels, rounds, tasks, key, expected[229])
+        check_index_publication(kernels, rounds, tasks, key, expected[229], layer_barrier=True)
     epochs = defaultdict(set)
     for barrier in rounds:
         assert barrier["complete"]

@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Compose native public producers and the original ordered latest-row consumer."""
+"""Read the final paged cache, projection and Scan outputs."""
 
 import numpy as np
 

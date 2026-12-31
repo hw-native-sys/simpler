@@ -9,12 +9,13 @@
 
 """Byte boundaries of four-PE region gathers."""
 
+import json
 from pathlib import Path
 
 import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import ChipCallable, DataType, TaskArgs
+from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs
 from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -40,7 +41,7 @@ def producer_entry(platform, directory, exchange):
     for i in range(stage.scalar_count()):
         args.add_scalar(stage.scalar(i))
     core = indexer_exchange.build_core(platform, build_dir=directory / "exchange")
-    source = Path(__file__).parents[3] / "operators/k/kernels/orchestration/orchestration.cpp"
+    source = Path(__file__).parents[3] / "operators/indexer_k/kernels/orchestration/orchestration.cpp"
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=directory)
     chip = ChipCallable.build(
         platform=platform,
@@ -53,7 +54,8 @@ def producer_entry(platform, directory, exchange):
     return chip, args
 
 
-def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform):
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform, broadcast):
     (device,) = st_device_ids
     payload = bytes(range(256)) * 3
     expected = bytearray([0xA5] * 1600)
@@ -82,10 +84,18 @@ def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform):
         for start, offset, size in spans:
             expected[offset : offset + size] = payload[start : start + size]
             moves.append((Endpoint(source + start, size, 0, 0, device), Endpoint(target + offset, size, 0, 36, device)))
+        if broadcast:
+            moves = [(moves[1][0], moves[1][1], Endpoint(target + 519, 508, 0, 36, device))]
+            expected[:] = bytes([0xA5]) * len(expected)
+            expected[5:513] = expected[519:1027] = payload[3:511]
         with SramBinding(worker) as batch:
             batch.callback(memory.free_local, (source, target))
             batch.input(source.tensor((len(payload),), DataType.UINT8), child=0, core=0, address=source, data=payload)
-            exchange = indexer_exchange.prepare(batch, moves, device_ids=(device,), kernel=1, group=0)
+            with pytest.raises(ValueError, match="overlap"):
+                indexer_exchange.prepare(batch, [*moves, moves[0]], device_ids=(device,), kernel=1, group=0)
+            exchange = indexer_exchange.prepare(
+                batch, moves, device_ids=(device,), kernel=1, group=0, members=((0, 0), (0, 36), (0, 119))
+            )
         try:
             chip, args = producer_entry(st_platform, tmp_path, exchange)
             entry = worker.register(chip)
@@ -93,5 +103,42 @@ def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform):
             batch.wait(run, timeout=300)
             worker.unregister(entry)
             assert read(worker, target, len(expected)) == expected
+        finally:
+            batch.close()
+
+
+def test_bf16_exchange_with_sync_only_core(tmp_path, st_device_ids, st_platform):
+    (device,) = st_device_ids
+    members = ((0, 0), (0, 36), (0, 119))
+    payload = bytes(range(128))
+    dtype = DataType.BFLOAT16
+    with Worker(WorkerSpec(2, device_id=device), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        memory = worker.device_memory()
+        with SramBinding(worker) as batch:
+            source, target = memory.alloc_local((0, 36), shape=(64,), dtype=dtype)
+            batch.callback(memory.free_local, (source, target))
+            batch.input(source.tensor((64,), dtype), child=0, core=0, address=source, data=payload)
+            exchange = indexer_exchange.prepare(
+                batch,
+                [(Endpoint(source, 128, 0, 0, device), Endpoint(target, 128, 0, 36, device))],
+                device_ids=(device,),
+                kernel=1,
+                group=0,
+                members=members,
+                dtype=dtype,
+            )
+        try:
+            chip, args = producer_entry(st_platform, tmp_path, exchange)
+            entry = worker.register(chip)
+            config = CallConfig()
+            config.enable_chip_swimlane = 1
+            config.output_prefix = str(tmp_path)
+            batch.wait(batch.launch(entry, args, config), timeout=300)
+            worker.unregister(entry)
+            assert read(worker, target, len(payload)) == payload
+            records = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+            finished = [(r["core_id"], r["pe_id"]) for r in records["pe_records"] if r["kind"] == "KERNEL_END"]
+            assert sorted(finished) == [(core, pe) for _, core in members for pe in range(4)]
         finally:
             batch.close()

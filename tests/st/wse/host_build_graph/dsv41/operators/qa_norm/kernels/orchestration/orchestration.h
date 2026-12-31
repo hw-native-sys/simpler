@@ -78,7 +78,7 @@ struct Fields {
 };
 
 using Inputs = std::array<Tensor, 80>;
-inline TaskId normalize(const Fields &, const Inputs &, const Inputs &);
+inline void normalize(const Fields &, const Inputs &, const Inputs &);
 inline void decode_fields(const ChipTaskArgs &, Fields &, Inputs &, Inputs &, unsigned &, unsigned &);
 
 // ── Business Orchestration ────────────
@@ -117,7 +117,7 @@ decode_fields(const ChipTaskArgs &args, Fields &f, Inputs &qa, Inputs &gamma, un
 
 // MLA orders K14 after HC projection and before QR delivery. Each of the 80 ranks
 // reads the projected QA frame and its local gamma lane and writes one 132-byte packet.
-inline TaskId normalize(const Fields &f, const std::array<Tensor, 80> &qa, const std::array<Tensor, 80> &gamma) {
+inline void normalize(const Fields &f, const std::array<Tensor, 80> &qa, const std::array<Tensor, 80> &gamma) {
     std::vector<std::array<Tensor, 3>> views(f.count);
     std::vector<CoreTaskArgs> blocks(f.count);
     WseLaunchSpec launch;
@@ -133,6 +133,8 @@ inline TaskId normalize(const Fields &f, const std::array<Tensor, 80> &qa, const
             );
         };
         local(v[0], 20480);
+        const uint32_t rows[]{8, uint32_t(2560 / get_element_size(v[0].dtype))};
+        v[0] = v[0].reshape(rows, 2).slice(0, rank / 10, rank / 10 + 1);
         local(v[1], qa_norm_layout::result_bytes(f.publish));
         local(v[2], qa_norm_layout::gamma_bytes);
 
@@ -145,8 +147,7 @@ inline TaskId normalize(const Fields &f, const std::array<Tensor, 80> &qa, const
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(f.count);
-    auto task = rt_submit_wse_task(kernel_id(f.resident_norm), invocation, launch);
+    rt_submit_wse_task(kernel_id(f.resident_norm), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit qa_norm task");
-    return task.task_id();
 }
 }  // namespace dsv41::qa_norm

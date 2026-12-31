@@ -8,9 +8,10 @@ receive a record and a weight row. A permutation selects the physical sites
 in logical owner order. K131 retains its own placement. Replaying a binding
 keeps its original panels, QR replicas, notification state and output roots.
 
-In a layer, W follows HC normalization and QB follows K226. The layer
-submits MLA Query Gather once with local Window Query, W and QB as
-predecessors. Post waits directly for QB, W and Gather. Scan waits for
+In a layer, W follows HC normalization and QB follows K226.
+`orchestrate_with_query` submits MLA Query Gather once. The 64 local
+Query inputs determine when Gather can run. Post consumes W and QB directly.
+The QR allocation stays live through both Query and QB. Scan waits for
 Post and the relevant cache publication. L24 consumes the candidate
 selection and cache from L20. Neither the projection nor Scan may release
 the borrowed fields until the last reader finishes.

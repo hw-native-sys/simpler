@@ -97,13 +97,13 @@ __attribute__((noinline)) static void quantize_kv(unsigned pe, const KvProjectio
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = bytes(args[0]);
-    const unsigned group_id = args[5], pe = get_pe_id();
-    auto *comm = local + layout::CommOffset;
+    const unsigned group_id = args[7], pe = get_pe_id();
+    auto *table_base = bytes(args[4]);
     KvProjectionArgs a{
         reinterpret_cast<BF *>(bytes(args[1])),
         {reinterpret_cast<F8 *>(local), reinterpret_cast<E8 *>(local + (layout::KV_SCALES - layout::KV_CODES)),
          reinterpret_cast<F8 *>(bytes(args[2])), reinterpret_cast<E8 *>(bytes(args[2]) + (layout::SKV - layout::WKV))},
-        reinterpret_cast<float *>(local + layout::SumOffset)
+        reinterpret_cast<float *>(bytes(args[3]))
     };
 
     const auto group = wse::init_group(args, group_id);
@@ -117,13 +117,13 @@ extern "C" void kernel_entry(int64_t *args) {
     pipe_sync();
     block.sync();
 
-    const auto &table = *reinterpret_cast<const layout::Table<KvBlocks> *>(comm + layout::KV_TABLE);
+    const auto &table = *reinterpret_cast<const layout::Table<KvBlocks> *>(table_base);
     if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::KV_PAYLOAD, wse::ReduceOp::SUM);
     pipe_sync();
     block.sync();
     peer::copy_bytes(
         reinterpret_cast<uint8_t *>(a.partial) + pe * (layout::KV_PAYLOAD / 4),
-        comm + layout::KV_DST + pe * (layout::KV_PAYLOAD / 4), layout::KV_PAYLOAD / 4
+        table_base + (layout::KV_DST - layout::KV_TABLE) + pe * (layout::KV_PAYLOAD / 4), layout::KV_PAYLOAD / 4
     );
     pipe_sync();
     block.sync();

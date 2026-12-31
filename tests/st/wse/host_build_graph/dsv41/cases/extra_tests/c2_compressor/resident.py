@@ -28,8 +28,8 @@ from tests.st.wse.host_build_graph.dsv41.cases.operators.c2_compressor.test_c2_c
     compare,
 )
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
-from tests.st.wse.host_build_graph.dsv41.operators.k.program import bind_main_cache, cache_slots
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k.program import bind_main_cache, cache_slots
 
 
 def _check_publication(deployment, run, previous):

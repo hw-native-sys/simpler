@@ -456,7 +456,9 @@ def test_staging_import_rejection_rolls_back_and_drains_before_retry(monkeypatch
         )
     assert [frame.payload for frame in replies[1:]] == [b"\x06", b"\x05"]
     released = [call.args[0] for call in worker.release_buffer.call_args_list]
-    assert released == ([first, second] if late_error else [first])
+    # A descriptor close error rolls back the unpublished mapping first.
+    # The batch then retires earlier imports in order, preserving prior keys.
+    assert released == ([second, first] if late_error else [first])
     assert imports.imports == {keys[0]: backing, keys[2]: previous}
     imports.release(keys[0])
     worker.release_buffer.assert_called_with(backing)

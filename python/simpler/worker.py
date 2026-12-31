@@ -92,6 +92,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _DeviceLeaseReplyPending,
     _emit_host_span,
     _encode_buffer_descriptor_wire,
+    _HostCopyUnconfirmed,
     _mailbox_load_i32,
     _mailbox_load_u64,
     _mailbox_store_i32,
@@ -7110,6 +7111,7 @@ class Worker:
         self._mpi_direct_chip_ids: frozenset[int] = frozenset()
         self._mpi_host_links: dict[int, socket.socket] = {}
         self._mpi_sub_links: dict[int, socket.socket] = {}
+        self._pending_host_copies: dict[socket.socket, memoryview] = {}
         self._mpi_host_leaf = False
         self._next_level_worker_id_count: int = 0
         # Fallback ownership for private helpers used outside Worker.submit.
@@ -15923,10 +15925,81 @@ class Worker:
         assert self._worker is not None
         return bytes(self._worker.remote_l2_memory_control(worker_id, int(command), payload))
 
+    def _mpi_copy_host_key(
+        self,
+        worker_id: int,
+        link: socket.socket,
+        host: Buffer,
+        allow_import: bool,
+    ) -> bytes | None:
+        from .remote_l3_protocol import host_fd_key  # noqa: PLC0415
+
+        assert self._worker is not None
+        assert isinstance(host, Buffer) and isinstance(host.shm, HostMemfd)
+        if self._worker.import_copy_host_fd(
+            worker_id,
+            link.fileno(),
+            host.shm.fileno(),
+            host.identity,
+            host.nbytes,
+            int(host.access),
+            allow_import,
+        ):
+            return host_fd_key(host.identity)
+        return None
+
+    def _retain_unconfirmed_copy(self, host, error) -> None:
+        # This operation still owns the chip lock and its original view. Block
+        # new admissions before the lease ends, even if the hub is already dead.
+        with self._hierarchical_start_cv:
+            if self._ordered_cleanup_error is None:
+                self._ordered_cleanup_error = error
+        with self._registry_lock:
+            assert isinstance(host.shm, HostMemfd)
+            host.shm.block_new_exports()
+        assert self._mpi_direct_session is not None
+        self._mpi_direct_session.hub.fail("Host copy completion unconfirmed")
+
+    def _drain_unconfirmed_copies(self) -> None:
+        # Each L2 closes its authenticated FD link after its last synchronous
+        # access. A failed command lane alone cannot establish that boundary.
+        for link, pin in tuple(self._pending_host_copies.items()):
+            try:
+                if link.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT):
+                    raise RuntimeError("unexpected Host FD link data")
+            except BlockingIOError as exc:
+                raise RuntimeError("Host copy still unconfirmed; retry close after L2 exit") from exc
+            pin.release()
+            del self._pending_host_copies[link]
+            link.close()
+
+    def _copy_shared_host(self, worker_id, link, host, view, request) -> None:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        # Reserve the pin before publication. A lost reply must never
+        # require a new allocation to keep the backing alive.
+        with self._registry_lock:
+            if link in self._pending_host_copies:
+                raise RuntimeError("Host copy still unconfirmed")
+            self._pending_host_copies[link] = view[:]
+        confirmed = True
+        try:
+            reply = self._mpi_device_control(worker_id, ControlName.COPY_HOST_FD, request)
+        except _HostCopyUnconfirmed as error:
+            confirmed = False
+            self._retain_unconfirmed_copy(host, error)
+            raise
+        finally:
+            if confirmed:
+                with self._registry_lock:
+                    self._pending_host_copies.pop(link).release()
+        if reply:
+            raise RuntimeError("unexpected Host FD copy response")
+
     def _copy_mpi_device_buffer(
         self, handle: Buffer, host: Buffer, host_offset: int, device_offset: int, nbytes: int, *, to_device: bool
     ) -> None:
-        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+        from .remote_l3_protocol import HOST_FD_COPY, MAX_INLINE_PAYLOAD_BYTES, ControlName  # noqa: PLC0415
 
         assert handle._remote_ref is not None
         worker_id = handle._owner_slot
@@ -15935,8 +16008,23 @@ class Worker:
                 raise ValueError("Direct MPI copy requires a live Host Buffer created by this Worker")
             # Pin before a staging loan can retire. Drop the registry lock before sending.
             view = host._pin_host_mapping()
+            link = (
+                self._mpi_host_links.get(worker_id)
+                if (nbytes and host.identity not in self._mpi_host_loans and isinstance(host.shm, HostMemfd))
+                else None
+            )
         with view:
-            chunk_bytes = 1024 * 1024
+            # Reuse TaskArgs imports at any size. A first import costs a round trip,
+            # so keep a single inline transfer on the existing control path.
+            if link is not None:
+                key = self._mpi_copy_host_key(worker_id, link, host, nbytes > MAX_INLINE_PAYLOAD_BYTES)
+                if key is not None:
+                    request = HOST_FD_COPY.pack(
+                        worker_id, *handle._remote_ref, device_offset, nbytes, key, host_offset, to_device
+                    )
+                    self._copy_shared_host(worker_id, link, host, view, request)
+                    return
+            chunk_bytes = MAX_INLINE_PAYLOAD_BYTES
             for start in range(0, nbytes, chunk_bytes):
                 size = min(chunk_bytes, nbytes - start)
                 payload = struct.pack("<iQQQQ", worker_id, *handle._remote_ref, device_offset + start, size)
@@ -15961,7 +16049,7 @@ class Worker:
         """H2D: copy ``nbytes`` from ``src_offset`` in host ``src`` to ``dst_offset`` in device ``dst``.
 
         ``src`` is a host ``Buffer``. Mailbox reads the mapped backing directly.
-        Direct MPI pins the backing and sends chunks of up to 1 MiB to the owning chip.
+        Direct MPI pins the backing and uses a local FD mapping or chunks of up to 1 MiB.
         At L2 the in-process chip worker also accepts a torch tensor or a writable buffer.
 
         ``nbytes`` defaults to the rest of the host side after ``src_offset``, so a plain
@@ -16039,7 +16127,7 @@ class Worker:
         """D2H: copy ``nbytes`` from ``src_offset`` in device ``src`` to ``dst_offset`` in host ``dst``.
 
         ``dst`` is a host ``Buffer``. Mailbox writes the mapped backing directly.
-        Direct MPI pins the backing and copies replies of up to 1 MiB into it.
+        Direct MPI pins the backing and uses a local FD mapping or chunks of up to 1 MiB.
         At L2 the in-process chip worker also accepts a torch tensor or a writable buffer.
 
         ``nbytes`` defaults to the rest of the host side after ``dst_offset``, so a plain
@@ -16192,8 +16280,14 @@ class Worker:
 
             buffer._release_mpi_imports = retire
         with self._registry_lock:
-            self._buffers[identity] = buffer
-        return buffer
+            try:
+                self._buffers[identity] = buffer
+                return buffer
+            except BaseException:
+                self._buffers.pop(identity, None)
+                buffer._release_mpi_imports = None
+                buffer.close()
+                raise
 
     def _l2_import_registry(self) -> ImportRegistry:
         with self._registry_lock:
@@ -19830,7 +19924,7 @@ class Worker:
             if self.level == 3 and self._host_group_mappings is not None
             else set()
         )
-        defer_host_buffers = bool(retained_host_runs or self._mpi_host_windows) or any(
+        defer_host_buffers = bool(retained_host_runs or self._mpi_host_windows or self._pending_host_copies) or any(
             h._resources.mpi_host_views or not h._resources.touched_identities.isdisjoint(self._buffers)
             for h in self._abandoned_run_handles
         )
@@ -19940,7 +20034,8 @@ class Worker:
                     self._orch = None
                 for links in (self._mpi_host_links, self._mpi_sub_links):
                     for link in links.values():
-                        link.close()
+                        if link not in self._pending_host_copies:
+                            link.close()
                     links.clear()
 
             self._cleanup_journal.add_once(*_NATIVE_WORKER_CLOSE, _close_worker)
@@ -20021,6 +20116,7 @@ class Worker:
                 if handle._resources.retained_host_run_id in retained_host_runs:
                     handle._resources.retained_host_run_id = None
         if defer_host_buffers:
+            self._drain_unconfirmed_copies()
             for pins in self._domain_buffer_pins.values():
                 pins.close()
             self._domain_buffer_pins.clear()

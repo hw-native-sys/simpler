@@ -19,6 +19,7 @@ from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.operators.mla_prolog import golden
+from tests.st.wse.host_build_graph.dsv41.cases.operators.window_cache.test_window_cache import check_window_sums
 from tests.st.wse.host_build_graph.dsv41.operators.mla_prolog import program
 
 pytestmark = [
@@ -37,6 +38,8 @@ def _check_branches(trace, *, compensated):
         kernels = {str(t["task_id"]): t["kernel_ids"][0] for t in graph["tasks"]}
         query = 137 if compensated else 17
         assert len(kernels) == 10 and set(kernels.values()) == {201, 229, 1, 14, 226, query, 216, 18, 20, 221}
+        ids = {kernel: task for task, kernel in kernels.items()}
+        check_window_sums(graph, ids[18], ids[20], 8)
         parents = {kernel: set() for kernel in kernels.values()}
         for edge in graph["edges"]:
             parents[kernels[str(edge["succ"])]].add(kernels[str(edge["pred"])])
@@ -48,17 +51,25 @@ def _check_branches(trace, *, compensated):
         for chain in ((201, 1, 14, 226, query, 216), (201, 229, 18, 20, 221)):
             for source, target in zip(chain[:-1], chain[1:], strict=True):
                 assert source in ancestors[target], (path, source, target)
-                if target not in (216, 221):
-                    assert any(
-                        edge["source"] == "tensormap"
-                        and kernels[str(edge["pred"])] == source
-                        and kernels[str(edge["succ"])] == target
-                        for edge in graph["edges"]
-                    ), (path, source, target)
+                assert any(
+                    edge["source"] == "tensormap"
+                    and kernels[str(edge["pred"])] == source
+                    and kernels[str(edge["succ"])] == target
+                    for edge in graph["edges"]
+                ), (path, source, target)
+        for source, target, count, size in ((query, 216, 64, 8192), (20, 221, 32, 136)):
+            records = [
+                e for e in graph["edges"] if kernels[str(e["pred"])] == source and kernels[str(e["succ"])] == target
+            ]
+            assert len(records) == len({e["tensor_id"] for e in records}) == count
+            for edge in records:
+                assert edge["source"] == "tensormap" and edge["consumer_dtype"] == "UINT8"
+                assert edge["producer_shape"] == edge["consumer_shape"] == [size]
+                assert edge["producer_start_offset"] == edge["consumer_start_offset"]
         assert 229 not in ancestors[1] and 1 not in ancestors[229], path
         # The full-die gathers reuse Cores from both branches.
-        for q in (1, 14, 226, query):
-            for kv in (18, 20):
+        for q in (1, 14, 226, query, 216):
+            for kv in (18, 20, 221):
                 assert q not in ancestors[kv] and kv not in ancestors[q], (path, q, kv)
 
 
@@ -128,13 +139,13 @@ def test_fixed_compact_receivers(tmp_path, monkeypatch, st_platform, st_device_i
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         for remapped in (False, True):
-            request = dict(inputs, compact_bytes=remapped, rotation_bytes=remapped)
+            request = dict(inputs, rotation_bytes=remapped)
             with SramBinding(worker) as batch:
                 front = program.bind_mla_fields(batch, request, query, kv)
             try:
                 compact = front["roots"]["compact"]
                 assert [ep.core for ep in compact] == receivers == [ep.core for ep in front["window"]]
-                shape, dtype = ((32768,), DataType.UINT8) if remapped else ((32, 512), DataType.BFLOAT16)
+                shape, dtype = (32768,), DataType.UINT8
                 for index, ep in enumerate(compact, 80):
                     assert ep.nbytes == 32768 and ep.address.base % 64 == 0
                     assert front["args"].tag(index) == TensorArgType.OUTPUT_EXISTING

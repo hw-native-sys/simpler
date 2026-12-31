@@ -15,7 +15,7 @@ from pathlib import Path
 from struct import pack
 
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CoreCallable, DataType, TaskArgs, TensorArgType
+from simpler.task_interface import CoreCallable, DataType, TaskArgs, TensorArgType, get_element_size
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -27,11 +27,11 @@ WORKSPACE_BYTES = 32768
 # ── Program Build ─────────────────────
 
 
-def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build_core(platform="wsesim", *, build_dir, pto_isa_root=None, slots=12):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.INOUT, D.SCALAR, D.SCALAR],
+        signature=[D.IN] + [D.INOUT] * (slots - 1),
         binary=compiler.compile_incore(
             str(Path(__file__).with_suffix(".cpp")),
             core_type="",
@@ -45,8 +45,12 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
 # ── Resource Planning ─────────────────
 
 
-def operand(batch, endpoint):
-    view = batch.view(endpoint.tensor(), address=endpoint.address, child=endpoint.child, core=endpoint.core)
+def operand(batch, endpoint, dtype=DataType.UINT8):
+    unit = get_element_size(dtype)
+    if endpoint.nbytes % unit or endpoint.address.base % unit:
+        raise ValueError("Indexer endpoint does not contain whole elements")
+    tensor = endpoint.tensor(shapes=(endpoint.nbytes // unit,), dtype=dtype)
+    view = batch.view(tensor, address=endpoint.address, child=endpoint.child, core=endpoint.core)
     if view.device != endpoint.device_id:
         raise ValueError("Indexer endpoint Device differs from the selected Device")
     return view
@@ -69,7 +73,9 @@ class Exchange:
 # ── Request Preparation ───────────────
 
 
-def prepare(batch, moves, *, device_ids, kernel, group, members=None, sources=None, destinations=None):
+def prepare(
+    batch, moves, *, device_ids, kernel, group, members=None, sources=None, destinations=None, dtype=DataType.UINT8
+):
     """Bind exact moves. Supplied root columns belong to the caller and keep their original order."""
     devices = tuple(device_ids)
     if len(devices) != 1:
@@ -97,10 +103,10 @@ def prepare(batch, moves, *, device_ids, kernel, group, members=None, sources=No
         task.add_tensor(workspace.tensor, TensorArgType.INOUT)
     if sources is None:
         for source in inputs:
-            task.add_tensor(operand(batch, source).tensor, TensorArgType.INPUT)
+            task.add_tensor(operand(batch, source, dtype).tensor, TensorArgType.INPUT)
     if destinations is None:
         for dst in outputs:
-            view = operand(batch, dst)
+            view = operand(batch, dst, dtype)
             batch.workspace(view)
             task.add_tensor(view.tensor, TensorArgType.INOUT)
 

@@ -214,6 +214,15 @@ public:
         return manager_.control_remote_domain(worker_id, control_name, command_bytes);
     }
 
+    bool import_copy_host_fd(
+        int worker_id, int socket, int fd, const CanonicalIdentity &identity, uint64_t size, uint8_t access,
+        bool allow_import
+    ) {
+        auto *target = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (!target) throw std::invalid_argument("unknown Host FD target");
+        return target->control_import_host_fd({socket, fd, identity, size, access, allow_import});
+    }
+
     void set_sub_host_socket(int worker_id, int fd) {
         auto *target = manager_.get_worker_by_id(WorkerType::SUB, worker_id);
         if (!target) throw std::invalid_argument("unknown SubWorker");

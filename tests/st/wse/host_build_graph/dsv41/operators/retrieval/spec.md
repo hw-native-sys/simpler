@@ -42,9 +42,17 @@ each physical core.
 The 2052-byte selection vectors encode one signed count and 512 signed IDs.
 K138 writes the first `4 * (1 + min(512, visible))` bytes. Slot 6 is an
 output on the eight root blocks, distinct from the local FA heads in
-slot 7. Other blocks retain their slot 6 communication or scratch roles.
-Standalone short layers register the remaining -1 suffix as Host input.
-Long batches write the complete vector.
+slot 7. Each FA receiver declares the live prefix as an output. Idle
+receivers update the eight-byte notification and read the receive pair
+and transfer metadata. Standalone short layers register the remaining
+-1 suffix as Host input. Long batches write the complete vector.
+
+Each server combines its local and remote requests using their actual page
+maps. The split input views span the first through last requested physical
+row. An observed score requests the complete last eight-row block. Rescan
+can select any visible block until candidate IDs arrive. A single contiguous
+view can include gaps between disjoint mapped pages. The kernel still reads
+only the requested rows.
 
 K138 uses eight byte tensors and two scalars per block. The first scalar
 selects the token and layer groups. The second carries the communication offset and role controls. Each block uses disjoint views of its own fields.
@@ -55,12 +63,18 @@ selects the token and layer groups. The second carries the communication offset 
 | Active local stripe | Compute frame, Q, W, pages, K, S, communication with server if receiving, FA head or server |
 | Active remote Merge | Compute frame, Q, W, pages, communication, scratch, root, FA head |
 | Active remote stripe | Compute frame, Q, W, pages, reader and gather state, scratch, FA send state, FA head or remaining FA state |
-| Idle server | Roles, K, server, S, send count, receive words, self and peer state, FA head or token |
-| Idle participant | Roles, reader flag, server address, FA flag, send count, receive words, self and peer state, FA head or token |
+| Idle FA receiver | Roles, reader flag, server address, FA flag, 8-byte FA notification, four control words, receive pair, FA head |
+| Idle nonreceiver | Roles, reader flag, server address, FA flag, send count, receive bytes, self bytes, token |
+
+An idle server uses K, server workspace and S in slots 1–3 for either role.
+The nine idle receivers per token update the counter at communication
+offset 192. The token root copies its own head locally.
 
 ## Ordering and lifetime
 
-A single synchronous task waits for K and Post. Its eight ordered groups
+A single synchronous task waits for K and Post through the supplied split
+cache and projection views. In the standalone writeback case it reads
+the split replicas produced by K132 or K62. Its eight ordered groups
 each have 15 blocks of four PEs. All blocks enter the layer barrier before
 serving requests. Active stripes score in input order and select locally.
 Long batches gather IDs and scores before global selection. Each root
@@ -85,7 +99,9 @@ Each block contains up to eight rows. The rescan partitions by the actual
 candidate count and moves a partial block to the end of its own stripe.
 Capacity bounds cover all counts up to min(b, 2048). A zero-row participant
 still joins the two gather barriers and both publication barriers. An empty
-merge can consume a candidate header without a page, Q or W.
+merge can consume a candidate header without a page, Q or W. A rescan
+stripe with zero selection capacity consumes a plan fragment in the
+candidate slot and still participates in its communication groups.
 
 Each local page word is U32. The 120 candidate headers use 8196 bytes each.
 The 80 selection headers use 2052 bytes each. Each header stores a signed
@@ -104,9 +120,11 @@ The standalone entry consumes separate split K/S roots, eight server
 workspaces, per-stripe work and active inputs, selection roots and FA
 receivers. The explicit placement describes each stripe's core, token-local
 slot, merge stripe and server rank. Shared server workspaces place the
-24576-byte server after the compute frame. Eight tokens with fifteen
-stripes each cover all 120 Cores, so every server and FA receiver is a
-stripe block; no extra role block is needed. A separate rescan invocation may
+24576-byte server after the compute frame. A local replica with no scoring
+rows and no remote requests binds plan fragments in slots 4 and 5.
+Remote requests alone still require both split cache inputs. Eight tokens
+with fifteen stripes each cover all 120 Cores, so every server and FA
+receiver is a stripe block. A separate rescan invocation may
 include K134 in the same graph. The attention inputs follow the scan fields
 and K134 receives the local selection views from the producer.
 

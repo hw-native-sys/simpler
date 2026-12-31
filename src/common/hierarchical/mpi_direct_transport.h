@@ -153,6 +153,7 @@ public:
 
     void expect_hello_ready(bool remote_chip = false, bool l3_host_args = false);
     void submit_frame(const std::vector<uint8_t> &frame) override;
+    void submit_control_import(const std::vector<uint8_t> &frame, const std::function<void()> &send_fd) override;
     bool try_submit_lease_frame(const std::vector<uint8_t> &frame) override;
     std::vector<uint8_t>
     wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;

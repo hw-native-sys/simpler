@@ -61,7 +61,9 @@ def _path(graph, start, targets):
     return None
 
 
-def _assert_attention_inputs(tasks, graph, explicit, *, separate_attention):
+def _assert_attention_inputs(document, graph, *, separate_attention):
+    tasks = document["tasks"]
+
     def task_id(*kernels):
         matches = [_task_id(t["task_id"]) for t in tasks if set(kernels).intersection(t["kernel_ids"])]
         assert len(matches) == 1, f"expected one native task for {kernels}"
@@ -74,8 +76,18 @@ def _assert_attention_inputs(tasks, graph, explicit, *, separate_attention):
     for branch in ((task_id(17, 137), query, *join), (task_id(18), task_id(20), window, *join)):
         for source, consumer in zip(branch[:-1], branch[1:], strict=True):
             assert _path(graph, source, {consumer}), f"missing attention path {source} -> {consumer}"
-    predecessors = {tid for tid, successors in explicit.items() if window in successors}
-    assert predecessors == {task_id(20)}, f"K221 expects only K20 as an explicit predecessor, got {predecessors}"
+    edges = [e for e in document["edges"] if _task_id(e["succ"]) == window]
+    assert {_task_id(e["pred"]) for e in edges} == {task_id(20)}, "K221 must wait directly and only for K20"
+    # These standalone and three-layer graphs use fixed shard roots.
+    assert len(edges) == 32 and all(e["source"] == "tensormap" for e in edges), "missing Window shard"
+    assert len({(e["tensor_id"], e["producer_start_offset"]) for e in edges}) == 32, "duplicate Window shard"
+    for edge in edges:
+        assert (
+            edge["consumer_dtype"] == "UINT8"
+            and edge["consumer_shape"] == edge["producer_shape"] == [136]
+            and edge["consumer_strides"] == edge["producer_strides"] == [1]
+            and edge["consumer_start_offset"] == edge["producer_start_offset"]
+        ), "incorrect Window shard"
 
 
 def _independent(graph, branch, kv):
@@ -102,8 +114,7 @@ def assert_front_branch_independence(deps_path, *, separate_attention=False):
     numeric width.
     """
     document = json.loads(Path(deps_path).read_text())
-    _, _, evidence = _front_graph(document, separate_attention=separate_attention)
-    return evidence
+    return _front_graph(document, separate_attention=separate_attention)
 
 
 def _task_graph(document):
@@ -113,7 +124,6 @@ def _task_graph(document):
     identifiers = [_task_id(task["task_id"]) for task in tasks]
     assert len(set(identifiers)) == len(identifiers), "duplicate actual task IDs in depgen capture"
     graph = {task_id: set() for task_id in identifiers}
-    explicit = {task_id: set() for task_id in identifiers}
     roles = {role: set() for role in ROLE_KERNELS}
     for task, task_id in zip(tasks, identifiers, strict=True):
         kernels = task.get("kernel_ids")
@@ -133,7 +143,6 @@ def _task_graph(document):
         )
         graph[predecessor].add(successor)
         if edge.get("source") == "explicit":
-            explicit[predecessor].add(successor)
             explicit_edges.add((predecessor, successor))
     indegrees = dict.fromkeys(graph, 0)
     for successors in graph.values():
@@ -149,14 +158,15 @@ def _task_graph(document):
             if indegrees[successor] == 0:
                 pending.append(successor)
     assert visited == len(graph), "actual depgen task graph contains a cycle"
-    return graph, explicit, roles, explicit_edges
+    return graph, roles, explicit_edges
 
 
 def _front_graph(document, *, separate_attention=False):
-    graph, explicit, roles, explicit_edges = _task_graph(document)
+    graph, roles, explicit_edges = _task_graph(document)
     qa_branch = roles["projection"] | roles["qa"] | roles["q"]
     kv_branch = roles["kv"] | roles["cache"]
     _independent(graph, qa_branch, kv_branch)
+    _independent(graph, roles["projection"], roles["hidden"])
     _require_paths(graph, roles["norm"], roles["projection"], "K201 to K1")
     _require_paths(graph, roles["norm"], roles["hidden"], "K201 to K229")
     _require_paths(graph, roles["hidden"], roles["kv"], "K229 to K18")
@@ -166,21 +176,17 @@ def _front_graph(document, *, separate_attention=False):
         path = next((path for path in paths if path is not None), None)
         assert path is not None, f"Q task {q_id} has no dependency path from an actual QA14 task"
         qa_to_q[q_id] = path
-    _assert_attention_inputs(document["tasks"], graph, explicit, separate_attention=separate_attention)
-    return (
-        graph,
-        explicit,
-        {
-            "task_ids": sorted(graph),
-            "roles": {role: sorted(task_ids) for role, task_ids in roles.items()},
-            "explicit_edges": [{"pred": pred, "succ": succ} for pred, succ in sorted(explicit_edges)],
-            "qa_to_q_paths": qa_to_q,
-        },
-    )
+    _assert_attention_inputs(document, graph, separate_attention=separate_attention)
+    return {
+        "task_ids": sorted(graph),
+        "roles": {role: sorted(task_ids) for role, task_ids in roles.items()},
+        "explicit_edges": [{"pred": pred, "succ": succ} for pred, succ in sorted(explicit_edges)],
+        "qa_to_q_paths": qa_to_q,
+    }
 
 
 def assert_index_dependencies(ids, edges):
-    """Check Indexer inputs after resolving the two K130 calls around K216."""
+    """Check the actual Indexer projection and Post inputs."""
     graph = {tid: set() for tid in ids.values()}
     producers = set()
     for edge in edges:
@@ -188,9 +194,11 @@ def assert_index_dependencies(ids, edges):
         graph[source].add(target)
         if target == ids["post"]:
             producers.add(source)
-    assert {ids[131], ids["qb"], ids[216]} <= producers, f"missing direct Indexer Post input in {producers}"
+    assert {ids[131], ids["qb"]} <= producers, f"missing direct Indexer Post input in {producers}"
+    _independent(graph, {ids[216]}, {ids[131], ids["qb"], ids["post"]})
     if 132 in ids:
         assert _path(graph, ids[132], {ids[131]}) is None, "Key blocks Index Weights"
+        assert _path(graph, ids[131], {ids[132]}) is None, "Index Weights blocks Key"
     dense = {ids[k] for k in (60, 61, 131, 226, "qb") if k in ids}
     _independent(graph, dense, {ids[229], ids[18], ids[20]})
 
@@ -204,7 +212,7 @@ def resident_layer_graphs(document):
         document,
         tasks=[dict(t, kernel_ids=[common.get(k, k) for k in t["kernel_ids"]]) for t in document["tasks"]],
     )
-    graph, _, _, _ = _task_graph(document)
+    graph, _, _ = _task_graph(document)
     starts = [_task_id(t["task_id"]) for t in document["tasks"] if 201 in t["kernel_ids"]]
     assert len(starts) == 3, "expected three resident HC inputs"
     suffixes = [{tid for tid in graph if _path(graph, start, {tid})} for start in starts]
@@ -261,21 +269,25 @@ def assert_scan_attention_graph(document):
     edges = document["edges"]
     assert len(edges) in (16, 64)
     views = set()
-    lengths = 0
+    widths = Counter()
     for edge in edges:
         assert (_task_id(edge["pred"]), _task_id(edge["succ"])) == (by_kernel[138], by_kernel[134])
         assert edge["source"] == "tensormap"
         assert edge["consumer_start_offset"] == edge["producer_start_offset"]
-        assert edge["consumer_shape"] in ([4], edge["producer_shape"])
-        lengths += edge["consumer_shape"] == [4]
+        (size,) = edge["consumer_shape"]
+        if len(edges) == 16:
+            assert size == 4 or edge["producer_shape"] == [size]
+        else:
+            assert edge["producer_shape"] == [2052]
+        widths[size] += 1
         view = (edge["producer_start_offset"], edge["consumer_start_offset"], edge["tensor_id"])
         assert view not in views
         views.add(view)
-    assert 2 * lengths == len(edges)
+    assert widths[4] * 2 == len(edges)
+    if len(edges) == 64:
+        # Eight tokens, each split into four 128-ID prefixes and four Count readers.
+        assert widths == {4: 32, 516: 8, 1028: 8, 1540: 8, 2052: 8}
     return by_kernel
-
-
-ROUTE = ("qr", "qb", "rope", "post", "latent", "weight")
 
 
 @dataclass(frozen=True)
@@ -323,26 +335,43 @@ def decode(record, role, child, devices):
     return stage if stage.sites else None
 
 
-def required_edges(stages):
-    tails = {}
-    edges = set()
-    for stage in stages:
-        for core in stage.sites:
-            if core in tails:
-                edges.add((tails[core], stage.name))
-            tails[core] = stage.name
-    names = [s.name for s in stages]
-    if "idx_post" in names:
-        edges.update({("idx_weights", "idx_post"), ("idx_qb", "idx_post")})
-    sequences = (("qa", "producer", *ROUTE), ("norm", "weights"), ("deliver", "key"))
-    if "key" in names and "weights" not in names:
-        sequences = (("producer", "deliver", "key", "publish"),)
-    elif "publish" in names:
-        sequences = (("producer", "deliver", "publish"),)
-    for sequence in sequences:
-        present = [s for s in sequence if s in names]
-        edges.update(zip(present, present[1:]))
-    return edges
+def check_indexer_graph(document, calendar):
+    """Match each fixed QW producer to the exact bytes consumed by Post."""
+    roles = {(131, 80): "idx_weights", (130, 64): "idx_qb", (130, 120): "idx_post"}
+    sites = defaultdict(dict)
+    for core, jobs in enumerate(calendar["cores"]):
+        for job in jobs:
+            places = sites[_task_id(job["task"])]
+            assert job["block"] not in places
+            places[job["block"]] = core
+    stages = []
+    for task in document["tasks"]:
+        (kernel,) = (k for k in task["kernel_ids"] if k >= 0)
+        count = task["block_num"]
+        row = sites[_task_id(task["task_id"])]
+        assert set(row) == set(range(count)) and len(set(row.values())) == count
+        stages.append(Stage(roles[kernel, count], kernel, tuple(row[i] for i in range(count))))
+    by_id = check_graph(document, stages)
+    assert set(sites) == set(by_id)
+    shards = defaultdict(list)
+    weights = []
+    for edge in document["edges"]:
+        assert edge["source"] == "tensormap" and edge["consumer_dtype"] == "UINT8"
+        assert edge["producer_shape"] == edge["consumer_shape"]
+        assert edge["producer_strides"] == edge["consumer_strides"] == [1]
+        assert edge["producer_start_offset"] == edge["consumer_start_offset"]
+        (size,) = edge["consumer_shape"]
+        start = int(edge["consumer_start_offset"])
+        if by_id[_task_id(edge["pred"])] == "idx_weights":
+            weights.append(size)
+        else:
+            shards[edge["tensor_id"]].append((start, start + size))
+    assert weights == [512] and len(shards) == 64
+    for pieces in shards.values():
+        # Each QB rank publishes eight 128-byte half heads, including its local slice.
+        assert sum(end - start for start, end in pieces) == 8 * 128
+        ordered = sorted(pieces)
+        assert all(a[1] <= b[0] for a, b in zip(ordered[:-1], ordered[1:], strict=True))
 
 
 def check_graph(document, stages):
@@ -356,16 +385,20 @@ def check_graph(document, stages):
         assert [k for k in task["kernel_ids"] if k >= 0] == [stage.kernel], f"{stage.name} wrong kernel"
         assert task["block_num"] == len(stage.sites), f"{stage.name} wrong Block count"
         by_id[task_id] = stage.name
-    required = required_edges(stages)
+    assert len(by_id) == 3 and set(by_id.values()) == {"idx_weights", "idx_qb", "idx_post"}
+    required = {("idx_weights", "idx_post"), ("idx_qb", "idx_post")}
     direct = set()
+    seen = set()
     for edge in document["edges"]:
         pred, succ = str(edge["pred"]), str(edge["succ"])
         assert pred in by_id and succ in by_id, "absent Indexer endpoint"
         pair = by_id[pred], by_id[succ]
         assert pair in required, f"unexpected Indexer dependency {pair}"
-        if edge.get("source") == "explicit":
-            assert pair not in direct, f"duplicate Indexer dependency {pair}"
-            direct.add(pair)
+        assert edge["source"] in ("explicit", "tensormap"), f"invalid Indexer source {pair}"
+        key = pair, edge["source"], edge.get("arg"), edge.get("tensor_id"), edge.get("producer_start_offset")
+        assert key not in seen, f"duplicate Indexer dependency {pair}"
+        seen.add(key)
+        direct.add(pair)
     assert direct == required, f"missing Indexer dependencies {required - direct}"
     return by_id
 
@@ -460,8 +493,8 @@ def _ordered(stages):
         previous = name, end
 
 
-def check_index_publication(kernels, rounds, roles, key, physical_cores):
-    """Check the in-place writer and the first die-wide Scan rendezvous in one Run."""
+def check_index_publication(kernels, rounds, roles, key, physical_cores, *, layer_barrier):
+    """Check that the delayed replica finishes before Scan can read it."""
 
     def role(event):
         return roles[str(event["task_id"])][0]
@@ -484,13 +517,21 @@ def check_index_publication(kernels, rounds, roles, key, physical_cores):
             assert {endpoint(e) for e in barrier["arrivals"].values()} == _members(key.device_ids, physical_cores)
             releases.append(min(e["monotonic_ns"] for e in barrier["releases"].values()))
     # K shares the records through platform gather/broadcast after its entry Group round.
-    assert len(publication) == 1 and len(releases) == 2
+    assert len(publication) == 1
     shared = publication[0]
     latest = max(end["monotonic_ns"] for begin, end in kernels.values() if role(begin) == 132)
     assert len(markers) == 5 and sum(shared <= marker <= latest for marker in markers) == 4, (
         "missing delayed K writer rendezvous"
     )
-    assert latest <= min(releases), "Scan passed its entry barrier before K finished publishing"
+    if layer_barrier:
+        assert len(releases) == 2
+        assert latest <= min(releases), "Scan passed its entry barrier before K finished publishing"
+    else:
+        # Direct Scan has only token groups. Every reader waits for K before entering its kernel.
+        assert not releases
+        readers = [begin for begin, _ in kernels.values() if role(begin) == 138]
+        assert {endpoint(begin) for begin in readers} == _members(key.device_ids, physical_cores)
+        assert latest <= min(begin["monotonic_ns"] for begin in readers), "Scan started before K finished publishing"
 
 
 def check_attention_groups(path, devices):
@@ -618,15 +659,23 @@ def _paged_graph(layer, folder, expected, doc=None):
     ]
     if layer in (2, 14, 20, 24):
         assert len(projected) == 2
-        (ids["qb"],) = (t for t in projected if (t, ids[216]) in edges)
-        (ids["post"],) = (t for t in projected if (ids[216], t) in edges)
+        (ids["qb"],) = (t for t in projected if (ids[226], t) in edges)
+        (ids["post"],) = (t for t in projected if (t, ids[138]) in edges)
+        assert ids["qb"] != ids["post"]
         assert_index_dependencies(ids, doc["edges"])
-        required.extend([(201, 131), (226, "qb"), (131, 216), ("qb", 216), ("post", 138), (138, 134)])
+        # Managed graphs may merge TensorMap inputs into completion waits.
+        if not calendar.get("bindings"):
+            for producer in (131, "qb"):
+                assert any(
+                    str(e["pred"]) == ids[producer] and str(e["succ"]) == ids["post"] and e["source"] == "tensormap"
+                    for e in doc["edges"]
+                ), f"missing fixed Indexer Post view from {producer}"
+        required.extend([(201, 131), (226, "qb"), ("post", 138), (138, 134)])
     if layer == 20:
-        required.extend([(201, 60)])
+        required.extend([(201, 60), (60, 134)])
         required.extend([(60, 132), (132, 138)])
     if layer in (2, 14):
-        required.extend([(201, 61), (61, 132), (132, 138)])
+        required.extend([(201, 61), (61, 134), (61, 132), (132, 138)])
     if 104 in expected:
         required.append((104, 201))
     if 136 in expected:

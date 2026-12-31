@@ -118,7 +118,7 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields, Signature spec) {
 
 void decode_layer(const ChipTaskArgs &root, Fields &fields, Signature spec) {
     auto &[front, cache, index, scan, fa, tail, lookup] = fields;
-    mla_prolog::decode_fields(front, root, FrontColumns, mla_prolog::C2, spec.remapped, spec.remapped);
+    mla_prolog::decode_fields(front, root, FrontColumns, mla_prolog::C2, spec.remapped);
     cache.pool = root.tensor(Pool).ref();
     if (c2_compressor::decode_fields(cache, root, spec.cache(), spec.large(), spec.start) != spec.attention())
         throw std::invalid_argument("invalid C2 cache field count");

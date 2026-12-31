@@ -124,7 +124,7 @@ one reply per L2, so these domains accept up to 4,096 buffers per rank.
 | L3 path | What L3 holds | Task context and staging |
 | ------- | ------------- | ------------------------ |
 | Mailbox Device | A `VMM_WINDOW` descriptor | L3 binds the scalar locally. The chip resolves the shared Host Buffer and copies to the device. |
-| Native Direct MPI Device with workspaces | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies travel over MPI in chunks of up to 1 MiB. |
+| Native Direct MPI Device with workspaces | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies use a local Host FD mapping when available or ordered MPI chunks of up to 1 MiB. |
 | Direct MPI Fabric Device | A member reference granted at commit | The target resolves the bound context. Domain copies use bounded global-domain control operations. |
 | Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for the selected engine. |
 
@@ -1388,7 +1388,8 @@ orch.copy_to(handle[chip_idx].buffers["input"], src_buffer)
 ```
 
 `copy_to(dst_handle, src)` is **synchronous**. With Direct MPI the Host mapping
-stays pinned across the ordered chunks and their replies. Each chip resolves
+stays pinned across the local FD copy or ordered chunks and their replies.
+An unconfirmed shared copy keeps the mapping pinned until the peer drains. Each chip resolves
 its own reference and performs the device transfer.
 
 With mailbox (control-mailbox round-trip +

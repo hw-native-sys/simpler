@@ -154,7 +154,7 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
         raise ValueError("invalid HC QA epsilon or group")
     if isinstance(inputs, tuple):
         inputs = dict(zip(OPERANDS, inputs[0], strict=True))
-    sources, deps = bind_resident_inputs(inputs)
+    sources = bind_resident_inputs(inputs)
     device = device_id(worker, device_ids)
     cores = cores_for(80, placement)
     weights, _ = hc_qa_plan(inputs, placement)
@@ -200,8 +200,6 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
         epsilon = np.asarray(rms_epsilon, dtype="<f4").view("<u4").item()
         for word in (group_id, epsilon, mask, *physical_core_words(cores)):
             args.add_scalar(word)
-        if deps:
-            args.add_dep(*deps)
         binding = Binding(
             worker=worker,
             batch=batch,
@@ -398,10 +396,16 @@ def bind_resident_inputs(inputs):
     sources = resident_endpoints(inputs)
     # A synchronous Host upload for an all-masked residual has no producer task.
     producers = {name: inputs[name] for name in sources if "host_initialized" not in inputs[name]}
-    return sources, resident_dependencies(producers)
+    wait_for_resident_inputs(producers)
+    return sources
 
 
-def resident_dependencies(inputs):
+def wait_for_resident_inputs(inputs):
+    """Standalone Chip submissions can only wait on an upstream Run."""
+    resident_dependencies(inputs, allow_tasks=False)
+
+
+def resident_dependencies(inputs, *, allow_tasks=True):
     """Wait submitted producers and retain genuine native task dependencies.
 
     Call before querying Device memory or performing any initialization upload.
@@ -419,6 +423,8 @@ def resident_dependencies(inputs):
         if not isinstance(value, dict) or not ("endpoints" in value or "windows" in value):
             continue
         completion = value["completion"]
+        if not allow_tasks and not isinstance(completion, RunHandle):
+            raise TypeError("standalone resident inputs require a RunHandle")
         if not isinstance(completion, (RunHandle, TaskHandle)):
             raise TypeError(f"{name}: resident completion must be RunHandle or native TaskHandle")
         if not any(completion is previous for previous in completions):

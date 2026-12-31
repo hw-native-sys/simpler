@@ -143,9 +143,9 @@ Only the split pages and the C1 main page on Core 6 are borrowed directly
 from those cache columns in byte form. Combined pages remain U32.
 C2 starts without prior index rows. The layer reserves fresh split and
 combined pages for K and Scan. L20 supplies real history for all three
-columns. K receives eight typed 17 KiB BF16 workspace grants because its
-compressor and projection require BF16 slices. C++ shapes each projection
-tile and zeroes its padding. The C2 reduction and K broadcast records
+columns. K receives eight 17 KiB byte workspaces. C++ zeroes each padded BF16
+tile. The compressor publishes a prefix and K132 reads the full 16 KiB
+from the same root. The C2 reduction and K broadcast records
 stay in the cache workspace. C++ initializes fresh headers with -1.
 K138 writes the count and live IDs through slot 6 on each C2 root and
 publishes them to the ten slot 7 replicas. No prior root value is read.

@@ -24,8 +24,8 @@ from simpler_setup.kernel_compiler import KernelCompiler
 from ...common.communication.tensor_transfer import Endpoint
 from ...operators.c1_compressor import program as compressor
 from ...operators.ffn import program as ffn
+from ...operators.indexer_k import program as key
 from ...operators.indexer_qw import program as index
-from ...operators.k import program as key
 from ...operators.mla_prolog import program as mla
 from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention

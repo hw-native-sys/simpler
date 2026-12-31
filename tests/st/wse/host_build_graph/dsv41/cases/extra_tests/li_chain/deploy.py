@@ -20,9 +20,9 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_valida
     native_span,
     validate_root_budget,
 )
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as query
-from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_head_weights import program as weights
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q import program as query
 
 from . import bound_producers, program
 

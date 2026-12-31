@@ -17,7 +17,7 @@ from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.qa_norm.token0 import application
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q import program as q
 from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [

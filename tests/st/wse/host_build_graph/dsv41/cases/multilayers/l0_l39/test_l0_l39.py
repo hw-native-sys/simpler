@@ -212,7 +212,7 @@ def audit_receivers(directory, model):
     calendar = json.loads((directory / "calendar.json").read_bytes())
     audit_reuse(values, calendar)
     _check_mla_targets(model, values, calendar)
-    _check_bindings(model, calendar)
+    _check_bindings(model, calendar, values)
     dependencies = directory / "deps.json"
     if dependencies.exists():
         check_capture(json.loads(dependencies.read_bytes()), model.steps, model.capture)
@@ -384,19 +384,83 @@ def _check_routed(experts, combine, workspaces, regions):
             assert slices == [(256 * part, 256) for part in range(12)]
 
 
-def _check_scan(post, scan, workspaces, regions, active):
+def _check_window(model, layer, tasks, workspaces, regions):
+    # The local K20 writer and K221 gather read must name the same live shard.
+    (writers,) = (t["blocks"] for t in tasks if len(t["blocks"]) == 32 and len(t["blocks"][0]["views"]) == 4)
+    shards = {b["core"]: b["views"][3] for b in writers}
+    assert len(shards) == 32
+    (readers,) = (
+        t["blocks"]
+        for t in tasks
+        if len(t["blocks"]) == 120
+        and len(t["blocks"][0]["views"]) == 4
+        and _addr(t["blocks"][0]["views"][1]) == model.rows[layer, "slots", 0].address.base
+    )
+    for block in readers:
+        core = block["core"]
+        _, slots, _, source = block["views"]
+        if core % 3 != 2:
+            assert _addr(slots) == model.rows[layer, "slots", core].address.base
+            assert slots["span"] == slots["bytes"] == 32
+        else:
+            _target(block, slots, 4, workspaces, regions)
+        if core in shards:
+            shard = shards.pop(core)
+            _target(block, shard, 136, workspaces, regions)
+            assert (source["base"], source["offset"]) == (shard["base"], shard["offset"])
+            assert source["span"] == source["bytes"] == 136
+    assert not shards
+
+
+def _check_key(model, step, tasks):
+    if step.family not in ("c1_full", "c2_full"):
+        return
+    layer = step.layer
+    # The compressor publishes a prefix. K132/K250 reads the padded tile from the same root.
+    size = 1024 if layer == 20 else 512
+    for core in range(8):
+        target = model.rows[layer, "K.workspace", core]
+        views = [
+            (slot, view)
+            for t in tasks
+            for b in t["blocks"]
+            if b["core"] == core
+            for slot, view in enumerate(b["views"])
+            if _addr(view) == target.address.base
+        ]
+        assert [(slot, v["bytes"]) for slot, v in views] == [(6, size), (1, 16384)]
+        assert views[0][1]["base"] == views[1][1]["base"]
+        assert all(v["span"] == v["bytes"] <= target.nbytes for _, v in views)
+
+
+def _check_scan(tasks, scan, workspaces, regions, active):
+    post = tasks[-1]["blocks"]
     writers = {b["core"]: b for b in post if b["views"][1]["bytes"] == 2176}
     readers = {b["core"]: b for b in scan if b["views"][1]["bytes"] == 2176}
     assert len(writers) == active and writers.keys() == readers.keys()
+    # K131 writes the complete weight matrix on the first active projection owner.
+    owner = next(30 * (r % 4) + r // 4 for r in range(80) if 30 * (r % 4) + r // 4 in readers)
+    (home,) = (
+        b
+        for t in tasks
+        if len(t["blocks"]) == 80
+        for b in t["blocks"]
+        if b["core"] == owner and len(b["views"]) == 8 and b["views"][5]["bytes"] == 512
+    )
+    result = home["views"][5]
+    _target(home, result, 512, workspaces, regions)
     for core, writer in writers.items():
-        record, _, weight = writer["views"][1:4]
+        record = writer["views"][1]
         query, row = readers[core]["views"][1:3]
         _target(writer, record, 2176, workspaces, regions)
-        _target(writer, weight, weight["bytes"], workspaces, regions)
         assert (_addr(query), query["bytes"]) == (_addr(record), 2176)
-        assert weight["bytes"] in (64, 512) and row["bytes"] == 64
-        token = 2 * (core // 30) + (core % 6) // 3
-        assert _addr(row) == _addr(weight) + (64 * token if weight["bytes"] == 512 else 0)
+        assert row["span"] == row["bytes"] == 64
+        if core == owner:
+            token = 2 * (core // 30) + (core % 6) // 3
+            assert row["base"] == result["base"] and _addr(row) == _addr(result) + 64 * token
+        else:
+            (weight,) = (v for v in writer["views"] if _addr(v) == _addr(row) and v["bytes"] == 64)
+            _target(writer, weight, 64, workspaces, regions)
     return {b["core"]: b["views"][7] for b in scan}
 
 
@@ -433,6 +497,14 @@ def _check_candidates(model, layer, scan, candidates, workspaces, regions):
         if layer == 20:
             candidates[core] = _target(block, view, size, workspaces, regions)
         source = candidates[core]
+        stripe = 5 * (core % 3) + (core % 30) // 6
+        # With two candidate blocks only stripes 7 and 14 score rows. Stripe 0 merges them.
+        if layer != 20 and not model.long_history and stripe not in (0, 7, 14):
+            assert (
+                _addr(view) + view["span"] <= source.address.base or _addr(view) >= source.address.base + source.nbytes
+            )
+            continue
+        assert view["base"] == workspaces[core].address.base
         assert (_addr(view), view["bytes"], view["span"]) == (source.address.base, size, size)
     assert len(candidates) == 120
 
@@ -452,9 +524,17 @@ def _check_attention(model, step, heads, pack, headers, workspaces, regions):
         if step.cache is not None and 1 <= lane <= lanes:
             assert _addr(views[5]) == model.caches[step.cache].address.base
             header = headers[step.selection][core]
-            assert _addr(views[6]) == _addr(header) and views[6]["bytes"] == header["bytes"]
+            # Static C2 skips Count. Dynamic C1 reads Count and the prefix through its own lane.
+            start = 4 if step.layer < 20 else 0
+            count = 1 + token // 2 if step.layer < 20 else 1 + (128 * lane if model.long_history else 9 + token)
+            view = views[6]
+            assert view["base"] == header["base"] and _addr(view) == _addr(header) + start
+            assert view["span"] == view["bytes"] == 4 * count <= header["bytes"] - start
         if step.layer >= 20 and 1 <= lane - 5 <= lanes:
-            assert (_addr(views[6]), views[6]["bytes"]) == (_addr(headers[step.selection][core]), 4)
+            view = views[6]
+            header = headers[step.selection][core]
+            assert view["base"] == header["base"] and _addr(view) == _addr(header)
+            assert view["span"] == view["bytes"] == 4
     assert len(pack) >= 64
     for b, block in enumerate(pack[:64]):
         rank = (b % 16 // 8) * 32 + (b // 16) * 8 + b % 8
@@ -464,7 +544,7 @@ def _check_attention(model, step, heads, pack, headers, workspaces, regions):
         assert len(block["views"][3:11]) == 8
 
 
-def _check_bindings(model, calendar):
+def _check_bindings(model, calendar, values):
     """Match actual task operands to the producer's physical row, including equal-content generations."""
 
     def addresses(block):
@@ -525,7 +605,10 @@ def _check_bindings(model, calendar):
             for b, src, dst in zip(bindings[capture]["blocks"], x, feature, strict=True):
                 assert b["core"] == src.core == dst.core
                 assert addresses(b) == {src.address.base, dst.address.base}
-        fa = gate - 4
+        # K134 consumes the compact query and writes the sixteen WO sources.
+        (fa,) = {v["last_task"] for v in values if v["bytes"] == 32768 and front < v["first_task"] < gate}
+        _check_window(model, n, bindings[front:fa], workspaces, regions)
+        _check_key(model, step, bindings[front:fa])
         if step.selection == n:
             scan = bindings[fa - 1]["blocks"]
             if n >= 20:
@@ -533,7 +616,7 @@ def _check_bindings(model, calendar):
             else:
                 _check_c2_roots(model, n, scan, workspaces, regions)
             active = 8 if n < 20 else 120 if model.long_history else 16
-            headers[n] = _check_scan(bindings[fa - 2]["blocks"], scan, workspaces, regions, active)
+            headers[n] = _check_scan(bindings[front : fa - 1], scan, workspaces, regions, active)
         _check_attention(model, step, bindings[fa]["blocks"], bindings[fa + 1]["blocks"], headers, workspaces, regions)
         previous, last = n, combine
     for core, ranges in regions.items():

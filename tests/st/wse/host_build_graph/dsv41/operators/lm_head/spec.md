@@ -23,7 +23,7 @@ the case with owner 0 on core 119. The rank, weights and results move together.
 | Standalone slot | View | Direction | Local storage |
 | --------------- | ---- | --------- | ------------- |
 | 3r | source | IN | Complete normalized BF16 X[8,5120], 81920 B at frame start |
-| 3r + 1 | partial | INOUT | BF16 scores[8,d], 16d B at frame offset 81920 |
+| 3r + 1 | partial | OUT | BF16 scores[8,d], 16d B at frame offset 81920 |
 | 3r + 2 | w | IN | Independent read-only BF16 W[d,5120], 10240d B |
 | scalar 0–14 | placement | IN | Eight physical IDs per uint64, low byte first, rank order |
 

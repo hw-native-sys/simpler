@@ -23,8 +23,8 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs
     verify_retained,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import allocate_frames
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
-from tests.st.wse.host_build_graph.dsv41.operators.k.program import CacheGeneration, Region, require_disjoint
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k.program import CacheGeneration, Region, require_disjoint
 
 
 def test_internal_frame_ownership():

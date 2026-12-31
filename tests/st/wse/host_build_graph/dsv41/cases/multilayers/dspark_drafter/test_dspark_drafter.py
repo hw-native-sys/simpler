@@ -87,7 +87,7 @@ def single_run(worker):
     assert not worker._fixed_allocations
 
 
-def check_graph(folder, *, device=None):
+def check_graph(folder, *, device=None, valid_rows=None):
     graph = json.loads((folder / "deps.json").read_bytes())
     tasks = sorted(graph["tasks"], key=lambda t: int(t["task_id"]))
     assert len(tasks) == 68
@@ -138,7 +138,7 @@ def check_graph(folder, *, device=None):
     for chain in chains:
         task_barrier._ordered([(tid, task_barrier._bounds(intervals[tid])) for tid in chain])
     check_moe_tasks(graph, kernels, rounds, device)
-    check_attention_tasks(graph, kernels, rounds, device)
+    check_attention_tasks(graph, kernels, rounds, device, valid_rows=valid_rows)
 
 
 def _check_rejections(worker, prepared):
@@ -249,7 +249,7 @@ def _write_stage_diagnostics(actual, expected, weights, n, path):
 def _check(actual, expected, weights, n, worker, device, folder):
     assert len(actual["application_bytes"]) == 120
     assert max(actual["application_bytes"].values()) <= worker.device_memory().get_base_addr(coreid=0).nbytes
-    check_graph(folder, device=device)
+    check_graph(folder, device=device, valid_rows=n)
     assert not worker._fixed_allocations
     metrics = golden.check_logits(actual["logits"], expected["logits"])
     (folder / "logits.json").write_text(json.dumps(metrics))

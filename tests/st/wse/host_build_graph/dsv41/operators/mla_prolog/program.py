@@ -9,7 +9,6 @@
 
 """Build the independent native operators used by the original MLA composition."""
 
-from collections.abc import Mapping
 from dataclasses import InitVar, dataclass, field
 from math import prod
 from pathlib import Path
@@ -22,11 +21,10 @@ from simpler.task_interface import (
     CoreCallable,
     DataType,
     TaskArgs,
-    TaskHandle,
     TensorArgType,
     get_element_size,
 )
-from simpler.worker import RunHandle, Worker
+from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -67,6 +65,8 @@ def mla_children(
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         )
         signature = ([D.IN] if number == 226 else []) + [D.INOUT, D.INOUT, D.SCALAR, D.SCALAR]
+        if number == 216:
+            signature.insert(2, D.IN)
         result.append((number, CoreCallable.build(signature=signature, binary=binary)))
     return result
 
@@ -205,15 +205,12 @@ def bind_mla_fields(batch, inputs, query_cores, kv_cores, *, placement=None):
     # Reuse the window endpoints. The layer owns these columns through both branches and FA.
     column("Window", update, (256, 544))
     receivers = tuple(ep.core for ep in roots["Window"])
-    if inputs.get("compact_bytes", False):
-        column("compact", write, (32768,), DataType.UINT8, receivers)
-    else:
-        column("compact", write, (32, 512), DataType.BFLOAT16, receivers)
+    column("compact", write, (32768,), cores=receivers)
     column("slot_storage", read, (8,), DataType.UINT32)
     column("K221.gather_mask", update, (1,), DataType.UINT32)
     column("HCQA.work", update, (hc_qa.FRAME_BYTES,), cores=qa)
     column("QANorm.packet", write, (132,))
-    column("QKV.query", write, (8, 512), DataType.BFLOAT16)
+    column("QKV.query", write, (8192,))
     column("QKV.kv", update, (70720,))
     column("Window.shard", write, (136,))
     column("MLA.hidden", write, (2048,), cores=tuple(ep.core for ep in roots["QKV.kv"]))
@@ -314,8 +311,8 @@ def validate_receivers(binding):
     query = sorted(binding["query"])
     for name, start, cores, shape, dtype in (
         ("Window", 0, receivers, (256, 544), DataType.UINT8),
-        ("compact", 80, receivers, (32, 512), DataType.BFLOAT16),
-        ("QKV.query", 440, query, (8, 512), DataType.BFLOAT16),
+        ("compact", 80, receivers, (32768,), DataType.UINT8),
+        ("QKV.query", 440, query, (8192,), DataType.UINT8),
         ("MLA.hidden", 576, tuple(30 * (r % 4) + 20 + r // 4 for r in range(40)), (2048,), DataType.UINT8),
         ("MLA.qr", 616, query, (10560,), DataType.UINT8),
     ):
@@ -350,57 +347,3 @@ def output_bindings(binding):
     for name, key in (("query", "compact"), ("window", "Window")):
         result[name] = {30 * (ep.core // 30) + ep.core % 30: ep for ep in roots[key]}
     return result
-
-
-def norm_source(norm, ready):
-    """Describe rank-ordered resident normalized hidden shards for Indexer weights.
-
-    ``norm`` maps each original logical owner to its native Endpoint in original
-    rank order. ``ready`` is the actual producer RunHandle or native TaskHandle;
-    binding the descriptor neither waits for completion nor moves any payload.
-    """
-    if not isinstance(ready, (RunHandle, TaskHandle)):
-        raise TypeError("normalized hidden source requires an actual RunHandle or native TaskHandle")
-    if not isinstance(norm, Mapping) or norm.keys() != set(range(80)):
-        raise ValueError("normalized hidden source requires eighty rank-ordered Endpoint shards")
-    shards = []
-    for owner in range(80):
-        endpoint = norm[owner]
-        if not isinstance(endpoint, Endpoint) or endpoint.nbytes < 8 * 128 or endpoint.address.base % 2:
-            raise ValueError("normalized hidden source requires bounded BF16 [8,64] Endpoint shards")
-        shards.append(dict(owner=owner, column=64 * owner, shape=[8, 64], endpoint=endpoint, row_stride_bytes=128))
-    return dict(shape=[8, 5120], dtype="bf16", shards=shards, completion=ready)
-
-
-def qr_source(codes, scales, ready):
-    """Publish paired Endpoint owners in token, then K128 order.
-
-    Both mappings are keyed by logical rank, independent of physical placement
-    and insertion order.
-    """
-    if not isinstance(ready, (RunHandle, TaskHandle)):
-        raise TypeError("QR source requires an actual RunHandle or native TaskHandle")
-    if (
-        not isinstance(codes, Mapping)
-        or not isinstance(scales, Mapping)
-        or codes.keys() != scales.keys()
-        or len(codes) % 10
-        or not 10 <= len(codes) <= 80
-        or codes.keys() != set(range(len(codes)))
-        or any(type(rank) is not int for rank in codes)
-    ):
-        raise ValueError("QR needs ten paired K128 shards per token")
-    tokens = len(codes) // 10
-    shards = []
-    for rank in range(len(codes)):
-        code, scale = codes[rank], scales[rank]
-        if (
-            not isinstance(code, Endpoint)
-            or not isinstance(scale, Endpoint)
-            or code.nbytes != 128
-            or scale.nbytes != 4
-            or (code.child, code.core, code.device_id) != (scale.child, scale.core, scale.device_id)
-        ):
-            raise ValueError("QR requires paired 128-byte payload and 4-byte scale Endpoints on each owner")
-        shards.append(dict(owner=rank, row=rank // 10, column=128 * (rank % 10), payload=code, scale=scale))
-    return dict(shape=[tokens, 1280], scale_shape=[tokens, 40], shards=shards, ready_after_task=ready)

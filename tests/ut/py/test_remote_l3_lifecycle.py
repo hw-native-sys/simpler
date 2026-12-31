@@ -291,7 +291,9 @@ def test_mpi_provider_loop_only_sweeps_authorized_cleanup(monkeypatch, shutdown,
             assert isinstance(cleanup_errors[0], remote_l3_session.ProviderRegionDrainUnconfirmed)
 
     link = Mock(close=Mock(side_effect=close_link))
-    monkeypatch.setattr(remote_l3_session, "_HostImports", Mock(return_value=Mock(link=link)))
+    imports = remote_l3_session._HostImports(worker, True)
+    imports.link = link
+    monkeypatch.setattr(remote_l3_session, "_HostImports", lambda *_: imports)
     channel = Mock(receive_frame=Mock(side_effect=[command, end]))
     if shutdown:
         remote_l3_session._run_command_loop(channel, manifest, worker, cleanup_errors=cleanup_errors)
@@ -304,6 +306,108 @@ def test_mpi_provider_loop_only_sweeps_authorized_cleanup(monkeypatch, shutdown,
         assert isinstance(cleanup_errors[0], remote_l3_session.ProviderRegionDrainUnconfirmed)
     else:
         assert not cleanup_errors
+
+
+@pytest.mark.parametrize(
+    ("command", "method"),
+    [
+        (wire.ControlName.CONNECT_HOST_FD, "_connect"),
+        (wire.ControlName.IMPORT_HOST_FD, "_import"),
+        (wire.ControlName.RELEASE_HOST_FD, "release"),
+        (wire.ControlName.COPY_HOST_FD, "copy_control"),
+    ],
+)
+def test_committed_fd_control_does_not_send_a_conflicting_error_reply(monkeypatch, command, method):
+    manifest = _manifest(remote_worker_level=2, mpi_worker_path="L3/L2[0]", mpi_local_stage=True)
+    request = wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1), struct.pack("<III", command, 1, 0))
+    applied = Mock()
+    monkeypatch.setattr(remote_l3_session._HostImports, method, applied)
+    sent = []
+
+    def send(header, _payload):
+        if header.frame_type == wire.FrameType.CONTROL_REPLY:
+            sent.append(header.sequence)
+            if len(sent) == 1:
+                raise OSError("reply delivery uncertain")
+
+    channel = Mock(receive_frame=Mock(side_effect=[request]), send_frame=send)
+    with pytest.raises(OSError, match="delivery uncertain"):
+        remote_l3_session._run_command_loop(channel, manifest, Mock(level=2))
+    applied.assert_called_once()
+    assert sent == [1]
+
+
+@pytest.mark.parametrize("version", [0, 1, 2])
+@pytest.mark.parametrize("upload", [False, True])
+def test_copy_host_fd_checks_version_before_touching_memory(monkeypatch, version, upload):
+    host, device = bytearray(b"host"), bytearray(b"chip")
+    command = wire.ControlName.COPY_HOST_FD
+    body = wire.HOST_FD_COPY.pack(0, 5, 2, 0, 4, b"k" * 20, 0, upload)
+    payload = struct.pack("<III", command, version, len(body)) + body
+    request = wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1), payload)
+    end = wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0), b"")
+    manifest = _manifest(remote_worker_level=2, mpi_worker_path="L3/L2[0]", mpi_local_stage=True)
+
+    def apply(*args, **kwargs):
+        if upload:
+            device[:] = host
+        else:
+            host[:] = device
+
+    monkeypatch.setattr(remote_l3_session._HostImports, "copy_control", apply)
+    channel = Mock(receive_frame=Mock(side_effect=[request, end]))
+    remote_l3_session._run_command_loop(channel, manifest, Mock(level=2))
+    replies = [
+        struct.unpack_from("<QIIi", payload)
+        for (header, payload), _ in channel.send_frame.call_args_list
+        if header.frame_type == wire.FrameType.CONTROL_REPLY
+    ]
+    assert len(replies) == 1 and replies[0][0] == 1
+    if version == 1:
+        assert replies[0][3] == 0 and host == device
+    else:
+        assert replies[0][3] != 0 and (host, device) == (b"host", b"chip")
+
+
+def test_fd_copy_checks_permissions_and_generation_at_l2():
+    from simpler.buffer import AccessMode, AddressSpace  # noqa: PLC0415
+
+    worker = Mock(level=2)
+    imports = remote_l3_session._HostImports(worker, True)
+    device = Mock(spec=Buffer, address_space=AddressSpace.DEVICE)
+    entry = SimpleNamespace(data=device, released=False, nbytes=16, borrowed_domain=None)
+    key = b"k" * 20
+    host = Mock(spec=Buffer, access=AccessMode.READ)
+    imports.imports[key] = host
+    host._pin_host_mapping.side_effect = lambda: memoryview(bytearray(16))
+    for owner, generation, start, upload, reason in [
+        (0, 2, 0, 0, "permissions"),
+        (1, 2, 0, 1, "target"),
+        (0, 1, 0, 1, "device range"),
+        (0, 2, 9, 1, "registered storage"),
+    ]:
+        data = wire.HOST_FD_COPY.pack(owner, 5, generation, 0, 8, key, start, upload)
+        with pytest.raises(ValueError, match=reason):
+            imports.copy_control(data, 0, {(5, 2): entry})
+    worker.copy_from.assert_not_called()
+    worker.copy_to.assert_not_called()
+
+
+def test_copy_failure_replies_once_and_allows_retry(monkeypatch):
+    manifest = _manifest(remote_worker_level=2, mpi_worker_path="L3/L2[0]", mpi_local_stage=True)
+    applied = Mock(side_effect=[ValueError("copy failed"), None])
+    monkeypatch.setattr(remote_l3_session._HostImports, "copy_control", applied)
+    payload = struct.pack("<III", wire.ControlName.COPY_HOST_FD, 1, 0)
+    requests = [wire.Frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, n), payload) for n in (1, 2)]
+    requests.append(wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 3), b""))
+    channel = Mock(receive_frame=Mock(side_effect=requests))
+    remote_l3_session._run_command_loop(channel, manifest, Mock(level=2))
+    replies = [
+        (header.sequence, struct.unpack_from("<QIIi", data)[3] == 0)
+        for (header, data), _ in channel.send_frame.call_args_list
+        if header.frame_type == wire.FrameType.CONTROL_REPLY
+    ]
+    assert replies == [(1, False), (2, True)]
 
 
 def test_cancel_before_task_skips_callback_and_next_sequence_runs(monkeypatch):

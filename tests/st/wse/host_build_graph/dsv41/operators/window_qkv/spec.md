@@ -9,22 +9,27 @@ is independent of the model.
 | Core role | Model fields | Request and output fields |
 | --------- | ------------ | ------------------------- |
 | QA only | Gamma at 0 | K14 packet |
-| QA and compensated query | Gamma at 0, WQ at 256, SQ at 655616 | K137 reads QR and rotation, writes BF16[8,512] for K216 |
-| KV | WKV at 0, SKV at 65536, cache gamma at 67584 on the first 32 ranks only | K18 reads Hidden and writes a 70720-byte KV record |
+| QA and compensated query | Gamma at 0, WQ at 256, SQ at 655616 | K137 reads QR and rotation, writes BF16[8,512] in a U8[8192] record for K216 |
+| KV | WKV at 0, SKV at 65536, cache gamma at 67584 on the first 32 ranks only | K18 reads Hidden and uses a 70720-byte KV record |
 
 K137 and K18 run 64 and 40 blocks with four PEs each. Rank `4j+r` uses
 column `j` of the corresponding projection row in region `r`. The query
 and rotation roots are sorted by physical core. The KV roots use
 `4 * (local_column - 20) + r`. K26 reuses the query rotation inputs.
 
-K18 writes codes at 0, scales at 1024 and the FP32 sum at 1088. Its group
-7 AllReduce uses 53248 bytes starting at 17472. K20 consumes the sum
-from the first 32 KV ranks. The remaining eight participate in the same
+K18 binds five tensors and three scalars. It writes codes and scales in
+[0,1056) and the FP32 sum in [1088,17472) as separate outputs. The 32
+padding bytes between them stay untouched. Hidden and WKV/SKV are
+read-only. Group 7 AllReduce uses a 53248-byte area starting at 17472.
+The Kernel's mutable view begins at the table, 64 bytes into that area,
+and covers the result, scratch and notification state. K20 consumes one 2048-byte row
+per writer from the first 32 KV ranks. Only ranks congruent to 3 modulo
+4 read the corresponding 256-byte rotation row. The remaining eight participate in the same
 reduction without a cache gamma or rotation field.
 
 ## Standalone and SWA
 
-The independent Entry binds 64 Query outputs, 40 KV work records,
+The independent Entry binds 64 native BF16 Query outputs, 40 KV work records,
 64 QR packets, 64 Query weights, 64 Query rotations, 40 Hidden inputs
 and 40 KV weights. The compensation switch and group precede thirteen
 placement words. K17 and K137 share the QR and model layout. K18 is

@@ -49,6 +49,7 @@ MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024
 OPEN_NOT_ADOPTED = 2
 OPEN_ADOPTED = 3
 HOST_FD_KEY = struct.Struct("<8sQI")
+HOST_FD_COPY = struct.Struct("<iQQQQ20sQB")
 
 
 def host_fd_key(identity: CanonicalIdentity) -> bytes:
@@ -168,6 +169,7 @@ class ControlName(enum.IntEnum):
     TAKE_HOST_CHUNK = 53
     ZERO_HOST_RANGE = 55
     CHIP_CCU = 56
+    COPY_HOST_FD = 62
 
 
 class RemoteRegistryTarget(enum.IntEnum):

@@ -31,9 +31,9 @@ inline void orchestrate(const c1::Groups &graph, Fields &fields) {
     auto &[front, fa, tail] = fields;
     fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
     // The private window may progress while the predecessor publishes the selection.
-    const auto visible = mla_prolog::orchestrate(graph, front);
+    mla_prolog::orchestrate(graph, front);
     fa.window = front.window;
-    sparse_attn::orchestrate(graph, fa, visible);
+    sparse_attn::orchestrate(graph, fa);
     ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 

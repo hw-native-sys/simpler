@@ -20,7 +20,7 @@
 #include <wse/collective_requirements.h>
 
 #include "layout.h"
-#include "../../../k/kernels/orchestration/orchestration.h"
+#include "../../../indexer_k/kernels/orchestration/orchestration.h"
 
 // ── Business Types ────────────────────
 
@@ -32,7 +32,7 @@ constexpr unsigned interleaved_owner(unsigned rank) { return 30 * (rank % 4) + r
 constexpr unsigned physical_core_id(unsigned owner) { return 30 * (owner / 30) + owner % 30; }
 inline constexpr unsigned Kernel = 61, Blocks = 80;
 
-struct C2Inputs : k::KeyInputs {
+struct C2Inputs : indexer_k::KeyInputs {
     std::array<Tensor, 120> models, workspace;
     std::array<Tensor, 80> norm;
     std::array<Tensor, 8> kg;
@@ -45,23 +45,22 @@ struct C2Inputs : k::KeyInputs {
 
 inline unsigned weight_bytes(unsigned o, bool large);
 inline unsigned workspace_bytes(unsigned o, bool large);
-inline TaskId submit_compress(const Groups &graph, const C2Inputs &f);
+inline void submit_compress(const Groups &graph, const C2Inputs &f);
 
 // ── Business Orchestration ────────────
 
-// Only eight of the 80 U8 Blocks write BF16 K.X prefixes through the collective plan.
-// The same completion publishes the GM rows before K132 exposes the split replicas.
+// The eight published K.X prefixes share their roots with the padded projection inputs.
 inline void orchestrate(const Groups &graph, const C2Inputs &f) {
-    const auto compressed = submit_compress(graph, f);
+    submit_compress(graph, f);
     // Each K slice ends at its own segment boundary, after any workspace alignment gap.
     std::array<Tensor, 8> work, weights;
     for (unsigned o = 0; o < 8; ++o) {
         auto end = workspace_bytes(o, f.long_context);
-        work[o] = f.workspace[o].slice(0, end - k::workspace_bytes(o), end);
+        work[o] = f.workspace[o].slice(0, end - indexer_k::workspace_bytes(o), end);
         end = weight_bytes(o, f.long_context);
-        weights[o] = f.models[o].slice(0, end - k::weight_bytes(o), end);
+        weights[o] = f.models[o].slice(0, end - indexer_k::weight_bytes(o), end);
     }
-    k::submit_key(graph, compressed, f, work, weights, f.start);
+    indexer_k::submit_key(graph, f, work, weights, f.start);
 }
 
 // ── Field Decoding ────────────────────
@@ -101,10 +100,10 @@ inline unsigned compress_weights(unsigned o, bool large) {
 inline unsigned compress_workspace(unsigned o, bool large) {
     return o % 30 >= 20 ? 0 : 188480 - (o % 30 < 2 ? ReducePayload : 0) + (pool_number(o, large) != Missing ? 1024 : 0);
 }
-inline unsigned weight_bytes(unsigned o, bool large) { return compress_weights(o, large) + k::weight_bytes(o); }
+inline unsigned weight_bytes(unsigned o, bool large) { return compress_weights(o, large) + indexer_k::weight_bytes(o); }
 inline unsigned workspace_bytes(unsigned o, bool large) {
     const auto size = compress_workspace(o, large);
-    return o < 8 ? ((size + 127) & ~127u) + k::workspace_bytes(o) : size;
+    return o < 8 ? ((size + 127) & ~127u) + indexer_k::workspace_bytes(o) : size;
 }
 
 template <class Row>
@@ -112,8 +111,8 @@ inline void bind_graph(C2Inputs &f, const Row &row, const std::array<Tensor, 8> 
     f.start = row.start / 2;
     f.kg_type = DataType::UINT8;
     f.long_context = !(row.start & 1);
-    f.key_kernel = k::kernel_id(true);
-    k::bind_graph(f, row);
+    f.key_kernel = indexer_k::kernel_id(true);
+    indexer_k::bind_graph(f, row);
     for (unsigned o = 0; o < 120; ++o) {
         if (o % 30 >= 20) continue;
         const unsigned core = physical_core_id(o);
@@ -138,7 +137,7 @@ inline void bind_graph(C2Inputs &f, const Row &row, const std::array<Tensor, 8> 
         f.main_pages[r] = row("Cache.main_pages", r);
     }
     if (!f.long_context) f.carry = row("C2.carry", 2);
-    if constexpr (Row::raw_index_angles) k::prepare_angles(f, f.rotation, row("K.rotation_workspace", 0));
+    if constexpr (Row::raw_index_angles) indexer_k::prepare_angles(f, f.rotation, row("K.rotation_workspace", 0));
     else {
         f.sine = row("C2.sin", 0);
         f.cosine = row("C2.cos", 0);
@@ -171,12 +170,13 @@ struct Exchange {
 };
 }  // namespace stage
 
-inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
+inline void submit_compress(const Groups &graph, const C2Inputs &f) {
     constexpr unsigned group = 3;
     const bool large = f.long_context;
     const unsigned start = f.start;
     std::array<std::array<Tensor, 3>, Blocks> fields;
     std::vector<CoreTaskArgs> blocks(Blocks);
+    std::array<indexer_k::CompressionViews, Blocks> views;
     std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -195,10 +195,10 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
         workspace = f.workspace[o].slice(0, 0, compress_workspace(o, large));
         input = f.norm[rank];
         weights = f.models[o].slice(0, 0, compress_weights(o, large));
-        const auto base = k::address(workspace, DataType::UINT8, compress_workspace(o, large));
+        const auto base = indexer_k::address(workspace, DataType::UINT8, compress_workspace(o, large));
         bases[rank] = base;
         const auto win = rt_wse_local_sram(core);
-        k::frame_offset(win.base, win.bytes, k::address(input, DataType::UINT8, 1024), 1024, 1024, 1);
+        indexer_k::frame_offset(win.base, win.bytes, indexer_k::address(input, DataType::UINT8, 1024), 1024, 1024, 1);
 
         // State ranks use external KG roots. Other projections follow the 64-byte header.
         Layout l{};
@@ -207,36 +207,37 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
         l.latent = o < 8 ? o : Missing;
         l.pool = pool_number(o, large);
         l.exchange = rank < 8 ? 64 : 64 + ReducePayload;
-        kg[rank] = rank < 8 ? k::address(f.kg[rank], f.kg_type, ReducePayload) : base + 64;
-        uint64_t prefix = 0, rotation = 0, home = 0, carry = 0;
+        kg[rank] = rank < 8 ? indexer_k::address(f.kg[rank], f.kg_type, ReducePayload) : base + 64;
+        uint64_t rotation = 0, carry = 0;
+        Tensor prefix;
         if (o < 8) {
             latent_owners[o] = rank;
-            prefix = k::address(f.x[o], DataType::BFLOAT16, 16384);
+            indexer_k::address(f.x[o], DataType::UINT8, 16384);
+            prefix = f.x[o].slice(0, 0, 512);
         }
         // Only pool roles select GM rows. The odd first pair also consumes carry.
         if (l.pool != Missing) {
             pool_owners[l.pool] = rank;
             l.rotated = l.exchange + ExchangeBytes;
             l.normalized = l.rotated + 128;
-            rotation = k::address(f.rotation[l.pool], DataType::FLOAT32, 256);
-            if (!large && !l.pool) carry = k::address(f.carry, DataType::FLOAT32, 4096);
+            rotation = indexer_k::address(f.rotation[l.pool], DataType::FLOAT32, 256);
+            if (!large && !l.pool) carry = indexer_k::address(f.carry, DataType::FLOAT32, 4096);
             const auto &table = f.main_pages[l.pool];
             const auto pos = start + l.pool;
-            const auto pages = k::address(table, DataType::UINT32, table.nbytes());
+            const auto pages = indexer_k::address(table, DataType::UINT32, table.nbytes());
             if (pos / 128 >= table.nbytes() / 4) throw std::invalid_argument("short main page table");
             const auto page = reinterpret_cast<const uint32_t *>(pages)[pos / 128];
             if (page >= f.pool.nbytes() / (128 * 320)) throw std::invalid_argument("invalid main page");
             l.slots[0] = 128 * page + pos % 128;
-            home = k::address(f.pool, DataType::UINT8, f.pool.nbytes());
         }
         std::memcpy(reinterpret_cast<void *>(base), &l, sizeof(l));
 
-        // Inactive roles receive zero scalar addresses in the same nine slots.
         auto &block = blocks[rank];
-        block.add_inout(workspace);
-        block.add_input(input);
-        block.add_input(weights);
-        block.add_scalar(rank, group, !large, prefix, home, rank < 8 ? kg[rank] : 0, rotation, carry, 0ull);
+        views[rank].bind(
+            block, workspace, weights, input, nullptr, o < 8 ? &prefix : nullptr, nullptr,
+            l.pool != Missing ? &f.pool : nullptr, l.slots
+        );
+        block.add_scalar(rank, group, !large, o < 8, l.pool != Missing, rank < 8 ? kg[rank] : 0, rotation, carry, 0ull);
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({core, pe});
         launch.placement.emplace_back(core);
@@ -275,15 +276,14 @@ inline TaskId submit_compress(const Groups &graph, const C2Inputs &f) {
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    auto task = rt_submit_wse_task(Kernel, invocation, launch);
+    rt_submit_wse_task(Kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("cache submission failed");
-    return task.task_id();
 }
 
 namespace stage {
 inline uint32_t addr_off(unsigned core, uint64_t addr, uint32_t bytes) {
     const auto win = rt_wse_local_sram(core);
-    return k::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
+    return indexer_k::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
 }
 
 // All 80 members reduce 32768 bytes in rank order, including the eight external projections.
@@ -396,8 +396,6 @@ inline void Exchange::install_scatter(std::array<CommHeader, Blocks> &comm_hdrs)
     else throw std::invalid_argument("unexpected C2 scatter group size");
 }
 }  // namespace stage
-inline uint64_t activation(const Tensor &tensor) { return k::address(tensor, DataType::BFLOAT16, 1024); }
-
 inline uint64_t destination(const Tensor &tensor) {
     if (!tensor.is_contiguous || tensor.dtype != DataType::BFLOAT16 || tensor.ndims != 2 || tensor.shapes[0] != 4 ||
         tensor.shapes[1] != 64)
@@ -405,13 +403,13 @@ inline uint64_t destination(const Tensor &tensor) {
     return tensor.buffer.addr + tensor.start_offset * sizeof(uint16_t);
 }
 
-inline TaskId submit_direct(
+inline void submit_direct(
     const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
     const std::vector<Tensor> &prefix_views = {}
 ) {
     constexpr unsigned Header = 7, PhysicalCoreCount = 120;
     if (scalar + Header + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("short compressor header");
-    uint64_t home = 0;
+    const Tensor *home = nullptr;
     const unsigned first = scalar;
     const auto group = args.scalar<unsigned>(scalar++), mode = args.scalar<unsigned>(scalar++),
                batches = args.scalar<unsigned>(scalar++);
@@ -433,7 +431,7 @@ inline TaskId submit_direct(
     if (scalar > unsigned(args.scalar_count())) throw std::invalid_argument("short compressor placement");
     if (prefix_views.size() != prefix_count * batches) throw std::invalid_argument("incomplete K prefix list");
     const unsigned pool_index = prefix_begin;
-    const bool has_home_tensor = !home && (writer_lo | writer_hi);
+    const bool has_home_tensor = writer_lo | writer_hi;
     if (unsigned(args.tensor_count()) < pool_index + has_home_tensor)
         throw std::invalid_argument("invalid C2 tensor count");
 
@@ -442,7 +440,7 @@ inline TaskId submit_direct(
         const auto &pool = args.tensor(pool_index).ref();
         if (pool.dtype != DataType::UINT8 || pool.ndims != 2 || pool.shapes[1] != 320 || !pool.is_contiguous)
             throw std::invalid_argument("invalid C2 main pool");
-        home = pool.buffer.addr + pool.start_offset;
+        home = &pool;
     }
 
     const auto has_bit = [](uint64_t lo, uint64_t hi, unsigned rank) {
@@ -451,6 +449,11 @@ inline TaskId submit_direct(
 
     std::array<std::array<Tensor, 3>, Blocks> fields;
     std::vector<CoreTaskArgs> blocks(PhysicalCoreCount);
+    indexer_k::CompressionSources<Blocks, PhysicalCoreCount> sources;
+    auto input_at = [&](unsigned b, unsigned r) -> const Tensor & {
+        return args.tensor(begin + (b ? 3 * Blocks + r : 3 * r + 1)).ref();
+    };
+    std::vector<indexer_k::CompressionViews> views(PhysicalCoreCount);
     unsigned next_block = Blocks;
     std::array<bool, PhysicalCoreCount> seen{};
     std::array<int, PhysicalCoreCount> core_to_rank;
@@ -473,12 +476,13 @@ inline TaskId submit_direct(
         cohort_group.members[rank] = {core};
         auto &[workspace, input, weights] = fields[rank];
         workspace = args.tensor(begin + 3 * rank).ref();
-        input = args.tensor(begin + 3 * rank + 1).ref();
+        input = input_at(0, rank);
         if (workspace.dtype != DataType::UINT8 || !workspace.is_contiguous)
             throw std::invalid_argument("invalid C2 workspace");
-        activation(input);
+        indexer_k::CompressionViews::activation(input);
         weights = args.tensor(begin + 3 * rank + 2).ref();
-        const auto following = batches == 2 ? activation(args.tensor(begin + 3 * Blocks + rank).ref()) : 0;
+        const auto *following = batches == 2 ? &input_at(1, rank) : nullptr;
+        if (following) indexer_k::CompressionViews::activation(*following);
         const bool has_prefix = has_bit(prefix_lo, prefix_hi, rank);
         const uint64_t prefix = has_prefix ? destination(prefix_views.at(next_prefix++)) : 0;
         bases[rank] = workspace.buffer.addr + workspace.start_offset;
@@ -491,13 +495,21 @@ inline TaskId submit_direct(
         }
         const bool writes_pool = has_bit(writer_lo, writer_hi, rank);
         auto &block = blocks[rank];
-        block.add_inout(workspace);
-        block.add_input(input);
-        block.add_input(weights);
-        k::address(weights, DataType::UINT8, 131072 + (l.pool != Missing ? 2048 : 0));
-        const auto second =
-            has_prefix && batches == 2 ? destination(prefix_views.at(next_prefix - 1 + prefix_count)) : 0;
-        block.add_scalar(rank, group, mode & 1, prefix, writes_pool ? home : 0, following, second, 0ull, batches);
+        indexer_k::address(weights, DataType::UINT8, 131072 + (l.pool != Missing ? 2048 : 0));
+        const auto *second = has_prefix && batches == 2 ? &prefix_views.at(next_prefix - 1 + prefix_count) : nullptr;
+        if (second) destination(*second);
+        if (has_prefix != (prefix_count && l.latent != Missing) || writes_pool != (home && l.pool != Missing))
+            throw std::invalid_argument("inconsistent C2 cache roles");
+        for (unsigned b = 0; b < batches; ++b)
+            if (bool(l.flags & (1u << b)) != (core_at(b + 1, rank) != core))
+                throw std::invalid_argument("inconsistent C2 activation placement");
+        std::array<const Tensor *, 2> inputs{&input, following};
+        const auto address_only = sources.select(rank, l.flags, inputs, core_at, input_at);
+        views[rank].bind(
+            block, workspace, weights, *inputs[0], inputs[1], has_prefix ? &prefix_views[next_prefix - 1] : nullptr,
+            second, writes_pool ? home : nullptr, l.slots, address_only
+        );
+        block.add_scalar(rank, group, mode & 1, has_prefix, writes_pool, 0ull, 0ull, 0ull, batches);
         for (unsigned pe = 0; pe < 4; ++pe)
             members.push_back({core, pe});
         launch.placement.emplace_back(core);
@@ -509,7 +521,7 @@ inline TaskId submit_direct(
     };
     auto addr_off = [&](unsigned core, uint64_t addr, uint32_t bytes) {
         const auto win = rt_wse_local_sram(core);
-        return k::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
+        return indexer_k::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
     };
     std::array<unsigned, 4> pool_owners{};
     std::array<unsigned, 8> latent_owners{};
@@ -572,8 +584,8 @@ inline TaskId submit_direct(
 
     constexpr unsigned MaxExtSends = 2;
     std::array<std::vector<StridedSend>, PhysicalCoreCount> ext_sends;
-    std::array<Tensor, PhysicalCoreCount> ext_src_views{};
-    std::array<Tensor, PhysicalCoreCount> receive_slots{}, receive_plans{};
+    std::array<std::array<Tensor, 2>, PhysicalCoreCount> ext_src_views{}, receive_slots{};
+    std::array<Tensor, PhysicalCoreCount> receive_plans{};
 
     for (unsigned b = 0; b < batches; ++b) {
         std::array<InputPhase, Blocks> in_phases{};
@@ -585,10 +597,10 @@ inline TaskId submit_direct(
             const auto ws = base + l.exchange + b * InputBatchStride;
             in_phases[dst].local_core = core;
             if (l.flags & (1u << b)) {
-                const auto &x = args.tensor(begin + (b ? 3 * Blocks + dst : 3 * dst + 1)).ref();
+                const auto &x = input_at(b, dst);
                 const unsigned sc = core_at(b + 1, dst);
                 if (sc >= PhysicalCoreCount || sc == core) throw std::invalid_argument("invalid remote activation");
-                const uint32_t src_off = addr_off(sc, activation(x), 1024);
+                const uint32_t src_off = addr_off(sc, indexer_k::CompressionViews::activation(x), 1024);
                 const uint32_t dst_off = addr_off(core, base + ((l.flags >> 2) & 16383) * 64 + 1024 * b, 1024);
                 const uint32_t notify_off = addr_off(core, ws, 8);
                 StridedSend send{
@@ -604,14 +616,16 @@ inline TaskId submit_direct(
                     if (ext_sends[sc].size() >= MaxExtSends)
                         throw std::invalid_argument("C2 external sender exceeds scalar send capacity");
                     ext_sends[sc].push_back(send);
-                    // The first ordered send carries the actual remote destination and the receiver's
-                    // control view. Both byte offsets are relative to the same receiver allocation.
-                    if (ext_sends[sc].size() == 1) {
-                        ext_src_views[sc] = x;
+                    const auto index = ext_sends[sc].size() - 1;
+                    ext_src_views[sc][index] = x;
+                    if (x.dtype == DataType::BFLOAT16) {
                         const auto at = ((l.flags >> 2) & 16383) * 64 + 1024 * b;
-                        const auto control = ws - base + InputPlanOff;
-                        receive_slots[sc] = fields[dst][0].slice(0, at, at + 1024);
-                        receive_plans[sc] = fields[dst][0].slice(0, control, control + sizeof(InputPhase));
+                        receive_slots[sc][index] =
+                            indexer_k::CompressionViews::receiver_slice(fields[dst][0], at, 1024);
+                        if (!index)
+                            receive_plans[sc] = indexer_k::CompressionViews::receiver_slice(
+                                fields[dst][0], ws - base + InputPlanOff, sizeof(InputPhase)
+                            );
                     }
                 }
             }
@@ -633,11 +647,8 @@ inline TaskId submit_direct(
         if (seen[sc] || ext_sends[sc].empty()) continue;
         if (next_block >= blocks.size()) throw std::invalid_argument("too many C2 blocks");
         auto &sender = blocks[next_block++];
-        auto &src_view = ext_src_views[sc];
-        sender.add_inout(receive_slots[sc]);
-        sender.add_input(src_view);
-        sender.add_input(receive_plans[sc]);
         const unsigned count = static_cast<unsigned>(ext_sends[sc].size());
+        views[next_block - 1].bind_sender(sender, receive_plans[sc], ext_src_views[sc], receive_slots[sc], count);
         sender.add_scalar(uint64_t(Blocks), uint64_t(sc & 0xffu) << 32, uint64_t(count));
         for (unsigned i = 0; i < MaxExtSends; ++i) {
             if (i < count) {
@@ -659,8 +670,7 @@ inline TaskId submit_direct(
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    auto task = rt_submit_wse_task(Kernel, invocation, launch);
+    rt_submit_wse_task(Kernel, invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("compressor submission failed");
-    return task.task_id();
 }
 }  // namespace dsv41::c2_compressor
