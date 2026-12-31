@@ -15,36 +15,44 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_wse_bind_sram(5);
     const auto &source = args.tensor(0).ref(), &readback = args.tensor(2).ref(), &remote = args.tensor(3).ref();
-    enum class Mode : uint32_t { Local, RemoteAfterCopy, RemoteUnordered };
+    enum class Mode : uint32_t { Local, RemoteAfterCopy, RemoteUnordered, CopyAfterRead, WriterUnordered };
     const auto mode = static_cast<Mode>(args.scalar<uint32_t>(0));
     const uint32_t core = mode == Mode::Local ? 0 : 2;
+    const bool writer_side = mode == Mode::CopyAfterRead || mode == Mode::WriterUnordered;
+    const uint32_t work_core = writer_side ? core : 0;
     const uint32_t half = 512, bytes = 1152;
     const TensorCreateInfo info(&half, 1, DataType::UINT8);
     const auto packet = rt_wse_tensor(0, info, DepMode::DATA_DRIVEN);
-    const auto copy = [](const auto &src, const auto &dst) {
+    const auto copy = [](uint32_t src_core, const auto &src, const auto &dst, const TaskId *wait = nullptr) {
         CoreTaskArgs op;
         op.add_input(src);
         op.add_output(dst);
-        return rt_submit_wse_task(0, op, {.placement = {{0}}}).task_id();
+        if (wait) op.set_dependencies(wait, 1);
+        return rt_submit_wse_task(0, op, {.placement = {{src_core}}}).task_id();
     };
-    // A remote rewrite can follow the first read via a separate local copy.
-    TaskId middle{};
+    // Put the intermediate copy on either end of the cross-Core completion edge.
+    TaskId before_rewrite{}, reader{};
     for (uint32_t pos : {0u, half}) {
         CoreTaskArgs load;
         const auto input = source.slice(0, pos, pos + half);
         load.add_input(input);
         load.add_output(packet);
         load.add_scalar(0, 0);
-        if (pos && mode == Mode::RemoteAfterCopy) load.set_dependencies(&middle, 1);
-        rt_submit_wse_task(1, load, {.placement = {{core}}});
-        copy(packet, readback.slice(0, pos, pos + half));
-        if (!pos && mode != Mode::Local) middle = copy(args.tensor(1).ref(), args.tensor(4).ref());
+        if (pos && (writer_side || mode == Mode::RemoteAfterCopy)) load.set_dependencies(&before_rewrite, 1);
+        const auto writer = rt_submit_wse_task(1, load, {.placement = {{core}}}).task_id();
+        reader = copy(0, packet, readback.slice(0, pos, pos + half));
+        if (!pos && mode != Mode::Local) {
+            const auto middle = copy(
+                work_core, args.tensor(1).ref(), args.tensor(4).ref(), mode == Mode::CopyAfterRead ? &reader : nullptr
+            );
+            before_rewrite = writer_side ? writer : middle;
+        }
     }
-    const auto tmp = rt_wse_tensor(0, TensorCreateInfo(&bytes, 1, DataType::UINT8));
-    copy(readback, tmp.slice(0, 0, 1024));
+    const auto tmp = rt_wse_tensor(work_core, TensorCreateInfo(&bytes, 1, DataType::UINT8));
+    copy(work_core, writer_side ? source : readback, tmp.slice(0, 0, 1024), writer_side ? &reader : nullptr);
     for (uint32_t pos : {0u, half}) {
-        const auto slot = rt_wse_tensor(0, info);
-        copy(tmp.slice(0, pos, pos + half), slot);
-        copy(slot, remote.slice(0, pos, pos + half));
+        const auto slot = rt_wse_tensor(work_core, info);
+        copy(work_core, tmp.slice(0, pos, pos + half), slot);
+        copy(work_core, slot, remote.slice(0, pos, pos + half));
     }
 }

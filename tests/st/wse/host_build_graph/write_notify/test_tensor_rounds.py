@@ -23,12 +23,11 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 # The first two scenes have room for the payload and exactly one or two counters.
 @pytest.mark.parametrize(
     ("modes", "capacity"),
-    [([0, 0], 1028), ([1, 1], 1032), (range(2, 9), 1032), ((*range(9, 16), 17), 4096), ([16], 1036)],
+    [([0, 0, 2], 1028), ([1, 1], 1032), ((*range(3, 9), 18), 1032), ((*range(9, 16), 17), 4096), ([16], 1036)],
     ids=["whole", "split", "invalid-views", "closure", "local-prefetch"],
 )
 def test_tensor_rounds(tmp_path, st_platform, st_device_ids, capfd, drain_host_log, modes, capacity):
     failures = {
-        2: "open WSE Tensor round",
         3: "unwritten data-driven WSE Tensor range",
         4: "overlapping data-driven WSE outputs",
         5: "output layout changed between rounds",
@@ -39,6 +38,7 @@ def test_tensor_rounds(tmp_path, st_platform, st_device_ids, capfd, drain_host_l
         11: "reader task=5 block=0 may overlap writer task=6",  # late side reader
         17: "reader task=5 block=0 may overlap writer task=6",  # delayed forwarding DMA
         14: "reader task=1 block=0 may overlap writer task=4",  # unrelated sibling
+        18: "open WSE Tensor round",
     }
     program = build_callable(
         st_platform,
@@ -113,7 +113,11 @@ def _check_rounds(path, mode):
         return
     (root,) = mem["intermediates"]
     assert root["landing"] and root["peak"] == 1024
-    count = mode + 1
+    if mode == 2:
+        # Only the first part of each rewrite waits for the previous reader.
+        assert cal["waits"] == [[], [], [], [2], [], [], [5], [], []]
+        assert [row["task"] for row in cal["cores"][2]] == [0, 1, 3, 4, 6, 7]
+    count = 2 if mode == 1 else 1
     assert counters[0] == [3072 // count] * count
     assert all(not cal["waits"][row["task"]] for row in rows)
     whole = [row["tensor_waits"] for row in rows if len(row["tensor_waits"]) == 2]
@@ -124,23 +128,29 @@ def _check_rounds(path, mode):
     assert sum(row["ready_checks"] for row in rows) == 3 * count
 
 
-@pytest.mark.parametrize("capacity", [2180, 2564, 3204, 4100])
-@pytest.mark.parametrize("mode", [0, 1, 2], ids=["local", "remote-after-copy", "remote-unordered"])
-def test_round_order_with_dma(tmp_path, st_platform, st_device_ids, capacity, mode, capfd, drain_host_log):
+@pytest.mark.parametrize("payload", [2176, 2560, 3200, 4096])
+@pytest.mark.parametrize(
+    "mode", range(5), ids=["local", "remote-after-copy", "remote-unordered", "copy-after-read", "writer-unordered"]
+)
+def test_round_order_with_dma(tmp_path, st_platform, st_device_ids, payload, mode, capfd, drain_host_log):
     """A smaller payload peak must not suppress a necessary local calendar retry."""
+    writer_side = mode in (3, 4)
+    work_core = 2 if writer_side else 0
     program = build_callable(
         st_platform,
         Path(__file__).parent / "kernels",
         "round_heap.cpp",
         [D.IN, D.IN, D.OUT, D.OUT, D.OUT, D.SCALAR],
         [("copy.cpp", [D.IN, D.OUT]), ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR])],
-        pools=((0, capacity), (2, 8)),
+        pools=((0, 516), (2, payload)) if writer_side else ((0, payload + 4), (2, 8)),
     )
     with dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
         handle = worker.register(program)
         memory = worker.device_memory()
-        outputs = memory.alloc_local([0, 2], shape=(1024,), dtype=DataType.UINT8)
-        source, aux, copied = [memory.alloc_local([c], shape=(1024,), dtype=DataType.UINT8)[0] for c in (2, 0, 0)]
+        outputs = memory.alloc_local([0, 1 if writer_side else 2], shape=(1024,), dtype=DataType.UINT8)
+        source, aux, copied = [
+            memory.alloc_local([c], shape=(1024,), dtype=DataType.UINT8)[0] for c in (2, work_core, work_core)
+        ]
         if mode == 0:
             gm = memory.get_base_addr(memory="global")
             src = gm + (gm.nbytes - 1024)
@@ -150,7 +160,7 @@ def test_round_order_with_dma(tmp_path, st_platform, st_device_ids, capacity, mo
         worker.copy_to(src, data)
         worker.copy_to(aux, data[::-1])
         args = byte_args([src, aux, *outputs, copied], mode, inputs=2)
-        if mode == 2:
+        if mode in (2, 4):
             with pytest.raises(RunPreparationRefused):
                 worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=30)
             assert "reader task=1 block=0 may overlap writer task=3" in drain_host_log(capfd)
@@ -168,7 +178,11 @@ def test_round_order_with_dma(tmp_path, st_platform, st_device_ids, capacity, mo
         memory.free_local([source, aux, copied, *outputs])
     cal = json.loads((tmp_path / "calendar.json").read_bytes())
     rows = cal["cores"][0]
-    if mode:
+    if writer_side:
+        assert [row["task"] for row in rows] == [1, 4]
+        assert [row["task"] for row in cal["cores"][2]] == [0, 2, 3, 5, 6, 7, 8, 9]
+        assert cal["waits"][:6] == [[], [], [1], [0], [], [4]]
+    elif mode:
         assert [row["task"] for row in rows] == [1, 2, 4, 5, 6, 7, 8, 9]
         assert cal["waits"][:5] == [[], [], [], [2], []]
     else:
@@ -180,5 +194,59 @@ def test_round_order_with_dma(tmp_path, st_platform, st_device_ids, capacity, mo
     ]
     mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
     assert next(p["counter_values"] for p in mem["hbg_pools"] if p["core"] == 0) == [1024]
-    assert {r["peak"] for r in mem["intermediates"]} == {2176}
+    peaks = {(r["core"], r["peak"]) for r in mem["intermediates"]}
+    assert peaks == ({(0, 512), (2, 2176)} if writer_side else {(0, 2176)})
     assert len({r["address"] for r in mem["intermediates"][-2:]}) == 1
+
+
+@pytest.mark.parametrize("rounds", [False, True], ids=["shared-slot", "second-round"])
+@pytest.mark.parametrize("path", range(3), ids=["reader", "either", "both"])
+def test_round_overlap(tmp_path, st_platform, st_device_ids, rounds, path):
+    """Ordering X must preserve an independent read before a delayed write on the writer Core."""
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "round_overlap.cpp",
+        [D.IN] * 3 + [D.OUT] * 2 + [D.SCALAR] * 2,
+        [("copy.cpp", [D.IN, D.OUT]), ("split_writer.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR])],
+        pools=((0, 516), (2, 516 if rounds else 1024)),
+    )
+    with dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        handle = worker.register(program)
+        memory = worker.device_memory()
+        src, aux, out, other = [
+            memory.alloc_local([core], shape=(size,), dtype=DataType.UINT8)[0]
+            for core, size in ((2, 2048), (0, 1024), (0, 2048), (2, 2048))
+        ]
+        gm = memory.get_base_addr(memory="global")
+        seed = gm + (gm.nbytes - 512)
+        data = bytearray(i % 251 for i in range(2048))
+        side = data[1024:][::-1]
+        worker.copy_to(src, data)
+        worker.copy_to(aux, side)
+        worker.copy_to(seed, data[:512])
+        args = byte_args([src, aux, seed, out, other], int(rounds), path, inputs=3)
+        worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=30)
+        actual = bytearray(2048)
+        worker.copy_from(actual, out)
+        assert actual == data[:1024] + side
+        worker.copy_from(actual, other)
+        assert actual == (data[:512] + side[:512] + data[1024:] if rounds else data)
+        memory.free_local([src, aux, out, other])
+    cal = json.loads((tmp_path / "calendar.json").read_bytes())
+    order = [r["task"] for r in cal["cores"][2]]
+    assert order.index(8) < order.index(7)
+    if path == 2:
+        # The T2 to T3 edge carries completion across Cores. Both ends need a local order.
+        assert cal["waits"][2:5] == [[], [2], [0]]
+        assert [r["task"] for r in cal["cores"][0]][:2] == [1, 2]
+        assert order.index(3) < order.index(4)
+    else:
+        assert cal["waits"][2:5] == [[1] if path else [], [], [0, 3]]
+    mem = json.loads((tmp_path / "wse_sram.json").read_bytes())
+    roots = [r for r in mem["intermediates"] if r["core"] == 2]
+    assert {r["peak"] for r in roots} == {512 if rounds else 1024}
+    assert len(roots) == (1 if rounds else 2)
+    assert len({r["address"] for r in roots}) == 1
+    if rounds:
+        assert next(p["counter_values"] for p in mem["hbg_pools"] if p["core"] == 2) == [1024]

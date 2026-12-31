@@ -447,16 +447,19 @@ end addresses. The Host also compares a greedy layout based on Task completion
 in that case. The payload peak excludes counters. The Worker still reserves
 the configured pool.
 
-Under pressure the Host tries placing equal-sized buffers in first-use order.
-If the pool still overflows or local readers could overlap the next round,
-the Host can rebuild the calendar once. It checks rounds even with spare space.
-It orders Tasks confined to the affected Core by submission. This can place a
-reader before a local Task that the next remote writer waits for. The Host
-must still prove that every reader finishes before that writer starts. A single-Block
-Task sharing a barrier with other Tasks on this Device can follow a local
-predecessor only if the Group permits that order. The Host skips any such
-edge that would reverse a barrier dependency. Cross-Device Groups do not
-participate. The Host rechecks lifetimes and rounds without adding Device waits.
+The Host checks every round even when the first layout fits. For a remote
+rewrite it can place a reader before a local Task that the writer waits for,
+or a local Task that waits for the reader before the writer. Both ends can
+participate in one retry. Only those local edges are needed for the round.
+On an affected Core, a delayed final read of an AUTO buffer can also run
+before an adjacent first write to reuse the slot.
+
+Under pressure the Host tries equal-sized buffers in first-use order. If
+the pool still overflows, it can order local Tasks by submission. A Task
+sharing a barrier can follow a local predecessor only if the Group permits
+that order. Capacity and round constraints share one calendar rebuild.
+The Host rechecks all lifetimes and every reader against the final calendar
+before binding addresses. These constraints add no Device waits.
 
 If no safe layout fits or the calendar contains a cycle, preparation fails.
 On refusal, `peak` reports the smallest payload found on that calendar.

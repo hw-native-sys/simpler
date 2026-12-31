@@ -75,6 +75,61 @@ bool order_core(WseLaunchRecords &records, const std::vector<CalendarTask> &task
     return records.local_order.size() > start;
 }
 
+// A round may need a local edge at either end of a cross-Core dependency.
+// Only the rebuilt Block calendar proves that every reader has retired.
+void order_round(
+    WseLaunchRecords &records, const std::vector<CalendarTask> &tasks, uint32_t reader, uint32_t block,
+    const WseTensorNotify &next
+) {
+    const auto writer = next.producer;
+    const auto reader_core = tasks[reader].block_cores[block];
+    const auto writer_core = tasks[writer].block_cores[next.block];
+    const auto local = [&](uint32_t id, uint32_t core) {
+        return local_order(records, tasks[id], id, core) == LocalOrder::CHAIN;
+    };
+    if (reader_core == writer_core) {
+        if (local(reader, reader_core) && local(writer, writer_core)) records.local_order.emplace_back(reader, writer);
+        return;
+    }
+
+    // Track the first Task on each path from the reader Core. Use submitted
+    // dependencies only, since the order of unrelated rows can change.
+    std::vector<uint32_t> from(writer - reader + 1, UINT32_MAX);
+    from.front() = reader;
+    const auto &waits = records.tensor_waits;
+    auto wait = std::upper_bound(waits.begin(), waits.end(), reader, [](uint32_t id, const auto &w) {
+        return id < w.consumer;
+    });
+    const bool can_order_reader = local(reader, reader_core);
+    for (auto t = reader + 1; t <= writer; ++t) {
+        auto &origin = from[t - reader];
+        for (auto pred : tasks[t].waits)
+            if (pred >= reader) origin = std::min(origin, from[pred - reader]);
+        for (; wait != waits.end() && wait->consumer == t; ++wait) {
+            for (uint32_t i = 0; i < wait->count; ++i) {
+                const auto pred = records.notifications[wait->notify_index + i].producer;
+                // Ready carries prerequisites, never the reader's own finish.
+                if (pred > reader) origin = std::min(origin, from[pred - reader]);
+            }
+        }
+        if (origin == UINT32_MAX && t < writer && can_order_reader && local(t, reader_core)) origin = t;
+    }
+
+    // Prefer an existing dependency into the writer over a second local edge.
+    if (from.back() != UINT32_MAX) {
+        if (from.back() != reader) records.local_order.emplace_back(reader, from.back());
+        return;
+    }
+    if (!local(writer, writer_core)) return;
+    for (auto t = reader + 1; t < writer; ++t) {
+        const auto origin = from[t - reader];
+        if (origin == UINT32_MAX || !local(t, writer_core)) continue;
+        if (origin != reader) records.local_order.emplace_back(reader, origin);
+        records.local_order.emplace_back(t, writer);
+        return;
+    }
+}
+
 // The common packer breaks equal-size ties by virtual address. Keep the
 // buffer-to-root mapping and a disjoint raw layout for its fallback.
 bool order_by_first_use(std::vector<HeapBuffer> &buffers) {
@@ -680,19 +735,9 @@ bool AutoSram::Layout::place(
 ) {
     const SramOrder order(tasks, calendar, records);
     const bool retry = !records.local_order.empty();
-    std::set<uint32_t> reorder;
     std::string conflict;
     order.for_each_round_conflict(records, [&](uint32_t task, uint32_t block, const WseTensorNotify &n) {
-        const auto core = tasks[task].block_cores[block];
-        // A remote writer may wait on a local Task currently scheduled before
-        // the reader. Only the rebuilt calendar can prove the full path.
-        if (!retry && local_order(records, tasks[task], task, core) == LocalOrder::CHAIN) {
-            for (auto t = task + 1; t <= n.producer; ++t) {
-                if (local_order(records, tasks[t], t, core) == LocalOrder::EXCLUDED) continue;
-                reorder.insert(core);
-                return;
-            }
-        }
+        if (!retry) order_round(records, tasks, task, block, n);
         if (conflict.empty()) {
             // A capacity retry on another Core can change the path to this writer.
             conflict = "open WSE Tensor round: reader task=" + std::to_string(task) +
@@ -700,8 +745,14 @@ bool AutoSram::Layout::place(
                        " block=" + std::to_string(n.block);
         }
     });
-    for (auto core : reorder)
-        require(order_core(records, tasks, core), "open WSE Tensor round cannot be ordered locally");
+    std::set<uint32_t> round_cores;
+    if (!retry) {
+        auto &edges = records.local_order;
+        std::sort(edges.begin(), edges.end());
+        edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
+        for (const auto &edge : edges)
+            round_cores.insert(tasks[edge.first].block_cores.front());
+    }
     records.storage.clear();
     std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
     for (auto &[key, root] : roots) {
@@ -711,8 +762,9 @@ bool AutoSram::Layout::place(
     Fanins task_fanins;
     for (const auto &pool : records.pools) {
         const auto core = pool.core;
-        if (reorder.count(core)) continue;
         const auto counter_bytes = SimCounterBindings::bytes(pool.counter_count);
+        const bool order_reuse = round_cores.count(core);
+        std::set<uint32_t> first_writes, last_reads;
         std::vector<HeapBuffer> buffers;
         const auto &keys = roots_by_core[core];
         buffers.reserve(keys.size());
@@ -740,6 +792,13 @@ bool AutoSram::Layout::place(
             std::sort(buf.users.begin(), buf.users.end());
             root.first = buf.users.front();
             root.last = buf.users.back();
+            if (order_reuse && root.mode == DepMode::AUTO) {
+                const auto &first = root.users.front();
+                const auto &last = root.users.back();
+                if (first.write && order.blocks[first.task].front() == root.first) first_writes.insert(first.task);
+                if (last.read && !last.write && order.blocks[last.task].front() == root.last)
+                    last_reads.insert(last.task);
+            }
         }
         if (buffers.empty()) continue;
         const auto capacity = pool.bytes - counter_bytes;
@@ -779,6 +838,20 @@ bool AutoSram::Layout::place(
         if (peak > capacity && order_by_first_use(buffers))
             pack(buffers, fanins, HeapPlacementStrategy::CONFLICT_SEARCH);
         if (peak > capacity && !retry && order_core(records, tasks, core)) continue;
+        // During a round retry, a delayed final read can release an AUTO
+        // slot before the adjacent first write. Only swap independent rows.
+        if (!last_reads.empty() && !first_writes.empty()) {
+            for (auto i = calendar.indices[core] + 1; i < calendar.indices[core + 1]; ++i) {
+                const auto write = calendar.rows[i - 1].task;
+                const auto read = calendar.rows[i].task;
+                if (read >= write || !last_reads.count(read) || !first_writes.count(write) || first_writes.count(read))
+                    continue;
+                if (tasks[read].uses_group || tasks[write].uses_group || order.blocks[read].size() != 1 ||
+                    order.blocks[write].size() != 1)
+                    continue;
+                records.local_order.emplace_back(read, write);
+            }
+        }
         if (peak > capacity) {
             std::string live;
             for (auto key : keys) {
