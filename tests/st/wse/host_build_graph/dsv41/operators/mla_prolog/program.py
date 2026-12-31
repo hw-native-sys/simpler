@@ -109,11 +109,11 @@ def mla_plan(inputs, query_cores, kv_cores):
     hc, _ = hc_qa.hc_qa_plan(inputs["front"])
     weights, sizes = window_qkv.window_plan(inputs, query_cores, kv_cores)
     records = {core: hc.get(core, b"") + weights.get(core, b"") for core in hc.keys() | weights.keys()}
-    # After the window workspace, QR and query share 100352 bytes. Hidden delivery has its own 4096.
-    sizes = {core: size + 100352 + 4096 for core, size in sizes.items()}
-    if inputs.get("graph_inputs"):
-        for core in hc:
-            sizes[core] += 256  # Per-rank QA packet, private through the QR gather.
+    if inputs.get("publish_layer_output"):
+        # Per-Core MLA budgets for the dense and KV sites of a resident graph.
+        sizes = {core: (135 if core in hc else 196) * 1024 for core in sizes}
+    else:
+        sizes = {core: size + 100352 + 4096 for core, size in sizes.items()}
     return records, sizes
 
 
@@ -173,9 +173,6 @@ def graph_fields(inputs, query, kv):
         "slots": dict.fromkeys(receivers, slots),
         "rotation": dict.fromkeys(sorted(q + k[:32]), rotation),
         "HCQA.work": work,
-        "QKV.query": dict.fromkeys(sorted(q)),
-        "QKV.kv": dict.fromkeys(k, bytes(70720)),
-        "Window.shard": dict.fromkeys(sorted(k[:32])),
         "K221.gather_mask": dict.fromkeys(others, bytes(4)),
     }
     if not inputs.get("graph_inputs"):

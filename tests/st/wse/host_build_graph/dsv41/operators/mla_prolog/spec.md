@@ -37,8 +37,18 @@ The layer holds 120 read-only ModelWeights roots and 120 writable Workspace
 roots. On each participating core the HC QA record occupies 193920 bytes
 before the Window record. The latter holds the local QA normalization,
 Query or KV projection and cache gamma fields for that core's roles.
-The 129024-byte workspace on each core contains 24576 bytes for Window
+The standalone 129024-byte workspace on each core contains 24576 bytes for Window
 communication, 100352 shared by QR and Query, and 4096 for Hidden.
+
+The resident backbone and C1 chain budget 135 KiB per dense Core and
+196 KiB per KV Core. MLA assigns 128-byte-aligned views after the
+communication regions. The projection writes 8192 bytes of BF16 data
+per Query rank. K216 gathers from those fixed locations. K18 owns a
+70720-byte KV record on each KV rank, including its reduction tables
+and counters. K20 writes a separate 136-byte shard on each of the first
+32 ranks for K221. The backbone also keeps the QA packet here. The C1
+chain exposes the packet for inspection. Changing the order of private
+views within budget does not change either graph's external signature.
 
 ## Delivery and synchronization
 

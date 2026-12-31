@@ -212,6 +212,7 @@ def weight_matrices(payload, *, slots=range(4)):
 
 
 COMBINE_WORKSPACE_BYTES = 32768
+RESIDENT_COMBINE_BUDGET = 33 * 1024
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
 SHARED_UP = tuple(range(90, 120)) + tuple(30 * r + lane for r in range(3) for lane in (24, 25))
 EXPERT_UP = (*ROUTED_UP, SHARED_UP)
@@ -256,6 +257,17 @@ def tail_plan(inputs, pack_cores):
     return dict(wo=hc_ffn.wo_hc_plan(inputs, pack_cores), experts=expert_plan(inputs))
 
 
+def _backbone_expert_kib(rank, selection):
+    """Total Gate and expert budget for a co-located backbone rank."""
+    if rank % 30 == 0:
+        return 905 if rank < 90 else 742
+    if selection:
+        return 379
+    if not any(rank in group for group in EXPERT_UP):
+        return 289 if rank < 80 else 161
+    return 373 if rank < 80 else 245
+
+
 def expert_plan(inputs, placement=None):
     """Pack independent model constants by physical Core and size the two workspace slices."""
     from ..gate import program as gate  # noqa: PLC0415
@@ -272,15 +284,10 @@ def expert_plan(inputs, placement=None):
         payload, owners, model, sizes, 16, keep=keep, preloaded=False, dispatch_owners=gate_owners
     )
     if inputs.get("graph_inputs"):
-        # Backbone ranks keep dispatch and unpublished expert results in the same private arena.
         if owners != gate_owners:
             raise ValueError("backbone requires co-located Gate and expert ranks")
-        for rank, core in enumerate(owners):
-            sizes[core] += 6144 if rank < 80 else 4096
-            if rank % 30 == 0:
-                sizes[core] += 163840 + (512 if rank < 90 else 0)
-            if rank < 90 and rank % 30 < 24:
-                sizes[core] += 84736
+        selection = gate.selection_cores(inputs, gate_owners)
+        sizes = {core: _backbone_expert_kib(rank, core in selection) * 1024 for rank, core in enumerate(owners)}
     return model, sizes
 
 
@@ -580,11 +587,11 @@ def prepare_draft_inputs(batch, inputs, *, placement=None):
     return binding
 
 
-def tail_graph_fields(inputs, pack_cores):
+def tail_graph_fields(inputs):
     """Return initialized rows and output owners, in the same rank order as bind_graph."""
     from ..gate import program as gate  # noqa: PLC0415
 
-    fields = hc_ffn.graph_fields(inputs, pack_cores)
+    fields = {}
     owners = expert_owners(placement=inputs.get("stage_placements", {}).get("gate"))
     names = ("requests", "external_q", "external_s") * 2 + ("requests",)
     for name, (slot, data, _) in zip(names, gate.request_columns(inputs), strict=True):

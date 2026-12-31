@@ -135,7 +135,7 @@ def graph_fields(inputs):
     pack = inputs["pack_cores"]
     fields = mla.graph_fields(values, _QUERY, _KV)
     fields.update(attention.graph_fields(values))
-    fields.update(ffn.tail_graph_fields(values, pack))
+    fields.update(ffn.tail_graph_fields(values))
     if _active(values):
         fields.update(engram.graph_fields(values["engram"]))
     return fields, plan_fields(values, _QUERY, _KV, pack), _QUERY, _KV

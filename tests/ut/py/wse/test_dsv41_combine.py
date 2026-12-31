@@ -36,7 +36,7 @@ def _row(base, size, core=11, device=3):
         ("packed", 3072, {"core": 12}, "physical source"),
         ("packed", 3072, {"offset": 1024}, "shard or offset"),
         ("shared", 2048, {"nbytes": 1024}, "extent"),
-        ("ffn_coeff", 768, {"device_id": 2}, "physical source"),
+        ("pre_mix", 128, {"device_id": 2}, "physical source"),
         ("remote", 3072, {"offset": 256}, "shard or offset"),
         ("remote", 3072, {"child": 1}, "physical source"),
     ],
@@ -67,17 +67,17 @@ def test_combine_rejects_reordered_selections():
 @pytest.mark.parametrize("layers", [1, 3])
 @pytest.mark.parametrize("scratch", [0, 384])
 def test_combine_only_reserves_required_fields(layers, scratch):
-    prefix = [(layer, "combine", 11, False, 32768) for layer in (20, 24, 25)[:layers]]
+    prefix = [(layer, "combine", 11, False, 33 * 1024) for layer in (20, 24, 25)[:layers]]
     stage = (20, "wo", 11, False, 5248 + scratch)
     budgets = [*prefix, stage]
-    end = layers * 32768 + 5248 + scratch
+    end = layers * 33 * 1024 + 5248 + scratch
     check_combine_reservation(11, layers, budgets, end)
     with pytest.raises(AssertionError, match="fields end"):
         check_combine_reservation(11, layers, budgets, end + 128)
     with pytest.raises(AssertionError):
         check_combine_reservation(11, layers, [stage, *prefix], end)
     with pytest.raises(AssertionError):
-        check_combine_reservation(11, layers, [*prefix[:-1], (20, "combine", 11, False, 32640), stage], end - 128)
+        check_combine_reservation(11, layers, [*prefix[:-1], (20, "combine", 11, False, 32768), stage], end - 1024)
 
 
 def test_combine_rejects_missing_packed_down_sync():

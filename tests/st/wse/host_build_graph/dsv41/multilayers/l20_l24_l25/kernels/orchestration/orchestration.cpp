@@ -40,7 +40,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    static_assert(External == 1 + std::size(Columns) && External <= wse::ChipArgLimits::kMaxSignatureArgs);
+    static_assert(External == 1 + std::size(Columns) && External <= wse::ChipArgLimits::kMaxTensorArgs);
     static_assert(Single || std::size(Layers) == 3);
     if (root.has_error() || root.tensor_count() != External || root.scalar_count() != (Transform != 0) ||
         (Transform && root.scalar<uint64_t>(0) != Transform))

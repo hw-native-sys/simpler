@@ -175,8 +175,7 @@ inline unsigned workspace_bytes(const WoHcInputs &f, unsigned owner) {
                     unsigned(std::find(f.pack_cores.begin(), f.pack_cores.end(), f.core(owner)) != f.pack_cores.end()));
 }
 
-template <class Row>
-inline void bind_private_wo(WoHcInputs &f, const Row &row) {
+inline void bind_private_wo(WoHcInputs &f) {
     constexpr unsigned projection = wo_projection::layout::PartialBytes;
     constexpr unsigned scratch = wo_projection::layout::Workspace;
     constexpr unsigned attention_bytes = 8 * 64 * sizeof(uint16_t);
@@ -193,7 +192,7 @@ inline void bind_private_wo(WoHcInputs &f, const Row &row) {
         const bool packs = std::find(f.pack_cores.begin(), f.pack_cores.end(), core) != f.pack_cores.end();
         if (!packs && ranks[core] < 0) continue;
         const auto owner = f.column(core);
-        const auto ws = row.workspace("wo", core);
+        const auto &ws = f.workspace[owner];
         auto offset = workspace_bytes(f, owner);
         auto take = [&](unsigned bytes) {
             if (offset + bytes > ws.nbytes()) throw std::invalid_argument("short WO/HC workspace");
@@ -217,7 +216,7 @@ inline void bind_private_wo(WoHcInputs &f, const Row &row) {
 }
 
 template <class Row>
-inline void bind_graph(WoHcInputs &f, const Row &row) {
+inline void bind_resources(WoHcInputs &f, const Row &row) {
     f.pack_cores = row.pack;
     f.rotated_wo = row.rotated_wo;
     f.rotation_offset = row.rotation_offset();
@@ -227,18 +226,13 @@ inline void bind_graph(WoHcInputs &f, const Row &row) {
         f.projection_sites = row.wo_projection;
         f.hc_sites = row.hc_ffn;
     }
+    std::array<bool, 144> reduces{};
+    for (unsigned r = 0; r < f.attention.size(); ++r)
+        reduces.at(f.reduction_owner(r)) = true;
     for (unsigned o = 0; o < 144; ++o) {
         const unsigned c = f.core(o);
         if (weight_bytes(f, o)) f.models[o] = row.model("wo", c);
-        if (workspace_bytes(f, o)) f.workspace[o] = row.workspace("wo", c);
-    }
-
-    bind_private_wo(f, row);
-    for (unsigned r = 0; r < 80; ++r) {
-        const unsigned c = f.core(f.hc_owner(r));
-        f.post_z[r] = row("HCFFN.post_z", c);
-        f.xffn[r] = row("HCFFN.xffn", c);
-        f.ffn_coeff[r] = row("HCFFN.ffn_coeff", c);
+        if (reduces[o] || workspace_bytes(f, o)) f.workspace[o] = row.workspace("wo", c);
     }
 }
 

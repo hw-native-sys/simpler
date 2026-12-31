@@ -14,18 +14,36 @@ receiver pool per active Core. All four signatures have zero scalars.
 
 | Graph | Layers | GM homes | External tensors | Including pools |
 | ----- | ------ | -------: | ---------------: | --------------: |
-| Backbone | 0–39 | 4 | 2631 | 2751 |
-| Target | 0–39 | 4 | 2711 | 2831 |
-| Capture probe | 0, 2, 20, 36, 37, 38, 39 | 2 | 2601 | 2721 |
-| Generation probe | 0, 2, 20, 24, 36, 37 | 2 | 3096 | 3216 |
+| Backbone | 0–39 | 4 | 2151 | 2271 |
+| Target | 0–39 | 4 | 2231 | 2351 |
+| Capture probe | 0, 2, 20, 36, 37, 38, 39 | 2 | 2121 | 2241 |
+| Generation probe | 0, 2, 20, 24, 36, 37 | 2 | 2616 | 2736 |
 
 The MLA workspace owns the QA Norm packets. The expert workspace owns
 routed dispatch, pair, selected, local and full expert results. The host
 initializes shared dispatch with the requested token rows. It also observes
 Gate selection and the packed Down shards. The last 80 external tensors
-hold the private slot indices. Query, KV and rotation columns use
-the role order for the actual layer number. Only participating layers
-occupy rows on a given Core. The reader receives the exact row span.
+hold the Window slot indices. Each layer's deployment specifies Query,
+KV and pack sites. Only participating layers occupy rotation rows on a Core.
+
+The Host supplies a zeroed INOUT workspace and separate IN weights per Core.
+Each C++ composition assigns disjoint targets before submitting its children.
+The following fields stay live in their layer's workspace through their last
+reader. None consumes an application slot or a graph pool allocation.
+
+| Field | Writer | Reader | Target owner |
+| ----- | ------ | ------ | ------------ |
+| `QKV.query` | K17 or K137 | K216 via its gather table | MLA on each Query site |
+| `QKV.kv` | K18 projection and reduction | K20 reads the first 32 ranks' sums | MLA on each KV site |
+| `Window.shard` | K20 | K221 via its gather table | MLA on each shard writer |
+| `HCFFN.xffn` | K234 | Gate | FFN on each HC site |
+| `HCFFN.post_z`, `HCFFN.ffn_coeff` | K234 | K136 | FFN on each HC site |
+| `Combine.landing` | K136 shared expert transfer | K136 local reduction | FFN on each Combine receiver |
+
+Standalone [MLA](../../operators/mla_prolog/spec.md) exposes the projected
+Query, KV intermediates and Window shards for readback. The resident graph
+uses the same projection and cache kernels. Their indirect readers require
+physical source addresses during graph construction.
 
 The optional DSpark entry takes externally embedded X[8,4,5120] and
 pre_mix[8,4]. After each Combine at L36, L37 and L38, K230 reads the
@@ -111,14 +129,20 @@ headers on their owning Cores. The planner checks every
 Core before initialization. GM pools are outside this budget.
 
 Each participating Core owns a read-only model column and a separate
-writable workspace. The latter starts with one 32768-byte Combine area
-per layer on the 80 receiver Cores. Its notification offsets must fit
-27 bits. Remaining workspace and model segments start at 128-byte
+writable workspace. The latter starts with one 33 KiB Combine budget
+per layer on the 80 receiver Cores, including the shared landing buffer.
+Its notification offsets must fit 27 bits. Remaining workspace and model segments start at 128-byte
 boundaries. No layer reuses a sibling's scratch or notification area.
 
 The test reconstructs the live reservations and pool intervals from
 `wse_sram.json` and matches the 7360 intermediate values against actual
 calendar views and dependencies. It checks the runtime reserve separately.
+It matches K234 outputs with the Gate and K136 inputs and checks that
+successive layers keep disjoint HC results and Combine buffers. The test
+reads the landing addresses from the K136 block arguments and compares
+their bytes with the corresponding halves of the packed shared expert
+rows. The [FFN budget](../../operators/ffn/spec.md) includes both private
+results and scratch on each Gate and expert Core.
 WO/HC partitions its own workspace for packed inputs, projection scratch,
 reduction scratch and attention. These values stay inside the graph.
 WO uses local Cores 10 through 29 on each reticle. Ten projection shards

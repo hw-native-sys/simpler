@@ -167,20 +167,10 @@ def _specs(start):
     yield "K221.gather_mask", m, w, ()
     yield "HCQA.work", m, u, (215040,)
     yield "QANorm.packet", o, u, (132,), 256
-    yield "QKV.query", o, b, (8, 512)
-    yield "QKV.kv", m, u, (70720,), 70784
-    yield "Window.shard", o, u, (136,), 256
     yield "MLA.hidden", o, u, (2048,)
     yield "MLA.qr", o, u, (10560,), 10624
-    for name, size in (
-        ("HCFFN.post_z", 4096),
-        ("HCFFN.xffn", 1024),
-        ("HCFFN.ffn_coeff", 768),
-        ("Combine.landing", 1024),
-        ("Combine.x", 4096),
-        ("Combine.pre_mix", 128),
-    ):
-        yield name, o, u, (size,)
+    yield "Combine.x", o, u, (4096,)
+    yield "Combine.pre_mix", o, u, (128,)
     yield "first.x", i, u, (4096,)
     yield "first.pre_mix", i, u, (128,)
     yield "Combine.remote", i, u, (3072,)
@@ -240,11 +230,9 @@ def _order(name, cores):
         "QANorm.packet",
         "first.x",
         "first.pre_mix",
-    ) or name.startswith(("HCFFN.", "Combine.")):
+    ) or name.startswith("Combine."):
         order = DENSE
-        if name.startswith("HCFFN.") and set(cores) != set(order):
-            return sorted(cores)
-    elif name in ("QKV.kv", "MLA.hidden"):
+    elif name == "MLA.hidden":
         order = tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
     elif name.startswith(("fa_", "FA.pages")) or name == "page_pos":
         order = FA
@@ -300,7 +288,7 @@ def _layer(batch, values, number, sites):
     if remote.shape != (8, 3, 5120):
         raise ValueError("expected eight EP returns from three remote experts")
     fields["Combine.remote"] = {c: _bf16(remote[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
-    for name in ("Combine.landing", "Combine.x", "Combine.pre_mix"):
+    for name in ("Combine.x", "Combine.pre_mix"):
         fields[name] = dict.fromkeys(DENSE)
 
     def physical(rows):
@@ -336,8 +324,8 @@ def prepare(batch, model, values, placements):
         raise ValueError(f"unbound C1 graph fields {tuple(fields)}")
     if model.columns[359].name != "HCQA.work":
         raise ValueError("C1 column 360 must belong to HCQA")
-    if not model.remapped and model.start == 1016 and base != 3190:
-        raise ValueError(f"expected 3190 C1 SRAM columns, got {len(model.columns)}")
+    if not model.remapped and model.start == 1016 and base != 2734:
+        raise ValueError(f"expected 2734 C1 SRAM columns, got {base}")
     _allocate(batch, model)
     if model.transform:
         model.args.add_scalar(model.transform)
@@ -357,7 +345,7 @@ def _append_columns(model, fields, plans):
                     plans,
                     core,
                     name == "ModelWeights",
-                    ffn.COMBINE_WORKSPACE_BYTES if core in DENSE else 0,
+                    ffn.RESIDENT_COMBINE_BUDGET if core in DENSE else 0,
                 )
                 model.columns.append(Column(name, core, tag, dtype, (len(data),), len(data), (-1,), data))
             continue
@@ -396,7 +384,7 @@ def _allocate(batch, model):
         if (
             col.name == "layer_workspace"
             and core in DENSE
-            and offset + ffn.COMBINE_WORKSPACE_BYTES * len(model.projections) > 1 << 27
+            and offset + ffn.RESIDENT_COMBINE_BUDGET * len(model.projections) > 1 << 27
         ):
             raise ValueError("Combine notification offsets exceed 27 bits")
         model.peak_bytes[core] = max(model.peak_bytes.get(core, 0), offset + col.size)

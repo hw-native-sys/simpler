@@ -49,7 +49,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
     static_assert(External == std::size(Pools) + std::size(Columns));
-    static_assert(External + 120 <= wse::ChipArgLimits::kMaxSignatureArgs);
+    static_assert(External + 120 <= wse::ChipArgLimits::kMaxTensorArgs);
     if (root.has_error() || root.tensor_count() != External + 120 || root.scalar_count())
         throw std::invalid_argument("invalid backbone signature");
     rt_wse_bind_sram(External);

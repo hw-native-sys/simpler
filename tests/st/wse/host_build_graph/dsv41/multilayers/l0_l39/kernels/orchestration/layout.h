@@ -92,8 +92,7 @@ inline Tensor layer_view(const Tensor &column, const Column &spec, unsigned inde
     if (!std::strcmp(spec.name, "fa_length")) return column.slice(0, 4 * index, 4 * index + 4);
     // Sparse participation keeps an explicit leading dimension even for a single row.
     const std::string_view name = spec.name;
-    const bool stacked =
-        name.substr(0, 8) == "Indexer." || name == "QKV.query" || name == "Window.shard" || name == "rotation";
+    const bool stacked = name.substr(0, 8) == "Indexer." || name == "rotation";
     if (!stacked && !(spec.layers & (spec.layers - 1))) return column;
     auto row = column.slice(0, index, index + 1);
     return spec.rank > 1 ? row.reshape(spec.shape + 1, spec.rank - 1) : row;

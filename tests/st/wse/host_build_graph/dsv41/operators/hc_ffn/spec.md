@@ -36,7 +36,11 @@ where applicable. The standalone case checks all three outputs.
 The backbone may place the projection weights and the HC weights on
 different Cores. Only colocated stages share a model column or a scratch
 column. Remapped deployments keep independent pack, projection and HC
-orders. Draft supplies native BF16 and FP32 results, with offsets in
+orders. In resident graphs the FFN composition reserves xffn, post_z and
+ffn_coeff on each HC owner before assigning the rest of the workspace
+to WO/HC. Gate reads xffn and K136 reads post_z and ffn_coeff. These
+reservations remain live through the last reader in each layer.
+Draft supplies native BF16 and FP32 results, with offsets in
 elements and tensor dependencies through the final MoE readers.
 The resident chain checks K234's eight Tensor and nine Scalar slots
 before registration.

@@ -275,7 +275,7 @@ def graph_fields(inputs):
     fields.update(index.graph_fields(inputs, placement, query))
     fields.update(retrieval.graph_fields(inputs, placement))
     fields.update(attention.graph_fields(inputs, placement))
-    fields.update(ffn.tail_graph_fields(inputs, inputs["pack_cores"]))
+    fields.update(ffn.tail_graph_fields(inputs))
     if inputs["options"]["layer"] == 14 and engram.active(inputs["engram"]):
         fields.update(engram.graph_fields(inputs["engram"]))
     return fields, plan_fields(inputs, placement), query, kv

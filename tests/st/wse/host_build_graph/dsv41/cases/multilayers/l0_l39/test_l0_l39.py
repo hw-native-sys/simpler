@@ -20,13 +20,22 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
+from simpler.task_interface import ArgDirection, TensorArgType
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import owner_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
+    LI_GROUPS,
+    expert_owners,
+    physical_core_id,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (
+    native_span,
+    read,
+    tensor_endpoint,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.inputs import make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.golden import nrms
@@ -169,6 +178,7 @@ def audit_sram(model, directory):
 
 
 def audit_receivers(directory, model):
+    _check_columns(model)
     trace = json.loads((directory / "wse_sram.json").read_bytes())
     pools = {p["core"]: p for p in trace["hbg_pools"]}
     values = trace["intermediates"]
@@ -196,9 +206,23 @@ def audit_receivers(directory, model):
     return dict(count=len(values), reused=reused, peak=max(v["peak"] for v in values))
 
 
+def _check_columns(model):
+    private = ("WO.", "HCFFN.", "QKV.", "Window.shard", "Combine.landing", "QANorm.packet")
+    assert not any(column.name.startswith(private) for column in model.columns)
+    assert model.args.tensor_count() == len(model.signature) == len(model.caches) + len(model.columns)
+    for slot, col in enumerate(model.columns, len(model.caches)):
+        assert model.args.tensor(slot) == col.tensor
+        assert model.args.tag(slot) == col.tag
+        if col.name == "ModelWeights":
+            assert col.tag == TensorArgType.INPUT and model.signature[slot] == ArgDirection.IN
+        elif col.name == "layer_workspace":
+            assert col.tag == TensorArgType.INOUT and model.signature[slot] == ArgDirection.INOUT
+
+
 def _check_mla_targets(model, values, calendar):
     """Check each receiver against its writer and every reader of this generation."""
     accesses = {v["address"]: [] for v in values}
+    workspaces = {c.core: native_span(c.tensor) for c in model.columns if c.name == "layer_workspace"}
     for task in calendar["bindings"]:
         for rank, block in enumerate(task["blocks"]):
             for slot, view in enumerate(block["views"]):
@@ -233,6 +257,42 @@ def _check_mla_targets(model, values, calendar):
                     split = [(1, 0, 10240, version), (2, 10240, 320, version)]
                     expected.append(whole if step.family != "c2_full" and rank % 2 else split)
                 assert sorted(users.values()) == sorted(expected), (step.layer, core, size, users)
+                if size in (2048, 10560):
+                    # Hidden has one KV reader. QR also feeds the Indexer, which writes a smaller result.
+                    targets = [calendar["bindings"][t]["blocks"][rank]["views"][0] for t in users]
+                    (target,) = [v for v in targets if size == 2048 or v["bytes"] == 8192]
+                    base, extent = workspaces[core]
+                    assert target["base"] == base and target["offset"] % 128 == 0
+                    assert 0 < target["span"] == target["bytes"] <= extent - target["offset"]
+
+
+def _check_ffn_targets(model, layer, hc, gate, combine, workspaces, regions):
+    """Match K234 writes to Gate and K136 operands on the actual receiver Cores."""
+
+    def span(view):
+        return view["base"] + view["offset"], view["bytes"]
+
+    gate_reads = {span(v) for block in gate for v in block["views"]}
+    for writer, receiver in zip(hc[:80], combine[:80], strict=True):
+        core = receiver["core"]
+        assert writer["core"] == core
+        post, hidden, coeff = writer["views"][5:8]
+        scratch, landing = receiver["views"][:2]
+        reads = {span(v) for v in receiver["views"][4:]}
+        assert span(post) in reads and span(coeff) in reads and span(hidden) in gate_reads
+        workspace = workspaces[core]
+        for view, size in ((post, 4096), (hidden, 1024), (coeff, 768), (scratch, 32768), (landing, 1024)):
+            offset = view["offset"]
+            assert view["base"] == workspace.address.base and view["span"] == view["bytes"] == size
+            assert offset % 128 == 0 and 0 <= offset <= workspace.nbytes - size
+            regions[core].append((offset, offset + size))
+    for rank, source in enumerate(model.endpoints(layer, "FFN.packed.shared", expert_owners()[80:])):
+        packed = read(model.worker, source, "u1", (8, 2, 128))
+        for half in range(2):
+            receiver = combine[2 * rank + half]
+            landing = receiver["views"][1]
+            target = workspaces[receiver["core"]].slice(landing["offset"], landing["bytes"])
+            np.testing.assert_array_equal(read(model.worker, target, "u1", (8, 128)), packed[:, half])
 
 
 def _check_bindings(model, calendar):
@@ -242,6 +302,13 @@ def _check_bindings(model, calendar):
         return {v["base"] + v["offset"] for v in block["views"]}
 
     bindings = calendar["bindings"]
+    memory = model.worker.device_memory()
+    workspaces = {
+        c.core: tensor_endpoint(c.tensor, memory, child=0, core=c.core, device_id=model.device)
+        for c in model.columns
+        if c.name == "layer_workspace"
+    }
+    regions = defaultdict(list)
     owners = defaultdict(list)
     for task in bindings:
         for block in task["blocks"]:
@@ -256,6 +323,11 @@ def _check_bindings(model, calendar):
         combine = min(owners[x[0].address.base])
         blocks = bindings[combine]["blocks"]
         assert len(blocks) == 120
+        gate = min(owners[model.rows[n, "Gate.selection", 0].address.base])
+        assert last < gate - 1 < gate < combine
+        _check_ffn_targets(
+            model, n, bindings[gate - 1]["blocks"], bindings[gate]["blocks"], blocks, workspaces, regions
+        )
         # Core 128 supplies three ordered 1024-byte rows. Each row has four contiguous argument views.
         (sender,) = (b for b in blocks[80:] if b["core"] == 128)
         base = model.rows[n, "FFN.packed.routed", 128].address.base
@@ -294,6 +366,9 @@ def _check_bindings(model, calendar):
                     c = 36 * (t // 2) + 3 * (t % 2) + 6 * lane
                     assert model.rows[step.selection, name, c].address.base in all_views
         previous, last = n, combine
+    for core, ranges in regions.items():
+        ranges.sort()
+        assert all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), core
     for tap in captures:
         assert calendar["waits"][tap] == [tap - 1]
         assert not any(tap in waits for waits in calendar["waits"])
@@ -425,10 +500,9 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     ):
         assert model.run.finalized
         submit.assert_called_once()
-        assert not any(column.name.startswith("WO.") for column in model.columns)
         assert (
             len(model.steps) == 40
-            and model.args.tensor_count() == 2631
+            and model.args.tensor_count() == 2151
             and not model.args.scalar_count()
             and len(model.peak_bytes) == 120
         )

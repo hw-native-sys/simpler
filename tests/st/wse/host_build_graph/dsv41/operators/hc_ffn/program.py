@@ -141,7 +141,7 @@ def _owners(inputs, pack_cores, placement=None):
 
 
 def wo_hc_plan(inputs, pack_cores, *, placement=None):
-    """Concatenate projection and HC weights, then size the K26 and HC scratch slices per Core."""
+    """Encode weights and budget each Core by its WO/HC deployment roles."""
     from ..wo_projection import program as wo  # noqa: PLC0415
 
     owners, slots, ranks = _owners(inputs, pack_cores, placement)
@@ -153,27 +153,18 @@ def wo_hc_plan(inputs, pack_cores, *, placement=None):
         projection = wo.encode_weights(wo.read_weights(options["capture_root"]))
         hc = _encode_weights(dict(native_root=options["native_root"]))
     weights = {core: wo.weight_record(projection, rank) for core, rank in ranks.items()}
-    workspace = dict.fromkeys(pack_cores, 65536)
+    resident = inputs.get("publish_layer_output")
+    workspace = dict.fromkeys(pack_cores, (105 if resident else 64) * 1024)
+    hc_budget = (70 if resident else 64) * 1024
     for rank, core in enumerate(owners):
         weights[core] = weights.get(core, b"") + _weight_record(hc, rank)
-        workspace[core] = workspace.get(core, 0) + 65536
-    if inputs.get("publish_layer_output"):
-        # Budget complete K26/WO handoffs on their actual owners, including any remote input staging.
-        for core in pack_cores:
-            workspace[core] += 41984
+        workspace[core] = workspace.get(core, 0) + hc_budget
+    if resident:
         for core in slots:
-            budget = 150528 if core not in ranks else 314368 if core in pack_cores else 348160
-            workspace[core] = workspace.get(core, 0) + budget
+            # Reduction only, local projection, or projection with a remote input.
+            kib = 147 if core not in ranks else 307 if core in pack_cores else 340
+            workspace[core] = workspace.get(core, 0) + kib * 1024
     return weights, workspace
-
-
-def graph_fields(inputs, pack_cores):
-    owners, _, _ = _owners(inputs, pack_cores)
-    return {
-        "HCFFN.post_z": dict.fromkeys(owners),
-        "HCFFN.xffn": dict.fromkeys(owners),
-        "HCFFN.ffn_coeff": dict.fromkeys(owners),
-    }
 
 
 def register_device(compiled, binding):

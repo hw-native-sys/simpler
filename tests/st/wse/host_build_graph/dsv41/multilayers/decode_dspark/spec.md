@@ -82,7 +82,7 @@ a fourth graph containing the three Draft layers and their head.
 | Stage | Input and output boundary | Explicit tensors | Receiver pools | Scalars |
 | ----- | ------------------------- | ---------------: | -------------: | ------: |
 | Embedding | Eight IDs, Target table to X and pre_mix | 480 | 0 | 24 |
-| Target | Embedded boundary to X39, pre_mix39 and F | 2711 | 120 | 0 |
+| Target | Embedded boundary to X39, pre_mix39 and F | 2231 | 120 | 0 |
 | Target Head | X39 and pre_mix39 to P, h and z | 1001 | 0 | 15 |
 | Draft | New Anchor, n and F to C, layer results and scores | 4048 | 0 | 30 |
 

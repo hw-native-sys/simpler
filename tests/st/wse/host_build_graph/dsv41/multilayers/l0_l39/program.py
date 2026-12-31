@@ -127,14 +127,7 @@ def _specs(long_history):
     yield "layer_workspace", m, u, ()
     yield "K221.gather_mask", m, w, ()
     yield "HCQA.work", m, u, (215040,)
-    yield "QKV.query", o, b, (8, 512)
-    yield "QKV.kv", m, u, (70720,), 70784
-    yield "Window.shard", o, u, (136,), 256
     for name, size in (
-        ("HCFFN.post_z", 4096),
-        ("HCFFN.xffn", 1024),
-        ("HCFFN.ffn_coeff", 768),
-        ("Combine.landing", 1024),
         ("Combine.x", 4096),
         ("Combine.pre_mix", 128),
         ("Capture.F", 1024),
@@ -219,10 +212,8 @@ def _order(name):
         "first.x",
         "first.pre_mix",
         "Capture.F",
-    ) or name.startswith(("HCFFN.", "Combine.")):
+    ) or name.startswith("Combine."):
         return DENSE
-    if name == "QKV.kv":
-        return tuple(36 * (k % 4) + 20 + k // 4 for k in range(40))
     if name.startswith(("fa_", "FA.pages")) or name in ("swa_pos", "page_pos"):
         return FA
     if name.startswith(("Gate.", "FFN.")):
@@ -299,7 +290,7 @@ def _layer(batch, step, sample, remote, table, capture):
         fields["first.x"] = {c: _bf16(x[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
         fields["first.pre_mix"] = dict.fromkeys(DENSE, np.asarray(mix, dtype="<f4").tobytes())
     fields["Combine.remote"] = {c: _bf16(remote[..., r * 64 : r * 64 + 64]) for r, c in enumerate(DENSE)}
-    for name in ("Combine.landing", "Combine.x", "Combine.pre_mix"):
+    for name in ("Combine.x", "Combine.pre_mix"):
         fields[name] = dict.fromkeys(DENSE)
     if capture and n in hidden.FEATURE_LAYERS:
         fields["Capture.F"] = dict.fromkeys(DENSE)
@@ -322,7 +313,7 @@ def _columns(model, fields, plans):
                     plans,
                     core,
                     name == "ModelWeights",
-                    ffn.COMBINE_WORKSPACE_BYTES if core in DENSE else 0,
+                    ffn.RESIDENT_COMBINE_BUDGET if core in DENSE else 0,
                 )
                 columns.append(Column(name, core, tag, dtype, (len(data),), len(data), (-1,), data))
             continue
@@ -335,13 +326,11 @@ def _columns(model, fields, plans):
     if fields:
         raise ValueError(f"unbound graph fields {tuple(fields)}")
     count = len(model.caches) + len(columns)
-    expected = {40: 2631 + 80 * model.capture, 7: 2601, 6: 3096}[len(model.steps)]
+    expected = {40: 2151 + 80 * model.capture, 7: 2121, 6: 2616}[len(model.steps)]
     if len(model.steps) == 40 and not model.engram:
         expected -= 104
     if count != expected:
         raise ValueError(f"backbone expected {expected} fields, got {count}")
-    if columns[360 - len(model.caches)].name != "QKV.query":
-        raise ValueError("unexpected backbone QKV column")
     return columns
 
 
@@ -436,7 +425,7 @@ def _allocate(batch, model):
         if (
             col.name == "layer_workspace"
             and core in DENSE
-            and offset + ffn.COMBINE_WORKSPACE_BYTES * len(model.steps) > 1 << 27
+            and offset + ffn.RESIDENT_COMBINE_BUDGET * len(model.steps) > 1 << 27
         ):
             raise MemoryError("Combine notification offsets exceed 27 bits")
         spans[core].append((offset, offset + (col.size + 127) // 128 * 128))
@@ -618,12 +607,7 @@ def _geometry(col):
         return (col.size,), (1,)
     shape = col.shape
     strides = tuple(prod(shape[k + 1 :]) for k in range(len(shape)))
-    if (
-        len(col.layers) > 1
-        or not shape
-        or col.name in ("QKV.query", "Window.shard", "rotation")
-        or col.name.startswith("Indexer.")
-    ):
+    if len(col.layers) > 1 or not shape or col.name == "rotation" or col.name.startswith("Indexer."):
         return (len(col.layers), *shape), (col.stride // get_element_size(col.dtype), *strides)
     return shape, strides
 

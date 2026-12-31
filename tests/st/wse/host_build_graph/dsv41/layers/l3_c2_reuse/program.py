@@ -86,7 +86,7 @@ def graph_fields(inputs):
     query, kv = _projection(inputs.get("pack_cores", ()) if inputs.get("graph_inputs") else ())
     fields = mla.graph_fields(inputs, query, kv)
     fields.update(attention.graph_fields(inputs))
-    fields.update(ffn.tail_graph_fields(inputs, inputs["pack_cores"]))
+    fields.update(ffn.tail_graph_fields(inputs))
     return fields, plan_fields(inputs), query, kv
 
 

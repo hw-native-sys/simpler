@@ -22,16 +22,25 @@ selection, page and expert records belong to the request.
 The graph consumes eight tokens after 1,016 history positions. The caller
 supplies each layer's own remote expert results, window and weights.
 L20 writes the only GM pool in slot 0. Slot 360 is HC QA work on every
-deployment. The default layout has 3,191 tensors. WO/HC allocates its packed results, projection scratch
-and attention views within its per-Core workspace. Physical remapping
-changes column participation and can change the count. The direct path has no scalars or injected SRAM pool arguments.
+deployment. The default layout has 2,735 tensors. MLA reserves the projected
+Query, KV reduction record and Window shard in its workspace. FFN assigns
+the HC outputs for Gate and Combine on the HC owner's Core. Each K136
+receiver has a 33 KiB budget per layer, including shared expert delivery.
+The notification offsets must fit 27 bits. After completion the test
+checks each receiver's own frame for the eight 128-byte rows from its
+half of the packed shared expert result. WO/HC allocates its packed
+results, projection scratch and attention views within the remaining
+per-Core workspace. Physical remapping changes column participation and
+can change the count. The direct path has no scalars or injected SRAM
+pool arguments. The table counts all Blocks in the default deployment,
+including sender-only Blocks.
 
 | Layer | Tasks | Blocks | Producer and consumer |
 | ----- | ----: | -----: | --------------------- |
-| L20 | 23 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 21 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 17 | 1360 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 61 | 4728 | One Host submission, one Device dispatch and one final wait |
+| L20 | 23 | 1952 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1864 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1480 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 5296 | One Host submission, one Device dispatch and one final wait |
 
 | Producer and data | Producer device layout | Consumer and access method |
 | ----------------- | ---------------------- | -------------------------- |
@@ -54,9 +63,10 @@ retain slot order and their shared notification. Each next HC reads both
 x and pre-mix only after the preceding Combine barrier.
 
 The single L20 activation case uses the same call sequence through its
-first Combine, with 8 history positions and 2,927 tensors. The three-layer
-remap test replaces Core 0 by 143 in the WO projection and Gate mapping.
-It has 3,609 tensors. WO attention uses 1,024 bytes per layer and rank
+first Combine, with 8 history positions and 2,247 tensors. The three-layer
+remap test replaces Core 0 by 143 in the WO projection and Gate mapping
+and permutes the expert owners. That placement has 2,825 tensors.
+WO attention uses 1,024 bytes per layer and rank
 on that path. The default placement keeps BF16[8,64].
 
 ## Optional index transform
