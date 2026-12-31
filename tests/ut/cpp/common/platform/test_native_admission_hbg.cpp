@@ -892,6 +892,7 @@ TEST_F(NativeAdmissionTest, InvalidUrmaProofKeepsTheRunAndFirstError) {
                 uint64_t retained_magic = 0;
                 std::memcpy(&retained_magic, run.storage, sizeof(retained_magic));
                 EXPECT_EQ(retained_magic, kNativeRunContextRetainedMagic);
+                EXPECT_EQ(simpler_query_run_cleanup(&runner, run.storage), SIMPLER_RUN_CLEANUP_UNKNOWN);
                 EXPECT_FALSE(run.empty());
                 EXPECT_FALSE(receipt.queue.expired());
                 EXPECT_FALSE(receipt.owner.expired());
@@ -954,6 +955,7 @@ TEST_F(NativeAdmissionTest, SimplerWaitRunIsIdempotentWhenLaunchNotStartedWithUr
     EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
     EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
     EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_EQ(simpler_query_run_cleanup(&runner, run.storage), SIMPLER_RUN_CLEANUP_RELEASED);
     EXPECT_TRUE(run.consume_release());
     EXPECT_FALSE(run.consume_release());
     EXPECT_TRUE(run.empty());
@@ -1658,10 +1660,14 @@ TEST_F(NativeAdmissionTest, CallerOwnedPartialSubmissionRetainsItsClaimUntilBoth
     EXPECT_EQ(simpler_submit_run_on_stream(&runner, run.storage, &caller), -4871);
     EXPECT_EQ(runner.native_run_claim_count(), 1u);
     control().stream_sync_rc = -4872;
-    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4872);
+    const auto report = simpler_finalize_run_with_origin(&runner, run.storage, nullptr, 0);
+    EXPECT_EQ(report.code, -4872);
+    EXPECT_FALSE(report.replace_wait_error);
     EXPECT_EQ(runner.native_run_claim_count(), 1u);
     control().stream_sync_rc = 0;
-    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4871);
+    const auto retry = simpler_finalize_run_with_origin(&runner, run.storage, nullptr, 0);
+    EXPECT_EQ(retry.code, -4871);
+    EXPECT_FALSE(retry.replace_wait_error);
     EXPECT_EQ(runner.native_run_claim_count(), 0u);
 }
 
@@ -2219,6 +2225,7 @@ TEST_F(NativeAdmissionTest, FailedHbgPublicationPreservesTheUnprovenBindingRelea
         {
             auto check_failed_prepare = [] {
                 Runner runner;
+                ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
                 auto reset_faults = RAIIScopeGuard([] {
                     control().copy_rc = 0;
                     set_publication_result(nullptr, 0);
@@ -2237,7 +2244,11 @@ TEST_F(NativeAdmissionTest, FailedHbgPublicationPreservesTheUnprovenBindingRelea
                 ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
                 set_binding_release_result(nullptr, -4324);
                 set_publication_result(nullptr, -4321);
+#ifdef CONTEXT_ARCH_A5
                 EXPECT_EQ(attempt.prepare(), -4324);
+#else
+                EXPECT_EQ(attempt.prepare(), -4321);
+#endif
                 EXPECT_EQ(publication_call_count(), 1);
                 EXPECT_EQ(actual_publication_rc(), 0);
                 EXPECT_EQ(binding_release_call_count(), 1);

@@ -32,18 +32,18 @@ inline constexpr bool is_live_native_run_magic(uint64_t magic) noexcept {
     return magic == kNativeRunContextMagic || magic == kNativeRunContextRetainedMagic;
 }
 
-// Host-only result in the destroyed carrier's storage. The caller serializes
-// operations on this storage and reads the result before handing it out again.
+// Finalize leaves a zero tag with the owning context and storage. Only a
+// proved no-submission release carries the consumable preparation marker.
 inline constexpr uint64_t kNativeRunPrepareReleasedMagic = UINT64_C(0x534d504c5052454c);  // "SMPLPREL"
-struct NativePreparationRelease {
+struct NativeRunRelease {
     uint64_t magic;
     const void *context;
     const void *storage;
 };
-inline constexpr size_t kNativeRunPrepareReleaseBytes = sizeof(NativePreparationRelease);
+inline constexpr size_t kNativeRunPrepareReleaseBytes = sizeof(NativeRunRelease);
 
 inline void publish_released_preparation(void *storage, const void *context) noexcept {
-    const NativePreparationRelease receipt{kNativeRunPrepareReleasedMagic, context, storage};
+    const NativeRunRelease receipt{kNativeRunPrepareReleasedMagic, context, storage};
     std::memcpy(storage, &receipt, sizeof(receipt));
 }
 
@@ -53,15 +53,14 @@ inline bool reset_native_run_storage(void *storage, size_t bytes) noexcept {
     if (storage == nullptr || bytes < kNativeRunPrepareReleaseBytes) return false;
     uint64_t magic = 0;
     std::memcpy(&magic, storage, sizeof(magic));
-    if (magic == 0) return true;
-    if (magic != kNativeRunPrepareReleasedMagic) return false;
+    if (magic != 0 && magic != kNativeRunPrepareReleasedMagic) return false;
     std::memset(storage, 0, kNativeRunPrepareReleaseBytes);
     return true;
 }
 
 inline bool consume_released_preparation(void *storage, size_t bytes, const void *context) noexcept {
     if (storage == nullptr || bytes < kNativeRunPrepareReleaseBytes) return false;
-    NativePreparationRelease receipt{};
+    NativeRunRelease receipt{};
     std::memcpy(&receipt, storage, sizeof(receipt));
     if (receipt.magic != kNativeRunPrepareReleasedMagic || receipt.context != context || receipt.storage != storage)
         return false;

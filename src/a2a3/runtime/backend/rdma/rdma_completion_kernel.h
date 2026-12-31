@@ -22,8 +22,7 @@
 namespace simpler::rdma {
 
 inline __aicore__ bool fail_request(AsyncCtx &ctx) {
-    if (ctx.completion_error_code != nullptr && *ctx.completion_error_code == SIMPLER_ERROR_NONE)
-        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    simpler::runtime_status::record_completion_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     pto2::detail::defer_flush(ctx);
     return false;
 }
