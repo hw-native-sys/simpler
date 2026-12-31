@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Exercise scheduler-owned SRAM and cross-region DMA without a communication kernel."""
+"""Check two ordinary copy kernels sharing one data-driven output threshold."""
 
 import json
 from pathlib import Path
@@ -19,51 +19,6 @@ from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_config, convert_swimlane
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
-
-
-def _check_transfer_events(out, submits, dest):
-    header, *events = map(json.loads, (out / "wse_events.jsonl").read_text().splitlines())
-    assert {"dispatch_id", "run_generation", "slot"} <= header.keys()
-    sent = [event for event in events if event["kind"] == 29]
-    ready = [event for event in events if event["kind"] == 30]
-    released = [event for event in events if event["kind"] == 31]
-    assert len(sent) == len(released) == len(submits) == 5
-    assert {(e["transfer_id"], e["segment"]) for e in sent} == {(2, 0), (3, 0), (3, 1), (3, 2), (3, 3)}
-    requests = {(e["core_id"], e["request_id"]) for e in submits}
-    for group in (sent, released):
-        assert {(e["core"], e["request_id"]) for e in group} == requests
-    assert all(e["generation"] == 0 for e in sent + ready + released)
-    assert sorted((e["transfer_id"], e["core"], e["target"]) for e in ready) == [(2, dest, 2048), (3, dest, 1024)]
-
-    for event in events:
-        if event["kind"] in (6, 30) and event["task"] in (2, 3):
-            assert event["core"] == dest and event["pe"] is None and event["source"] == "receiver"
-
-
-def _check_receiver_trace(out, capture, dest):
-    rows = capture["pe_records"]
-    assert not any(row["core_id"] == dest and row["pe_id"] == 0 for row in rows)
-    arrivals = [r for r in rows if r["kind"] == "COMM_ARRIVED"]
-    assert sorted((r["task_id"], r["target"]) for r in arrivals) == [(2, 2048), (3, 1024)]
-    assert all(r["pe_id"] is None and r["core_id"] == dest for r in arrivals)
-    trace = convert_swimlane(out)["traceEvents"]
-    lanes = {e["tid"]: e["args"]["name"] for e in trace if e["name"] == "thread_name"}
-    starts = {e["id"]: e for e in trace if e["ph"] == "s"}
-    ends = {e["id"]: e for e in trace if e["ph"] == "f"}
-    assert starts.keys() == ends.keys()
-    visible = [e for e in trace if e.get("cat") == "wse.receiver"]
-    assert sorted(e["args"]["task"] for e in visible) == [2, 3]
-    for event in visible:
-        assert lanes[event["tid"]] == f"Core {dest} / Receiver"
-        seq = event["args"]["seq"]
-        task = event["args"]["task"]
-        source, count = (0, 1) if task == 2 else (36, 4)
-        incoming = [starts[k] for k, v in ends.items() if v["name"] == "DMA visibility" and v["args"]["seq"] == seq]
-        assert sorted(e["args"]["segment"] for e in incoming) == list(range(count))
-        assert all(lanes[e["tid"]] == f"Core {source} / DMA" and e["ts"] <= event["ts"] for e in incoming)
-        outgoing = [ends[k] for k, v in starts.items() if v["name"] == "dependency" and v["args"]["seq"] == seq]
-        assert [lanes[e["tid"]] for e in outgoing] == [f"Core {dest} / Executor"]
-        assert all(e["ts"] >= event["ts"] for e in outgoing)
 
 
 def test_two_writers_one_storage(tmp_path, st_platform, st_device_ids):
@@ -107,7 +62,7 @@ def test_two_writers_one_storage(tmp_path, st_platform, st_device_ids):
             assert (args.tensor_count(), args.scalar_count(), args.scalar(0)) == (3, 1, dest)
             (scratch,) = (row for row in partitions[dest]["fixed_ranges"] if row["base"] == workspace.base)
             assert (scratch["base"], scratch["bytes"]) == (workspace.base, 1024)
-            assert partitions[dest]["counter_bytes"] == 8
+            assert partitions[dest]["counter_bytes"] == 4
             assert len(cores) == len(io)
             for core, fixed in zip(cores, io):
                 layout = partitions[core]
@@ -128,32 +83,29 @@ def test_two_writers_one_storage(tmp_path, st_platform, st_device_ids):
             roots = {r["core"]: r for r in report["intermediates"]}
             assert {c: r["bytes"] for c, r in roots.items()} == {0: 2048, 36: 1024, dest: 3072}
             cal = json.loads((out / "calendar.json").read_text())
-            assert [sorted(x) for x in cal["waits"]] == [[], [], [0], [1], [2, 3]]
-            first, second = cal["transfers"]
-            assert first["src"] == roots[0]["address"]
-            assert second["src"] == roots[36]["address"]
-            assert first["dst"] == roots[dest]["address"] == second["dst"] - 2048
+            assert cal["waits"] == [[], [], [0], [1], []]
             bindings = cal["bindings"]
-            assert [b["kind"] for b in bindings] == [
-                "compute",
-                "compute",
-                "communication",
-                "communication",
-                "compute",
-            ]
+            assert all(b["kind"] == "compute" for b in bindings)
             assert [b["blocks"][0]["core"] for b in bindings] == [0, 36, 0, 36, dest]
             received = bindings[4]["blocks"][0]["views"][0]
-            assert (received["base"], received["offset"], received["span"]) == (first["dst"], 0, 3072)
+            assert (received["base"], received["offset"], received["span"]) == (roots[dest]["address"], 0, 3072)
             right = bindings[3]["blocks"][0]["views"][1]
-            assert (right["base"], right["offset"], right["span"]) == (first["dst"], 2048, 1024)
+            assert (right["base"], right["offset"], right["span"]) == (roots[dest]["address"], 2048, 1024)
             (consumer,) = cal["cores"][dest]
             assert sorted(consumer["thread_pes"]) == [2, 3]
             assert not consumer["sync_waits"]
-            assert {w["task"]: w["bytes"] for w in consumer["arrival_waits"]} == {2: 2048, 3: 1024}
+            assert {w["task"]: w["bytes"] for w in consumer["tensor_waits"]} == {2: 2048, 3: 1024}
             capture = json.loads((out / "chip_swimlane_records.json").read_text())
             submits = [entry for entry in capture["dma_records"] if entry["phase"] == "submit"]
-            _check_transfer_events(out, submits, dest)
-            _check_receiver_trace(out, capture, dest)
-            assert sorted(e["notify_bytes"] for e in submits) == [256] * 4 + [2048]
+            assert {w["target"] for w in consumer["tensor_waits"]} == {3072}
+            assert sorted((r["src_core"], r["notify_bytes"]) for r in submits) == [(0, 1024), (0, 1024), (36, 1024)]
+            assert {r["dst_core"] for r in submits} == {dest}
+            assert len({r["dst_counter_offset"] for r in submits}) == 1
+            trace = convert_swimlane(out)["traceEvents"]
+            for name, count in (("DMA submit", len(submits)), ("dependency", 2)):
+                starts = [e["id"] for e in trace if e["name"] == name and e["ph"] == "s"]
+                ends = [e["id"] for e in trace if e["name"] == name and e["ph"] == "f"]
+                assert len(set(starts)) == len(starts) == count
+                assert sorted(starts) == sorted(ends)
             assert all(e["src_device_id"] == e["dst_device_id"] == st_device_ids[0] for e in submits)
             memory.free_local([*io, workspace])

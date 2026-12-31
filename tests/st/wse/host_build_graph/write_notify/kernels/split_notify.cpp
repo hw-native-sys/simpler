@@ -33,7 +33,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto consume = [&](const auto &input, uint32_t pe) {
         CoreTaskArgs reader;
         reader.add_input(input);
-        reader.add_output(args.tensor(2 + pe).ref());
+        auto dst = args.tensor(2 + pe).ref().view(input.shapes, zero);
+        reader.add_output(dst);
         reader.add_input(input);  // The same arrival can cover several arguments.
         return rt_submit_wse_task(1, reader, {.placement = {{2, {pe}}}}).task_id();
     };

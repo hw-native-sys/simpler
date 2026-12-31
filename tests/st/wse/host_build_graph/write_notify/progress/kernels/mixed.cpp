@@ -23,7 +23,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs transfer, group, publish;
     transfer.add_input(args.tensor(0).ref());
     transfer.add_output(args.tensor(1).ref());
-    const auto managed = rt_submit_wse_comm_task(transfer).task_id();
+    const auto copied = rt_submit_wse_task(1, transfer, {.placement = {{6}}}).task_id();
 
     group.launch_spec.set_block_num(2);
     group.add_input(args.tensor(0).ref());
@@ -51,7 +51,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_submit_wse_task(0, group, {.placement = {{6}, {2}}, .group_ids = {0}});
 
     publish.add_input(scratch);
-    publish.set_dependencies(&managed, 1);
+    publish.set_dependencies(&copied, 1);
     publish.add_output(args.tensor(2).ref());
-    rt_submit_wse_comm_task(publish);
+    rt_submit_wse_task(1, publish, {.placement = {{2}}});
 }

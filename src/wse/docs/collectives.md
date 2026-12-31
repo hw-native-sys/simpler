@@ -122,7 +122,7 @@ table contains only addresses and capacities. The function selects the operation
 
 The kernel uses PTO TileOps for local SRAM work. For example, Broadcast
 copies the root input to its own output with `TLOAD` and `TSTORE`. The root
-and intermediate ranks then send from their outputs with `dma_submit`.
+and intermediate ranks then send from their outputs with `dma_copy_sync`.
 A non-root rank waits for its parent's bytes before forwarding.
 
 Reduce, ReduceScatter and AllReduce wait for incoming bytes, load the local
@@ -220,7 +220,7 @@ after 15 seconds and leaves the event claimed until Run teardown.
 The [teaching kernels](../../../examples/wse/host_build_graph/sa_collectives/kernels/collectives.cpp)
 use two ordinary SPMD tasks with one PE per Core. In the
 [setup task](../../../examples/wse/host_build_graph/sa_collectives/kernels/setup.cpp),
-each receiver initializes its own keys. The communication task depends
+each receiver initializes its own keys. The collective kernel depends
 on setup and needs no Group or synchronized start. Each sender stores a
 4,096-byte FP32 tile in its own slot in the receiver's SRAM. Core 2 waits
 for 8,192 bytes from the two producers. In ReduceSum only the root waits
@@ -242,8 +242,7 @@ which publishes 4,096 bytes on completion. Only Core 2 subscribes. Its
 
 ```cpp
 // Core 0 uses <wse/dma.h>. The DMA credits each completed copy.
-auto ticket = wse::dma_submit(args, {dst, src, 1, bytes, 0, 0, key});
-wse::dma_wait_source(args, ticket);
+wse::dma_copy_sync(args, {dst, src, 1, bytes, 0, 0, key});
 
 // Core 1 uses <wse/tstore_with_notify.h> and its own slot on Core 2.
 wse::tstore_publish(args, target, tile, key);
@@ -277,8 +276,7 @@ The key identifies the receiving Core's SA counter. The engine checks
 the owner and reserves the payload bytes before accepting the request.
 Pending DMA prevents a reset and counts toward the uint32 limit.
 Only bytes already copied count toward the wait. Publishing the same
-DMA bytes again would double count them. The sender must still consume
-its source ticket.
+DMA bytes again would double count them. `dma_copy_sync` consumes the source ticket before returning.
 
 A [raw DMA counter](sram.md#write-with-notify-and-receiver-subscriptions)
 uses a word in the destination SRAM and a `dma_wait_notify` wait.
@@ -381,7 +379,7 @@ void reduce_core(int64_t *args, uint64_t base) {
 
 The [test orchestration](../../../tests/st/wse/host_build_graph/collective/layout.h)
 also prepares subgroup records, sparse layouts and per-rank AllToAllV descriptors.
-The [managed DMA handoff test](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
+The [synchronous send and AllToAllV test](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
 uses a graph-allocated scratch tensor. The Host stores relative offsets in SRAM.
 Once the graph has assigned the tensor address, the kernel adds its offset to
 the destination and notification fields in a local copy.

@@ -9,8 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "tensor.h"
-#include <stdexcept>
-#include <unistd.h>
 
 extern "C" void kernel_entry(int64_t *args) {
     const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
@@ -25,8 +23,4 @@ extern "C" void kernel_entry(int64_t *args) {
                     sum += src[tile + i * 8 + k] * src[tile + j * 8 + k];
                 dst[tile + i * 8 + j] = sum;
             }
-
-    // Core 6's reverse-input GEMM opens the gate on its outgoing DMA.
-    if (args[2] && write(static_cast<int>(args[2]), "x", 1) != 1)
-        throw std::runtime_error("cannot release WSE DMA gate");
 }

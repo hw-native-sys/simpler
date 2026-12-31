@@ -37,20 +37,6 @@ struct WseBlockPlan {
 
 static_assert(std::is_trivially_copyable_v<WseBlockPlan> && std::is_standard_layout_v<WseBlockPlan>);
 
-enum class WseCommKind : uint32_t { NONE, ALIAS, LOCAL_COPY, WRITE_WITH_NOTIFY };
-
-struct WseCommPlan {
-    WseCommKind kind;
-    uint32_t dst_core;
-    wse::DmaTransfer transfer;
-    uint32_t target, generation, previous;
-    uint32_t counter_id{UINT32_MAX};
-    uint32_t reclaim_before{UINT32_MAX};  // Next local writer of a circular output slot.
-
-    WseCounterRef counter() const { return {dst_core, counter_id}; }
-};
-static_assert(std::is_trivially_copyable_v<WseCommPlan> && std::is_standard_layout_v<WseCommPlan>);
-
 struct WseNodePlan {
     uint64_t entry;
     uint32_t blocks;
@@ -64,7 +50,6 @@ struct WseNodePlan {
     uint64_t waits_offset;
     // Indices into the submission's declarations, captured when this task was submitted.
     uint32_t group_count;
-    uint32_t comm_index;  // One-based index, zero for compute and control nodes.
     uint64_t groups_offset;
 };
 static_assert(sizeof(WseNodePlan) == 64);
@@ -119,7 +104,6 @@ struct WseStoragePlan {
     uint32_t first_task, last_task;
     int32_t version;
     uint32_t landing;
-    uint32_t ring_slot{UINT32_MAX};
 };
 static_assert(std::is_trivially_copyable_v<WseStoragePlan> && std::is_standard_layout_v<WseStoragePlan>);
 
@@ -158,7 +142,6 @@ static_assert(std::is_trivially_copyable_v<WseTensorWait> && std::is_standard_la
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
     uint64_t storage_offset, storage_count, pool_offset, pool_count;
-    uint64_t comm_offset, comm_count;
     uint64_t notify_offset, notify_count, tensor_waits_offset, tensor_wait_count;
     uint64_t collective_peers_offset, collective_peer_count;
     uint64_t nodes_address;
@@ -171,23 +154,14 @@ struct WseGraphDescriptor {
     uint64_t groups_offset;
 
     // A later row on this Core observes the whole producer's retirement.
-    // A remote push can outlive its row and must retain its arrival wait.
     uint32_t serial_source_core(const WseNodePlan &node) const {
-        if (!node.block_plan_count || communication(node).kind == WseCommKind::WRITE_WITH_NOTIFY) return UINT32_MAX;
+        if (!node.block_plan_count) return UINT32_MAX;
         const auto *base = reinterpret_cast<const std::byte *>(this);
         const auto *blocks = reinterpret_cast<const WseBlockPlan *>(base + node.block_plans_offset);
         const auto core = blocks->core_id;
         for (uint32_t i = 1; i < node.block_plan_count; ++i)
             if (blocks[i].core_id != core) return UINT32_MAX;
         return core;
-    }
-
-    // Admission checks table bounds and the dense indices before this lookup.
-    const WseCommPlan &communication(const WseNodePlan &node) const {
-        static constexpr WseCommPlan none{};
-        if (!node.comm_index) return none;
-        const auto *start = reinterpret_cast<const std::byte *>(this) + comm_offset;
-        return reinterpret_cast<const WseCommPlan *>(start)[node.comm_index - 1];
     }
 };
 static_assert(std::is_trivially_copyable_v<WseGraphDescriptor> && std::is_standard_layout_v<WseGraphDescriptor>);
@@ -218,10 +192,7 @@ enum class WseEventKind : uint32_t {
     PREPARE_ARGUMENTS,
     RETIRE_ROW,
     ROW_RETIRED,
-    COMM_SUBMITTED,
-    COMM_ARRIVED,
-    COMM_RELEASED,
-    CORE_READY,
+    CORE_READY = 32,  // Keep persisted event IDs stable.
     CORE_KERNEL_BEGIN,
     CORE_KERNEL_END,
     DISPATCH,
@@ -242,7 +213,6 @@ struct WseEvent {
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
     uint32_t tick{}, participants{}, rank{UINT32_MAX};
     uint64_t generation{};
-    bool receiver{};
 };
 
 enum class WseSectionKind : uint32_t {
@@ -255,7 +225,7 @@ enum class WseSectionKind : uint32_t {
     BLOCK_QUEUE = 9,
     ALLOCATIONS = 10,
     DMA_DESCRIPTORS = 13,
-    COMMUNICATION,
+    NOTIFICATIONS,
 };
 inline const char *wse_section_name(WseSectionKind kind) {
     switch (kind) {
@@ -277,8 +247,8 @@ inline const char *wse_section_name(WseSectionKind kind) {
         return "allocations";
     case WseSectionKind::DMA_DESCRIPTORS:
         return "dma_descriptors";
-    case WseSectionKind::COMMUNICATION:
-        return "communication";
+    case WseSectionKind::NOTIFICATIONS:
+        return "notifications";
     }
     return "unknown";
 }
@@ -290,8 +260,6 @@ struct WseMemorySection {
 };
 
 struct WseRun;
-// The destination callback can advance without a PE running on its Core.
-inline constexpr uint32_t WSE_RECEIVER_STREAM = UINT32_MAX - 1;
 extern "C" {
 WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *, uint32_t cores, const wse::SramRegion *, size_t region_count,
@@ -310,7 +278,6 @@ void wse_notify_visible(WseRun *, uint32_t destination_core, uint64_t notify_add
 int wse_execute_pe(WseRun *, uint32_t worker);
 int wse_execute_core(WseRun *, uint32_t core);
 // Physical worker streams precede one stream per Core. UINT32_MAX selects Host preparation.
-// WSE_RECEIVER_STREAM selects destination callbacks.
 const WseEvent *wse_run_events(const WseRun *, uint32_t worker, uint64_t *count);
 uint64_t wse_completed_tasks(const WseRun *);
 }

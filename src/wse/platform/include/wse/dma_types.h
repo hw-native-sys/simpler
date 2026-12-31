@@ -46,6 +46,7 @@ struct DmaPort {
     bool (*test)(void *, DmaEvent);
     void (*wait_source)(void *, DmaEvent);
     bool (*has_tickets)(void *, uint32_t);
+    void (*wake_waiters)(void *);
 };
 static_assert(std::is_trivially_copyable_v<DmaDescriptor> && std::is_standard_layout_v<DmaDescriptor>);
 static_assert(std::is_trivially_copyable_v<DmaPort>);

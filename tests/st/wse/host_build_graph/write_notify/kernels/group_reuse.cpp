@@ -39,7 +39,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         send.add_input(output);
         send.add_output(args.tensor(3 + i).ref());
         if (!i) send.set_dependencies(&remote, 1);
-        previous = rt_submit_wse_comm_task(send).task_id();
+        previous = rt_submit_wse_task(3, send, {.placement = {{0}}}).task_id();
     }
     if (args.scalar<int32_t>(0)) {
         const auto packet = rt_wse_tensor(2, info, DepMode::DATA_DRIVEN);
@@ -51,6 +51,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         rt_submit_wse_task(2, publish, {.placement = {{0}}});
         read.add_input(packet);
         read.add_output(copy);
-        rt_submit_wse_comm_task(read);
+        rt_submit_wse_task(3, read, {.placement = {{2}}});
     }
 }

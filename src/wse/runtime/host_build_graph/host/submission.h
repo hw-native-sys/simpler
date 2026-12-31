@@ -28,7 +28,6 @@ struct WseGroupDefinition {
     std::vector<wse::GroupEndpoint> members;
 };
 struct WseKernelLaunch {
-    WseCommPlan comm{};
     WseKernelMode mode{WseKernelMode::MULTI_THREAD};
     bool shared_arguments{};
     std::vector<uint32_t> groups;

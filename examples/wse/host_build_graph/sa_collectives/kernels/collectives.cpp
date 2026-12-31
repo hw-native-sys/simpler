@@ -61,8 +61,7 @@ void two_producers(const int64_t *args, unsigned rank, float *input, float *outp
             pto::TSTORE(staging, sum);
             const auto src = reinterpret_cast<uintptr_t>(local);
             const auto target = reinterpret_cast<uintptr_t>(dst.data);
-            const auto ticket = wse::dma_submit(args, {target, src, 1, TileBytes, 0, 0, dst.key});
-            wse::dma_wait_source(args, ticket);
+            wse::dma_copy_sync(args, {target, src, 1, TileBytes, 0, 0, dst.key});
         } else {
             // Core 1 publishes the second tile after its synchronous store.
             send(args, dst, rank, sum);

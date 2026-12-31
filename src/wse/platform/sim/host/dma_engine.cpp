@@ -24,6 +24,10 @@
 
 namespace wse {
 namespace {
+void check_run() {
+    if (const auto *ctx = invocation(); ctx && ctx->run_failed && *ctx->run_failed) throw RunAborted{};
+}
+
 uint64_t monotonic_ns() {
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -91,6 +95,12 @@ DmaPort DmaEngine::port() {
             for (uint32_t i = 0; i < DmaSlotsPerPe; ++i)
                 if (engine.slots_[pe * DmaSlotsPerPe + i].id) return true;
             return false;
+        },
+        [](void *self) {
+            auto &engine = *static_cast<DmaEngine *>(self);
+            // Pair with wait_source's predicate so cancellation cannot miss a waiter.
+            std::lock_guard lock(engine.mutex_);
+            engine.changed_.notify_all();
         }
     };
 }
@@ -140,6 +150,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     check_dma_pe(core_, pe);
     check_sram_reads();
     std::lock_guard lock(mutex_);
+    check_run();
     if (!accepting_) throw std::logic_error("WSE DMA port is unavailable");
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
     const auto &local = windows_[core_];
@@ -197,6 +208,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
 }
 
 bool DmaEngine::completed(DmaEvent event) const {
+    check_run();
     if (!slots_ || event.engine != reinterpret_cast<uintptr_t>(this) || event.slot >= DmaSlotsPerCore || !event.id ||
         slots_[event.slot].id != event.id)
         throw std::invalid_argument("invalid or released WSE DMA event");

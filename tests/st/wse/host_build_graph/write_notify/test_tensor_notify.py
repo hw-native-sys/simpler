@@ -199,7 +199,7 @@ def test_notify_counter_ownership(tmp_path, st_platform, st_device_ids, limited,
     readers = {(core, tuple(row["thread_pes"])): row for core in (2, 3) for row in calendar["cores"][core]}
     (x,) = readers[2, (0,)]["tensor_waits"]
     (y,) = readers[3, (0,)]["tensor_waits"]
-    (z,) = readers[2, (1,)]["arrival_waits"]
+    (z,) = readers[2, (1,)]["tensor_waits"]
     assert [(w["core"], w["counter_id"]) for w in (x, y, z)] == [(2, 0), (3, 0), (2, 1)]
     assert len({w["counter"] for w in (x, y, z)}) == 3
     for core, count in ((2, 2), (3, 1)):
@@ -315,7 +315,7 @@ def _check_block_calendar(tmp_path, mode, other_core, expected_waits, ticks):
         deps = [s["bytes"] for s in memory["sections"] if s["owner"] == 2 and s["name"] == "dependencies"]
         assert deps == [16]
         # All 128 output views use one receiver slot.
-        assert sum(s["bytes"] for s in memory["sections"] if s["owner"] == 2 and s["name"] == "communication") == 16
+        assert sum(s["bytes"] for s in memory["sections"] if s["owner"] == 2 and s["name"] == "notifications") == 8
         assert cal["waits"] == [[], []] and not cal["sync_words"]
         assert [row["ready_checks"] for row in rows] == [1] + [0] * 127
         assert {(w["counter_id"], w["bytes"], w["target"]) for w in rows[0]["tensor_waits"]} == {(0, 512, 65536)}
@@ -445,6 +445,7 @@ def test_split_tensor_notify(tmp_path, st_platform, st_device_ids):
         pytest.param(12, "notification exceeds its view", id="exclusive-overpayment"),
         pytest.param(18, "kernel must consume its DMA tickets", id="port-ticket"),
         pytest.param(19, "DMA port requires the executing PE", id="port-wrong-pe"),
+        pytest.param(20, "Invalid contiguous copy", id="short-auto-copy"),
         pytest.param(17, "notification exceeds its view", id="store-overpayment"),
         pytest.param(13, "Tensor wait must use a local counter", id="remote-reader"),
         pytest.param(14, "Tensor wait must use a local counter", id="remote-shared-reader"),

@@ -13,25 +13,26 @@
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 5}; }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    enum class Case : uint32_t { LeftFirst, RightFirst, LocalRight };
+    enum class Case : uint32_t { LeftFirst, RightFirst, LocalRight, Overlap };
     const auto mode = static_cast<Case>(args.scalar<uint32_t>(0));
     rt_wse_bind_sram(3);
-    const uint32_t full[]{3072}, byte[]{1}, source[]{6144}, target[]{6145};
+    const bool overlap = mode == Case::Overlap;
+    const uint32_t full[]{3072}, guard_size[]{overlap ? 2u : 1u};
+    const uint32_t source[]{6145 - guard_size[0]}, target[]{source[0] + 1};
     auto x = rt_wse_tensor(72, TensorCreateInfo(full, 1, DataType::UINT8));
     if (rt_is_fatal()) return;
 
     // D writes a guard outside both readbacks. Only the later writer in round zero waits on D.
     const auto &result = args.tensor(2).ref();
-    auto from = result.view(byte, source);
-    auto to = result.view(byte, target);
+    auto from = result.view(guard_size, source);
+    auto to = result.view(guard_size, target);
     CoreTaskArgs guard;
     guard.add_input(from);
     guard.add_output(to);
-    const auto d = rt_submit_wse_comm_task(guard).task_id();
+    const auto d = rt_submit_wse_task(0, guard, {.placement = {{108}}}).task_id();
+    if (overlap) return;
 
-    WseCommSpec plans[2]{};
-    plans[1].rows = 4;
-    plans[1].row_bytes = plans[1].src_pitch = plans[1].dst_pitch = 256;
+    TaskId first_left;
     for (uint32_t round = 0; round < 2; ++round) {
         const bool reversed = mode == Case::RightFirst || (mode == Case::LocalRight && round == 1);
         TaskId order[]{TaskId::invalid(), d};
@@ -44,10 +45,11 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
             write.add_input(input);
             write.add_output(output);
             if (i) write.set_dependencies(order, round ? 1 : 2);
-            const auto id = rt_submit_wse_comm_task(write, plans[part]).task_id();
+            const auto core = !part ? 0u : mode == Case::LocalRight ? 72u : 36u;
+            const auto id = rt_submit_wse_task(0, write, {.placement = {{core}}}).task_id();
             if (rt_is_fatal()) return;
             if (!i) order[0] = id;
-            if (!round && (part == 0 || mode != Case::LocalRight)) plans[part].previous_round = id;
+            if (!round && !part) first_left = id;
         }
 
         // X is overwritten in place. Both next writers must inherit this reader automatically.
@@ -56,8 +58,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         CoreTaskArgs reader;
         reader.add_input(x);
         reader.add_output(snapshot);
-        // The second snapshot also depends on the first threshold of the left counter.
-        if (round) reader.set_dependencies(&plans[0].previous_round, 1);
-        rt_submit_wse_comm_task(reader);
+        // The second snapshot also depends on the first left writer.
+        if (round) reader.set_dependencies(&first_left, 1);
+        rt_submit_wse_task(0, reader, {.placement = {{72}}});
     }
 }

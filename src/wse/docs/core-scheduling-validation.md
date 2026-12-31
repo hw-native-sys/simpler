@@ -17,8 +17,9 @@ exercise both modes without a model or model-specific kernel registration.
   precedes `TASK_DONE`, which precedes the next dispatch on that Core.
   A different Core can advance meanwhile.
 - `write_notify` covers receiver publication, source ticket release, partial
-  submission and recovery with a new Worker. A managed remote transfer
-  completes at destination visibility, not when the issuing PE returns.
+  submission and recovery with a new Worker. Copy kernels consume their
+  tickets before returning. Readers of data-driven outputs check the
+  destination byte threshold independently.
 
 ## Phase barriers and exit tracking
 
