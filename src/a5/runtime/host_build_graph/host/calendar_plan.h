@@ -579,13 +579,11 @@ inline void place_vector_tails(
     }
 }
 
-inline bool
-pack(const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t row_count, CalendarPlan *out) {
+inline bool pack_rows(const PlacementState &state, uint32_t row_count, CalendarPlan &result) {
     if (uint64_t{row_count} * sizeof(CalendarExecutionRow) + state.joins.size() * sizeof(CalendarLocalJoin) >
         UINT32_MAX)
         return false;
 
-    CalendarPlan result;
     result.logical_row_by_packed.reserve(row_count);
     result.rows.reserve(row_count);
     result.indices.reserve(state.workers.size() + 1);
@@ -598,11 +596,18 @@ pack(const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t 
     }
     if (result.rows.size() != row_count) return false;
     result.indices.push_back(row_count);
-    if (!range_calendar_detail::plan_calendar_waits(
-            tasks, result.rows, result.indices, state.joins.size(), result.waits
+    result.joins = state.joins;
+    return true;
+}
+
+inline bool
+pack(const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t row_count, CalendarPlan *out) {
+    CalendarPlan result;
+    if (!pack_rows(state, row_count, result) ||
+        !range_calendar_detail::plan_calendar_waits(
+            tasks, result.rows, result.indices, result.joins.size(), result.waits
         ))
         return false;
-    result.joins = state.joins;
     *out = std::move(result);
     return true;
 }
@@ -700,6 +705,7 @@ struct CalendarPlacementOptions {
     bool stable_mix_blocks{false};
     bool reserve_mix_cohort_start{false};
     bool record_batches{false};
+    bool defer_row_assignments{false};
     // Lazily populated on the first resource-bearing candidate of an immutable phase.
     CalendarResourceIndex *resource_index{nullptr};
 };
@@ -1287,7 +1293,35 @@ inline bool build_static_calendar(
         if (reserved_done && !release_successors(reserved.id)) return false;
     }
 
-    if (!pack(state, tasks, shape.row_count, out)) return false;
+    // Only the default static outer seed goes straight into barrier planning. Placement
+    // order already witnesses acyclicity: all producer blocks precede release_successors,
+    // each lane is append-only and a synchronized wave uses distinct lanes in one place()
+    // call. All roles of a MIX block share that placement. Repacked plans still need the
+    // event sort, as does the final wait plan after barriers change the joins.
+    if (options.defer_row_assignments && costs.empty() && !shape.has_resources && !options.fill_wait_gaps) {
+        using namespace range_calendar_detail;
+        CalendarPlan seed;
+        if (!pack_rows(state, shape.row_count, seed)) return false;
+        CalendarWaitEvents events(seed.rows, seed.joins.size(), tasks.size());
+        if (!events.index_rows(tasks)) return false;
+        if (events.supports_prefixes(worker_count) && !events.has_controls) {
+            CalendarPlanningObserver::record(&CalendarPlanningStats::waits);
+            std::vector<uint64_t> covered;
+            if (!calendar_transitive_waits(tasks, covered)) return false;
+            const CalendarWaitChains chains(tasks);
+            const auto needs_done = [&](size_t task, size_t pred) {
+                return calendar_needs_done(tasks, chains, covered, task, pred);
+            };
+            seed.waits.barrier_input_rows = seed.rows.size();
+            seed.waits.task_fanins.resize(tasks.size());
+            collect_calendar_fanins(tasks, events, true, needs_done, seed.waits);
+        } else if (!plan_calendar_waits(tasks, seed.rows, seed.indices, seed.joins.size(), seed.waits)) {
+            return false;
+        }
+        *out = std::move(seed);
+    } else if (!pack(state, tasks, shape.row_count, out)) {
+        return false;
+    }
     out->batches = std::move(batches);
     return true;
 }

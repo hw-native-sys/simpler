@@ -129,7 +129,7 @@ inline bool validate_offline_resources(
 
 inline bool build_initial_outer_calendar(
     const CalendarPhase &phase, uint32_t clusters, const simpler::hbg::CalendarCostProfile &profile, size_t total_tasks,
-    CalendarPlan *out
+    CalendarPlan *out, bool protocol_only = false
 ) {
     // An outer callback can submit additional tasks after installing a profile.
     // Filtered phases preserve original IDs for inline and folded control tasks.
@@ -159,7 +159,10 @@ inline bool build_initial_outer_calendar(
             return true;
         }
     }
-    return build_static_calendar(phase.tasks, clusters, {}, out, {.stable_mix_blocks = true});
+    return build_static_calendar(
+        phase.tasks, clusters, {}, out,
+        {.stable_mix_blocks = true, .defer_row_assignments = protocol_only && phase.contract.resources.empty()}
+    );
 }
 
 }  // namespace simpler::percounter

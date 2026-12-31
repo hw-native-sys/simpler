@@ -168,7 +168,7 @@ bool emit_template(
     CalendarPlanningObserver::record(&CalendarPlanningStats::emit);
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
-        !plan.waits.has_dimensions(plan.rows.size(), phase.tasks.size()))
+        !plan.waits.has_barrier_inputs(plan.rows.size(), phase.tasks.size()))
         return false;
     calendar_detail::Shape shape;
     if (!plan.batches.empty()) {
