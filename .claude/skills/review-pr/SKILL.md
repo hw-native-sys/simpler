@@ -1,6 +1,6 @@
 ---
 name: review-pr
-description: Review a GitHub PR, a fixed commit range, or commits on the current branch. Requires an active persistent Goal before collecting review evidence. Read-only by default. Compare with the baseline and self-audit code quality, feature requirements, and repository standards.
+description: Review or re-review a GitHub PR, a fixed commit range, or commits on the current branch. Requires an active persistent Goal before collecting review evidence. Read-only by default. Compare with the baseline and self-audit code quality, feature requirements, and repository standards.
 ---
 
 # Review PR
@@ -10,17 +10,12 @@ description: Review a GitHub PR, a fixed commit range, or commits on the current
 1. **Require an active persistent Goal before starting review work.** Follow
    [the Goal prerequisite](#goal-prerequisite) before collecting evidence or
    inspecting the change, including read-only reviews.
-2. **Preserve the requester's review intent.** Use their instructions and prior
-   context to establish the scope and stopping conditions. A short invocation
-   such as `review 3305` sets the target, invokes the full review workflow, and
-   authorizes direct creation of its persistent Goal.
-   Base any decision to stop after one pass on the agreed completion conditions.
-   Ask the requester to resolve any material ambiguity about when the review
-   ends, including whether the review covers later revisions.
-3. **Complete the agreed review scope.** Treat a first pass and any early
-   finding as interim results while required work remains. Continue through
-   the required checks and agreed follow-ups, and run the review self-audit
-   before delivery.
+2. **Preserve the requester's review intent.** Derive scope and stopping
+   conditions from their instructions and prior context. A short invocation
+   such as `review 3305` invokes the full workflow for that target. Clarify
+   material ambiguity about when to stop or whether to cover later revisions.
+3. **Repeat the full review.** Follow the [stopping rule](#review-self-audit)
+   for the initial review and each agreed re-review, even after a Must-fix.
 4. **Report every review item to the requester.** Give each item an explicit
    satisfaction status and its evidence or verification limit. Give each
    unsatisfied item a concrete suggested change. State whether the review Goal
@@ -33,12 +28,23 @@ description: Review a GitHub PR, a fixed commit range, or commits on the current
    and verify the stored text.
 
 **Code quality takes priority over completing the feature as proposed.**
-Verify functional correctness and judge how the design affects the next
-supported change. When a routine feature needs extensive coordination,
-trace the complexity to the requirements or the existing structure. Evaluate
-a bounded refactor when the change compounds avoidable complexity. Use the
-[quality guide](references/quality-review.md), baseline, repository rules,
-and CI evidence.
+
+### Mandatory review checklist
+
+One pass examines the entire checklist at the pinned revisions. Reassess
+every item on each pass, including those previously marked satisfied.
+
+- **Spec and behavior.** Trace the requirements and material cases from entry
+  to outcome at both revisions. Identify missing or extra behavior.
+- **Quality.** Apply every [quality dimension](references/quality-review.md#review-dimensions)
+  and triggered check. Consider the next supported change.
+- **[Architecture optimization](references/quality-review.md#architecture-optimization).**
+  Look for further improvements even when the change is correct and improves
+  the baseline. Propose worthwhile changes or justify retaining the design.
+- **[Prior concerns and fix design](#recheck-prior-feedback).** Recheck each
+  original issue and judge the fix independently, end to end.
+- **[Standards and integration](#check-repository-rules).** Check repository
+  requirements, applicable CI evidence and merge risks.
 
 ## Start the review
 
@@ -64,42 +70,46 @@ and CI evidence.
 
 ### Goal prerequisite
 
-Before the Goal is active, read workflow instructions, interpret the request,
-and check Goal state. Wait to query PR metadata, discussion, or CI, resolve or
-fetch revisions, inspect source or diffs, or delegate any review work until a
-Goal for this review is active.
+Before activation, only read workflow instructions, interpret the request,
+and check Goal state. Defer GitHub queries, revision resolution, fetches,
+source and diff inspection, and delegation until this review Goal is active.
 
-- **Matching active Goal.** Reuse it for work within the agreed scope. Restore
-  its checkpoint and continue with the next unfinished item.
-- **New Goal.** The `review-pr` invocation itself grants standing authorization
-  to create its review Goal. Establish the target and completion conditions
-  from the request and existing context, then create the Goal directly and
-  verify that it is active.
+- **Matching active Goal.** Reuse it and restore its checkpoint. Apply the
+  current checklist even if the original objective used shorter wording.
+- **New Goal.** The `review-pr` invocation authorizes direct creation, including
+  a requested re-review after a completed Goal. Use the following objective
+  in the requester's language, adapting the target, agreed scope and any
+  authorized publication. Verify the Goal is active with this obligation.
+
+  > Complete the agreed review of [target] using the current `review-pr`
+  > mandatory checklist. In the initial review and each re-review, return to
+  > the source after the first pass and review every item again at the same
+  > revisions. Fill gaps and challenge prior conclusions, including items
+  > that passed. Look for missed problems and better ways to implement the
+  > change or fix each issue. Repeat the full checklist until a complete
+  > repeat pass uncovers no further omissions, problems, worthwhile
+  > improvements or corrections and no gap remains that available evidence
+  > can close. Verify through self-audit that the review meets all applicable
+  > requirements of the skill.
+
 - **Matching paused or blocked Goal.** Wait for the requester to resume the
   Goal before continuing the review.
-- **Goal cannot become active.** If Goal tooling is unavailable, creation fails,
-  or another unfinished Goal prevents creation, report the specific blocker and
-  stop before collecting evidence. Only an active persistent Goal satisfies this
-  prerequisite.
+- **Goal cannot become active.** If tooling is unavailable, creation fails or
+  another unfinished Goal prevents creation, report the specific blocker and
+  stop before collecting evidence.
 
-Keep the Goal objective to the target identifier and the obligation to confirm
-that the review satisfies every applicable requirement of this skill. For
-example, use “Complete the review of PR #3305 and verify through self-audit that
-it satisfies every applicable requirement of the `review-pr` skill.”
-Include authorized publication in the completion conditions when requested.
-
-Maintain a working checkpoint with the agreed scope and stopping conditions,
-pinned base/head SHAs, changed call paths, feature requirements, quality
-dimensions, and repository checks. Record evidence and unresolved review items
-as you trace the change. Keep the checkpoint current through follow-ups and
-context changes. Use a task-specific directory under `~/tmp/` for scratch files
-as required by the workspace instructions.
+Keep a checkpoint of scope, stopping conditions, pinned base/head SHAs, call
+paths, requirements, quality and repository checks, evidence and open work.
+Retain prior concerns and decisions across context changes. For each pass
+record what was rechecked, supporting evidence, new findings, alternatives
+and revised conclusions. Use a task-specific directory under `~/tmp/` for
+scratch files.
 
 ### Pin the diff
 
 | Target | Action |
 | ------ | ------ |
-| Explicit range | Resolve both endpoints to commits and use the supplied range semantics. Require a nonempty diff. For a diverged two-dot range, record the divergence and identify base-side reversals before assigning authorship. |
+| Explicit range | Resolve both endpoints to commits. The right endpoint is the reviewed head even when a PR supplies context. Use the supplied range semantics and require a nonempty diff. For a diverged two-dot range, record the divergence and identify base-side reversals before assigning authorship. |
 | GitHub PR | Read the base branch, head SHA, body, linked records, discussion, and checks. Fetch the current base and `pull/<number>/head` from upstream, verify the fetched head against GitHub, and diff from their merge-base. This also works for fork PRs. |
 | Current branch | Fetch its intended upstream base and diff committed changes from the merge-base to the pinned `HEAD`. Record any excluded uncommitted changes in Review limits. |
 
@@ -110,11 +120,6 @@ pinned range to check the actual commits and exclude unrelated base-side history
 Inspect existing context at the pinned revisions via `git show <sha>:<path>`
 and `git grep <pattern> <sha>`. A clean checkout at the exact SHA can supply
 that revision's files. Read large diffs by subsystem.
-
-Before delivery, recheck the PR head, target branch and discussion, including
-new replies and resolutions. If the head moved or the PR was retargeted,
-reconcile the diff and recheck affected paths and resolved feedback. If blocked,
-identify the reviewed SHA and conclusions still unverified for the current PR.
 
 Use [change breakdown](references/repository-checks.md#change-breakdown) to
 classify churn and flag the burden of reviewing and merging a large change.
@@ -152,43 +157,40 @@ Capture unmet requirements and extra behavior or obligations in the
 [review checklist](references/review-report.md#implementation-and-evidence).
 Record independently observed quality improvements within the agreed scope.
 
-### Recheck resolved PR feedback
+### Recheck prior feedback
 
-For PRs, use the [feedback query](../../lib/github/fetch-comments.md#one-query-for-all-three)
+Collect every in-scope concern from earlier reviews and supplied reports. For
+PRs, use the [feedback query](../../lib/github/fetch-comments.md#one-query-for-all-three)
 and paginate all threads, replies, review bodies, and conversation comments.
-Use all of `reviewThreads.nodes`. Skip the example's unresolved-only filter
-so threads with `isResolved: true` are included even when outdated. Trace
-related explanations and decisions across the discussion.
+Include open, resolved, and outdated threads. Skip the unresolved-only filter.
+Trace explanations and decisions across the discussion.
 
-For each closed concern, reconstruct the original trigger and check it against
-the latest verified PR head. Follow moved code and other affected paths.
-Determine whether the problem still exists, whether the response was justified,
-and whether a fix removes the root cause or only masks the symptom. Cite the
-current code, contract, or regression evidence. Keep the PR head distinct from
-an explicitly requested review range when they differ.
+Reconstruct each concern's trigger and expected behavior. Follow moved code
+and judge outcome and fix design independently at the [pinned review SHA](#pin-the-diff).
+If the verified PR head differs, assess relevant changes there separately.
 
-Record each conclusion in the [review report](references/review-report.md#resolved-pr-feedback).
-Apply the usual finding and merge criteria to remaining problems regardless
-of thread status.
+1. **Outcome.** Does the original problem still occur? Check the relevant
+   contract and regression evidence against the original case.
+2. **Fix design.** Trace the fix from entry through the layer responsible for
+   the invariant to the caller-visible result. Check other paths sharing the
+   cause, including failure, retry, and cleanup. Look for special cases,
+   duplicated checks, or hidden state that leave the cause intact or shift
+   the failure elsewhere. Reject such workarounds even if the repro passes.
+   A small fix at the responsible layer can be sufficient.
+
+Record both judgments in [prior feedback and fixes](references/review-report.md#prior-feedback-and-fixes).
+Apply the merge criteria regardless of thread status.
 
 ### Inspect the code and callers
 
 Start with the highest-risk changed paths. Apply **every applicable dimension**
-in the [quality guide](references/quality-review.md), covering architecture,
-coupling, reuse, performance and resources, data and ABI, concurrency and
-lifetime, failure paths, tests, and documentation. Also assess simplicity,
-naming, compatibility and change scope, and operability.
-For each, compare the before and after, cite the evidence, and state the
-benefit, cost, or lack of material change. Give a reason for each dimension
-that is inapplicable.
-
-Apply the guide's checks for **security and privacy, build and dependency
-integrity, rollout and data migration, numerical correctness, and
-accessibility and internationalization** when they affect the change. Derive
-further relevant criteria from the diff, callers, supported configurations,
-and deployment boundaries even when the request omits them. Verify unfamiliar
-or version-specific external contracts against primary sources and link the
-evidence. Apply the repository's own constraints to the result.
+and [additional check](references/quality-review.md#additional-checks-for-affected-paths)
+in the [quality guide](references/quality-review.md). Compare both revisions,
+cite evidence, and state each benefit, cost, or lack of material change.
+Explain any inapplicable dimension. Derive further criteria from the diff,
+callers, supported configurations, and deployment boundaries even when the
+request omits them. Verify unfamiliar or version-specific external contracts
+against primary sources, link the evidence and apply repository constraints.
 
 For incremental changes, check [reuse and consolidation](references/quality-review.md#review-dimensions)
 even when the new logic is correct. Find existing implementations, compare
@@ -252,47 +254,51 @@ Apply these repository checks alongside the source review:
 
 ## Review self-audit
 
-After each pass, audit the review against every applicable requirement of this
-skill and its required references. Use the findings and checkpoint as evidence.
+After the first pass, return to the pinned source and repeat the
+[entire checklist](#mandatory-review-checklist) even when coverage is complete.
+Reviewing the report alone does not count as a pass.
 
-- Reconcile all changed call paths, goals, quality dimensions, Standards,
-  and triggered checks. Verify the baseline comparison and each conclusion
-  against pinned evidence. For PR approval, verify the CI and merge assessment.
-- Verify the changed lines behind each finding, its concrete effect, and its
-  severity. Apply the same check to findings from any independent reviewer.
-- Match every closed concern to its assessment at the verified PR head or
-  an explicit verification limit. Check that the report highlights each
-  explanation or deferral and gives the reviewer's independent judgment.
-- Audit the [narrative in the deliverable](references/review-report.md#background-and-goal)
-  from the perspective of a reader encountering the change for the first time.
-  Check that the reader can reconstruct why the work is needed and follow the
-  same material cases from trigger to outcome in the separate baseline and
-  reviewed-head sections. Verify the steps and citations against each revision,
-  including branches and handoffs that determine the outcome. Expand one-sentence
-  explanations or missing steps before delivery, even for an approval. Connect
-  the design rationale and all substantiated findings to the explained behavior.
-- Check that benefits and costs use the same cases and explain who gains or
-  pays and when. Distinguish observed results, author claims, and inferences.
-  State which verification gaps affect the verdict.
-- Check that every item has a visible
-  [status](references/review-report.md#implementation-and-evidence), that each
-  status follows from the evidence, and that each **Unsatisfied** row gives a
-  concrete suggested change. State the open judgment for each evidence or
-  inspection limit.
+1. **Close gaps.** Reconcile changed paths, requirements, quality dimensions,
+   Standards and triggered checks against the pinned evidence. Investigate
+   missing coverage and evidence within the agreed permissions.
+2. **Challenge every conclusion.** Seek counterexamples even for checks that
+   passed. Trace another caller, boundary case, failure or interleaving where
+   relevant. Verify the changed lines, effect and severity of each finding,
+   including independent reviewers' findings. Correct unsupported conclusions.
+3. **Reconsider implementations and fixes.** Compare feasible alternatives to
+   the code and to your own recommendations under the same constraints. Look
+   for simpler ownership, fewer exceptions and fixes that cover the root cause
+   across paths. Report better options with evidence and trade-offs.
 
-Investigate every gap that available evidence can close, update the conclusion,
-and repeat the self-audit before delivery. Finding a blocker settles the
-recommendation under the [merge rules](references/review-report.md#merge-recommendation).
-Finish the remaining in-scope review and report all substantiated findings
-together.
+Update the checkpoint and [audit the report](references/review-report.md#audit-the-report)
+after each pass. Repeat the full review whenever a pass uncovers a missed
+check, new problem, better implementation or fix, or material correction.
+Stop only when a complete repeat pass adds none and all gaps that available
+evidence can close are resolved. Record remaining verification limits and
+their effect on the verdict. A Must-fix settles the [recommendation](references/review-report.md#merge-recommendation)
+while the review continues.
+
+### Refresh PR evidence
+
+Before delivery and again immediately before authorized publication, recheck
+the PR head and target branch and [refetch all feedback](#recheck-prior-feedback).
+If the head moved or the PR was retargeted, [reconcile the diff](#pin-the-diff)
+and restart within scope, preserving any fixed range. If blocked, identify
+the reviewed SHA and unverified conclusions.
+
+Even at the same SHA, compare all pages with the last pass for new or edited
+feedback and changes in thread status. Assess the outcome and fix design for
+each new or changed concern. Update the report. For material changes, repeat the
+[full review](#review-self-audit) until the stopping rule holds, then refresh again.
 
 ## Deliver the review
 
 Give the requester the complete [review report](references/review-report.md).
 When requested and authorized, follow the
 [publication and verification steps](references/review-report.md#publish-an-authorized-review).
-Mark the Goal complete when the final self-audit passes, the report accounts
-for every review item, and any requested publication is verified.
+Mark the Goal complete only after the [stopping rule](#review-self-audit) is
+met for every agreed review, the final report passes all applicable skill
+and reference checks, and any requested publication is verified.
 
 State **Review Goal achieved** or **Review Goal not achieved** and give the
 reason. A fully substantiated **Request changes** verdict can satisfy the
