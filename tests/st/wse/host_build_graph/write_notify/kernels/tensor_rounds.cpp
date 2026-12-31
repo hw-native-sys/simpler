@@ -16,7 +16,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     enum class Mode : uint32_t {
         Whole = 0,
         Split = 1,
-        Open = 2,
+        FirstPartWait = 2,
         Gap = 3,
         Partial = 4,
         Missing = 5,
@@ -32,6 +32,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         ReaderBlock = 15,
         Prefetch = 16,
         LateForward = 17,
+        Open = 18,
     };
     const auto mode = static_cast<Mode>(args.scalar<uint32_t>(0));
     rt_wse_bind_sram(4);
@@ -56,7 +57,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         return rt_submit_wse_task(1, reader, {.placement = {{0}}}).task_id();
     };
     const auto &source = args.tensor(0).ref();
-    if (mode <= Mode::Overflow || mode == Mode::Prefetch) {
+    if (mode <= Mode::Overflow || mode == Mode::Prefetch || mode == Mode::Open) {
         // Two 2 GiB rounds overflow the counter before SRAM allocation.
         const uint32_t part[]{mode == Mode::Overflow ? 1u << 30 : 512u};
         const auto shared = packet(0, 2 * part[0]);
@@ -68,7 +69,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
                 const auto side = p ^ (r & 1);  // Reverse the writer order in round two.
                 const uint32_t start[]{r * 1024 + side * 512};
                 const auto dst = r && mode == Mode::Partial ? x.view(part, middle) : (side ? right : left);
-                if (mode == Mode::Open && p) deps.clear();
+                if (mode == Mode::Open || (mode == Mode::FirstPartWait && p)) deps.clear();
                 push(
                     mode == Mode::Prefetch ? 0 : 2, r && mode == Mode::SameTask ? dst : source.view(half, start), dst,
                     deps
