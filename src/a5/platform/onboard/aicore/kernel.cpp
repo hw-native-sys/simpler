@@ -66,7 +66,11 @@ __attribute__((weak)) __aicore__ void set_chip_swimlane_aicore_head_slot(__gm__ 
 __attribute__((weak)) __aicore__ __gm__ ChipSwimlaneActiveHead *get_chip_swimlane_aicore_head() {
     // Lazy first-call resolve. AICPU publishes the slot before opening any
     // register window, so it is valid after AICore observes Phase 2 exit.
+    // Invalidate the scalar D-cache line before dereferencing so a reused
+    // rotation table address cannot return a stale cached pointer.
     if (s_chip_swimlane_aicore_head == nullptr && s_chip_swimlane_aicore_head_slot != nullptr) {
+        dcci(s_chip_swimlane_aicore_head_slot, SINGLE_CACHE_LINE);
+        dsb(DSB_DDR);
         s_chip_swimlane_aicore_head =
             reinterpret_cast<__gm__ ChipSwimlaneActiveHead *>(*s_chip_swimlane_aicore_head_slot);
     }
