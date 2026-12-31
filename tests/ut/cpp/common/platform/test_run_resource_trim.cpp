@@ -71,7 +71,7 @@ public:
         released.push_back(base);
         if (before_release != nullptr) before_release(base);
         if (fail_release_of == base) {
-            if (platform_rc != nullptr) *platform_rc = -7;
+            if (platform_rc != nullptr) *platform_rc = fail_release_rc;
             return WorkspaceManager::ReleaseOutcome::FreeFailed;
         }
         if (keep_mapped_of == base) {
@@ -89,6 +89,7 @@ public:
     std::uint64_t free_bytes() const { return capacity_ - used_; }
 
     void *fail_release_of{nullptr};
+    int fail_release_rc{-7};
     void *keep_mapped_of{nullptr};
     // Observed at the instant of the platform free, which is where the
     // detach-before-free ordering is either true or not.
@@ -870,6 +871,9 @@ TEST(RunResourceGrowthWait, OnlyCapacityRefusalsMayRetryOrWaitForAConsumer) {
     using Refusal = WorkspaceManager::AcquireRefusal;
     EXPECT_EQ(classify_growth_refusal(Refusal::OverQuota), GrowthAttempt::Refused);
     EXPECT_EQ(classify_growth_refusal(Refusal::BackendFailed), GrowthAttempt::Refused);
+    EXPECT_EQ(classify_growth_refusal(Refusal::BackendFailed, 207001), GrowthAttempt::Refused);
+    EXPECT_EQ(classify_growth_refusal(Refusal::BackendFailed, 507899), GrowthAttempt::Failed);
+    EXPECT_EQ(classify_growth_refusal(Refusal::BackendFailed, 107022), GrowthAttempt::Failed);
     Endpoint e(4, 100);
     e.reserve(1);
     ASSERT_EQ(e.grow_staging(1, run, 30), 0);
@@ -892,6 +896,80 @@ TEST(RunResourceGrowthWait, OnlyCapacityRefusalsMayRetryOrWaitForAConsumer) {
         EXPECT_EQ(calls, 1);
         EXPECT_EQ(growth.report_refusal(0, Phase::Committing, 10, result), 0);
     }
+    // Device-reset platform errors also bypass retry, reclamation, and consumer waits.
+    int reset_calls = 0;
+    const auto reset_result = growth.attempt_with_one_retry(
+        true,
+        [&] {
+            ++reset_calls;
+            return classify_growth_refusal(Refusal::BackendFailed, 507899);
+        },
+        [] {
+            ADD_FAILURE() << "device-reset backend failure triggered reclamation";
+        }
+    );
+    EXPECT_EQ(reset_calls, 1);
+    EXPECT_EQ(reset_result, GrowthAttempt::Failed);
+    EXPECT_EQ(
+        growth.resolve_refusal(0, Phase::Committing, 10, GrowthAttempt::Refused, Refusal::BackendFailed, 507899),
+        PTO_RUNTIME_ERR_INTERNAL
+    );
+    // Device-reset classification in resolve_refusal is unconditional on platform_rc.
+    EXPECT_EQ(
+        growth.resolve_refusal(0, Phase::Committing, 10, GrowthAttempt::Refused, Refusal::OverQuota, 507899),
+        PTO_RUNTIME_ERR_INTERNAL
+    );
+    EXPECT_EQ(
+        growth.resolve_refusal(0, Phase::Committing, 10, GrowthAttempt::Refused, Refusal::None, 507899),
+        PTO_RUNTIME_ERR_INTERNAL
+    );
+    EXPECT_EQ(e.admission.parked(0), AutoAdmissionState::Park::None);
+
+    // Automatic mode int-returning reclaim failure stops without retrying attempt()
+    // and reports the reclaim error through reclaim_rc_out.
+    int auto_reclaim_attempts = 0;
+    int auto_reclaim_rc = 0;
+    const auto auto_reclaim_outcome = growth.attempt_with_one_retry(
+        true,
+        [&] {
+            ++auto_reclaim_attempts;
+            return GrowthAttempt::Refused;
+        },
+        []() -> int {
+            return 507899;
+        },
+        &auto_reclaim_rc
+    );
+    EXPECT_EQ(auto_reclaim_attempts, 1);
+    EXPECT_EQ(auto_reclaim_outcome, GrowthAttempt::Degraded);
+    EXPECT_EQ(auto_reclaim_rc, 507899);
+
+    // FixedGrant mode propagates reclaim_unused_staging failure via reclaim_rc_out
+    // and stops before retrying attempt().
+    Endpoint fixed(4, 100, /*automatic=*/false);
+    fixed.reserve(1);
+    ASSERT_EQ(fixed.grow_staging(1, run, 40), 0);
+    fixed.note_proven(1);
+    fixed.retire(run);
+    void *const staged = fixed.staging(1);
+    ASSERT_NE(staged, nullptr);
+    ASSERT_TRUE(fixed.ledger.note_unpublished(staged));
+    fixed.backend.fail_release_of = staged;
+    fixed.backend.fail_release_rc = 507899;
+    RunResourceGrowth fixed_growth(fixed.ledger, fixed.admission);
+    int fixed_attempts = 0;
+    int fixed_reclaim_rc = 0;
+    const auto fixed_outcome = fixed_growth.attempt_with_one_retry(
+        false,
+        [&] {
+            ++fixed_attempts;
+            return GrowthAttempt::Refused;
+        },
+        [] {}, &fixed_reclaim_rc
+    );
+    EXPECT_EQ(fixed_attempts, 1);
+    EXPECT_EQ(fixed_outcome, GrowthAttempt::Degraded);
+    EXPECT_EQ(fixed_reclaim_rc, 507899);
 }
 
 TEST(RunResourceGrowthTrim, AReferenceFailureCannotRollBackAlreadyPublishedBacking) {
@@ -912,5 +990,38 @@ TEST(RunResourceGrowthTrim, AReferenceFailureCannotRollBackAlreadyPublishedBacki
     EXPECT_TRUE(e.backend.released.empty());
     EXPECT_EQ(
         e.ledger.acquire(WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap), peer, 30), published
+    );
+}
+
+TEST(RunResourceGrowthTrim, PositiveNonOomBackendErrorFailsWithoutCapacityWaitOrOomClassification) {
+    EXPECT_EQ(classify_growth_refusal(WorkspaceManager::AcquireRefusal::BackendFailed, 107000), GrowthAttempt::Failed);
+    EXPECT_EQ(classify_growth_refusal(WorkspaceManager::AcquireRefusal::BackendFailed, 107001), GrowthAttempt::Failed);
+    EXPECT_EQ(classify_growth_refusal(WorkspaceManager::AcquireRefusal::BackendFailed, 207001), GrowthAttempt::Refused);
+    EXPECT_EQ(classify_growth_refusal(WorkspaceManager::AcquireRefusal::BackendFailed, -12), GrowthAttempt::Refused);
+
+    // Automatic admission must not park on a live holder when a positive non-OOM
+    // ACL error (e.g. 107000 ACL_ERROR_INVALID_PARAM) is reported.
+    Endpoint auto_ep(4, 100, /*sizes_itself=*/true);
+    auto holder = std::make_shared<WorkspaceRun>();
+    auto_ep.ledger.note_run_fact(holder, WorkspaceManager::RunFact::Launched);
+    ASSERT_NE(auto_ep.ledger.acquire(WorkspaceManager::staging_region(0), holder, 40), nullptr);
+    RunResourceGrowth auto_growth(auto_ep.ledger, auto_ep.admission);
+    const int auto_rc = auto_growth.resolve_refusal(
+        1, AutoAdmissionState::Phase::Planned, 40,
+        classify_growth_refusal(WorkspaceManager::AcquireRefusal::BackendFailed, 107000),
+        WorkspaceManager::AcquireRefusal::BackendFailed, 107000, PTO_RUNTIME_ERR_INTERNAL
+    );
+    EXPECT_EQ(auto_rc, PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(auto_ep.admission.parked(1), AutoAdmissionState::Park::None);
+
+    // FixedGrant also maps 107000 to fallback (-1000), not -1007.
+    Endpoint fixed_ep(4, 100, /*sizes_itself=*/false);
+    RunResourceGrowth fixed_growth(fixed_ep.ledger, fixed_ep.admission);
+    EXPECT_EQ(
+        fixed_growth.resolve_refusal(
+            0, AutoAdmissionState::Phase::Planned, 40, GrowthAttempt::Refused,
+            WorkspaceManager::AcquireRefusal::BackendFailed, 107000, PTO_RUNTIME_ERR_INTERNAL
+        ),
+        PTO_RUNTIME_ERR_INTERNAL
     );
 }

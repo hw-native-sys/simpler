@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "host/acl_error_names.h"
 #include "host/raii_scope_guard.h"
 #include "runtime_c_api.h"
 #include "utils/device_arena.h"
@@ -122,6 +123,8 @@ struct ArenaTransactionResult {
     // How many regions changed base or were released. A cache keyed on a
     // region base stays valid while this is zero.
     size_t changed_regions{0};
+    // Explicit release status from any aborted staged or superseded blocks.
+    simpler::DeviceReleaseOutcome release_outcome{};
 };
 
 /**
@@ -131,14 +134,18 @@ struct ArenaTransactionResult {
  * On a staging failure only this call's staged blocks are freed; `requests`
  * and their arenas are left as they were found, including a region whose
  * request was zero. Publication allocates nothing and cannot throw, so no
- * region can be left half-installed. The frees that follow it are reported by
- * neither the arena nor this function — a failed free keeps the block charged
- * to the allocator, and publication does not roll back for it.
+ * region can be left half-installed. Any release status from aborted staged or
+ * superseded blocks is recorded in `ArenaTransactionResult::release_outcome`
+ * (and merged into `release_outcome_out` when supplied, including across
+ * throwing allocations); a failed superseded free keeps the block charged to
+ * the allocator and does not roll back publication.
  */
 inline ArenaTransactionResult run_arena_replacement_transaction(
-    ArenaRegionRequest *requests, size_t count, size_t base_align = DeviceArena::kDefaultBaseAlign
+    ArenaRegionRequest *requests, size_t count, size_t base_align = DeviceArena::kDefaultBaseAlign,
+    simpler::DeviceReleaseOutcome *release_outcome_out = nullptr
 ) {
     ArenaTransactionResult result;
+    if (release_outcome_out != nullptr) (void)result.release_outcome.merge(*release_outcome_out);
     // Nothing was staged, so no region failed: `failed_region` stays -1 and the
     // caller's log does not name a region for what is an argument error.
     if (requests == nullptr || count == 0 || count > kMaxArenaTransactionRegions) return result;
@@ -147,9 +154,10 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
     for (size_t i = 0; i < count; ++i)
         actions[i] = arena_region_action(requests[i]);
 
-    // Covers a throwing allocation as well as a null return: either way the
-    // staged blocks this call created are the only ones to drop.
-    auto staged_guard = RAIIScopeGuard([&]() {
+    // Roll back staged candidates explicitly before returning (never relying on
+    // NRVO so `result.release_outcome` is complete even under
+    // `-fno-elide-constructors`), and keep a scope guard for throwing allocs.
+    auto abort_staged = [&]() {
         for (size_t i = 0; i < count; ++i) {
             void *staged = requests[i].arena->staged_raw_backing();
             // A staged block that is the block this region is already committed
@@ -159,8 +167,16 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
             if (staged != nullptr && staged != requests[i].arena->raw_backing() && requests[i].disposition != nullptr) {
                 requests[i].disposition(requests[i].disposition_ctx, i, ArenaRegionDisposition::StageAborted, staged);
             }
-            requests[i].arena->abort_replacement();
+            if (result.release_outcome.has_reset()) {
+                requests[i].arena->abandon_staged_replacement();
+            } else {
+                (void)result.release_outcome.record(requests[i].arena->abort_replacement());
+            }
         }
+        if (release_outcome_out != nullptr) (void)release_outcome_out->merge(result.release_outcome);
+    };
+    auto staged_guard = RAIIScopeGuard([&]() {
+        abort_staged();
     });
 
     for (size_t i = 0; i < count; ++i) {
@@ -168,6 +184,8 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
         if (requests[i].announce != nullptr) requests[i].announce(requests[i].announce_ctx, i);
         if (requests[i].arena->stage_replacement(requests[i].requested_size, base_align) != nullptr) continue;
         result.failed_region = static_cast<int>(i);
+        staged_guard.dismiss();
+        abort_staged();
         return result;
     }
     staged_guard.dismiss();
@@ -193,8 +211,11 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
             requests[i].disposition != nullptr) {
             requests[i].disposition(requests[i].disposition_ctx, i, ArenaRegionDisposition::Detached, superseded[i]);
         }
-        requests[i].arena->free_superseded(superseded[i]);
+        if (superseded[i] != nullptr && !result.release_outcome.has_reset()) {
+            (void)result.release_outcome.record(requests[i].arena->free_superseded(superseded[i]));
+        }
     }
+    if (release_outcome_out != nullptr) (void)release_outcome_out->merge(result.release_outcome);
     return result;
 }
 
@@ -205,10 +226,12 @@ struct BankArenaSetupOutcome {
     ArenaTransactionResult transaction{};
 };
 
-inline BankArenaSetupOutcome
-run_bank_arena_setup(ArenaRegionRequest *requests, size_t count, size_t base_align = DeviceArena::kDefaultBaseAlign) {
+inline BankArenaSetupOutcome run_bank_arena_setup(
+    ArenaRegionRequest *requests, size_t count, size_t base_align = DeviceArena::kDefaultBaseAlign,
+    simpler::DeviceReleaseOutcome *release_outcome_out = nullptr
+) {
     BankArenaSetupOutcome outcome;
-    outcome.transaction = run_arena_replacement_transaction(requests, count, base_align);
+    outcome.transaction = run_arena_replacement_transaction(requests, count, base_align, release_outcome_out);
     if (outcome.transaction.published) outcome.rc = 0;
     return outcome;
 }

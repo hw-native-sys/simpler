@@ -2033,4 +2033,641 @@ TEST(WorkspaceManagerOwnership, AnUnreportedDrainQuarantinesTheRegionTheNextRunR
     }
 }
 
+TEST(WorkspaceManagerOwnership, AcquireWithStatusFailureReleasesCleanlyAndAccountsUnconfirmedOrMapped) {
+    struct StatusBackend {
+        uintptr_t next{0x200000};
+        int acquire_calls{0};
+        int fail_status{0};
+        bool fail_with_storage{false};
+        WorkspaceManager::ReleaseOutcome release_outcome{WorkspaceManager::ReleaseOutcome::Freed};
+        int release_rc{0};
+        std::map<void *, size_t> live_bytes;
+        std::vector<void *> released;
+
+        WorkspaceManager::Backend ops() {
+            WorkspaceManager::Backend b{};
+            b.ctx = this;
+            b.acquire_with_status = [](void *ctx, size_t bytes) -> WorkspaceManager::AcquireResult {
+                auto *self = static_cast<StatusBackend *>(ctx);
+                ++self->acquire_calls;
+                if (self->fail_status != 0 && !self->fail_with_storage) return {nullptr, self->fail_status};
+                self->next += 0x10000;
+                void *ptr = reinterpret_cast<void *>(self->next);
+                self->live_bytes[ptr] = bytes;
+                return {ptr, self->fail_status};
+            };
+            b.release = [](void *ctx, void *base, int *platform_rc) -> WorkspaceManager::ReleaseOutcome {
+                auto *self = static_cast<StatusBackend *>(ctx);
+                self->released.push_back(base);
+                if (platform_rc != nullptr) *platform_rc = self->release_rc;
+                if (self->release_outcome == WorkspaceManager::ReleaseOutcome::Freed) self->live_bytes.erase(base);
+                return self->release_outcome;
+            };
+            return b;
+        }
+    };
+
+    const auto region = WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap);
+
+    // Case A: error + non-null storage released cleanly -> BackendFailed, zero
+    // residual accounting, status propagated, ledger remains healthy.
+    {
+        StatusBackend backend;
+        backend.fail_status = 207001;
+        backend.fail_with_storage = true;
+        backend.release_outcome = WorkspaceManager::ReleaseOutcome::Freed;
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        auto run = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+        int platform_rc = 0;
+        EXPECT_EQ(m.acquire(region, run, 4096, &why, /*exact=*/false, &platform_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::BackendFailed);
+        EXPECT_EQ(platform_rc, 207001);
+        EXPECT_FALSE(m.degraded());
+        EXPECT_EQ(m.reserved_bytes(), 0u);
+        EXPECT_TRUE(backend.live_bytes.empty());
+        ASSERT_EQ(backend.released.size(), 1u);
+        EXPECT_FALSE(m.owns(backend.released[0]));
+        EXPECT_EQ(m.live_drainable_consumers(), 0u);
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(m.report(&report));
+        EXPECT_EQ(report.blocks_published, 0u);
+        EXPECT_EQ(report.release_unconfirmed_blocks, 0u);
+        EXPECT_EQ(report.quarantined_blocks, 0u);
+    }
+
+    // Case B: error + non-null storage whose release fails -> block accounted as
+    // ReleaseUnconfirmed without pinning the run, ledger latches Degraded, and
+    // subsequent acquires refuse immediately without invoking the backend.
+    {
+        StatusBackend backend;
+        backend.fail_status = 207001;
+        backend.fail_with_storage = true;
+        backend.release_outcome = WorkspaceManager::ReleaseOutcome::FreeFailed;
+        backend.release_rc = -751;
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        auto run = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+        int platform_rc = 0;
+        int release_rc = 0;
+        EXPECT_EQ(m.acquire(region, run, 4096, &why, /*exact=*/false, &platform_rc, &release_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(platform_rc, 207001);
+        EXPECT_EQ(release_rc, -751);
+        EXPECT_TRUE(m.degraded());
+        EXPECT_EQ(m.reserved_bytes(), 4096u);
+        ASSERT_EQ(backend.released.size(), 1u);
+        void *const leaked = backend.released[0];
+        EXPECT_TRUE(m.owns(leaked));
+        EXPECT_EQ(m.block_state(leaked), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.live_drainable_consumers(), 0u);
+        EXPECT_FALSE(m.holds_references(run));
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(m.report(&report));
+        EXPECT_EQ(report.blocks_published, 0u);
+        EXPECT_EQ(report.release_unconfirmed_blocks, 1u);
+        EXPECT_EQ(report.quarantined_blocks, 0u);
+        EXPECT_EQ(report.proof_unavailable, 1u);
+        EXPECT_EQ(report.reserved_bytes, 4096u);
+
+        const int calls_before = backend.acquire_calls;
+        EXPECT_EQ(m.acquire(region, run, 1024, &why, /*exact=*/false, &platform_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(backend.acquire_calls, calls_before);
+    }
+
+    // Case C: error + non-null storage whose unmap fails -> block accounted as
+    // Quarantined with retained mapping bytes, ledger latches Degraded.
+    {
+        StatusBackend backend;
+        backend.fail_status = -748;
+        backend.fail_with_storage = true;
+        backend.release_outcome = WorkspaceManager::ReleaseOutcome::StillMapped;
+        backend.release_rc = -9;
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        auto run = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+        int platform_rc = 0;
+        int release_rc = 0;
+        EXPECT_EQ(m.acquire(region, run, 4096, &why, /*exact=*/false, &platform_rc, &release_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(platform_rc, -748);
+        EXPECT_EQ(release_rc, -9);
+        EXPECT_TRUE(m.degraded());
+        EXPECT_EQ(m.reserved_bytes(), 4096u);
+        ASSERT_EQ(backend.released.size(), 1u);
+        void *const mapped = backend.released[0];
+        EXPECT_TRUE(m.owns(mapped));
+        EXPECT_EQ(m.block_state(mapped), WorkspaceManager::BlockState::Quarantined);
+        EXPECT_EQ(m.live_drainable_consumers(), 0u);
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(m.report(&report));
+        EXPECT_EQ(report.blocks_published, 0u);
+        EXPECT_EQ(report.quarantined_blocks, 1u);
+        EXPECT_EQ(report.quarantined_mapped_bytes, 4096u);
+        EXPECT_EQ(report.proof_unavailable, 1u);
+    }
+
+    // Case D: device-reset error (507899) + non-null storage must NOT invoke
+    // backend_.release on the poisoned device; account it as ReleaseUnconfirmed
+    // and latch Degraded immediately.
+    {
+        StatusBackend backend;
+        backend.fail_status = 507899;
+        backend.fail_with_storage = true;
+        backend.release_outcome = WorkspaceManager::ReleaseOutcome::Freed;
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        auto run = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+        int platform_rc = 0;
+        int release_rc = 0;
+        EXPECT_EQ(m.acquire(region, run, 4096, &why, /*exact=*/false, &platform_rc, &release_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(platform_rc, 507899);
+        EXPECT_EQ(release_rc, 0);
+        EXPECT_TRUE(m.degraded());
+        EXPECT_EQ(m.reserved_bytes(), 4096u);
+        EXPECT_TRUE(backend.released.empty());
+        ASSERT_EQ(backend.live_bytes.size(), 1u);
+        void *const unpublished = backend.live_bytes.begin()->first;
+        EXPECT_TRUE(m.owns(unpublished));
+        EXPECT_EQ(m.block_state(unpublished), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.live_drainable_consumers(), 0u);
+        EXPECT_FALSE(m.holds_references(run));
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(m.report(&report));
+        EXPECT_EQ(report.blocks_published, 0u);
+        EXPECT_EQ(report.release_unconfirmed_blocks, 1u);
+        EXPECT_EQ(report.quarantined_blocks, 0u);
+        EXPECT_EQ(report.proof_unavailable, 1u);
+        EXPECT_EQ(report.reserved_bytes, 4096u);
+    }
+}
+
+TEST(WorkspaceManagerTest, DeviceResetReleaseFailureStopsReclaimLoopsAndPreservesResetStatus) {
+    struct ScriptedReleaseBackend {
+        uintptr_t next{0x700000};
+        std::vector<int> release_rcs;
+        size_t release_calls{0};
+        std::vector<void *> released;
+
+        WorkspaceManager::Backend ops() {
+            WorkspaceManager::Backend b{};
+            b.ctx = this;
+            b.acquire = [](void *ctx, size_t) -> void * {
+                auto *self = static_cast<ScriptedReleaseBackend *>(ctx);
+                self->next += 0x10000;
+                return reinterpret_cast<void *>(self->next);
+            };
+            b.release = [](void *ctx, void *base, int *platform_rc) -> WorkspaceManager::ReleaseOutcome {
+                auto *self = static_cast<ScriptedReleaseBackend *>(ctx);
+                const size_t idx = self->release_calls++;
+                self->released.push_back(base);
+                const int rc = idx < self->release_rcs.size() ? self->release_rcs[idx] : 0;
+                if (platform_rc != nullptr) *platform_rc = rc;
+                return rc == 0 ? WorkspaceManager::ReleaseOutcome::Freed : WorkspaceManager::ReleaseOutcome::FreeFailed;
+            };
+            return b;
+        }
+    };
+
+    auto seed_obsolete_blocks = [](WorkspaceManager &m, const WorkspaceManager::RegionKey &region, size_t count) {
+        std::vector<void *> ptrs;
+        for (size_t i = 0; i < count; ++i) {
+            auto run = std::make_shared<WorkspaceRun>();
+            void *p = m.acquire(region, run, (i + 1) * 1024);
+            EXPECT_NE(p, nullptr);
+            if (p == nullptr) break;
+            m.note_published(region, p);
+            m.note_unpublished(p);
+            for (auto fact :
+                 {WorkspaceManager::RunFact::NoDeviceSubmission, WorkspaceManager::RunFact::BindingsReleased,
+                  WorkspaceManager::RunFact::ContextDestroyed}) {
+                m.note_run_fact(run, fact);
+            }
+            ptrs.push_back(p);
+        }
+        return ptrs;
+    };
+
+    const auto heap0 = WorkspaceManager::arena_region(0, WorkspaceManager::ArenaRegion::GmHeap);
+
+    // 1. reclaim_obsolete_region: -44 on block 1, 507899 on block 2 -> stop before block 3, return 507899.
+    {
+        ScriptedReleaseBackend backend;
+        backend.release_rcs = {-44, 507899, -45};
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        const auto ptrs = seed_obsolete_blocks(m, heap0, 3);
+        EXPECT_EQ(m.reclaim_obsolete_region(heap0), 507899);
+        EXPECT_EQ(backend.release_calls, 2u);
+        EXPECT_EQ(m.block_state(ptrs[0]), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.block_state(ptrs[1]), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.block_state(ptrs[2]), WorkspaceManager::BlockState::ProvenUnused);
+    }
+
+    // 2. reclaim_obsolete_arena_region: 507899 on block 1 -> stop before blocks 2 and 3.
+    {
+        ScriptedReleaseBackend backend;
+        backend.release_rcs = {507899, -44, -45};
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        const auto ptrs = seed_obsolete_blocks(m, heap0, 3);
+        EXPECT_EQ(m.reclaim_obsolete_arena_region(WorkspaceManager::ArenaRegion::GmHeap), 507899);
+        EXPECT_EQ(backend.release_calls, 1u);
+        EXPECT_EQ(m.block_state(ptrs[0]), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.block_state(ptrs[1]), WorkspaceManager::BlockState::ProvenUnused);
+        EXPECT_EQ(m.block_state(ptrs[2]), WorkspaceManager::BlockState::ProvenUnused);
+    }
+
+    // 3. reclaim_obsolete: -44 then 507899 -> stop before block 3, return 507899.
+    {
+        ScriptedReleaseBackend backend;
+        backend.release_rcs = {-44, 507899, -45};
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        (void)seed_obsolete_blocks(m, heap0, 3);
+        EXPECT_EQ(m.reclaim_obsolete(), 507899);
+        EXPECT_EQ(backend.release_calls, 2u);
+    }
+
+    // 4. make_room_locked during acquire under a tight limit stops on 507899 and
+    // reports it via release_rc_out.
+    {
+        ScriptedReleaseBackend backend;
+        backend.release_rcs = {-44, 507899, -45};
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        (void)seed_obsolete_blocks(m, heap0, 3);  // 1024 + 2048 + 3072 = 6144
+        ASSERT_TRUE(m.set_limit(6144));
+        auto run = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+        int platform_rc = 0;
+        int release_rc = 0;
+        EXPECT_EQ(
+            m.acquire(WorkspaceManager::staging_region(0), run, 4096, &why, /*exact=*/false, &platform_rc, &release_rc),
+            nullptr
+        );
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(platform_rc, 0);
+        EXPECT_EQ(release_rc, 507899);
+        EXPECT_EQ(backend.release_calls, 2u);
+    }
+
+    // 5. release_prepared_backing: -44 on block 0 then 507899 on block 1 across
+    // 3 selected blocks -> stops before block 2, latches device_reset_rc_=507899,
+    // and follow-up calls with the FULL `ids` (including earlier non-reset block 0)
+    // as well as direct `reclaim_obsolete*` calls return 507899 with zero
+    // additional backend releases.
+    {
+        ScriptedReleaseBackend backend;
+        backend.release_rcs = {-44, 507899, -45};
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        const auto ptrs = seed_obsolete_blocks(m, heap0, 3);
+        std::vector<WorkspaceManager::BackingIdentity> ids;
+        {
+            std::vector<WorkspaceManager::BackingLease> leases;
+            for (void *p : ptrs) {
+                auto lease = m.retain_backing(p);
+                ASSERT_TRUE(lease);
+                ids.emplace_back(lease);
+                leases.push_back(std::move(lease));
+            }
+        }
+        EXPECT_EQ(m.release_prepared_backing(ids), 507899);
+        EXPECT_EQ(backend.release_calls, 2u);
+        EXPECT_EQ(m.block_state(ptrs[0]), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.block_state(ptrs[1]), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+        EXPECT_EQ(m.block_state(ptrs[2]), WorkspaceManager::BlockState::ProvenUnused);
+
+        // Retry with full `ids` (block 0 had non-reset -44) and direct reclaim loops:
+        // zero additional backend releases once device_reset_rc_ is latched.
+        EXPECT_EQ(m.release_prepared_backing(ids), 507899);
+        EXPECT_EQ(m.reclaim_obsolete(), 507899);
+        EXPECT_EQ(m.reclaim_obsolete_region(heap0), 507899);
+        EXPECT_EQ(m.reclaim_obsolete_arena_region(WorkspaceManager::ArenaRegion::GmHeap), 507899);
+        size_t freed_bytes = 999;
+        EXPECT_EQ(m.reclaim_unused_staging(freed_bytes), 507899);
+        EXPECT_EQ(freed_bytes, 0u);
+        EXPECT_EQ(backend.release_calls, 2u);
+    }
+
+    // 6. Null-base device-reset acquire (`{nullptr, 507899}`) latches
+    // device_reset_rc_ without degrading a block: subsequent acquire() (even
+    // when an idle block covers the request, both with and without
+    // `release_rc_out`), reference(), reuse_staging(), and
+    // budget_allows_with_reclaim() must all refuse with zero backend calls and
+    // preserve 507899.
+    {
+        struct NullResetBackend {
+            uintptr_t next_addr{0x60000};
+            bool fail_next_with_reset{false};
+            size_t acquire_calls{0};
+            size_t release_calls{0};
+            WorkspaceManager::Backend ops() {
+                WorkspaceManager::Backend b{};
+                b.ctx = this;
+                b.acquire_with_status = [](void *ctx, size_t bytes) -> WorkspaceManager::AcquireResult {
+                    auto *self = static_cast<NullResetBackend *>(ctx);
+                    ++self->acquire_calls;
+                    if (self->fail_next_with_reset) return {nullptr, 507899};
+                    void *p = reinterpret_cast<void *>(self->next_addr);
+                    self->next_addr += bytes + 64;
+                    return {p, 0};
+                };
+                b.release = [](void *ctx, void *, int *) -> WorkspaceManager::ReleaseOutcome {
+                    ++static_cast<NullResetBackend *>(ctx)->release_calls;
+                    return WorkspaceManager::ReleaseOutcome::Freed;
+                };
+                return b;
+            }
+        } backend;
+        WorkspaceManager m;
+        ASSERT_TRUE(m.configure(backend.ops()));
+        const auto staging0 = WorkspaceManager::staging_region(0);
+        auto run0 = std::make_shared<WorkspaceRun>();
+        void *idle_staging = m.acquire(staging0, run0, 4096);
+        ASSERT_NE(idle_staging, nullptr);
+        m.note_published(staging0, idle_staging);
+        m.note_run_fact(run0, WorkspaceManager::RunFact::NoDeviceSubmission);
+        m.note_run_fact(run0, WorkspaceManager::RunFact::BindingsReleased);
+        m.note_run_fact(run0, WorkspaceManager::RunFact::ContextDestroyed);
+        ASSERT_TRUE(m.budget_allows_with_reclaim(1024));
+
+        // Trigger null-base device-reset acquire on another region.
+        backend.fail_next_with_reset = true;
+        auto run1 = std::make_shared<WorkspaceRun>();
+        WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+        int platform_rc = 0;
+        int release_rc = 0;
+        EXPECT_EQ(m.acquire(heap0, run1, 8192, &why, /*exact=*/false, &platform_rc, &release_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::BackendFailed);
+        EXPECT_EQ(platform_rc, 507899);
+        EXPECT_EQ(release_rc, 0);
+        const size_t acquires_after_reset = backend.acquire_calls;
+
+        // Even though `idle_staging` covers staging0, acquire() must refuse
+        // before the reuse loop both when `release_rc_out` is passed and when
+        // it is omitted (falling back to `platform_rc`).
+        auto run2 = std::make_shared<WorkspaceRun>();
+        platform_rc = 0;
+        release_rc = 0;
+        EXPECT_EQ(m.acquire(staging0, run2, 4096, &why, /*exact=*/false, &platform_rc, &release_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(release_rc, 507899);
+        platform_rc = 0;
+        EXPECT_EQ(m.acquire(staging0, run2, 4096, &why, /*exact=*/false, &platform_rc), nullptr);
+        EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+        EXPECT_EQ(platform_rc, 507899);
+
+        // reference(), reuse_staging(), and budget_allows_with_reclaim() must
+        // all refuse once device_reset_rc_ is latched.
+        EXPECT_FALSE(m.reference(idle_staging, run2));
+        size_t cap = 4096;
+        WorkspaceManager::RegionKey source{};
+        EXPECT_EQ(
+            m.reuse_staging(
+                staging0, run2, cap, source,
+                [](uint32_t, void *) {
+                    return true;
+                }
+            ),
+            nullptr
+        );
+        EXPECT_FALSE(m.budget_allows_with_reclaim(1024));
+        EXPECT_EQ(backend.acquire_calls, acquires_after_reset);
+        EXPECT_EQ(backend.release_calls, 0u);
+    }
+}
+
+TEST(WorkspaceManagerTest, ReleaseUnreferencedStopsBackendCallsAfterDeviceResetWhilePreservingFirstError) {
+    struct SeqBackend {
+        std::vector<int> release_rcs;
+        size_t release_calls{0};
+        size_t next_addr{0x900000};
+        WorkspaceManager::AcquireResult acquire(size_t bytes) {
+            void *p = reinterpret_cast<void *>(next_addr);
+            next_addr += bytes + 4096;
+            return {p, 0};
+        }
+        WorkspaceManager::ReleaseOutcome release(void *, int *platform_rc) {
+            const size_t idx = release_calls++;
+            const int rc = idx < release_rcs.size() ? release_rcs[idx] : 0;
+            if (platform_rc != nullptr) *platform_rc = rc;
+            return rc == 0 ? WorkspaceManager::ReleaseOutcome::Freed : WorkspaceManager::ReleaseOutcome::FreeFailed;
+        }
+    } backend;
+    WorkspaceManager::Backend hooks{};
+    hooks.ctx = &backend;
+    hooks.acquire_with_status = [](void *ctx, size_t bytes) {
+        return static_cast<SeqBackend *>(ctx)->acquire(bytes);
+    };
+    hooks.release = [](void *ctx, void *base, int *platform_rc) {
+        return static_cast<SeqBackend *>(ctx)->release(base, platform_rc);
+    };
+    WorkspaceManager m;
+    ASSERT_TRUE(m.configure(hooks));
+
+    void *b0 = m.acquire(WorkspaceManager::staging_region(0), {}, 512);
+    void *b1 = m.acquire(WorkspaceManager::staging_region(1), {}, 512);
+    void *b2 = m.acquire(WorkspaceManager::staging_region(2), {}, 512);
+    ASSERT_NE(b0, nullptr);
+    ASSERT_NE(b1, nullptr);
+    ASSERT_NE(b2, nullptr);
+
+    backend.release_rcs = {-44, 507899, 0};
+    EXPECT_EQ(m.release_unreferenced(), -44);
+    EXPECT_EQ(backend.release_calls, 2u);
+    EXPECT_TRUE(m.degraded());
+    EXPECT_EQ(m.block_state(b0), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+    EXPECT_EQ(m.block_state(b1), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+    EXPECT_EQ(m.block_state(b2), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+    WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+    int platform_rc = 0;
+    EXPECT_EQ(m.acquire(WorkspaceManager::staging_region(3), {}, 512, &why, false, &platform_rc), nullptr);
+    EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+    EXPECT_EQ(platform_rc, 507899);
+    SimplerWorkspaceReport report{};
+    ASSERT_TRUE(m.report(&report));
+    EXPECT_EQ(report.release_unconfirmed_blocks, 3u);
+    // Once all blocks are marked unconfirmed, a subsequent close pass is a no-op.
+    EXPECT_EQ(m.release_unreferenced(), 0);
+    EXPECT_EQ(backend.release_calls, 2u);
+}
+
+TEST(WorkspaceManagerTest, ReleasePreparedBackingPreservesFirstOrdinaryErrorAndPrioritizesReset) {
+    struct SeqBackend {
+        std::vector<int> release_rcs;
+        size_t release_calls{0};
+        size_t next_addr{0xa00000};
+        WorkspaceManager::AcquireResult acquire(size_t bytes) {
+            void *p = reinterpret_cast<void *>(next_addr);
+            next_addr += bytes + 4096;
+            return {p, 0};
+        }
+        WorkspaceManager::ReleaseOutcome release(void *, int *platform_rc) {
+            const size_t idx = release_calls++;
+            const int rc = idx < release_rcs.size() ? release_rcs[idx] : 0;
+            if (platform_rc != nullptr) *platform_rc = rc;
+            return rc == 0 ? WorkspaceManager::ReleaseOutcome::Freed : WorkspaceManager::ReleaseOutcome::FreeFailed;
+        }
+    } backend;
+    WorkspaceManager::Backend hooks{};
+    hooks.ctx = &backend;
+    hooks.acquire_with_status = [](void *ctx, size_t bytes) {
+        return static_cast<SeqBackend *>(ctx)->acquire(bytes);
+    };
+    hooks.release = [](void *ctx, void *base, int *platform_rc) {
+        return static_cast<SeqBackend *>(ctx)->release(base, platform_rc);
+    };
+    WorkspaceManager m;
+    ASSERT_TRUE(m.configure(hooks));
+
+    const auto r0 = WorkspaceManager::staging_region(0);
+    const auto r1 = WorkspaceManager::staging_region(1);
+    void *old0 = m.acquire(r0, {}, 512);
+    void *old1 = m.acquire(r1, {}, 512);
+    ASSERT_NE(old0, nullptr);
+    ASSERT_NE(old1, nullptr);
+    auto lease0 = m.retain_backing(old0);
+    auto lease1 = m.retain_backing(old1);
+    ASSERT_TRUE(lease0);
+    ASSERT_TRUE(lease1);
+    WorkspaceManager::BackingIdentity id0 = lease0;
+    WorkspaceManager::BackingIdentity id1 = lease1;
+    // Publish both regions, supersede them, and drop the retained leases so
+    // old0 and old1 become obsolete and eligible for prepared-owner release.
+    m.note_published(r0, old0);
+    m.note_published(r1, old1);
+    void *new0 = m.acquire(r0, {}, 1024);
+    void *new1 = m.acquire(r1, {}, 1024);
+    ASSERT_NE(new0, nullptr);
+    ASSERT_NE(new1, nullptr);
+    m.note_published(r0, new0);
+    m.note_published(r1, new1);
+    lease0.reset();
+    lease1.reset();
+
+    // Two ordinary errors preserve the first error (-44).
+    backend.release_rcs = {-44, -45};
+    EXPECT_EQ(m.release_prepared_backing({id0, id1}), -44);
+    EXPECT_EQ(backend.release_calls, 2u);
+
+    // A subsequent retry hitting ordinary (-44) then reset (507899) returns 507899.
+    backend.release_calls = 0;
+    backend.release_rcs = {-44, 507899};
+    EXPECT_EQ(m.release_prepared_backing({id0, id1}), 507899);
+    EXPECT_EQ(backend.release_calls, 2u);
+}
+
+TEST(WorkspaceManager, MakeRoomFailureFallsBackToPlatformRcWhenReleaseRcOutIsOmitted) {
+    struct SeqBackend {
+        std::vector<int> release_rcs;
+        size_t release_calls{0};
+        size_t next_addr{0xb00000};
+        WorkspaceManager::AcquireResult acquire(size_t bytes) {
+            void *p = reinterpret_cast<void *>(next_addr);
+            next_addr += bytes + 4096;
+            return {p, 0};
+        }
+        WorkspaceManager::ReleaseOutcome release(void *, int *platform_rc) {
+            const size_t idx = release_calls++;
+            const int rc = idx < release_rcs.size() ? release_rcs[idx] : 0;
+            if (platform_rc != nullptr) *platform_rc = rc;
+            return rc == 0 ? WorkspaceManager::ReleaseOutcome::Freed : WorkspaceManager::ReleaseOutcome::FreeFailed;
+        }
+    } backend;
+    WorkspaceManager::Backend hooks{};
+    hooks.ctx = &backend;
+    hooks.acquire_with_status = [](void *ctx, size_t bytes) {
+        return static_cast<SeqBackend *>(ctx)->acquire(bytes);
+    };
+    hooks.release = [](void *ctx, void *base, int *platform_rc) {
+        return static_cast<SeqBackend *>(ctx)->release(base, platform_rc);
+    };
+    WorkspaceManager m;
+    ASSERT_TRUE(m.configure(hooks));
+    ASSERT_TRUE(m.set_limit(1024));
+    const auto r0 = WorkspaceManager::staging_region(0);
+    const auto r1 = WorkspaceManager::staging_region(1);
+
+    void *first = m.acquire(r0, {}, 768);
+    ASSERT_NE(first, nullptr);
+    m.note_published(r0, first);
+    m.note_unpublished(first);
+
+    backend.release_rcs = {507899};
+    WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+    int platform_rc = 0;
+    EXPECT_EQ(m.acquire(r1, {}, 512, &why, /*exact=*/false, &platform_rc), nullptr);
+    EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+    EXPECT_EQ(platform_rc, 507899);
+}
+
+TEST(WorkspaceManager, FailedAllocWithStorageCleanupResetFallsBackToPlatformRc) {
+    constexpr int kResetFaultRc = 507899;
+    WorkspaceManager m;
+    WorkspaceManager::Backend hooks{};
+    hooks.acquire_with_status = [](void *, std::size_t) {
+        return WorkspaceManager::AcquireResult{reinterpret_cast<void *>(0xc00000), 207001};
+    };
+    hooks.release = [](void *, void *, int *rc_out) {
+        if (rc_out != nullptr) *rc_out = kResetFaultRc;
+        return WorkspaceManager::ReleaseOutcome::FreeFailed;
+    };
+    ASSERT_TRUE(m.configure(hooks));
+    ASSERT_TRUE(m.set_limit(1024));
+
+    WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+    int platform_rc = 0;
+    EXPECT_EQ(m.acquire(WorkspaceManager::staging_region(0), {}, 256, &why, /*exact=*/false, &platform_rc), nullptr);
+    EXPECT_EQ(why, WorkspaceManager::AcquireRefusal::Degraded);
+    EXPECT_EQ(platform_rc, kResetFaultRc);
+    EXPECT_TRUE(m.degraded());
+}
+
+TEST(WorkspaceManager, ReleaseUnreferencedReportsOrdinaryFirstAndResetOutcome) {
+    constexpr int kResetFaultRc = 507899;
+    struct State {
+        uintptr_t next_addr{0xd00000};
+        size_t releases{0};
+    } state;
+    WorkspaceManager::Backend hooks{};
+    hooks.ctx = &state;
+    hooks.acquire = [](void *ctx, std::size_t bytes) -> void * {
+        auto &st = *static_cast<State *>(ctx);
+        void *ptr = reinterpret_cast<void *>(st.next_addr);
+        st.next_addr += bytes + 64;
+        return ptr;
+    };
+    hooks.release = [](void *ctx, void *, int *rc_out) -> WorkspaceManager::ReleaseOutcome {
+        auto &st = *static_cast<State *>(ctx);
+        const int rc = (++st.releases == 1u) ? -44 : kResetFaultRc;
+        if (rc_out != nullptr) *rc_out = rc;
+        return WorkspaceManager::ReleaseOutcome::FreeFailed;
+    };
+    WorkspaceManager m;
+    ASSERT_TRUE(m.configure(hooks));
+    ASSERT_TRUE(m.set_limit(4096));
+
+    void *b0 = m.acquire(WorkspaceManager::staging_region(0), {}, 512);
+    void *b1 = m.acquire(WorkspaceManager::staging_region(1), {}, 512);
+    void *b2 = m.acquire(WorkspaceManager::staging_region(2), {}, 512);
+    ASSERT_NE(b0, nullptr);
+    ASSERT_NE(b1, nullptr);
+    ASSERT_NE(b2, nullptr);
+
+    simpler::DeviceReleaseOutcome outcome;
+    EXPECT_EQ(m.release_unreferenced(&outcome), -44);
+    EXPECT_EQ(outcome.first_error, -44);
+    EXPECT_EQ(outcome.reset_error, kResetFaultRc);
+    EXPECT_EQ(state.releases, 2u);
+    EXPECT_TRUE(m.degraded());
+}
+
 }  // namespace

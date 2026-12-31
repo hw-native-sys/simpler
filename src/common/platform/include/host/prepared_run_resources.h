@@ -73,15 +73,24 @@ public:
     struct ArenaRegion {
         ArenaRegion(DeviceArena::AllocFn alloc, DeviceArena::FreeFn free_fn, void *ctx) :
             arena(alloc, free_fn, ctx) {}
+        ArenaRegion(DeviceArena::AllocFn alloc, DeviceArena::StatusFreeFn free_fn, void *ctx) :
+            arena(alloc, free_fn, ctx) {}
         DeviceArena arena;
         size_t cached_size{0};
         // A worker can order more invocations against the same instance.
         // A caller can retain and replay its instance independently.
         std::optional<WorkspaceRun::RetirementOwner> instance_owner;
+        // Pooled GM heap generation bound when this runtime_pool region last
+        // committed, or 0 for non-pooled / uncommitted regions.
+        uint64_t instance_heap_generation{0};
     };
 
     struct ArenaBank {
         ArenaBank(DeviceArena::AllocFn alloc, DeviceArena::FreeFn free_fn, void *ctx) :
+            gm_heap(std::make_shared<ArenaRegion>(alloc, free_fn, ctx)),
+            gm_sm(std::make_shared<ArenaRegion>(alloc, free_fn, ctx)),
+            runtime_pool(std::make_shared<ArenaRegion>(alloc, free_fn, ctx)) {}
+        ArenaBank(DeviceArena::AllocFn alloc, DeviceArena::StatusFreeFn free_fn, void *ctx) :
             gm_heap(std::make_shared<ArenaRegion>(alloc, free_fn, ctx)),
             gm_sm(std::make_shared<ArenaRegion>(alloc, free_fn, ctx)),
             runtime_pool(std::make_shared<ArenaRegion>(alloc, free_fn, ctx)) {}
@@ -120,10 +129,10 @@ public:
             if (!region_) return 0;
             if (in_use()) return PTO_RUNTIME_ERR_INVALID_STATE;
             workspace.note_unpublished(region_->arena.raw_backing());
-            region_->arena.release();
+            const int release_rc = region_->arena.release();
             region_.reset();
             backing_.reset();
-            return 0;
+            return release_rc;
         }
 
         void abandon_after_device_failure() {
@@ -259,9 +268,11 @@ public:
 
     ~PreparedRunResources() {
         // The object is the lease holder; its destruction ends the last host
-        // reference to this preparation. The device blocks themselves are
-        // retired or freed by the runner's explicit reclaim paths.
+        // reference to this preparation. Drop backing leases before releasing
+        // the ScratchPool lease so observers seeing live_leases == 0 happen-after
+        // the BackingLease release.
         release_temporary_lease();
+        backing_.clear();
         if (heap_pool_ != nullptr && heap_lease_.valid()) heap_pool_->release(heap_lease_);
     }
 
@@ -276,7 +287,7 @@ private:
     std::shared_ptr<RetainedSchedulerStorage> scheduler_;
     // The regions this preparation uses, independently of their bank numbers.
     std::vector<std::shared_ptr<ArenaRegion>> regions_;
-    // The fixed context heap, when the contract selected one.
+    // The pooled context heap and this preparation's generation lease, when selected.
     std::shared_ptr<ScratchPool> heap_pool_;
     ScratchPool::Lease heap_lease_{};
     std::vector<WorkspaceManager::BackingLease> backing_;

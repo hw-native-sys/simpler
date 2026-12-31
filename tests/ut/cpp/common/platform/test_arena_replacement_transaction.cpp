@@ -13,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <cstdlib>
+#include <new>
 #include <cstring>
 #include <set>
 #include <vector>
@@ -557,6 +559,82 @@ TEST(ArenaReplacementTransaction, ClaimEndingBoundariesAreReportedToTheAllocatio
     EXPECT_EQ(detached.count(ArenaRegionDisposition::StageAborted), 0u);
     EXPECT_EQ(bank.arena(0)->raw_backing(), committed[0]);
     EXPECT_EQ(bank.arena(2)->raw_backing(), committed[2]);
+}
+
+TEST(ArenaReplacementTransaction, StagingAbortPopulatesReleaseOutcomeExplicitlyOnFailureAndException) {
+    struct StatusBackend {
+        int fail_alloc_at{0};
+        int throw_alloc_at{0};
+        int free_rc{0};
+        int allocs{0};
+        int frees{0};
+        std::vector<void *> live;
+        ~StatusBackend() {
+            for (void *p : live)
+                std::free(p);
+        }
+        static void *alloc_fn(void *ctx, size_t n) {
+            auto *self = static_cast<StatusBackend *>(ctx);
+            const int idx = ++self->allocs;
+            if (idx == self->throw_alloc_at) throw std::bad_alloc();
+            if (idx == self->fail_alloc_at) return nullptr;
+            void *p = std::malloc(n);
+            if (p != nullptr) self->live.push_back(p);
+            return p;
+        }
+        static int free_fn(void *ctx, void *p) {
+            auto *self = static_cast<StatusBackend *>(ctx);
+            ++self->frees;
+            if (self->free_rc == 0) {
+                self->live.erase(std::remove(self->live.begin(), self->live.end(), p), self->live.end());
+                std::free(p);
+            }
+            return self->free_rc;
+        }
+    };
+
+    // Case A: null staging failure reports abort free error in BOTH result and out param.
+    {
+        StatusBackend b;
+        b.fail_alloc_at = 2;
+        b.free_rc = -751;
+        DeviceArena a0(&StatusBackend::alloc_fn, &StatusBackend::free_fn, &b);
+        DeviceArena a1(&StatusBackend::alloc_fn, &StatusBackend::free_fn, &b);
+        size_t s0 = 0, s1 = 0;
+        ArenaRegionRequest reqs[2] = {
+            {&a0, &s0, 1024, "r0"},
+            {&a1, &s1, 1024, "r1"},
+        };
+        simpler::DeviceReleaseOutcome out;
+        const ArenaTransactionResult res =
+            run_arena_replacement_transaction(reqs, 2, DeviceArena::kDefaultBaseAlign, &out);
+        EXPECT_FALSE(res.published);
+        EXPECT_EQ(res.failed_region, 1);
+        EXPECT_EQ(res.release_outcome.first_error, -751);
+        EXPECT_EQ(out.first_error, -751);
+        EXPECT_EQ(b.frees, 1);
+    }
+
+    // Case B: throwing staging allocation still populates caller-owned out param.
+    {
+        StatusBackend b;
+        b.throw_alloc_at = 2;
+        b.free_rc = 507899;
+        DeviceArena a0(&StatusBackend::alloc_fn, &StatusBackend::free_fn, &b);
+        DeviceArena a1(&StatusBackend::alloc_fn, &StatusBackend::free_fn, &b);
+        size_t s0 = 0, s1 = 0;
+        ArenaRegionRequest reqs[2] = {
+            {&a0, &s0, 1024, "r0"},
+            {&a1, &s1, 1024, "r1"},
+        };
+        simpler::DeviceReleaseOutcome out;
+        EXPECT_THROW(
+            (void)run_arena_replacement_transaction(reqs, 2, DeviceArena::kDefaultBaseAlign, &out), std::bad_alloc
+        );
+        EXPECT_TRUE(out.has_reset());
+        EXPECT_EQ(out.reset_error, 507899);
+        EXPECT_EQ(b.frees, 1);
+    }
 }
 
 }  // namespace

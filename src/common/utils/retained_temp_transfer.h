@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/host_api.h"
+#include "utils/device_reset_error.h"
 #include "task_interface/program_input.h"
 #include "utils/host_tensor_transfers.h"
 #include "utils/retained_temp_bump.h"
@@ -459,23 +460,9 @@ struct NoopCopyError {
     void operator()(int, int) const noexcept {}
 };
 
-// Matches DeviceRunnerBase::recover_failed_close: device-fatal CANN codes where
-// retrying additional D2H copies against a faulted/poisoned context is unsafe.
-inline bool is_fatal_device_copy_error(int rc) noexcept {
-    switch (rc) {
-    case 107022:  // Device task aborted.
-    case 507000:  // Runtime internal error.
-    case 507014:  // AICore timeout.
-    case 507015:  // AICore exception.
-    case 507017:  // AICPU timeout.
-    case 507018:  // AICPU exception.
-    case 507046:  // Stream synchronization timeout.
-    case 507899:  // Driver internal error on a poisoned context.
-        return true;
-    default:
-        return false;
-    }
-}
+// Delegates to the shared device-reset table: device-fatal CANN codes where
+// retrying additional host/device transfers against a faulted context is unsafe.
+inline bool is_fatal_device_copy_error(int rc) noexcept { return simpler_error_requires_device_reset(rc); }
 
 /**
  * Slice every non-empty staged host argument from `bump` in contiguous

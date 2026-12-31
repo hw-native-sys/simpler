@@ -24,7 +24,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
 #include <cstdlib>
+#include <vector>
 #include <unordered_set>
 
 #include <gtest/gtest.h>
@@ -287,6 +289,60 @@ TEST(DeviceArenaTest, BackendAllocFailureReturnsNull) {
     void *base = arena.commit(1024);
     EXPECT_EQ(base, nullptr);
     EXPECT_FALSE(arena.is_committed());
+}
+
+TEST(DeviceArenaTest, ReleaseCutsOffBaseFreeAfterResetStagedFailureAndPreservesBaseResetOverStagedError) {
+    struct StatusBackend {
+        std::vector<int> free_rcs;
+        std::vector<void *> live;
+        size_t frees{0};
+        ~StatusBackend() {
+            for (void *ptr : live)
+                std::free(ptr);
+        }
+        static void *alloc_fn(void *ctx, size_t bytes) {
+            auto *self = static_cast<StatusBackend *>(ctx);
+            void *p = std::malloc(bytes);
+            if (p != nullptr) self->live.push_back(p);
+            return p;
+        }
+        static int free_fn(void *ctx, void *ptr) {
+            auto *self = static_cast<StatusBackend *>(ctx);
+            const size_t idx = self->frees++;
+            const int rc = idx < self->free_rcs.size() ? self->free_rcs[idx] : 0;
+            if (rc == 0) {
+                self->live.erase(std::remove(self->live.begin(), self->live.end(), ptr), self->live.end());
+                std::free(ptr);
+            }
+            return rc;
+        }
+    };
+
+    // Case A: abort_replacement() hits 507899 -> skips freeing raw_base_ (1 free call total).
+    {
+        StatusBackend m;
+        m.free_rcs = {507899, 0};
+        DeviceArena arena(&StatusBackend::alloc_fn, &StatusBackend::free_fn, &m);
+        arena.reserve(128, 64);
+        ASSERT_NE(arena.commit(1024), nullptr);
+        ASSERT_NE(arena.stage_replacement(256, 1024), nullptr);
+        EXPECT_EQ(arena.release(), 507899);
+        EXPECT_EQ(m.frees, 1u);
+        EXPECT_FALSE(arena.is_committed());
+    }
+
+    // Case B: abort_replacement() hits ordinary -44, then base free hits 507899 -> returns 507899.
+    {
+        StatusBackend m;
+        m.free_rcs = {-44, 507899};
+        DeviceArena arena(&StatusBackend::alloc_fn, &StatusBackend::free_fn, &m);
+        arena.reserve(128, 64);
+        ASSERT_NE(arena.commit(1024), nullptr);
+        ASSERT_NE(arena.stage_replacement(256, 1024), nullptr);
+        EXPECT_EQ(arena.release(), 507899);
+        EXPECT_EQ(m.frees, 2u);
+        EXPECT_FALSE(arena.is_committed());
+    }
 }
 
 }  // namespace

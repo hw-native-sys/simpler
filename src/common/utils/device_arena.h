@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <cstdlib>
 
+#include "utils/device_reset_error.h"
+
 /**
  * Single-shot bump arena over one backing allocation.
  *
@@ -37,6 +39,7 @@ class DeviceArena {
 public:
     using AllocFn = void *(*)(void *ctx, size_t size);
     using FreeFn = void (*)(void *ctx, void *ptr);
+    using StatusFreeFn = int (*)(void *ctx, void *ptr);
 
     // Upper bound on the number of distinct sub-regions a single arena can
     // hold. Current AICPU init reserves ~30 regions; 128 leaves comfortable
@@ -65,6 +68,12 @@ public:
     DeviceArena(AllocFn alloc, FreeFn free_fn, void *ctx) noexcept :
         alloc_(alloc),
         free_(free_fn),
+        ctx_(ctx) {}
+
+    DeviceArena(AllocFn alloc, StatusFreeFn free_fn, void *ctx) noexcept :
+        alloc_(alloc),
+        free_(nullptr),
+        status_free_(free_fn),
         ctx_(ctx) {}
 
     ~DeviceArena() noexcept { release(); }
@@ -145,7 +154,11 @@ public:
 
     // Free the staged backing. The current backing, its base and its region
     // table are untouched.
-    void abort_replacement() noexcept;
+    int abort_replacement() noexcept;
+
+    // Forget any staged replacement without invoking the free callback and
+    // without touching the committed backing.
+    void abandon_staged_replacement() noexcept;
 
     // Reset to the pre-commit state and hand the current backing back instead
     // of freeing it, so a deferred release joins the same post-publication
@@ -155,13 +168,13 @@ public:
     // Free a block handed back by publish_replacement() or detach_backing(),
     // through this arena's own backend. Nothrow: the backend's free path
     // already has to be, because release() runs from the destructor.
-    void free_superseded(void *raw) noexcept;
+    int free_superseded(void *raw) noexcept;
 
     bool has_staged_replacement() const noexcept { return staged_raw_ != nullptr; }
 
     // Free the backing buffer (if any) and reset to the pre-commit state so
     // a fresh reserve+commit cycle can run.
-    void release() noexcept;
+    int release() noexcept;
 
     // Forget the backing buffer without invoking the injected free callback.
     // Use only after device reset, or when a fatal device state makes any
@@ -201,8 +214,16 @@ private:
         size_t size;
     };
 
+    int invoke_free(void *ptr) noexcept {
+        if (ptr == nullptr) return 0;
+        if (status_free_ != nullptr) return status_free_(ctx_, ptr);
+        if (free_ != nullptr) free_(ctx_, ptr);
+        return 0;
+    }
+
     AllocFn alloc_;
     FreeFn free_;
+    StatusFreeFn status_free_{nullptr};
     void *ctx_;
 
     Region regions_[kMaxRegions]{};
@@ -259,7 +280,9 @@ inline void *DeviceArena::commit(size_t base_align) {
     if (committed_) return base_;
     assert(base_align > 0 && (base_align & (base_align - 1)) == 0 && "DeviceArena: base_align must be a power of two");
     // Allocate enough to fit the layout starting from any pointer returned by
-    // the backend, then forward-align the visible base.
+    // the backend, then forward-align the visible base. Refuse sizes whose
+    // forward-alignment padding would wrap size_t.
+    if (cursor_ > SIZE_MAX - (base_align - 1)) return nullptr;
     raw_size_ = cursor_ + base_align - 1;
     raw_base_ = alloc_(ctx_, raw_size_);
     if (raw_base_ == nullptr) return nullptr;
@@ -356,10 +379,18 @@ inline void *DeviceArena::publish_replacement() noexcept {
     return superseded;
 }
 
-inline void DeviceArena::abort_replacement() noexcept {
-    if (staged_raw_ == nullptr) return;
-    free_(ctx_, staged_raw_);
+inline int DeviceArena::abort_replacement() noexcept {
+    if (staged_raw_ == nullptr) return 0;
+    const int rc = invoke_free(staged_raw_);
     ++free_count_;
+    staged_raw_ = nullptr;
+    staged_raw_size_ = 0;
+    staged_base_ = nullptr;
+    staged_size_ = 0;
+    return rc;
+}
+
+inline void DeviceArena::abandon_staged_replacement() noexcept {
     staged_raw_ = nullptr;
     staged_raw_size_ = 0;
     staged_base_ = nullptr;
@@ -378,17 +409,22 @@ inline void *DeviceArena::detach_backing() noexcept {
     return raw;
 }
 
-inline void DeviceArena::free_superseded(void *raw) noexcept {
-    if (raw == nullptr) return;
-    free_(ctx_, raw);
+inline int DeviceArena::free_superseded(void *raw) noexcept {
+    if (raw == nullptr) return 0;
+    const int rc = invoke_free(raw);
     ++free_count_;
+    return rc;
 }
 
-inline void DeviceArena::release() noexcept {
-    abort_replacement();
+inline int DeviceArena::release() noexcept {
+    const int staged_rc = abort_replacement();
+    const bool staged_reset = simpler_error_requires_device_reset(staged_rc);
+    int base_rc = 0;
     // attached arenas wrap externally-owned memory — never free.
-    if (raw_base_ != nullptr && !attached_) {
-        free_(ctx_, raw_base_);
+    // After a reset-requiring staged release fault, abandon the base handle
+    // without issuing a second backend free on the faulted device.
+    if (raw_base_ != nullptr && !attached_ && !staged_reset) {
+        base_rc = invoke_free(raw_base_);
         ++free_count_;
     }
     raw_base_ = nullptr;
@@ -398,6 +434,9 @@ inline void DeviceArena::release() noexcept {
     region_count_ = 0;
     committed_ = false;
     attached_ = false;
+    if (staged_reset) return staged_rc;
+    if (simpler_error_requires_device_reset(base_rc)) return base_rc;
+    return staged_rc != 0 ? staged_rc : base_rc;
 }
 
 inline void DeviceArena::abandon_after_device_failure() noexcept {

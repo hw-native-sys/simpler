@@ -21,6 +21,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "host/acl_error_names.h"
 #include "runtime_c_api.h"
 
 // The native context and any parked graph share this record. Blocks and
@@ -133,6 +134,12 @@ public:
         };
     }
 
+    /** Whether `key` names `region` in any arena bank. */
+    static bool is_arena_region(const RegionKey &key, ArenaRegion region) {
+        return key.domain == Domain::ExecScratch &&
+               (key.index % static_cast<uint32_t>(ArenaRegion::kCount)) == static_cast<uint32_t>(region);
+    }
+
     /** The key naming one pipeline slot's staging buffer. */
     static RegionKey staging_region(uint32_t pipeline_slot) { return RegionKey{Domain::HostStaging, pipeline_slot}; }
     /** Execution inputs have no slot-published address; all slots draw from one cache. */
@@ -183,9 +190,21 @@ public:
      * so this manager keeps charging for it rather than dropping the pointer or
      * reporting a release that did not happen.
      */
+    /** Outcome of a status-carrying backend allocation. */
+    struct AcquireResult {
+        void *base{nullptr};
+        int platform_rc{0};
+    };
+
     struct Backend {
         void *ctx{nullptr};
         void *(*acquire)(void *ctx, size_t bytes){nullptr};
+        /**
+         * Optional status-carrying acquire for backends whose failed platform
+         * allocation may still return storage that must be released or accounted.
+         * When set, takes precedence over `acquire`.
+         */
+        AcquireResult (*acquire_with_status)(void *ctx, size_t bytes){nullptr};
         ReleaseOutcome (*release)(void *ctx, void *base, int *platform_rc){nullptr};
     };
 
@@ -255,7 +274,8 @@ public:
     bool configure(const Backend &backend) {
         std::scoped_lock lk(mu_);
         if (enabled_) return false;
-        if (backend.acquire == nullptr || backend.release == nullptr) return false;
+        if ((backend.acquire == nullptr && backend.acquire_with_status == nullptr) || backend.release == nullptr)
+            return false;
         backend_ = backend;
         enabled_ = true;
         return true;
@@ -306,13 +326,22 @@ public:
      *
      * A null run reserves the context's own backing.
      */
-    void *
-    acquire(const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why = nullptr, bool exact = false) {
+    void *acquire(
+        const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why = nullptr, bool exact = false,
+        int *platform_rc = nullptr, int *release_rc_out = nullptr
+    ) {
         std::scoped_lock lk(mu_);
         if (why != nullptr) *why = AcquireRefusal::None;
+        if (platform_rc != nullptr) *platform_rc = 0;
+        if (release_rc_out != nullptr) *release_rc_out = 0;
         if (!enabled_ || bytes == 0 || finished(run)) return refuse(why, AcquireRefusal::NotServing);
         if (admission_ != Admission::Open && admission_ != Admission::DrainOnly) {
             return refuse(why, AcquireRefusal::NotServing);
+        }
+        if (device_reset_rc_ != 0) {
+            if (release_rc_out != nullptr) *release_rc_out = device_reset_rc_;
+            else if (platform_rc != nullptr) *platform_rc = device_reset_rc_;
+            return refuse(why, AcquireRefusal::Degraded);
         }
 
         for (Block &b : blocks_) {
@@ -332,7 +361,7 @@ public:
             b.current = true;
             return b.base;
         }
-        return publish_new_block(region, run, bytes, why);
+        return publish_new_block(region, run, bytes, why, platform_rc, release_rc_out);
     }
 
     /**
@@ -354,7 +383,7 @@ public:
         // hit has not re-derived the block's disposition, and handing back
         // storage whose free was attempted and failed would let a run write
         // where the platform may already have reclaimed.
-        if (b == nullptr || b->quarantined || b->release_unconfirmed) return false;
+        if (device_reset_rc_ != 0 || b == nullptr || b->quarantined || b->release_unconfirmed) return false;
         return !finished(run) && add_ref(*b, run);
     }
 
@@ -440,7 +469,10 @@ public:
         void *exclude = nullptr, void **deferred = nullptr
     ) {
         std::scoped_lock lk(mu_);
-        if (!enabled_ || degraded_ || admission_ == Admission::Closed || !run || finished(run)) return nullptr;
+        if (!enabled_ || degraded_ || device_reset_rc_ != 0 || admission_ == Admission::Closed || !run ||
+            finished(run)) {
+            return nullptr;
+        }
         Block *best = nullptr;
         for (Block &block : blocks_) {
             if (block.bytes < bytes || block.base == exclude || (best && block.bytes >= best->bytes) ||
@@ -483,6 +515,7 @@ public:
     // The requester can return its own bytes before retrying locally.
     std::optional<int> release_idle_staging(uint32_t slot, void *&base, size_t &capacity) {
         std::scoped_lock lk(mu_);
+        if (device_reset_rc_ != 0) return device_reset_rc_;
         Block *block = detach_idle_staging_locked(slot, base, capacity);
         if (!block) return std::nullopt;
         const int rc = apply_release_locked(*block);
@@ -494,13 +527,17 @@ public:
     int reclaim_unused_staging(size_t &freed_bytes) {
         std::scoped_lock lk(mu_);
         freed_bytes = 0;
+        if (device_reset_rc_ != 0) return device_reset_rc_;
         if (degraded_) return -1;
         for (Block &block : blocks_) {
             const bool input = block.region.domain == Domain::ExecutionInput;
             if (!input && block.region.domain != Domain::HostStaging) continue;
             if (!reclaimable_locked(block) && !(input && idle_backing_locked(block))) continue;
             block.current = false;
-            if (const int rc = apply_release_locked(block); rc != 0) return rc;
+            if (const int rc = apply_release_locked(block); rc != 0) {
+                if (freed_bytes != 0) compact_locked();
+                return rc;
+            }
             freed_bytes += block.bytes;
         }
         if (freed_bytes != 0) compact_locked();
@@ -570,6 +607,30 @@ public:
         std::scoped_lock lk(mu_);
         const Block *b = find_locked(base);
         return b != nullptr && idle_backing_locked(*b);
+    }
+
+    /** Whether an unconfirmed release or quarantine has latched the ledger degraded. */
+    bool degraded() const {
+        std::scoped_lock lk(mu_);
+        return degraded_;
+    }
+
+    // Whether `needed_bytes` fits under the active budget once already-reclaimable
+    // blocks (and idle execution inputs) are reclaimed.
+    bool budget_allows_with_reclaim(size_t needed_bytes) const {
+        std::scoped_lock lk(mu_);
+        if (!enabled_ || degraded_ || device_reset_rc_ != 0) return false;
+        if (admission_ != Admission::Open && admission_ != Admission::DrainOnly) return false;
+        if (!has_limit_) return true;
+        uint64_t reclaimable = 0;
+        for (const Block &b : blocks_) {
+            if (b.released || b.swept) continue;
+            const bool idle_input = b.region.domain == Domain::ExecutionInput && idle_backing_locked(b);
+            if (reclaimable_locked(b) || idle_input) reclaimable += b.bytes;
+        }
+        const uint64_t non_reclaimable = reserved_bytes_ > reclaimable ? reserved_bytes_ - reclaimable : 0;
+        if (non_reclaimable > limit_bytes_) return false;
+        return static_cast<uint64_t>(needed_bytes) <= limit_bytes_ - non_reclaimable;
     }
 
     /** A saved graph still reads the tensor addresses across prepare attempts. */
@@ -656,20 +717,32 @@ public:
      * Attempt an ordinary release of every block no consumer references, and
      * classify the rest. Quarantined blocks are not touched.
      *
-     * @return the last non-zero backend release status, or 0
+     * @param outcome_out optional out-parameter receiving both the first
+     *                    ordinary release error and any observed reset fault
+     * @return the first non-zero backend release status, or 0
      */
-    int release_unreferenced() {
+    int release_unreferenced(simpler::DeviceReleaseOutcome *outcome_out = nullptr) {
         std::scoped_lock lk(mu_);
-        int last_error = 0;
+        simpler::DeviceReleaseOutcome outcome;
         for (Block &b : blocks_) {
             if (b.quarantined || !b.refs.empty() || b.prepared_references() || b.released || b.swept) continue;
             // Unconfirmed storage stays charged. Only the terminal sweep may
             // retry it here, and a fatal device error rules out that retry.
             if (b.release_unconfirmed) continue;
+            if (device_reset_rc_ != 0) {
+                b.release_unconfirmed = true;
+                b.release_rc = device_reset_rc_;
+                b.state = BlockState::ReleaseUnconfirmed;
+                degrade_locked();
+                (void)outcome.record(device_reset_rc_);
+                continue;
+            }
             const int rc = apply_release_locked(b);
-            if (rc != 0) last_error = rc;
+            (void)outcome.record(rc);
+            if (device_reset_rc_ != 0 && outcome.reset_error == 0) outcome.reset_error = device_reset_rc_;
         }
-        return last_error;
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        return outcome.first_or_reset();
     }
 
     /**
@@ -689,6 +762,58 @@ public:
         return false;
     }
 
+    /** Whether any obsolete block belonging to `region` can be released now. */
+    bool has_reclaimable_region(const RegionKey &region) const {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return false;
+        for (const Block &b : blocks_) {
+            if (b.region == region && reclaimable_locked(b)) return true;
+        }
+        return false;
+    }
+
+    /** Release only obsolete, unreferenced blocks belonging to `region`. */
+    int reclaim_obsolete_region(const RegionKey &region) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return 0;
+        if (device_reset_rc_ != 0) return device_reset_rc_;
+        int error = 0;
+        for (Block &b : blocks_) {
+            if (!(b.region == region) || !reclaimable_locked(b)) continue;
+            const int rc = apply_release_locked(b);
+            error = merge_release_error(error, rc);
+            if (acl_error_requires_device_reset(rc)) break;
+        }
+        compact_locked();
+        return error;
+    }
+
+    /** Whether any obsolete block belonging to arena `region` (in any bank) can be released now. */
+    bool has_reclaimable_arena_region(ArenaRegion region) const {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return false;
+        for (const Block &b : blocks_) {
+            if (is_arena_region(b.region, region) && reclaimable_locked(b)) return true;
+        }
+        return false;
+    }
+
+    /** Release only obsolete, unreferenced blocks belonging to arena `region` (in any bank). */
+    int reclaim_obsolete_arena_region(ArenaRegion region) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return 0;
+        if (device_reset_rc_ != 0) return device_reset_rc_;
+        int error = 0;
+        for (Block &b : blocks_) {
+            if (!is_arena_region(b.region, region) || !reclaimable_locked(b)) continue;
+            const int rc = apply_release_locked(b);
+            error = merge_release_error(error, rc);
+            if (acl_error_requires_device_reset(rc)) break;
+        }
+        compact_locked();
+        return error;
+    }
+
     /**
      * Release obsolete generations whose consumers are all finished, and
      * drop the ledger records of blocks that are fully and provably gone.
@@ -704,18 +829,20 @@ public:
      * The caller must have this thread attached to the device, because the
      * backend release is a device call. Nothing here retries a failure.
      *
-     * @return the last backend status from a failed or refused release, or 0
+     * @return a device-reset status if any release hit one (stopping further
+     *         releases), otherwise the last failed or refused release status, or 0
      */
     int reclaim_obsolete(uint32_t staging_slot = 0, size_t staging_bytes = 0) {
         std::scoped_lock lk(mu_);
         if (!enabled_) return 0;
+        if (device_reset_rc_ != 0) return device_reset_rc_;
         const auto region = staging_region(staging_slot);
         if (staging_bytes != 0 && std::any_of(blocks_.begin(), blocks_.end(), [&](const Block &b) {
                 return b.region == region && b.bytes >= staging_bytes && idle_backing_locked(b);
             })) {
             staging_bytes = 0;
         }
-        int last_error = 0;
+        int error = 0;
         for (Block &b : blocks_) {
             if (!reclaimable_locked(b)) continue;
             // A prepare is about to ask acquire() for this exact staging block. Leave one
@@ -725,10 +852,11 @@ public:
                 continue;
             }
             const int rc = apply_release_locked(b);
-            if (rc != 0) last_error = rc;
+            error = merge_release_error(error, rc);
+            if (acl_error_requires_device_reset(rc)) break;
         }
         compact_locked();
-        return last_error;
+        return error;
     }
 
     // A backing lease is independent of a run's retirement. Its destruction
@@ -747,10 +875,12 @@ public:
     }
 
     // Prepared-owner close releases only its own obsolete backing and retries
-    // its unmapped failed frees. Current backing and live readers stay protected.
+    // its unmapped non-reset failed frees. Current backing and live readers stay
+    // protected; any device-reset status stops further releases immediately.
     int release_prepared_backing(const std::vector<BackingIdentity> &backing) {
         std::scoped_lock lk(mu_);
-        int first_error = 0;
+        if (device_reset_rc_ != 0) return device_reset_rc_;
+        simpler::DeviceReleaseOutcome outcome;
         bool recovered = false;
         for (Block &b : blocks_) {
             if (!b.prepared_reference || b.released) continue;
@@ -760,12 +890,13 @@ public:
             if (!selected) continue;
             const bool failed = b.release_unconfirmed || b.quarantined;
             int rc = failed ? (b.release_rc != 0 ? b.release_rc : PTO_RUNTIME_ERR_INVALID_STATE) : 0;
-            if (reclaimable_locked(b) || (b.release_unconfirmed && !b.current && !b.swept && !b.quarantined &&
-                                          !b.mapping_retained && b.refs.empty() && !b.prepared_references())) {
+            if (reclaimable_locked(b) ||
+                (b.release_unconfirmed && !acl_error_requires_device_reset(b.release_rc) && !b.current && !b.swept &&
+                 !b.quarantined && !b.mapping_retained && b.refs.empty() && !b.prepared_references())) {
                 rc = apply_release_locked(b);
                 recovered = recovered || (failed && rc == 0);
             }
-            if (first_error == 0) first_error = rc;
+            if (!outcome.record(rc)) break;
         }
         if (recovered) {
             degraded_ = std::any_of(blocks_.begin(), blocks_.end(), [](const Block &b) {
@@ -773,7 +904,7 @@ public:
             });
         }
         compact_locked();
-        return first_error;
+        return outcome.error_or_reset();
     }
 
     /** Whether the allocator's terminal sweep must keep `base`. */
@@ -1093,6 +1224,9 @@ private:
      * reusable: only the publication of *new* blocks stops.
      */
     void degrade_locked() { degraded_ = true; }
+    void note_device_reset_locked(int rc) {
+        if (device_reset_rc_ == 0 && acl_error_requires_device_reset(rc)) device_reset_rc_ = rc;
+    }
 
     /**
      * Release one block through the backend and record what actually happened.
@@ -1126,6 +1260,7 @@ private:
                 quarantined_mapped_bytes_ += b.bytes;
             }
             degrade_locked();
+            note_device_reset_locked(platform_rc);
             return platform_rc != 0 ? platform_rc : -1;
         }
         // Unmapped, but physical release is unconfirmed: the charge stays and the
@@ -1134,6 +1269,7 @@ private:
         b.release_rc = platform_rc;
         b.state = BlockState::ReleaseUnconfirmed;
         degrade_locked();
+        note_device_reset_locked(platform_rc);
         return platform_rc != 0 ? platform_rc : -1;
     }
 
@@ -1203,25 +1339,53 @@ private:
         return b.refs.empty() && !b.prepared_references();
     }
 
-    bool make_room_locked(size_t bytes) {
+    static int merge_release_error(int current, int rc) noexcept {
+        if (rc == 0) return current;
+        if (acl_error_requires_device_reset(rc)) return acl_error_requires_device_reset(current) ? current : rc;
+        if (acl_error_requires_device_reset(current)) return current;
+        return rc;
+    }
+
+    bool make_room_locked(size_t bytes, int *release_rc_out = nullptr) {
+        if (device_reset_rc_ != 0) {
+            if (release_rc_out != nullptr) *release_rc_out = device_reset_rc_;
+            return false;
+        }
         if (!has_limit_ || reserved_bytes_ + bytes <= limit_bytes_) return true;
+        int release_rc = 0;
         for (Block &b : blocks_) {
             if (reserved_bytes_ + bytes <= limit_bytes_) break;
             const bool idle_input = b.region.domain == Domain::ExecutionInput && idle_backing_locked(b);
             if (!reclaimable_locked(b) && !idle_input) continue;
             if (idle_input) b.current = false;
-            apply_release_locked(b);
+            const int rc = apply_release_locked(b);
+            release_rc = merge_release_error(release_rc, rc);
+            if (acl_error_requires_device_reset(rc)) break;
         }
+        if (release_rc_out != nullptr && release_rc != 0) *release_rc_out = release_rc;
         return reserved_bytes_ + bytes <= limit_bytes_;
     }
 
-    void *publish_new_block(const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why) {
+    void *publish_new_block(
+        const RegionKey &region, const Run &run, size_t bytes, AcquireRefusal *why, int *platform_rc,
+        int *release_rc_out
+    ) {
         if (reserved_bytes_ + bytes < reserved_bytes_) return refuse(why, AcquireRefusal::Overflow);
         // Ownership of some block is unprovable, so nothing new is published:
         // a new block could only add another record nothing can resolve.
         // Checked before make_room so a reclaim cannot look like a way out.
+        if (device_reset_rc_ != 0) {
+            if (release_rc_out != nullptr) *release_rc_out = device_reset_rc_;
+            else if (platform_rc != nullptr) *platform_rc = device_reset_rc_;
+            return refuse(why, AcquireRefusal::Degraded);
+        }
         if (degraded_) return refuse(why, AcquireRefusal::Degraded);
-        const bool has_room = make_room_locked(bytes);
+        int make_room_rc = 0;
+        const bool has_room = make_room_locked(bytes, &make_room_rc);
+        if (make_room_rc != 0) {
+            if (release_rc_out != nullptr) *release_rc_out = make_room_rc;
+            else if (platform_rc != nullptr) *platform_rc = make_room_rc;
+        }
         // Reclaiming under pressure can itself fail a release and degrade this
         // manager, so the latch is re-read after it rather than only before.
         if (degraded_) return refuse(why, AcquireRefusal::Degraded);
@@ -1238,9 +1402,74 @@ private:
         if (!add_ref(b, run)) return refuse(why, AcquireRefusal::NotServing);
         b.bytes = bytes;
         b.region = region;
-        void *base = backend_.acquire(backend_.ctx, bytes);
-        if (base == nullptr) return refuse(why, AcquireRefusal::BackendFailed);  // published state untouched
-        b.base = base;
+        AcquireResult acquired{};
+        if (backend_.acquire_with_status != nullptr) {
+            acquired = backend_.acquire_with_status(backend_.ctx, bytes);
+        } else {
+            acquired.base = backend_.acquire(backend_.ctx, bytes);
+        }
+        if (acquired.base == nullptr) {
+            note_device_reset_locked(acquired.platform_rc);
+            if (platform_rc != nullptr) *platform_rc = acquired.platform_rc;
+            return refuse(why, AcquireRefusal::BackendFailed);  // published state untouched
+        }
+        if (acquired.platform_rc != 0) {
+            if (acl_error_requires_device_reset(acquired.platform_rc)) {
+                // Never issue a follow-up device free against a poisoned context:
+                // charge the unpublished block as ReleaseUnconfirmed and latch
+                // degraded so fatal teardown owns it without reusing or freeing it.
+                b.base = acquired.base;
+                b.current = false;
+                b.refs.clear();
+                b.run_referenced = false;
+                b.release_unconfirmed = true;
+                b.release_rc = acquired.platform_rc;
+                b.state = BlockState::ReleaseUnconfirmed;
+                blocks_.push_back(std::move(b));
+                reserved_bytes_ += bytes;
+                degrade_locked();
+                note_device_reset_locked(acquired.platform_rc);
+                if (platform_rc != nullptr) *platform_rc = acquired.platform_rc;
+                return refuse(why, AcquireRefusal::Degraded);
+            }
+            // Failed platform allocation still returned storage. Release it
+            // immediately while holding `mu_`; if release is unconfirmed or
+            // remains mapped, charge the unpublished block in the ledger and
+            // latch degraded so no caller retries or loses track of it.
+            int release_rc = 0;
+            const ReleaseOutcome outcome = backend_.release(backend_.ctx, acquired.base, &release_rc);
+            if (outcome == ReleaseOutcome::Freed) {
+                if (platform_rc != nullptr) *platform_rc = acquired.platform_rc;
+                return refuse(why, AcquireRefusal::BackendFailed);
+            }
+            b.base = acquired.base;
+            b.current = false;
+            b.refs.clear();
+            b.run_referenced = false;
+            if (outcome == ReleaseOutcome::StillMapped) {
+                b.quarantined = true;
+                b.release_rc = release_rc;
+                b.state = BlockState::Quarantined;
+                b.mapping_retained = true;
+                quarantined_mapped_bytes_ += b.bytes;
+            } else {
+                b.release_unconfirmed = true;
+                b.release_rc = release_rc;
+                b.state = BlockState::ReleaseUnconfirmed;
+            }
+            blocks_.push_back(std::move(b));
+            reserved_bytes_ += bytes;
+            degrade_locked();
+            note_device_reset_locked(release_rc);
+            if (platform_rc != nullptr) {
+                *platform_rc = (release_rc_out == nullptr && acl_error_requires_device_reset(release_rc)) ?
+                                   release_rc :
+                                   acquired.platform_rc;
+            }
+            if (release_rc_out != nullptr) *release_rc_out = release_rc;
+            return refuse(why, AcquireRefusal::Degraded);
+        }
+        b.base = acquired.base;
         // The predecessor stays current until this plan publishes, so a failure
         // between here and `note_published` leaves the address the region is
         // still using protected from the reclamation above.
@@ -1249,7 +1478,7 @@ private:
         blocks_.push_back(std::move(b));
         reserved_bytes_ += bytes;
         if (blocks_published_ != UINT32_MAX) ++blocks_published_;
-        return base;
+        return acquired.base;
     }
 
     mutable std::mutex mu_;
@@ -1259,6 +1488,9 @@ private:
     bool has_limit_{false};
     // Some block's ownership is unprovable, so no new block is published.
     bool degraded_{false};
+    // First device-reset fault observed from backend acquire or release; once set,
+    // all non-terminal reclaim/acquire paths return it without invoking backend ops.
+    int device_reset_rc_{0};
     uint64_t limit_bytes_{0};
     uint64_t reserved_bytes_{0};
     uint64_t relinquished_bytes_{0};
