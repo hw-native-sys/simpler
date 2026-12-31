@@ -46,7 +46,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any
 
-from simpler_setup.tools import containment, swimlane_frequency
+from simpler_setup.tools import containment, swimlane_frequency, swimlane_layout
 from simpler_setup.tools._runtime_dispatch import (
     CALENDAR_MODEL,
     HBG_RUNTIME,
@@ -4107,7 +4107,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             )
         )
 
-    swimlane_frequency.append_track(events, soc_frequency, 4)
+    swimlane_frequency.append_track(events, soc_frequency, swimlane_layout.WORKER_PID)
     trace: dict[str, object] = {"traceEvents": events}
     metadata = dict(timeline_metadata) if timeline_metadata else {}
     # Downstream tools (critical_path) re-format task ids from this trace alone, so it
@@ -4532,7 +4532,7 @@ def _optional_host_context(companion_dir, runtime_name):
         return None
 
 
-_RANK_PID_STRIDE = 100
+_RANK_PID_STRIDE = swimlane_layout.RANK_PID_STRIDE
 # Perfetto orders process groups by pid, so the pid *is* the layout: the two
 # clock domains read as two blocks only if every Host-domain pid sorts below
 # every Chip one. The Host block takes the first stride, and the Chip views
@@ -5655,7 +5655,7 @@ def _load_rank_local_artifacts(records_path, companion_dir):
 def _namespace_rank_trace(trace, rank, slack_ns):
     # One stride above the Host block, so `rank0 / Worker View` still sorts
     # below every Rank's placement window.
-    pid_base = (rank + 1) * _RANK_PID_STRIDE
+    pid_base = swimlane_layout.rank_pid_base(rank)
     for event in trace.get("traceEvents", []):
         if "pid" in event:
             # Every single-Rank view pid must fit inside one stride, or two Ranks
@@ -5687,6 +5687,17 @@ def _namespace_rank_trace(trace, rank, slack_ns):
             # record stays in `metadata.ranks[]`, which this keys into by rank.
             args["slack_ns"] = slack_ns
     return trace
+
+
+def _clip_rank_frequency(points, placement, global_origin_ns):
+    """Keep only samples within this Rank's already placed device block."""
+    if not points:
+        return points
+    start_us = (placement.place_lo_ns - global_origin_ns) / 1000.0
+    end_us = (placement.place_lo_ns + placement.extent_ns - global_origin_ns) / 1000.0
+    lo = bisect.bisect_left(points, (start_us,))
+    hi = bisect.bisect_left(points, (end_us,))
+    return points[lo:hi] if lo or hi < len(points) else points
 
 
 def _generate_l3_trace(args, root):  # noqa: PLR0912
@@ -5822,7 +5833,7 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             runtime_name=data.get("runtime"),
             scheduler_model=data.get("scheduler_model"),
             timeline_metadata=data.get("timeline_metadata"),
-            soc_frequency=data.get("soc_frequency"),
+            soc_frequency=_clip_rank_frequency(data.get("soc_frequency"), placement, global_origin_ns),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
@@ -5895,7 +5906,7 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             for item in rank_metadata:
                 item["dispatch_identity"] = _load_dispatch_identity(companion_dirs[item["rank"]])
         metadata = {
-            "layout": "containment_spliced_multi_rank",
+            "layout": swimlane_layout.MULTI_RANK_LAYOUT,
             "runtime": resolve_runtime(next(iter(rank_runtimes)) if rank_runtimes else None),
             "dispatch": args.dispatch,
             "dispatch_id": args.dispatch_id,
