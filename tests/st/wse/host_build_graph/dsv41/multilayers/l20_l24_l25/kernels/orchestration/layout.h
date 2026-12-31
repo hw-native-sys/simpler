@@ -65,7 +65,10 @@ struct Row : Deployment {
     static constexpr bool managed = false, rotated_wo = false;
     bool remapped = false;
     unsigned transform = 0;
+    static constexpr bool raw_index_angles = false;
+    static constexpr bool observe_index_weights = true;
     Fields values, weights, scratch;
+    bool has(std::string_view name, unsigned core) const { return values.find({name, core}) != values.end(); }
     explicit Row(const Deployment &deployment) :
         Deployment(deployment) {}
     unsigned rotation_offset() const { return 0; }

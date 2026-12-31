@@ -158,7 +158,7 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
     device = device_id(worker, device_ids)
     cores = cores_for(80, placement)
     weights, _ = hc_qa_plan(inputs, placement)
-    work, x, pre_mix = hc_qa_request(inputs, placement)
+    x, pre_mix = hc_qa_request(inputs, placement)
     args = TaskArgs()
     locations = {}
     # The caller retains producer endpoints through completion and closes this batch after readback.
@@ -166,7 +166,7 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
         cleanup = ExitStack()
         batch.callback(cleanup.close)
         for name, data, shape, dtype in (
-            ("frame", work, (FRAME_BYTES,), DataType.UINT8),
+            ("frame", None, (FRAME_BYTES,), DataType.UINT8),
             ("weights", weights, (WEIGHT_BYTES,), DataType.UINT8),
             ("x", x, (8, 4, 64), DataType.BFLOAT16),
             ("pre_mix", pre_mix, (8, 4), DataType.FLOAT32),
@@ -179,16 +179,20 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
                     args.add_tensor(view.tensor, TensorArgType.INPUT)
                 locations[name] = sources[name]
                 continue
-            addresses, owned = allocate_frames(batch, cores, len(data[cores[0]]))
+            size = FRAME_BYTES if data is None else len(data[cores[0]])
+            addresses, owned = allocate_frames(batch, cores, size)
             cleanup.callback(owned.pop_all().close)
             locations[name] = tuple(
-                Endpoint(address, len(data[core]), 0, core, device)
-                for address, core in zip(addresses, cores, strict=True)
+                Endpoint(address, size, 0, core, device) for address, core in zip(addresses, cores, strict=True)
             )
             register = batch.workspace if name == "frame" else batch.input
             for ep in locations[name]:
                 view = register(
-                    ep.address.tensor(shape, dtype), child=0, core=ep.core, address=ep.address, data=data[ep.core]
+                    ep.address.tensor(shape, dtype),
+                    child=0,
+                    core=ep.core,
+                    address=ep.address,
+                    data=None if data is None else data[ep.core],
                 )
                 args.add_tensor(view.tensor, TensorArgType.INOUT if name == "frame" else TensorArgType.INPUT)
         # Mask bits select resident x and pre_mix. The ten placement words follow the FP32 epsilon bits and mask.
@@ -219,15 +223,11 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
 
 
 def hc_qa_request(inputs, placement=None):
-    """Return work frames and separate local input columns in physical core order."""
+    """Return the two local input columns in physical core order."""
     if isinstance(inputs, tuple):
         inputs = dict(zip(OPERANDS, inputs[0], strict=True))
     cores = cores_for(80, placement)
-    work = bytearray(FRAME_BYTES)
-    for token in range(8):
-        offset = 71616 + token * 4
-        work[offset + 2 : offset + 4] = b"\x7f\x7f"
-    columns = [dict.fromkeys(cores, bytes(work))]
+    columns = []
     for name in ("x", "pre_mix"):
         if isinstance(inputs[name], dict):
             columns.append({})
@@ -263,6 +263,8 @@ def encode_inputs(inputs, *, pending_x=False):
             encoded[name] = value
             continue
         value = np.asarray(value)
+        if name in ("x", "pre_mix") and value.shape != SPECS[name][0]:
+            raise ValueError(f"HC {name} has invalid shape")
         if name in ("x", "gamma"):
             encoded[name] = np.frombuffer(encode_bf16(value), dtype="<u2").reshape(value.shape)
         elif name == "fn":

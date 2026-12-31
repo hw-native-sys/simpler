@@ -85,14 +85,20 @@ inline void bind_graph(C1Inputs &f, const Row &row) {
         if (o % 30 >= 20) continue;
         const unsigned core = physical_core_id(o);
         f.models[o] = row.model("cache", core);
-        f.workspace[o] = row.workspace("cache", core);
+        const auto storage = row.workspace("cache", core);
+        const auto size = workspace_bytes(o, f.transform);
+        if (storage.nbytes() < size) throw std::invalid_argument("short C1 cache workspace");
+        f.workspace[o] = storage.slice(0, 0, size);
     }
     for (unsigned r = 0; r < 8; ++r) {
         f.rotation[r] = row("C1.rotation", r);
         f.main_pages[r] = row("Cache.main_pages", r);
     }
-    f.sine = row("C1.sin", 0);
-    f.cosine = row("C1.cos", 0);
+    if constexpr (Row::raw_index_angles) indexer_k::prepare_angles(f, f.rotation, row("K.rotation_workspace", 0));
+    else {
+        f.sine = row("C1.sin", 0);
+        f.cosine = row("C1.cos", 0);
+    }
 }
 
 inline unsigned compress_weights(unsigned o) { return o % 30 < 20 ? 65536 + (o < 8 ? 2048 : 0) : 0; }

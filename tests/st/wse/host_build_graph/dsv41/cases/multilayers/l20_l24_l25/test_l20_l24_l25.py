@@ -39,6 +39,11 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs
     verify_candidate_pool,
     verify_indexer,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (
+    native_span,
+    read,
+    tensor_endpoint,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.dispatch_counts import host_counts
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.inputs import candidate_pool
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.test_l20_c1_full import (
@@ -50,6 +55,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.layers.l20_c1_full.test_l20_c1_fu
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import golden
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25 import inputs as context_1k
 from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program
+from tests.st.wse.host_build_graph.dsv41.operators.ffn.program import RESIDENT_COMBINE_BUDGET
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [
@@ -185,12 +191,29 @@ def check(case, actual, expected):
     return results
 
 
+class _CaptureCompiler(program.KernelCompiler):
+    def compile_orchestration(self, runtime_name, source_path, *, extra_include_dirs, build_dir):
+        root = Path(build_dir).resolve()
+        trace = root / "combine.txt"
+        trace.write_text("")
+        wrapper = root / "capture_chain.cpp"
+        capture = Path(__file__).with_name("capture_combine.h").resolve()
+        wrapper.write_text(
+            f"constexpr char CombineTrace[] = {json.dumps(str(trace))};\n"
+            f'#include "{capture}"\n#include "{Path(source_path).resolve()}"\n'
+        )
+        return super().compile_orchestration(
+            runtime_name, str(wrapper), extra_include_dirs=extra_include_dirs, build_dir=build_dir
+        )
+
+
 def _deploy_chain(worker, inputs, work, cleanup, **kwargs):
     """Measure only native deployment, before the independent audits and rejection controls."""
     captures = []
 
     with (
         measurement.collect(work, edge=True) as events,
+        patch.object(program, "KernelCompiler", _CaptureCompiler),
         patch.object(worker, "copy_from", side_effect=AssertionError("resident deployment read back Device data")),
     ):
         measured_submit = worker._submit_locked
@@ -296,7 +319,7 @@ def run_with_worker(
 
 
 def _audit(worker, case, work, binding, launch, inputs, expected):
-    check_combine_columns(binding)
+    check_combine_columns(binding, work / "build" / "combine.txt")
     specs = fields(binding, expected)
     actual = collect(worker, binding, expected, specs=specs)
     checks = check(case, actual, expected)
@@ -309,7 +332,7 @@ def _audit(worker, case, work, binding, launch, inputs, expected):
             stage["candidate_replicas"] = verify_candidate_pool(child)
             stage["retrieve"] = verify_scan(child)
         if layer == 24:
-            stage["rescan_roles"] = len(child.stages["index"]["scan_q"])
+            stage["rescan_roles"] = len(child.stages["index"]["scan_w"])
         if stage:
             functional[str(layer)] = stage
         verify_c1_fetch(
@@ -444,6 +467,7 @@ def test_remapped_multilayer_outputs(request, wse_chain_worker, st_device_ids, w
         stage_placements=placements,
     ) as (chain, _, _):
         program.verify_history(chain)
+        assert chain.args.tensor_count() == 2471
         for layer, layouts in placements.items():
             assert chain.layers[layer].stages["placements"] == layouts
             for stage in ("gate", "ffn"):
@@ -461,7 +485,7 @@ def check_combine_row(ep, root, row, core, device, size):
 def check_combine_reservation(core, layers, budgets, extent):
     """K136 notification storage precedes every per-layer workspace on a receiver."""
     stages = [(stage, size) for _, stage, owner, weight, size in budgets if owner == core and not weight]
-    assert stages[:layers] == [("combine", 32768)] * layers
+    assert stages[:layers] == [("combine", RESIDENT_COMBINE_BUDGET)] * layers
     cursor = 0
     for _, size in stages:
         assert size > 0
@@ -469,14 +493,40 @@ def check_combine_reservation(core, layers, budgets, extent):
     assert cursor == extent, "workspace fields end at a different byte"
 
 
-def check_combine_columns(binding):
-    """Check each Gate, Down and HC source and every K136 destination before readback."""
-    from simpler.task_interface import DataType, TensorArgType  # noqa: PLC0415
+def check_shared_half(worker, frame, x, record, expected):
+    """Read slot 1 of the K136 receiver that publishes this layer's X in slot 2."""
+    core, scratch, scratch_size, landing, length, output, output_size = record
+    assert core == frame.core == x.core, "wrong K136 receiver"
+    assert (output, output_size) == (x.address.base, x.nbytes), "wrong K136 layer"
+    assert scratch_size == 32768 and length == 1024, "wrong K136 extent"
+    assert landing + length <= scratch or scratch + scratch_size <= landing, "K136 overlap"
+    for start, size in ((scratch, scratch_size), (landing, length)):
+        offset = start - frame.address.base
+        assert offset % 128 == 0 and 0 <= offset <= frame.nbytes - size, "invalid K136 range"
+    target = frame.slice(landing - frame.address.base, length)
+    np.testing.assert_array_equal(read(worker, target, "u1", (8, 128)), expected)
 
-    from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import expert_owners  # noqa: PLC0415
-    from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (  # noqa: PLC0415
-        native_span,  # noqa: PLC0415
-    )
+
+def _check_shared_delivery(model, layers, dense, reservations, trace):
+    records = [tuple(map(int, line.split())) for line in trace.read_text().splitlines()]
+    assert len(records) == 80 * len(layers)
+    size = RESIDENT_COMBINE_BUDGET
+    for row, layer in enumerate(layers):
+        experts = expert_owners(placement=model.placements.get(layer, {}).get("ffn"))
+        for rank, core in enumerate(experts[80:]):
+            source = model.rows[layer, "FFN.packed.shared", core]
+            packed = read(model.worker, source, "u1", (8, 2, 128))
+            for half in range(2):
+                index = 2 * rank + half
+                receiver = dense[index]
+                frame = reservations[receiver].slice(row * size, size)
+                x = model.rows[layer, "Combine.x", receiver]
+                check_shared_half(model.worker, frame, x, records[80 * row + index], packed[:, half])
+
+
+def check_combine_columns(binding, trace):
+    """Check public operands and the actual shared expert deliveries after the terminal wait."""
+    from simpler.task_interface import DataType, TensorArgType  # noqa: PLC0415
 
     model = binding.model
     layers = tuple(model.projections)
@@ -486,10 +536,7 @@ def check_combine_columns(binding):
         "FFN.packed.shared": 2048,
         "Gate.selection": 48,
         "Gate.selected": 384,
-        "HCFFN.post_z": 4096,
-        "HCFFN.ffn_coeff": 768,
         "Combine.remote": 3072,
-        "Combine.landing": 1024,
         "Combine.x": 4096,
         "Combine.pre_mix": 128,
     }
@@ -507,18 +554,24 @@ def check_combine_columns(binding):
             "FFN.packed.shared": experts[80:],
             "Gate.selection": scores[:8],
             "Gate.selected": gates[:90:30],
-            "HCFFN.post_z": owners,
-            "HCFFN.ffn_coeff": owners,
         }
         for name in sizes:
             expected.update((n, name, c) for c in roles.get(name, dense))
-    reservations = set()
-    assert not any(col.name.startswith("WO.") for col in model.columns)
+    reservations = {}
+    private = ("WO.", "HCFFN.", "QKV.", "Window.shard", "Combine.landing")
+    assert not any(col.name.startswith(private) for col in model.columns)
+    assert model.args.tensor_count() == 1 + len(model.columns)
+    if not model.remapped and not model.transform:
+        assert model.args.tensor_count() == 2383
     for index, col in enumerate(model.columns, 1):
         if col.name == "layer_workspace" and col.core in dense:
-            _, extent = native_span(model.args.tensor(index))
-            check_combine_reservation(col.core, len(layers), model.budgets, extent)
-            reservations.add(col.core)
+            assert model.args.tag(index) == TensorArgType.INOUT
+            memory = model.worker.device_memory()
+            ep = tensor_endpoint(model.args.tensor(index), memory, child=0, core=col.core, device_id=model.device)
+            check_combine_reservation(col.core, len(layers), model.budgets, ep.nbytes)
+            offset = ep.address.base - memory.get_base_addr(coreid=col.core).base
+            assert offset % 128 == 0 and offset + len(layers) * RESIDENT_COMBINE_BUDGET <= 1 << 32
+            reservations[col.core] = ep
         if col.name not in sizes:
             continue
         tensor = model.args.tensor(index)
@@ -533,4 +586,5 @@ def check_combine_columns(binding):
             assert key in expected, f"unexpected Combine source {key}"
             expected.remove(key)
             check_combine_row(model.rows[key], start, row, col.core, model.device, size)
-    assert not expected and reservations == set(dense), "incomplete Combine columns"
+    assert not expected and set(reservations) == set(dense), "incomplete Combine columns"
+    _check_shared_delivery(model, layers, dense, reservations, trace)

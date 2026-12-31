@@ -14,7 +14,7 @@
 #include <vector>
 #include "layout.h"
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
-#include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
+#include "../../../attention.h"
 #include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
 #include "../../../../operators/engram/kernels/orchestration/orchestration.h"
 
@@ -59,7 +59,7 @@ inline void orchestrate(const Groups &graph, Fields &fields, bool use_engram) {
 template <class Row>
 void bind_graph(Fields &fields, const Row &row, const Residual *previous, ffn::Activation &output) {
     mla_prolog::bind_graph(fields.front, row, previous);
-    sparse_attn::bind_graph(fields.fa, row);
+    layers::bind_attention(fields.fa, row);
     ffn::bind_graph(fields.tail, row, output);
     if (row.engram) {
         engram::bind_graph(fields.lookup, row);

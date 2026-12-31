@@ -12,6 +12,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
@@ -22,6 +23,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.test_l20_l24_l25 import (
     check_combine_reservation,
     check_combine_row,
+    check_shared_half,
 )
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 
@@ -36,6 +38,7 @@ def _row(base, size, core=11):
         ("packed", 3072, {"core": 12}, "physical source"),
         ("packed", 3072, {"offset": 1024}, "shard or offset"),
         ("shared", 2048, {"nbytes": 1024}, "extent"),
+        ("pre_mix", 128, {"device_id": 2}, "physical source"),
         ("remote", 3072, {"offset": 256}, "shard or offset"),
     ],
 )
@@ -53,6 +56,31 @@ def test_combine_requires_exact_physical_sources(name, size, change, diagnostic)
         check_combine_row(wrong, base, 1, 11, 0, size)
 
 
+def test_shared_delivery_rejects_an_aligned_copy_outside_slot_one(monkeypatch):
+    base = 0x40000
+    frame = _row(base, 33 * 1024)
+    x = _row(0x80000, 4096)
+    data = np.zeros(frame.nbytes, dtype="u1")
+    payload = np.arange(1024, dtype="u1").reshape(8, 128)
+    record = (11, base, 32768, base + 32768, 1024, x.address.base, 4096)
+
+    def read_frame(worker, target, dtype, shape):
+        start = target.address.base - base
+        return data[start : start + target.nbytes].reshape(shape)
+
+    monkeypatch.setattr(Endpoint, "slice", lambda ep, offset, size: _row(ep.address.base + offset, size))
+    monkeypatch.setattr(check_shared_half.__module__ + ".read", read_frame)
+    data[:1024] = payload.ravel()
+    with pytest.raises(AssertionError):
+        check_shared_half(None, frame, x, record, payload)
+    data[:1024] = 0
+    data[-1024:] = payload.ravel()
+    check_shared_half(None, frame, x, record, payload)
+    for slot, wrong in ((0, 12), (3, base + 32769), (4, 512), (5, x.address.base + 4096)):
+        with pytest.raises(AssertionError):
+            check_shared_half(None, frame, x, (*record[:slot], wrong, *record[slot + 1 :]), payload)
+
+
 def test_combine_rejects_reordered_selections():
     bases = [0x40000 + 4096 * i for i in range(8)]
     selection = [_row(address, 48, i) for i, address in enumerate(bases)]
@@ -67,17 +95,17 @@ def test_combine_rejects_reordered_selections():
 @pytest.mark.parametrize("layers", [1, 3])
 @pytest.mark.parametrize("scratch", [0, 384])
 def test_combine_only_reserves_required_fields(layers, scratch):
-    prefix = [(layer, "combine", 11, False, 32768) for layer in (20, 24, 25)[:layers]]
+    prefix = [(layer, "combine", 11, False, 33 * 1024) for layer in (20, 24, 25)[:layers]]
     stage = (20, "wo", 11, False, 5248 + scratch)
     budgets = [*prefix, stage]
-    end = layers * 32768 + 5248 + scratch
+    end = layers * 33 * 1024 + 5248 + scratch
     check_combine_reservation(11, layers, budgets, end)
     with pytest.raises(AssertionError, match="fields end"):
         check_combine_reservation(11, layers, budgets, end + 128)
     with pytest.raises(AssertionError):
         check_combine_reservation(11, layers, [stage, *prefix], end)
     with pytest.raises(AssertionError):
-        check_combine_reservation(11, layers, [*prefix[:-1], (20, "combine", 11, False, 32640), stage], end - 128)
+        check_combine_reservation(11, layers, [*prefix[:-1], (20, "combine", 11, False, 32768), stage], end - 1024)
 
 
 def test_combine_rejects_missing_packed_down_sync():

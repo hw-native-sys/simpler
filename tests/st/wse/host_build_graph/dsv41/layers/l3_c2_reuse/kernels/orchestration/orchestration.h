@@ -15,7 +15,7 @@
 #include <vector>
 #include <algorithm>
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
-#include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
+#include "../../../attention.h"
 #include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
 
 namespace dsv41::c2_reuse {
@@ -41,7 +41,7 @@ inline void bind_history(Fields &f, const Tensor &pool, const std::array<Tensor,
 template <class Row>
 inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn::Activation &output) {
     mla_prolog::bind_graph(f.front, row, previous);
-    sparse_attn::bind_graph(f.fa, row);
+    layers::bind_attention(f.fa, row);
     ffn::bind_graph(f.tail, row, output);
 }
 

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <tuple>
@@ -47,6 +48,7 @@ struct FaRange {
 };
 
 constexpr unsigned owner(unsigned b) { return 30 * (b / 20) + 3 * (b / 10 % 2) + b / 5 % 2 + 6 * (b % 5); }
+constexpr unsigned RESULT_BYTES = 32 * 512 * 2;
 constexpr unsigned weight_bytes(unsigned o) { return o % 3 == 2 ? 0 : 128; }
 constexpr unsigned workspace_bytes(unsigned o) {
     return !weight_bytes(o) ? 0 : o % 30 < 6 ? sparse_attn_layout::OUTPUT : sparse_attn_layout::GATHERED_O;
@@ -58,7 +60,7 @@ struct FaInputs {
     std::array<Tensor, 16> result, positions;
     Tensor pool;
     std::array<Tensor, 80> length, swa_pos, request;
-    bool external = false, remapped = false;
+    bool external = false, remapped = false, resident_request = false;
     std::array<unsigned, 8> source_cores{};
     bool cpu = false, c1 = false, swa = false, draft = false, managed = false, direct = false, publish = true,
          roots = false, paged = false;
@@ -207,9 +209,14 @@ inline void decode_c1(
     if (first != end) throw std::invalid_argument("extra C1 attention fields");
 }
 
+constexpr unsigned segment_rows(unsigned first, unsigned selected) {
+    return first < selected ? std::min(128u, selected - first) : 0;
+}
+
 template <class Row>
-void bind_graph(FaInputs &f, const Row &row) {
+void bind_graph(FaInputs &f, const Row &row, const std::array<Tensor, 80> &scratch) {
     f.start = row.start;
+    f.resident_request = true;
     f.managed = row.managed;
     f.swa = row.variant.swa();
     f.c1 = row.variant.c1();
@@ -218,18 +225,25 @@ void bind_graph(FaInputs &f, const Row &row) {
     for (unsigned b = 0; b < 80; ++b) {
         const unsigned o = owner(b), core = f.cores[o], l = b % 5;
         f.models[o] = row.model("fa", core);
-        f.workspace[o] = row.workspace("fa", core);
-        f.meta[b] = row("fa_meta", core);
-        if (!l) {
-            f.result[b / 5] = row("fa_result", core);
-            if (!f.swa) f.positions[b / 5] = row("page_pos", core);
-        }
+        const auto &budget = scratch[b];
+        unsigned end = 0;
+        auto take = [&](unsigned size) {
+            const auto begin = end;
+            end += size;
+            if (end > budget.nbytes()) throw std::invalid_argument("insufficient Attention lane budget");
+            return budget.slice(0, begin, end);
+        };
+        f.workspace[o] = take(workspace_bytes(o));
+        if (!l && !f.swa) f.positions[b / 5] = row("page_pos", core);
         if (f.swa) f.swa_pos[b] = row("swa_pos", core);
         const bool active = l && l <= f.lanes;
         if (f.c1 && active) {
-            f.length[b] = row("fa_length", core);
-            f.records[b] = row("fa_records", core);
-        } else f.mask[b] = row("fa_mask", core);
+            const unsigned rows = segment_rows(128 * (l - 1), std::min(512u, f.start + b / 10 + 1));
+            f.records[b] = row.has("fa_records", core) ? row("fa_records", core) : take(320 * rows);
+        }
+        f.meta[b] = take(8 * sizeof(uint64_t));
+        if (f.c1 && active) f.length[b] = row.has("fa_length", core) ? row("fa_length", core) : take(4);
+        else f.mask[b] = take(sparse_attn_layout::MASK_BYTES);
         if (active && b % 10 < 5 && !(f.c1 && core == 6)) f.pages[b] = row(f.c1 ? "FA.pages.C1" : "FA.pages.C2", core);
     }
 }
@@ -389,6 +403,22 @@ inline void bind_relay(
     }
 }
 
+// The current Window can have holes anywhere in its supplied positions.
+inline void prepare_mask(const FaInputs &f, unsigned b, unsigned n) {
+    const int32_t *positions = nullptr;
+    if (f.swa || b % 5 == 0) {
+        const auto &view = f.swa ? f.swa_pos[b] : f.positions[b / 5];
+        local_offset(f.cores[owner(b)], view, 4 * n, f.swa ? DataType::INT32 : DataType::UINT8);
+        positions = reinterpret_cast<const int32_t *>(address(view));
+    }
+    auto *mask = reinterpret_cast<float *>(address(f.mask[b]));
+    for (unsigned i = 0; i < 128; ++i) {
+        const int32_t pos = positions && i < n ? positions[i] : -1;
+        if (pos < -1 || pos >= 256) throw std::invalid_argument("invalid Attention window position");
+        mask[i] = i < n && (!positions || pos >= 0) ? 0.0f : -std::numeric_limits<float>::infinity();
+    }
+}
+
 inline void orchestrate(const Groups &graph, const FaInputs &f) {
     using namespace sparse_attn_layout;
     const unsigned publication = f.publication, pair_base = 16;
@@ -436,12 +466,11 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
                                f.lanes == 1 ? 1 + t / 2 :
                                               65532 + (t + 1) / 2;
         const unsigned selected = f.paged ? f.counts[t] : std::min(512u, limit);
-        const unsigned n = f.swa ? (l < 3 ? 26 : 25) :
-                           l     ? (first < selected ? std::min(128u, selected - first) : 0) :
-                                   128;
+        const unsigned n = f.swa ? (l < 3 ? 26 : 25) : l ? segment_rows(first, selected) : 128;
         if (f.draft) local_offset(core, metadata, 576 + 4 * n, DataType::UINT8, 8);
         else {
-            local_offset(core, metadata, 64, (f.external || f.remapped) ? DataType::UINT8 : DataType::UINT64, 8);
+            const bool bytes = f.resident_request || f.external || f.remapped;
+            local_offset(core, metadata, 64, bytes ? DataType::UINT8 : DataType::UINT64, 8);
             if (mask.dtype != DataType::UINT8 && (dynamic || mask.dtype != DataType::FLOAT32))
                 throw std::invalid_argument("invalid FA mask encoding");
             local_offset(core, mask, dynamic && active ? 4 : 512, mask.dtype);
@@ -451,7 +480,22 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
                                       (t % 2) | ((head % 2) << 1) | (unsigned(reader) << 2) | (unsigned(relay) << 6) |
                                           (unsigned(!f.external && (separate || reader)) << 7) | (first << 8) |
                                           (uint64_t(separate ? selected : limit) << 18);
-        if (f.direct) {
+        if (f.resident_request) {
+            const uint64_t words[8] = {
+                1,
+                1,
+                f.swa ? 0u :
+                f.c1  ? 1u :
+                        2u,
+                reader ? (limit + 127) / 128 : 0u,
+                f.swa ? 0u : f.pool.nbytes() / 320,
+                n,
+                role,
+                dynamic ? 2u : 0u
+            };
+            std::memcpy(reinterpret_cast<void *>(address(metadata)), words, sizeof(words));
+            if (!dynamic || !active) prepare_mask(f, b, n);
+        } else if (f.direct) {
             if (meta[0] || meta[1] || meta[2] || meta[3] > 1 || meta[5] != (meta[4] ? 128 : n) ||
                 meta[6] != unsigned(l && meta[4]) || meta[7])
                 throw std::invalid_argument("invalid local attention metadata");
@@ -509,12 +553,12 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
                 v[4] = sink.slice(0, 0, 64);
                 v[7] = sink.slice(0, f.direct && meta[3] ? 96 : 64, 128);
             } else {
-                local_offset(core, f.result[head], 32768);
+                local_offset(core, f.result[head], RESULT_BYTES);
                 v[7] = f.result[head];
             }
         } else if (relay) {
             local_offset(core, f.positions[head], 512);
-            local_offset(core, f.result[head], 32768);
+            local_offset(core, f.result[head], RESULT_BYTES);
             v[1] = sink.slice(0, 0, 32);
             v[4] = sink.slice(0, 32, 64);
             v[5] = sink.slice(0, 64, 128);
@@ -523,7 +567,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
         } else if (!l) {
             local_offset(core, f.window[b], f.paged ? f.window[b].nbytes() : 256 * 544);
             local_offset(core, f.positions[head], 512);
-            local_offset(core, f.result[head], 32768);
+            local_offset(core, f.result[head], RESULT_BYTES);
             v[5] = f.window[b];
             v[6] = f.positions[head];
             v[7] = f.result[head];

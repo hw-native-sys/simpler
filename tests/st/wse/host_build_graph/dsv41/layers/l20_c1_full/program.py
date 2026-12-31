@@ -327,7 +327,7 @@ def prepare_in_graph(batch, inputs, placement=None):
     fields.update(index.graph_fields(values, placement, query))
     fields.update(retrieval.graph_fields(values, placement))
     fields.update(attention.graph_fields(values, placement))
-    fields.update(ffn.tail_graph_fields(values, pack))
+    fields.update(ffn.tail_graph_fields(values))
     return fields, plan_fields(values, placement, query, kv, pack), query, kv
 
 

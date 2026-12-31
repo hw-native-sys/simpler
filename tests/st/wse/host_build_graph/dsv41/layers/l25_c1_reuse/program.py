@@ -60,7 +60,7 @@ def prepare_in_graph(batch, inputs, placement=None):
     pack = values.get("pack_cores", mla.mla_pack_cores(query))
     fields = mla.graph_fields(values, query, kv)
     fields.update(attention.graph_fields(values, placement))
-    fields.update(ffn.tail_graph_fields(values, pack))
+    fields.update(ffn.tail_graph_fields(values))
     return fields, plan_fields(values, placement, query, kv, pack), query, kv
 
 

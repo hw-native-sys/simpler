@@ -202,11 +202,24 @@ def k_plan(inputs):
         # A request matrix is shared with Indexer Post on the owner. Fixed transforms belong to K weights.
         if mode == 0 and "li_hadamard_transpose" not in options:
             weights[0] += np.ascontiguousarray(fields["ht"]).tobytes()
+        if inputs.get("publish_layer_output"):
+            return weights, {}
         return weights, {rank: 83360 if rank else 101792 + 2048 * (mode == 0) for rank in range(8)}
+    if inputs.get("graph_inputs"):
+        return weights, {}
     return weights, {rank: 74896 if rank else 83840 for rank in range(8)}
 
 
 # ── Request Preparation ───────────────
+
+
+def _projection_angles(inputs, angles, ratio):
+    if inputs.get("raw_index_angles"):
+        yield "K.rotation_workspace", (0,), (1024,), T.FLOAT32, TensorArgType.INOUT, None
+    else:
+        for name, component in (("sin", 1), ("cos", 0)):
+            data = np.repeat(angles[:, :, component], 2, axis=1).tobytes()
+            yield f"C{ratio}." + name, (0,), (8 // ratio, 64), T.FLOAT32, TensorArgType.INPUT, data
 
 
 def _columns(inputs):
@@ -237,17 +250,17 @@ def _columns(inputs):
             yield from column(
                 "C2.carry", (2,), (2, 512), T.FLOAT32, i, np.asarray(inputs["index"]["operands"][6], "<f4").tobytes()
             )
-        yield from column("C2.kg", sorted(cores[:8]), (2, 8, 512), T.FLOAT32, m)
+        if not inputs.get("graph_inputs"):
+            yield from column("C2.kg", sorted(cores[:8]), (2, 8, 512), T.FLOAT32, m)
     else:
         yield from column("C1.rotation", range(8), (64,), T.FLOAT32, i, {c: angles[c].tobytes() for c in range(8)})
-    for name, component in (("sin", 1), ("cos", 0)):
-        yield from column(
-            f"C{ratio}." + name, (0,), (rows, 64), T.FLOAT32, i, np.repeat(angles[:, :, component], 2, axis=1).tobytes()
-        )
-    if rows == 4:
+    yield from _projection_angles(inputs, angles, ratio)
+    if rows == 4 and not inputs.get("graph_inputs"):
         yield from column("C2.records", (0,), (4, 68), T.UINT8, o)
-    # K projects the complete padded input, including all trailing zero rows.
-    yield from column("K.X", range(8), (16384,), T.UINT8, m, bytes(16384))
+    if inputs.get("publish_layer_output"):
+        yield from column("K.workspace", range(8), (17 * 1024,), T.UINT8, m)
+    else:
+        yield from column("K.X", range(8), (16384,), T.UINT8, m, bytes(16384))
     pool = np.ascontiguousarray(attention["pool"])
     if pool.dtype != np.uint8 or pool.ndim != 2 or pool.shape[1] != 320 or len(pool) % 128:
         raise ValueError("invalid main pool")
@@ -257,18 +270,19 @@ def _columns(inputs):
         raise ValueError("invalid cache page count")
     if len(codes) != start or codes.shape != (len(codes), 64) or scales.shape != (len(codes), 4):
         raise ValueError("K history requires 64 code bytes and 4 scale bytes per row")
-    # History uses independent split and combined maps. Unwritten bytes retain the sentinel.
-    sk = np.full((capacity, 64), 0xA5, "u1")
-    ss = np.full((capacity, 4), 0xA5, "u1")
-    packed = np.full((capacity // 8, 544), 0xA5, "u1")
-    split = cache_slots(sp, capacity, 0, len(codes))
-    combined = cache_slots(cp, capacity, 0, len(codes))
-    sk[split], ss[split] = codes, scales
-    packed[:, :512].reshape(-1, 8, 64)[combined // 8, combined % 8] = codes
-    packed[:, 512:].reshape(-1, 8, 4)[combined // 8, combined % 8] = scales
     cache_slots(mp, len(pool), start, rows)
-    for name, data in (("split_k", sk), ("split_s", ss), ("combined_k", packed)):
-        yield from column("Cache." + name, range(8), data.shape, T.UINT8, m, data.tobytes())
+    if start or not inputs.get("graph_inputs"):
+        # History uses independent split and combined maps. Unwritten bytes retain the sentinel.
+        sk = np.full((capacity, 64), 0xA5, "u1")
+        ss = np.full((capacity, 4), 0xA5, "u1")
+        packed = np.full((capacity // 8, 544), 0xA5, "u1")
+        split = cache_slots(sp, capacity, 0, len(codes))
+        combined = cache_slots(cp, capacity, 0, len(codes))
+        sk[split], ss[split] = codes, scales
+        packed[:, :512].reshape(-1, 8, 64)[combined // 8, combined % 8] = codes
+        packed[:, 512:].reshape(-1, 8, 4)[combined // 8, combined % 8] = scales
+        for name, data in (("split_k", sk), ("split_s", ss), ("combined_k", packed)):
+            yield from column("Cache." + name, range(8), data.shape, T.UINT8, m, data.tobytes())
     # K138 reads the same split page words at byte offsets 4*i. Combined pages remain private to K.
     yield from column("Cache.split_pages", range(8), (sp.nbytes,), T.UINT8, i, sp.tobytes())
     yield from column("Cache.combined_pages", range(8), cp.shape, T.UINT32, i, cp.tobytes())

@@ -109,11 +109,11 @@ def mla_plan(inputs, query_cores, kv_cores):
     hc, _ = hc_qa.hc_qa_plan(inputs["front"])
     weights, sizes = window_qkv.window_plan(inputs, query_cores, kv_cores)
     records = {core: hc.get(core, b"") + weights.get(core, b"") for core in hc.keys() | weights.keys()}
-    # After the window workspace, QR and query share 100352 bytes. Hidden delivery has its own 4096.
-    sizes = {core: size + 100352 + 4096 for core, size in sizes.items()}
-    if inputs.get("graph_inputs"):
-        for core in hc:
-            sizes[core] += 256  # Per-rank QA packet, private through the QR gather.
+    if inputs.get("publish_layer_output"):
+        # Per-Core MLA budgets for the dense and KV sites of a resident graph.
+        sizes = {core: (345 if core in hc else 196) * 1024 for core in sizes}
+    else:
+        sizes = {core: size + 100352 + 4096 for core, size in sizes.items()}
     return records, sizes
 
 
@@ -158,7 +158,6 @@ def register(worker, built):
 def graph_fields(inputs, query, kv):
     """Prepare one layer of the multi-layer request. The graph owns allocation and pool binding."""
     window, slots = window_cache.cache_fields(inputs)
-    work, _, _ = hc_qa.hc_qa_request(inputs["front"])
     if "qkv" in inputs:
         rot = inputs["qkv"]["rotation"]
     else:
@@ -166,20 +165,14 @@ def graph_fields(inputs, query, kv):
         rot = np.stack([read(n, "<f4", (8, 64))[:, ::2] for n in ("cos", "sin")], axis=2)
     rotation = window_qkv.bf16_rotation(np.asarray(getattr(rot, "data", rot))).astype("<f4", copy=False).tobytes()
     receivers = tuple(30 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
-    others = tuple(30 * r + j for r in range(4) for j in range(2, 30, 3))
     q, k = window_qkv._sites(query, kv)
     fields = {
         "Window": dict.fromkeys(receivers, window),
         "slots": dict.fromkeys(receivers, slots),
         "rotation": dict.fromkeys(sorted(q + k[:32]), rotation),
-        "HCQA.work": work,
-        "QKV.query": dict.fromkeys(sorted(q)),
-        "QKV.kv": dict.fromkeys(k, bytes(70720)),
-        "Window.shard": dict.fromkeys(sorted(k[:32])),
-        "K221.gather_mask": dict.fromkeys(others, bytes(4)),
     }
     if not inputs.get("graph_inputs"):
-        fields["QANorm.packet"] = dict.fromkeys(work)
+        fields["QANorm.packet"] = dict.fromkeys(hc_qa.cores_for(80, None))
         fields.update({"MLA.hidden": dict.fromkeys(k), "MLA.qr": dict.fromkeys(q), "compact": dict.fromkeys(receivers)})
     return fields
 
@@ -187,7 +180,7 @@ def graph_fields(inputs, query, kv):
 def bind_mla_fields(batch, inputs, query_cores, kv_cores, *, placement=None):
     """Allocate the fixed receivers and bind front-end columns in layer entry order."""
     roots = window_qkv.bind_window_fields(batch, inputs, query_cores, kv_cores)
-    work, x, mix = hc_qa.hc_qa_request(inputs["front"], placement)
+    x, mix = hc_qa.hc_qa_request(inputs["front"], placement)
     qa = hc_qa.cores_for(80, placement)
     packets = {ep.core: ep for ep in roots["QANorm.packet"]}
     roots["QANorm.packet"] = tuple(packets[c] for c in qa)
@@ -215,8 +208,7 @@ def bind_mla_fields(batch, inputs, query_cores, kv_cores, *, placement=None):
     column("compact", write, (32768,), cores=receivers)
     column("slot_storage", read, (8,), DataType.UINT32)
     column("K221.gather_mask", update, (1,), DataType.UINT32)
-    # Each request starts with fresh HC notifications. Engram can produce x in the frame prefix.
-    column("HCQA.work", update, (215040,), cores=qa, payload=work)
+    column("HCQA.work", update, (hc_qa.FRAME_BYTES,), cores=qa)
     column("QANorm.packet", write, (132,))
     column("QKV.query", write, (8192,))
     column("QKV.kv", update, (70720,))

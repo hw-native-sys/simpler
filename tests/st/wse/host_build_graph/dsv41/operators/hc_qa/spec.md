@@ -49,15 +49,16 @@ starts at 81792 within this view. All blocks use the same dtype in each slot.
 
 K201 synchronizes the 80 ranks before its four PEs clear the local arrival and
 target words starting at 71744. A second group barrier publishes the reset before
-any input exchange, Gather or Broadcast. The plans and ready flag persist
-across replays. K201 and K1 share counters for 41 rounds per launch.
+any input exchange, Gather or Broadcast. K201 and K1 share counters for
+41 rounds per launch. HC QA orchestration writes the current placement's
+tables and input masks before submitting K201, without reading old frame data.
 
 K201 gathers and broadcasts eight FP32 rows at 6272. The 1024-byte
 workspace contains 26 values per 32-float row (832 bytes of statistics)
 and six zeros per row. K201 uses slot 25 for Norm at 5248 and publishes
-the local CUBE rows at 70592 and scales at 71616. The Host fills the
-unused half of each 128-byte row with zeros and the two unused scale bytes
-per row with 127.
+the local CUBE rows at 70592 and scales at 71616. HC QA orchestration
+fills the unused half of each 128-byte row with zeros and the two unused
+scale bytes per row with 127. It leaves Engram's input prefix untouched.
 
 K1 writes 768 bytes of coefficients at 48832 from slots 0–24 before
 reusing the entire 1024-byte statistics buffer for QA. For each of 40
@@ -65,9 +66,10 @@ chunks, rank zero gathers all 80 FP32 shards, adds them in ascending rank
 order across four PEs and broadcasts the result. K1 then converts the
 projection to 20480 bytes of BF16 QA at 49600. The frame remains live
 through the last consumers of residual, Norm, QA and coefficients.
-Communication metadata starts at 71680. Temporary storage occupies
-126976 bytes starting at 88064.
-A new placement or set of resident endpoints requires fresh work frames.
+Temporary storage occupies 126976 bytes starting at 88064.
+The resident MLA graph reserves the frame in its local workspace. K229
+reads the exact Norm shard, which remains available for post-Run checks.
+The standalone HC QA program retains its named observation views.
 
 ## Draft and resident readers
 

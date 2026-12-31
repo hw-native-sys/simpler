@@ -17,7 +17,11 @@ to `orchestrate_combine`. Combine reads Gate selections, packed expert rows,
 HC post_z and coefficients, and the remote EP inputs.
 The three-layer and backbone entries bind the rows from
 `tail_graph_fields` with `bind_graph`. The group callback belongs to
-the enclosing entry. Kernel IDs select the compiled WO, Gate and expert
+the enclosing entry. For both graphs FFN assigns the HC-to-Gate and
+HC-to-Combine results on the HC Core before dividing the remaining WO/HC
+workspace. K136 receives the shared expert rows in the receiver's own
+33 KiB Combine reservation. These targets require no Host arguments.
+Kernel IDs select the compiled WO, Gate and expert
 variants before submission.
 
 ## Program boundaries
@@ -61,6 +65,17 @@ replicas they read as inputs. K244 has six Tensor and fourteen Scalar
 arguments. The first two are the communication plan and the expert model.
 Other arguments cover the local inputs, outputs and workspace sections.
 The projection uses the same arithmetic for resident and preloaded inputs.
+
+For the backbone, Gate and expert ranks share a Core. The Host budgets
+the entire stage by role. Routed and shared roots receive 908 and 825 KiB.
+Other selection owners receive 382 KiB. Down-only ranks receive 292 or
+161 KiB. Shared Up ranks receive 459 or 328 KiB and routed Up ranks
+receive 376 or 245 KiB, respectively for routed or shared Down.
+C++ prepares all shared dispatch frames from one request and reserves
+the routed packed rows for K136. Packed shared rows remain observable
+for bytewise comparison at the receiving Cores. The orchestration then
+checks that the exact Gate and expert scratch fits. Unused capacity stays
+outside the leaf arguments.
 
 ## Routed and shared experts
 

@@ -36,6 +36,7 @@ struct C2Inputs : indexer_k::KeyInputs {
     std::array<Tensor, 120> models, workspace;
     std::array<Tensor, 80> norm;
     std::array<Tensor, 8> kg;
+    DataType kg_type = DataType::FLOAT32;
     std::array<Tensor, 4> rotation, main_pages;
     Tensor pool, carry;
     bool long_context;
@@ -106,8 +107,9 @@ inline unsigned workspace_bytes(unsigned o, bool large) {
 }
 
 template <class Row>
-inline void bind_graph(C2Inputs &f, const Row &row) {
+inline void bind_graph(C2Inputs &f, const Row &row, const std::array<Tensor, 8> &local) {
     f.start = row.start / 2;
+    f.kg_type = DataType::UINT8;
     f.long_context = !(row.start & 1);
     f.key_kernel = indexer_k::kernel_id(true);
     indexer_k::bind_graph(f, row);
@@ -115,18 +117,31 @@ inline void bind_graph(C2Inputs &f, const Row &row) {
         if (o % 30 >= 20) continue;
         const unsigned core = physical_core_id(o);
         f.models[o] = row.model("cache", core);
-        f.workspace[o] = row.workspace("cache", core);
+        const auto storage = o < 8 ? local[o] : row.workspace("cache", core);
+        const auto size = workspace_bytes(o, f.long_context);
+        auto cursor = (size + 127) & ~127u;
+        const auto rank = 4 * (o % 30) + o / 30;
+        const auto required = cursor + (rank < 8 ? ReducePayload : 0) + (o == 0 ? 272 : 0);
+        if (storage.dtype != DataType::UINT8 || !storage.is_contiguous || storage.nbytes() < required)
+            throw std::invalid_argument("short C2 cache workspace");
+        f.workspace[o] = storage.slice(0, 0, size);
+        if (rank < 8) {
+            // KG is an indirect FP32 reduction address, never a retyped Tensor argument.
+            f.kg[rank] = storage.slice(0, cursor, cursor + ReducePayload);
+            cursor += ReducePayload;
+        }
+        if (!o) f.records = storage.slice(0, cursor, cursor + 272);
     }
-    for (unsigned r = 0; r < 8; ++r)
-        f.kg[r] = row("C2.kg", physical_core_id(interleaved_owner(r)));
     for (unsigned r = 0; r < 4; ++r) {
         f.rotation[r] = row("C2.rotation", r == 3 && f.long_context ? 0 : r + 2);
         f.main_pages[r] = row("Cache.main_pages", r);
     }
     if (!f.long_context) f.carry = row("C2.carry", 2);
-    f.records = row("C2.records", 0);
-    f.sine = row("C2.sin", 0);
-    f.cosine = row("C2.cos", 0);
+    if constexpr (Row::raw_index_angles) indexer_k::prepare_angles(f, f.rotation, row("K.rotation_workspace", 0));
+    else {
+        f.sine = row("C2.sin", 0);
+        f.cosine = row("C2.cos", 0);
+    }
 }
 
 // ── Leaf Tasks ────────────────────────
@@ -192,7 +207,7 @@ inline void submit_compress(const Groups &graph, const C2Inputs &f) {
         l.latent = o < 8 ? o : Missing;
         l.pool = pool_number(o, large);
         l.exchange = rank < 8 ? 64 : 64 + ReducePayload;
-        kg[rank] = rank < 8 ? indexer_k::address(f.kg[rank], DataType::FLOAT32, ReducePayload) : base + 64;
+        kg[rank] = rank < 8 ? indexer_k::address(f.kg[rank], f.kg_type, ReducePayload) : base + 64;
         uint64_t rotation = 0, carry = 0;
         Tensor prefix;
         if (o < 8) {

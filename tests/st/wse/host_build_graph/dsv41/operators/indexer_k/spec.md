@@ -76,7 +76,7 @@ that load. A direct local input needs no delivery task.
 
 Full K uses 12 tensor arguments and eight scalars per Block. The first four
 views identify the workspace, padded X, read-only weights and the broadcast
-record. A layer allocates K.X as a 16,384-byte transfer record. Each of its
+record. The K.X transfer record spans 16,384 bytes. Each of its
 128 rows contains 64 BF16 values in their original order. C1 publishes the
 first 1,024 bytes and C2 the first 512 bytes. The rest is initialized to zero.
 Standalone delivery and the cache writeback cases use the native BF16 tile.
@@ -116,3 +116,20 @@ use absolute tolerance 0.01, relative tolerance 1/128 and a 0.005 error
 fraction. Packed records and standalone payloads have separate 0.01
 byte budgets. Standalone scales are exact. The pipeline partial uses
 absolute and relative tolerances of 0.001 with no failing elements.
+
+## Resident backbone
+
+The resident entry grants a 17 KiB UINT8 `K.workspace` on each of Cores 0-7.
+C++ takes the first 16,384 bytes as the K projection input and clears
+only its padding. Compressor slot 6 publishes a 1,024-byte C1 or 512-byte
+C2 prefix of this same view. K reads the full tile in slot 1.
+The independent Full layer supplies a zeroed UINT8 `K.X` directly.
+The initial C2 append uses fresh local pages and C++-allocated broadcast
+records. C1 consumes the supplied split and combined cache histories.
+
+K reads the original FP32 rotation pairs of its own compressor in
+logical row order. The backbone grants a separate FP32 workspace
+of 4 KiB per Full layer on Core 0. C++ repeats each component twice
+and supplies exactly four or eight rows of 64 floats per component.
+The query rotations belong to Indexer. Standalone layers and the C1
+observation graph retain their explicit sine and cosine inputs.

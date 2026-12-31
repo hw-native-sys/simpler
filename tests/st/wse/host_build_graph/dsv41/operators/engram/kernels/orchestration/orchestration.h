@@ -50,16 +50,39 @@ inline void decode_fields(Fields &fields, const ChipTaskArgs &root, unsigned fir
 template <class Row>
 inline void bind_graph(Fields &f, const Row &row) {
     f.group = 3;
-    constexpr const char *names[] = {"Engram.windows", "Engram.multipliers", "Engram.buckets",
-                                     "Engram.offsets", "Engram.count",       "Engram.table_ids"};
     for (unsigned r = 0; r < 80; ++r) {
         const unsigned c = 30 * (r % 4) + r / 4;
         f.models[r] = row.model("engram", c);
-        f.workspace[r] = row.workspace("engram", c);
+        const auto storage = row.workspace("engram", c);
+        const auto size = workspace_bytes(30 * (r % 4) + r / 4);
+        if (size > storage.nbytes()) throw std::invalid_argument("short Engram workspace");
+        f.workspace[r] = storage.slice(0, 0, size);
         f.mask[r] = row("Engram.image_mask", c);
-        if (r < 4)
-            for (unsigned i = 0; i < 6; ++i)
-                f.lookup[i][r] = row(names[i], c);
+        if (r >= 4) continue;
+        auto &table = f.lookup;
+        table[0][r] = row("Engram.windows", c);
+        table[1][r] = row("Engram.multipliers", c);
+        table[2][r] = row("Engram.buckets", c);
+        table[5][r] = row("Engram.table_ids", c);
+        const auto &buckets = table[2][r];
+        const auto &ids = table[5][r];
+        if (storage.nbytes() < size + 100 || buckets.dtype != DataType::UINT8 || buckets.nbytes() != 96 ||
+            ids.dtype != DataType::UINT8 || ids.nbytes() != 192)
+            throw std::invalid_argument("invalid Engram lookup grant");
+        table[3][r] = storage.slice(0, size, size + 96);
+        table[4][r] = storage.slice(0, size + 96, size + 100);
+        const auto *widths = reinterpret_cast<const int32_t *>(buckets.buffer.addr + buckets.start_offset);
+        auto *base = reinterpret_cast<uint8_t *>(storage.buffer.addr + storage.start_offset + size);
+        uint64_t total = 0;
+        for (unsigned i = 0; i < 24; ++i) {
+            if (widths[i] <= 0 || total + widths[i] > (1ull << 31))
+                throw std::invalid_argument("invalid Engram bucket sizes");
+            const auto offset = static_cast<int32_t>(total);
+            std::memcpy(base + 4 * i, &offset, sizeof(offset));
+            total += widths[i];
+        }
+        const uint32_t count = ids.nbytes() / sizeof(int32_t);
+        std::memcpy(base + 96, &count, sizeof(count));
     }
 }
 

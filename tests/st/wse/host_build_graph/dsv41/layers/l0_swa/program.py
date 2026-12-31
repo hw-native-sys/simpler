@@ -122,7 +122,7 @@ def _require_available(worker):
 def plan_fields(inputs, query, kv, pack):
     plans = dict(mla=mla.mla_plan(inputs, query, kv), fa=attention.fa_plan(inputs), **ffn.tail_plan(inputs, pack))
     if _active(inputs):
-        plans["engram"] = engram.engram_plan(inputs["engram"])
+        plans["engram"] = engram.engram_plan(inputs["engram"], resident=inputs.get("graph_inputs", False))
     return plans
 
 
@@ -135,9 +135,9 @@ def graph_fields(inputs):
     pack = inputs["pack_cores"]
     fields = mla.graph_fields(values, _QUERY, _KV)
     fields.update(attention.graph_fields(values))
-    fields.update(ffn.tail_graph_fields(values, pack))
+    fields.update(ffn.tail_graph_fields(values))
     if _active(values):
-        fields.update(engram.graph_fields(values["engram"]))
+        fields.update(engram.graph_fields(values["engram"], resident=True))
     return fields, plan_fields(values, _QUERY, _KV, pack), _QUERY, _KV
 
 

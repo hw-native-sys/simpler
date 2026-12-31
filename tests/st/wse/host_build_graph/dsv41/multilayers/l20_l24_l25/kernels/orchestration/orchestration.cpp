@@ -40,7 +40,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    static_assert(External == 1 + std::size(Columns) && External <= wse::ChipArgLimits::kMaxSignatureArgs);
+    static_assert(External == 1 + std::size(Columns) && External <= wse::ChipArgLimits::kMaxTensorArgs);
     static_assert(Single || std::size(Layers) == 3);
     if (root.has_error() || root.tensor_count() != External || root.scalar_count() != (Transform != 0) ||
         (Transform && root.scalar<uint64_t>(0) != Transform))
@@ -119,12 +119,12 @@ void decode(const ChipTaskArgs &root, Chain &chain) {
                 if (key.first == "FA.pages.C1") rows.at(n).values.emplace(key, tensor);
         }
     auto &[full, reindex, reuse, first, second, third] = chain;
-    bind_graph(full, rows.at(20), nullptr, first);
+    bind_graph(full, rows.at(20), nullptr, first, layers::plan_scan_targets(rows.at(20)));
     c1_full::bind_pool(full, pool);
     if constexpr (Single) return;
 
     // Rescoring reads the original candidate and split pages, while each K138 owns a distinct FA row.
-    bind_graph(reindex, rows.at(24), &first, second);
+    bind_graph(reindex, rows.at(24), &first, second, layers::plan_scan_targets(rows.at(24)));
     const auto history = c1_full::history(full);
     c1_reindex::bind_history(reindex, history);
 

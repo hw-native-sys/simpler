@@ -191,8 +191,26 @@ inline void orchestrate_combine(const Groups &graph, const ExpertInputs &f, cons
 // ── Field Decoding ────────────────────
 
 template <class Row>
+inline void bind_hc_results(hc_ffn::WoHcInputs &wo, const Row &row) {
+    hc_ffn::bind_resources(wo, row);
+    for (unsigned r = 0; r < wo.xffn.size(); ++r) {
+        const auto o = wo.hc_owner(r);
+        auto &ws = wo.workspace.at(o);
+        const auto &[post, hidden, coeff] = hc_ffn::layout::ACTIVATION_BYTES;
+        const unsigned bytes = hidden + post + coeff;
+        if (ws.nbytes() < bytes + hc_ffn::workspace_bytes(wo, o))
+            throw std::invalid_argument("short HC FFN result workspace");
+        wo.xffn[r] = ws.slice(0, 0, hidden);
+        wo.post_z[r] = ws.slice(0, hidden, hidden + post);
+        wo.ffn_coeff[r] = ws.slice(0, hidden + post, bytes);
+        ws = ws.slice(0, bytes, ws.nbytes());
+    }
+    hc_ffn::bind_private_wo(wo);
+}
+
+template <class Row>
 inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
-    hc_ffn::bind_graph(tail.wo, row);
+    bind_hc_results(tail.wo, row);
     auto &f = tail.experts;
     f.c2_gate = row.variant.c2_gate;
     f.projection = graph_projection(row.variant.compensated_ffn);
@@ -224,8 +242,10 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
         output.remote[r] = row("Combine.remote", core);
         output.x[r] = row("Combine.x", core);
         output.mix[r] = row("Combine.pre_mix", core);
-        output.landing[r] = row("Combine.landing", core);
-        output.ws[r] = row.workspace("combine", core);
+        const auto ws = row.workspace("combine", core);
+        if (ws.nbytes() < 32768 + 1024) throw std::invalid_argument("short Combine workspace");
+        output.ws[r] = ws.slice(0, 0, 32768);
+        output.landing[r] = ws.slice(0, 32768, 32768 + 1024);
     }
     for (unsigned c = 0; c < 120; ++c) {
         const unsigned b = f.column(c), g = f.gate_rank(c), e = f.expert_rank(c);
@@ -252,10 +272,16 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
                     f.selected[b / 30] = reserve(384);
                 }
             }
-            if (gate::up_slot(b))
-                f.dispatch[gate::dispatch_index(b)] =
-                    gate::up_slot(b) == 4 ? row("Gate.dispatch.shared", g) : reserve(84616);
-            ws = ws.slice(0, cursor, ws.nbytes());
+            if (gate::up_slot(b)) {
+                auto &dispatch = f.dispatch[gate::dispatch_index(b)];
+                dispatch = reserve(84616);
+                if (gate::up_slot(b) == 4)
+                    gate::stage::initialize_shared(dispatch, g, row("Gate.requests[3]", f.core(90)), f.core(90));
+            }
+            if (b < 80) f.packed[b] = reserve(3072);
+            const auto scratch = workspace_bytes(f, b);
+            if (scratch > ws.nbytes() - cursor) throw std::invalid_argument("short Gate/FFN workspace");
+            ws = ws.slice(0, cursor, cursor + scratch);
         } else {
             if (gate::up_slot(b)) {
                 const bool shared = gate::up_slot(b) == 4;
@@ -270,11 +296,12 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
                 }
             }
             f.local[b] = row(b < 80 ? "FFN.local.routed" : "FFN.local.shared", e);
+            if (b < 80) {
+                const uint32_t shape[] = {3072};
+                f.packed[b] = row("FFN.packed.routed", e).reshape(shape, 1);
+            }
         }
-        if (b < 80) {
-            const uint32_t shape[] = {3072};
-            f.packed[b] = row("FFN.packed.routed", e).reshape(shape, 1);
-        } else f.packed[b] = row("FFN.packed.shared", e);
+        if (b >= 80) f.packed[b] = row("FFN.packed.shared", e);
         if (f.score(b) < 8) f.selection[f.score(b)] = row("Gate.selection", g);
     }
     f.requests = {row("Gate.requests[0]", f.core(0)),    row("Gate.external_q[0]", f.core(0)),

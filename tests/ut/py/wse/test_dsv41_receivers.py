@@ -68,15 +68,43 @@ def test_reuse_requires_completion_of_both_readers():
     slot = dict(core=0, address=4096, offset=0, reserved=10560)
     values = [dict(slot, first_task=0, last_task=2), dict(slot, first_task=4, last_task=5)]
     # Tasks 1 and 2 read independently. Task 4 reuses their slot through the join at task 3.
-    bindings = [
-        dict(task=t, blocks=[dict(views=[dict(base=4096, offset=10240 if t == 2 else 0)])]) for t in (0, 1, 2, 4, 5)
-    ]
+    bindings = []
+    cores = [[], []]
+    for t in (0, 1, 2, 4, 5):
+        core = 1 if t == 1 else 0
+        view = dict(base=4096, offset=10240 if t == 2 else 0)
+        bindings.append(dict(task=t, blocks=[dict(core=core, views=[view])]))
+        cores[core].append(dict(task=t, block=0, tick=t, ready_checks=int(t == 4)))
     waits = [[], [0], [0], [1, 2], [3], [4]]
-    calendar = dict(waits=waits, bindings=bindings)
+    calendar = dict(waits=waits, bindings=bindings, cores=cores)
     audit_reuse(values, calendar)
+    # An earlier tick and a Tensor Ready check cannot prove completion on another Core.
     waits[3] = [2]
-    with pytest.raises(AssertionError, match="reuses SRAM"):
+    with pytest.raises(AssertionError, match="reuses SRAM.*before task 1 on Core 1"):
         audit_reuse(values, calendar)
+
+
+def test_reuse_follows_local_block_order():
+    from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.test_l0_l39 import audit_reuse  # noqa: PLC0415
+
+    values = [dict(core=0, address=128, offset=0, reserved=128, first_task=t, last_task=t + 1) for t in (0, 2)]
+    rows = [dict(task=t, block=0, tick=t) for t in range(4)]
+    bindings = [dict(task=t, blocks=[dict(core=0, views=[dict(base=128)])]) for t in range(4)]
+    waits = [[], [0], [], [2]]
+    calendar = dict(bindings=bindings, cores=[rows], waits=waits)
+    audit_reuse(values, calendar)
+    # The new writer must follow the old reader even when the old writer has retired.
+    calendar["cores"] = [[rows[0], rows[2], rows[1], rows[3]]]
+    with pytest.raises(AssertionError, match="reuses SRAM.*before task 1"):
+        audit_reuse(values, calendar)
+
+    # A second reader Block in the same Task needs its own completion proof.
+    bindings[1]["blocks"].append(dict(core=1, views=[dict(base=128)]))
+    calendar["cores"] = [rows, [dict(task=1, block=1, tick=1)]]
+    with pytest.raises(AssertionError, match="before task 1 on Core 1"):
+        audit_reuse(values, calendar)
+    waits[2] = [1]
+    audit_reuse(values, calendar)
 
 
 def test_nested_carrier_is_limited_to_submitted_bytes(worker):

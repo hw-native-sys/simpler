@@ -49,7 +49,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
     static_assert(External == std::size(Pools) + std::size(Columns));
-    static_assert(External + 120 <= wse::ChipArgLimits::kMaxSignatureArgs);
+    static_assert(External + 120 <= wse::ChipArgLimits::kMaxTensorArgs);
     if (root.has_error() || root.tensor_count() != External + 120 || root.scalar_count())
         throw std::invalid_argument("invalid backbone signature");
     rt_wse_bind_sram(External);
@@ -113,7 +113,10 @@ void bind_columns(const ChipTaskArgs &root, Rows &rows) {
 template <class F>
 void connect(F &f, Layer &layer, const Row &row, const Residual *previous) {
     layer.engram = row.engram;
-    bind_graph(f, row, previous, layer.output);
+    if constexpr (std::is_same_v<F, l2_c2_full::Fields> || std::is_same_v<F, c1_full::Fields> ||
+                  std::is_same_v<F, c1_reindex::Fields>)
+        bind_graph(f, row, previous, layer.output, layers::plan_scan_targets(row));
+    else bind_graph(f, row, previous, layer.output);
     const auto n = row.layer;
     if constexpr (Capture)
         if (n >= 36 && n <= 38) {

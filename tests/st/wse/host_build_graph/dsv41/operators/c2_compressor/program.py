@@ -151,15 +151,17 @@ def c2_plan(inputs):
     weights, sizes = {}, {}
     for rank, core in enumerate(cores):
         data = b"".join(encode_bf16(np.asarray(w)[:, rank * 64 : rank * 64 + 64].T) for w in (wk, wg))
-        # State ranks project into independent KG roots instead of inline scratch.
-        size = 188480 - 32768 * (rank < 8)
         if core in pools:
             data += np.asarray(gamma, "<f4").reshape(512).tobytes()
-            size += 1024
-        # The K model is packed tightly. Only its workspace starts on a 128-byte boundary.
         if core in key:
             data += key[core]
-            size = ((size + 127) & ~127) + scratch[core]
+        if inputs.get("graph_inputs"):
+            # Includes the reduction destinations and K records for this deployment role.
+            size = (285 if not core else 277 if core in key else 185) * 1024
+        else:
+            size = 188480 - 32768 * (rank < 8) + 1024 * (core in pools)
+            if core in key:
+                size = ((size + 127) & ~127) + scratch[core]
         weights[core], sizes[core] = data, size
     return weights, sizes
 

@@ -12,8 +12,8 @@
 #pragma once
 #include "layout.h"
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
-#include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
-#include "../../../../operators/indexer_qw/kernels/orchestration/orchestration.h"
+#include "../../../attention.h"
+#include "../../../index_scan.h"
 #include "../../../../operators/retrieval/kernels/orchestration/orchestration.h"
 #include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
 
@@ -66,12 +66,14 @@ inline void bind_history(Fields &f, const c1::History &history) {
 inline const auto &selection(const Fields &f) { return f.scan.headers; }
 
 template <class Row>
-inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn::Activation &output) {
+inline void bind_graph(
+    Fields &f, const Row &row, const Residual *previous, ffn::Activation &output, const layers::ScanTargets &targets
+) {
     mla_prolog::bind_graph(f.front, row, previous);
     f.index.query_cores = f.front.query_cores;
-    indexer_qw::bind_graph(f.index, row);
-    retrieval::bind_graph(f.scan, row);
-    sparse_attn::bind_graph(f.fa, row);
+    layers::bind_index_scan(f.index, row);
+    retrieval::bind_graph(f.scan, row, targets);
+    layers::bind_attention(f.fa, row);
     ffn::bind_graph(f.tail, row, output);
 }
 

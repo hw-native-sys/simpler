@@ -40,13 +40,12 @@ C++ orchestration builds the collective groups and combines roles on
 each physical core.
 
 The 2052-byte selection vectors encode one signed count and 512 signed IDs.
-Only the first `4 * (1 + min(512, visible))` bytes are writable. The short
-batch retains a protected host suffix of minus ones. The long batch writes
-the complete vector. The eight Merge roots are distinct from the local
-FA heads even when both live on the same core. The root and each FA
-receiver declare the live prefix as an output. External receivers update
-the first eight bytes of notification state and read the following pair
-and transfer metadata.
+K138 writes the first `4 * (1 + min(512, visible))` bytes. Slot 6 is an
+output on the eight root blocks, distinct from the local FA heads in
+slot 7. Each FA receiver declares the live prefix as an output. Idle
+receivers update the eight-byte notification and read the receive pair
+and transfer metadata. Standalone short layers register the remaining
+-1 suffix as Host input. Long batches write the complete vector.
 
 Each server combines its local and remote requests using their actual page
 maps. The split input views span the first through last requested physical
@@ -111,8 +110,9 @@ Each field has its own U8 allocation. An inactive reader has no page
 operand. Its slot carries a disjoint part of the local Plan that it reads.
 Full broadcasts a selection to ten local readers and candidates to fifteen
 stripes. Rescan reads the original candidate header and broadcasts only the
-new selection. The Host protects unused suffixes with -1. K138 fills any
-runtime shortfall inside its authorized prefix before publication.
+new selection. Standalone layers protect unused suffixes with -1 on the
+Host. K138 fills any runtime shortfall inside its authorized prefix before
+publication.
 
 ## Direct entry
 
@@ -132,3 +132,13 @@ The Worker owns prepared data until completion. Replay retains immutable
 inputs and resets the communication state. Rebinding invalidates the old
 batch. A replacement of the cache invalidates the old generation before
 its first write.
+
+## Resident backbone
+
+MultiLayer grants Scan its exact scratch and the candidate and selection
+targets for each generation. The Host registers complete observed headers
+as outputs. C++ initializes each new header to -1, including internal
+targets, before K138 publishes its live prefix. A rescan borrows L20
+candidates read-only and initializes only its new selection headers.
+The backbone observes only numeric roots. The long-history probe also reads selected
+first-lane replicas. The C1 chain observes all candidate and FA replicas.

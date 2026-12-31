@@ -138,7 +138,10 @@ def c1_plan(inputs):
         if core < 8:
             data += np.asarray(gamma, "<f4").tobytes() + key[core]
         weights[core] = data
-        sizes[core] = 90176 + (1152 + scratch[core] if core < 8 else 0)
+        if inputs.get("publish_layer_output"):
+            sizes[core] = (192 if not core else 171 if core < 8 else 89) * 1024
+        else:
+            sizes[core] = 90176 + (1152 + scratch[core] if core < 8 else 0)
     return weights, sizes
 
 

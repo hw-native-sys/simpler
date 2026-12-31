@@ -70,7 +70,7 @@ def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
     ):
         audit_sram(model, tmp_path / "dispatch")
         audit_receivers(tmp_path / "dispatch", model)
-        assert model.args.tensor_count() == 3096
+        assert model.args.tensor_count() == 1514
         values = read(worker, model.caches[20], "u1", (768, 320))
         table = np.array([4, 0, 3, 2, 5, 1], dtype="<u4")
 
@@ -126,7 +126,7 @@ def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
         audit_sram(model, tmp_path / "dispatch")
         audit_receivers(tmp_path / "dispatch", model)
         actual, pre, f = model.target_outputs()
-        assert model.args.tensor_count() == 2601
+        assert model.args.tensor_count() == 1255
         for step in steps[-4:]:
             current = np.concatenate(
                 [read(worker, e, "bf16", (8, 4, 64)) for e in model.endpoints(step.layer, "Combine.x")], axis=2

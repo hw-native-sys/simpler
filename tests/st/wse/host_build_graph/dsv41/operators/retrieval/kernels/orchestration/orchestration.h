@@ -120,22 +120,21 @@ decode_c1(ScanInputs &in, const ChipTaskArgs &root, unsigned first, unsigned cou
     if (first != end) throw std::invalid_argument("extra Scan fields");
 }
 
-template <class Row>
-void bind_graph(ScanInputs &in, const Row &row) {
+template <class Row, class Targets>
+void bind_graph(ScanInputs &in, const Row &row, const Targets &targets) {
     in.start = row.start;
     in.c1 = row.variant.c1();
     in.long_context = row.start == 131064;
     in.rescan = row.variant.rescan();
     in.borrow_pages = true;
-    for (unsigned o = 0; o < 120; ++o) {
-        const auto core = 30 * (o / 30) + o % 30;
+    in.workspace = targets.workspace;
+    in.candidate = targets.candidate;
+    in.roots = targets.roots;
+    in.headers = targets.headers;
+    for (unsigned o = 8; o < 120; ++o) {
         const unsigned t = 2 * (o / 30) + (o % 6) / 3, s = 5 * (o % 3) + (o % 30) / 6;
-        in.workspace[o] = row.workspace("scan", core);
         const auto active = in.c1 ? c1::rows(row.start + t + 1, s, in.rescan) > 0 : in.long_context || !s;
-        if (o >= 8 && active) in.pages[o] = row(in.c1 ? "Scan.pages.C1" : "Scan.pages.C2", core);
-        if (in.c1 && !in.rescan) in.candidate[o] = row("C1.candidate", core);
-        if (!in.c1 && !s) in.roots[t] = row("C2.root", core);
-        if (s < 10) in.headers[10 * t + s] = row(in.c1 ? "C1.fa" : "C2.fa", core);
+        if (active) in.pages[o] = row(in.c1 ? "Scan.pages.C1" : "Scan.pages.C2", o);
     }
 }
 

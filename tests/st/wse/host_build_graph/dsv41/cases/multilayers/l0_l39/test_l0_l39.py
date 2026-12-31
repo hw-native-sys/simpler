@@ -20,13 +20,22 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
+from simpler.task_interface import ArgDirection, TensorArgType
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest, profile_digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import owner_norm
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
+    LI_GROUPS,
+    expert_owners,
+    physical_core_id,
+)
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import (
+    native_span,
+    read,
+    tensor_endpoint,
+)
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.inputs import make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.golden import nrms
@@ -91,7 +100,7 @@ def _usage(ranges, capacity, reserve):
 
 
 def audit_reuse(values, calendar):
-    """Prove each overlapping reuse follows every prior user in the completion DAG."""
+    """Prove each new access follows every old Block via Task completion or local execution order."""
     ancestors = []
     for task, waits in enumerate(calendar["waits"]):
         parents = set(waits)
@@ -100,26 +109,40 @@ def audit_reuse(values, calendar):
             parents.update(ancestors[parent])
         ancestors.append(parents)
 
+    # A Core retires Blocks in row order. Neither ticks nor Tensor Ready imply remote completion.
+    positions = {}
+    for core, rows in enumerate(calendar["cores"]):
+        for index, row in enumerate(rows):
+            key = row["task"], row["block"]
+            assert key not in positions
+            positions[key] = core, index
+
     # Both QR slices retain the root base, including the scale view at byte 10240.
     accesses = {v["address"]: set() for v in values}
     for task in calendar["bindings"]:
-        for block in task["blocks"]:
+        for rank, block in enumerate(task["blocks"]):
             for view in block["views"]:
                 if view["base"] in accesses:
-                    accesses[view["base"]].add(task["task"])
+                    core, index = positions[task["task"], rank]
+                    assert core == block["core"]
+                    accesses[view["base"]].add((task["task"], core, index))
 
     slots = {}
     for v in sorted(values, key=lambda item: item["first_task"]):
         first, last = v["first_task"], v["last_task"]
         remaining = accesses[v["address"]]
-        users = {task for task in remaining if first <= task <= last}
-        assert first < last and {first, last} <= users, (v, users)
+        users = {access for access in remaining if first <= access[0] <= last}
+        assert first < last and {first, last} <= {task for task, _, _ in users}, (v, users)
         remaining.difference_update(users)
         prior = slots.setdefault(v["core"], [])
         for other, readers in prior:
             if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
-                missing = readers - ancestors[first]
-                assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
+                for task, core, index in users:
+                    for old, source, previous in readers:
+                        assert old in ancestors[task] or (source == core and previous < index), (
+                            f"Task {task} on Core {core} row {index} reuses SRAM on Core {v['core']} "
+                            f"before task {old} on Core {source} row {previous} completes"
+                        )
         prior.append((v, users))
     assert not any(accesses.values()), "receiver access outside its recorded lifetime"
 
@@ -170,6 +193,7 @@ def audit_sram(model, directory):
 
 
 def audit_receivers(directory, model):
+    _check_columns(model)
     trace = json.loads((directory / "wse_sram.json").read_bytes())
     pools = {p["core"]: p for p in trace["hbg_pools"]}
     values = trace["intermediates"]
@@ -177,7 +201,7 @@ def audit_receivers(directory, model):
     for query, kv, _ in model.projections.values():
         expected.update((c, 2048) for c in kv)
         expected.update((c, 10560) for c in query)
-        expected.update((c, 32768) for c in range(120) if c % 30 < 30 and c % 3 != 2)
+        expected.update((c, 32768) for c in range(120) if c % 3 != 2)
     assert len(values) == 184 * len(model.steps)
     assert Counter((v["core"], v["bytes"]) for v in values) == expected
     for v in values:
@@ -188,7 +212,7 @@ def audit_receivers(directory, model):
     calendar = json.loads((directory / "calendar.json").read_bytes())
     audit_reuse(values, calendar)
     _check_mla_targets(model, values, calendar)
-    _check_bindings(model, calendar)
+    _check_bindings(model, calendar, values)
     dependencies = directory / "deps.json"
     if dependencies.exists():
         check_capture(json.loads(dependencies.read_bytes()), model.steps, model.capture)
@@ -197,9 +221,48 @@ def audit_receivers(directory, model):
     return dict(count=len(values), reused=reused, peak=max(v["peak"] for v in values))
 
 
+def _check_columns(model):
+    private = (
+        "WO.",
+        "HCFFN.",
+        "QKV.",
+        "Window.shard",
+        "Combine.landing",
+        "QANorm.packet",
+        "Indexer.Post.record",
+        "Indexer.Post.wrow",
+        "Indexer.W.result",
+        "K221.gather_mask",
+        "HCQA.work",
+        "fa_result",
+        "fa_length",
+        "fa_meta",
+        "fa_mask",
+        "K.X",
+        "C2.kg",
+        "C2.records",
+        "Gate.dispatch.",
+        "FFN.packed.routed",
+        "C1.candidate",
+        "C2.fa",
+    )
+    assert not any(column.name.startswith(private) for column in model.columns)
+    assert model.args.tensor_count() == len(model.signature) == len(model.caches) + len(model.columns)
+    for slot, col in enumerate(model.columns, len(model.caches)):
+        assert model.args.tensor(slot) == col.tensor
+        assert model.args.tag(slot) == col.tag
+        if col.name == "ModelWeights":
+            assert col.tag == TensorArgType.INPUT and model.signature[slot] == ArgDirection.IN
+        elif col.name == "layer_workspace":
+            assert col.tag == TensorArgType.INOUT and model.signature[slot] == ArgDirection.INOUT
+        elif col.name in ("C2.root", "C1.fa"):
+            assert col.tag == TensorArgType.OUTPUT_EXISTING and model.signature[slot] == ArgDirection.OUT
+
+
 def _check_mla_targets(model, values, calendar):
     """Check each receiver against its writer and every reader of this generation."""
     accesses = {v["address"]: [] for v in values}
+    workspaces = {c.core: native_span(c.tensor) for c in model.columns if c.name == "layer_workspace"}
     for task in calendar["bindings"]:
         for rank, block in enumerate(task["blocks"]):
             for slot, view in enumerate(block["views"]):
@@ -234,26 +297,267 @@ def _check_mla_targets(model, values, calendar):
                     split = [(1, 0, 10240, version), (2, 10240, 320, version)]
                     expected.append(whole if step.family != "c2_full" and rank % 2 else split)
                 assert sorted(users.values()) == sorted(expected), (step.layer, core, size, users)
+                if size in (2048, 10560):
+                    # Hidden has one KV reader. QR also feeds the Indexer, which writes a smaller result.
+                    targets = [calendar["bindings"][t]["blocks"][rank]["views"][0] for t in users]
+                    (target,) = [v for v in targets if size == 2048 or v["bytes"] == 8192]
+                    base, extent = workspaces[core]
+                    assert target["base"] == base and target["offset"] % 128 == 0
+                    assert 0 < target["span"] == target["bytes"] <= extent - target["offset"]
 
 
-def _supplies_routed_rows(model, layer, block):
-    """Match an external sender that reads three ordered 1024-byte rows on its expert owner Core."""
-    row = model.rows.get((layer, "FFN.packed.routed", block["core"]))
-    if row is None:
-        return False
-    base = row.address.base
-    return [(v["base"] + v["offset"], v["bytes"]) for v in block["views"]] == [
-        (base + 1024 * slot + 256 * part, 256) for slot in range(3) for part in range(4)
-    ]
+def _check_ffn_targets(model, layer, hc, gate, combine, workspaces, regions):
+    """Match K234 writes to Gate and K136 operands on the actual receiver Cores."""
+
+    def span(view):
+        return view["base"] + view["offset"], view["bytes"]
+
+    gate_reads = {span(v) for block in gate for v in block["views"]}
+    for writer, receiver in zip(hc[:80], combine[:80], strict=True):
+        core = receiver["core"]
+        assert writer["core"] == core
+        post, hidden, coeff = writer["views"][5:8]
+        scratch, landing = receiver["views"][:2]
+        reads = {span(v) for v in receiver["views"][4:]}
+        assert span(post) in reads and span(coeff) in reads and span(hidden) in gate_reads
+        workspace = workspaces[core]
+        for view, size in ((post, 4096), (hidden, 1024), (coeff, 768), (scratch, 32768), (landing, 1024)):
+            offset = view["offset"]
+            assert view["base"] == workspace.address.base and view["span"] == view["bytes"] == size
+            assert offset % 128 == 0 and 0 <= offset <= workspace.nbytes - size
+            regions[core].append((offset, offset + size))
+    for rank, source in enumerate(model.endpoints(layer, "FFN.packed.shared", expert_owners()[80:])):
+        packed = read(model.worker, source, "u1", (8, 2, 128))
+        for half in range(2):
+            receiver = combine[2 * rank + half]
+            landing = receiver["views"][1]
+            target = workspaces[receiver["core"]].slice(landing["offset"], landing["bytes"])
+            np.testing.assert_array_equal(read(model.worker, target, "u1", (8, 128)), packed[:, half])
 
 
-def _check_bindings(model, calendar):
+def _target(block, view, size, workspaces, regions, alignment=128):
+    core = block["core"]
+    workspace = workspaces[core]
+    offset = view["offset"]
+    assert view["base"] == workspace.address.base and view["span"] == view["bytes"] == size
+    assert offset % alignment == 0 and 0 <= offset <= workspace.nbytes - size
+    regions[core].append((offset, offset + size))
+    return workspace.slice(offset, size)
+
+
+def _addr(view):
+    return view["base"] + view["offset"]
+
+
+def _norm_inputs(hc, readers, workspaces, regions):
+    inputs = {b["core"]: b["views"][1] for b in readers if b["views"][1]["bytes"] == 1024}
+    assert len(inputs) == len(hc) == 80
+    shards = []
+    for rank, block in enumerate(hc):
+        core = block["core"]
+        assert core == 30 * (rank % 4) + rank // 4
+        frame = block["views"][0]
+        view = inputs[core]
+        assert _addr(frame) <= _addr(view) <= _addr(frame) + frame["bytes"] - 1024
+        shards.append(_target(block, view, 1024, workspaces, regions, alignment=64))
+    return shards
+
+
+def _check_routed(experts, combine, workspaces, regions):
+    senders = {b["core"]: b for b in combine}
+    assert set(senders) == set(range(120))
+    external = {b["core"] for b in combine[80:]}
+    (routed_sender,) = external.intersection(expert_owners()[:80])
+    for core, writer in zip(expert_owners()[:80], experts[:80], strict=True):
+        assert writer["core"] == core
+        (packed,) = [v for v in writer["views"] if v["bytes"] == 3072]
+        source = _target(writer, packed, 3072, workspaces, regions)
+        base = source.address.base
+        slices = [(_addr(v) - base, v["bytes"]) for v in senders[core]["views"] if base <= _addr(v) < base + 3072]
+        cursor = 0
+        for offset, size in slices:
+            assert offset == cursor and size > 0
+            cursor += size
+        assert cursor == 3072
+        if core == routed_sender:
+            assert len(senders[core]["views"]) == 12
+            assert slices == [(256 * part, 256) for part in range(12)]
+
+
+def _check_window(model, layer, tasks, workspaces, regions):
+    # The local K20 writer and K221 gather read must name the same live shard.
+    (writers,) = (t["blocks"] for t in tasks if len(t["blocks"]) == 32 and len(t["blocks"][0]["views"]) == 4)
+    shards = {b["core"]: b["views"][3] for b in writers}
+    assert len(shards) == 32
+    (readers,) = (
+        t["blocks"]
+        for t in tasks
+        if len(t["blocks"]) == 120
+        and len(t["blocks"][0]["views"]) == 4
+        and _addr(t["blocks"][0]["views"][1]) == model.rows[layer, "slots", 0].address.base
+    )
+    for block in readers:
+        core = block["core"]
+        _, slots, _, source = block["views"]
+        if core % 3 != 2:
+            assert _addr(slots) == model.rows[layer, "slots", core].address.base
+            assert slots["span"] == slots["bytes"] == 32
+        else:
+            _target(block, slots, 4, workspaces, regions)
+        if core in shards:
+            shard = shards.pop(core)
+            _target(block, shard, 136, workspaces, regions)
+            assert (source["base"], source["offset"]) == (shard["base"], shard["offset"])
+            assert source["span"] == source["bytes"] == 136
+    assert not shards
+
+
+def _check_key(model, step, tasks):
+    if step.family not in ("c1_full", "c2_full"):
+        return
+    layer = step.layer
+    # The compressor publishes a prefix. K132/K250 reads the padded tile from the same root.
+    size = 1024 if layer == 20 else 512
+    for core in range(8):
+        target = model.rows[layer, "K.workspace", core]
+        views = [
+            (slot, view)
+            for t in tasks
+            for b in t["blocks"]
+            if b["core"] == core
+            for slot, view in enumerate(b["views"])
+            if _addr(view) == target.address.base
+        ]
+        assert [(slot, v["bytes"]) for slot, v in views] == [(6, size), (1, 16384)]
+        assert views[0][1]["base"] == views[1][1]["base"]
+        assert all(v["span"] == v["bytes"] <= target.nbytes for _, v in views)
+
+
+def _check_scan(tasks, scan, workspaces, regions, active):
+    post = tasks[-1]["blocks"]
+    writers = {b["core"]: b for b in post if b["views"][1]["bytes"] == 2176}
+    readers = {b["core"]: b for b in scan if b["views"][1]["bytes"] == 2176}
+    assert len(writers) == active and writers.keys() == readers.keys()
+    # K131 writes the complete weight matrix on the first active projection owner.
+    owner = next(30 * (r % 4) + r // 4 for r in range(80) if 30 * (r % 4) + r // 4 in readers)
+    (home,) = (
+        b
+        for t in tasks
+        if len(t["blocks"]) == 80
+        for b in t["blocks"]
+        if b["core"] == owner and len(b["views"]) == 8 and b["views"][5]["bytes"] == 512
+    )
+    result = home["views"][5]
+    _target(home, result, 512, workspaces, regions)
+    for core, writer in writers.items():
+        record = writer["views"][1]
+        query, row = readers[core]["views"][1:3]
+        _target(writer, record, 2176, workspaces, regions)
+        assert (_addr(query), query["bytes"]) == (_addr(record), 2176)
+        assert row["span"] == row["bytes"] == 64
+        if core == owner:
+            token = 2 * (core // 30) + (core % 6) // 3
+            assert row["base"] == result["base"] and _addr(row) == _addr(result) + 64 * token
+        else:
+            (weight,) = (v for v in writer["views"] if _addr(v) == _addr(row) and v["bytes"] == 64)
+            _target(writer, weight, 64, workspaces, regions)
+    return {b["core"]: b["views"][7] for b in scan}
+
+
+def _check_c2_roots(model, layer, scan, workspaces, regions):
+    """Match each K138 root output and its ten replicas to the published prefix."""
+    blocks = {block["core"]: block for block in scan}
+    assert len(blocks) == len(scan) == 120
+    for token, group in enumerate(LI_GROUPS):
+        core = physical_core_id(group[0])
+        block = blocks[core]
+        view = block["views"][6]
+        live = 4 * (1 + (token + 2) // 2)
+        if len(model.steps) == 40:
+            source = model.rows[layer, "C2.root", core]
+            assert (_addr(view), view["span"], view["bytes"]) == (source.address.base, live, live)
+            source = source.slice(0, live)
+        else:
+            source = _target(block, view, live, workspaces, regions)
+        expected = read(model.worker, source, "u1", (live,))
+        for owner in group[:10]:
+            receiver = blocks[physical_core_id(owner)]
+            replica = _target(receiver, receiver["views"][7], live, workspaces, regions)
+            np.testing.assert_array_equal(read(model.worker, replica, "u1", (live,)), expected)
+
+
+def _check_candidates(model, layer, scan, candidates, workspaces, regions):
+    assert len(scan) == 120
+    for block in scan:
+        core = block["core"]
+        token = 2 * (core // 30) + (core % 6) // 3
+        visible = (640 if model.long_history else 8) + token + 1
+        size = 4 * (1 + (visible + 7) // 8)
+        view = block["views"][6]
+        if layer == 20:
+            candidates[core] = _target(block, view, size, workspaces, regions)
+        source = candidates[core]
+        stripe = 5 * (core % 3) + (core % 30) // 6
+        # With two candidate blocks only stripes 7 and 14 score rows. Stripe 0 merges them.
+        if layer != 20 and not model.long_history and stripe not in (0, 7, 14):
+            assert (
+                _addr(view) + view["span"] <= source.address.base or _addr(view) >= source.address.base + source.nbytes
+            )
+            continue
+        assert view["base"] == workspaces[core].address.base
+        assert (_addr(view), view["bytes"], view["span"]) == (source.address.base, size, size)
+    assert len(candidates) == 120
+
+
+def _check_attention(model, step, heads, pack, headers, workspaces, regions):
+    assert len(heads) == 80
+    roots = []
+    for index, block in enumerate(heads):
+        token, lane = divmod(index, 10)
+        core = physical_core_id(LI_GROUPS[token][lane])
+        assert block["core"] == core
+        views = block["views"]
+        _target(block, views[2], 64, workspaces, regions, alignment=8)
+        if lane % 5 == 0:
+            roots.append(_target(block, views[7], 32768, workspaces, regions))
+        lanes = 4 if model.long_history and step.layer >= 20 else 1
+        if step.cache is not None and 1 <= lane <= lanes:
+            assert _addr(views[5]) == model.caches[step.cache].address.base
+            header = headers[step.selection][core]
+            # Static C2 skips Count. Dynamic C1 reads Count and the prefix through its own lane.
+            start = 4 if step.layer < 20 else 0
+            count = 1 + token // 2 if step.layer < 20 else 1 + (128 * lane if model.long_history else 9 + token)
+            view = views[6]
+            assert view["base"] == header["base"] and _addr(view) == _addr(header) + start
+            assert view["span"] == view["bytes"] == 4 * count <= header["bytes"] - start
+        if step.layer >= 20 and 1 <= lane - 5 <= lanes:
+            view = views[6]
+            header = headers[step.selection][core]
+            assert view["base"] == header["base"] and _addr(view) == _addr(header)
+            assert view["span"] == view["bytes"] == 4
+    assert len(pack) >= 64
+    for b, block in enumerate(pack[:64]):
+        rank = (b % 16 // 8) * 32 + (b // 16) * 8 + b % 8
+        for token, view in enumerate(block["views"][3:11]):
+            root = roots[2 * token + rank // 32]
+            assert (_addr(view), view["bytes"]) == (root.address.base + 1024 * (rank % 32), 1024)
+        assert len(block["views"][3:11]) == 8
+
+
+def _check_bindings(model, calendar, values):
     """Match actual task operands to the producer's physical row, including equal-content generations."""
 
     def addresses(block):
         return {v["base"] + v["offset"] for v in block["views"]}
 
     bindings = calendar["bindings"]
+    memory = model.worker.device_memory()
+    workspaces = {
+        c.core: tensor_endpoint(c.tensor, memory, child=0, core=c.core, device_id=model.device)
+        for c in model.columns
+        if c.name == "layer_workspace"
+    }
+    regions = defaultdict(list)
     owners = defaultdict(list)
     for task in bindings:
         for block in task["blocks"]:
@@ -262,15 +566,25 @@ def _check_bindings(model, calendar):
     previous = None
     last = -1
     captures = []
+    headers, candidates = {}, {}
+    model.norm_inputs = {}
     for step in model.steps:
         n = step.layer
         x = model.endpoints(n, "Combine.x")
         combine = min(owners[x[0].address.base])
         blocks = bindings[combine]["blocks"]
         assert len(blocks) == 120
-        # The 120-Core die has no spare sender Core: the one external routed sender runs on its expert owner.
-        (sender,) = (b for b in blocks[80:] if _supplies_routed_rows(model, n, b))
-        assert sender["core"] < 120
+        gate = min(owners[model.rows[n, "Gate.selection", 0].address.base])
+        assert last < gate - 1 < gate < combine
+        _check_ffn_targets(
+            model, n, bindings[gate - 1]["blocks"], bindings[gate]["blocks"], blocks, workspaces, regions
+        )
+        _check_routed(bindings[combine - 1]["blocks"], blocks, workspaces, regions)
+        mix0 = model.rows[0, "first.pre_mix", 0] if not n else model.rows[previous, "Combine.pre_mix", 0]
+        front = min(i for i in owners[mix0.address.base] if i > last)
+        model.norm_inputs[n] = _norm_inputs(
+            bindings[front]["blocks"], bindings[front + 1]["blocks"], workspaces, regions
+        )
         for b, ep in zip(blocks[:80], x, strict=True):
             assert b["core"] == ep.core and ep.address.base in addresses(b)
         if previous is not None:
@@ -291,25 +605,23 @@ def _check_bindings(model, calendar):
             for b, src, dst in zip(bindings[capture]["blocks"], x, feature, strict=True):
                 assert b["core"] == src.core == dst.core
                 assert addresses(b) == {src.address.base, dst.address.base}
-        if step.cache is not None:
-            # The K134 block reading each selection must reference the right generation of the same pool.
-            result = model.rows[n, "fa_result", 0]
-            fa = min(owners[result.address.base])
-            all_views = set().union(*(addresses(b) for b in bindings[fa]["blocks"]))
-            assert model.caches[step.cache].address.base in all_views
-            name = "C2.fa" if n < 20 else "C1.fa"
-            headers = {b["core"]: b["views"][6] for b in bindings[fa]["blocks"]}
-            for t in range(8):
-                for lane in range(1, 5 if model.long_history and n >= 20 else 2):
-                    c = 30 * (t // 2) + 3 * (t % 2) + 6 * lane
-                    # C2 has a fixed count and loads IDs only. C1 reads Count and the selected prefix.
-                    header = headers[c]
-                    row = model.rows[step.selection, name, c]
-                    start = 4 if n < 20 else 0
-                    count = 1 + t // 2 if n < 20 else 1 + (128 * lane if model.long_history else 9 + t)
-                    assert header["base"] + header["offset"] == row.address.base + start
-                    assert header["span"] == header["bytes"] == 4 * count <= row.nbytes - start
+        # K134 consumes the compact query and writes the sixteen WO sources.
+        (fa,) = {v["last_task"] for v in values if v["bytes"] == 32768 and front < v["first_task"] < gate}
+        _check_window(model, n, bindings[front:fa], workspaces, regions)
+        _check_key(model, step, bindings[front:fa])
+        if step.selection == n:
+            scan = bindings[fa - 1]["blocks"]
+            if n >= 20:
+                _check_candidates(model, n, scan, candidates, workspaces, regions)
+            else:
+                _check_c2_roots(model, n, scan, workspaces, regions)
+            active = 8 if n < 20 else 120 if model.long_history else 16
+            headers[n] = _check_scan(bindings[front : fa - 1], scan, workspaces, regions, active)
+        _check_attention(model, step, bindings[fa]["blocks"], bindings[fa + 1]["blocks"], headers, workspaces, regions)
         previous, last = n, combine
+    for core, ranges in regions.items():
+        ranges.sort()
+        assert all(a[1] <= b[0] for a, b in zip(ranges, ranges[1:])), core
     for tap in captures:
         assert calendar["waits"][tap] == [tap - 1]
         assert not any(tap in waits for waits in calendar["waits"])
@@ -338,7 +650,7 @@ def _matched_reference(local, step, model, inp, remote):
     with patch.object(layer_math, hc.__name__, with_owner_norm):
         _, expected = local.advance(step, inp, remote)
     ((original, norm),) = norms
-    shards = [e.slice(5248, 1024) for e in model.endpoints(step.layer, "HCQA.work")]
+    shards = model.norm_inputs[step.layer]
     actual = np.concatenate([read(model.worker, shards[i], "bf16", (8, 64)) for i in range(80)], axis=1)
     np.testing.assert_array_equal(actual, norm, err_msg=f"L{step.layer} HC Norm")
     if np.array_equal(original, norm):
@@ -374,6 +686,7 @@ def _check(step, model, expected, independent, baseline=None):
         for root, ids in zip(roots, expected["ids"], strict=True):
             header = read(model.worker, root, "<i4", (513,))
             ids_ok &= bool(header[0] == len(ids) and np.array_equal(header[1 : 1 + len(ids)], ids))
+            np.testing.assert_array_equal(header[1 + len(ids) :], -1)
     owner_errors = np.array([nrms(actual, ref) for actual, ref in zip(x, expected["x"], strict=True)])
     worst_owner = int(owner_errors.argmax())
     max_owner_nrms = float(owner_errors[worst_owner])
@@ -441,10 +754,9 @@ def test_backbone(wse_backbone_worker, st_device_ids, tmp_path):
     ):
         assert model.run.finalized
         submit.assert_called_once()
-        assert not any(column.name.startswith("WO.") for column in model.columns)
         assert (
             len(model.steps) == 40
-            and model.args.tensor_count() == 2631
+            and model.args.tensor_count() == 1289
             and not model.args.scalar_count()
             and len(model.peak_bytes) == 120
         )

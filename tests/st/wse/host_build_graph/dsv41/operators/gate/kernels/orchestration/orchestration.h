@@ -101,6 +101,17 @@ inline void check_row(const Tensor &v, unsigned core, uint32_t bytes) {
     check(v, core, bytes, alignment);
 }
 
+// The request supplies the shared token permutation once. Each Up rank owns a private dispatch frame.
+inline void initialize_shared(const Tensor &target, unsigned core, const Tensor &rows, unsigned owner) {
+    check(target, core, 84616, 128);
+    check(rows, owner, 64);
+    auto *data = reinterpret_cast<uint8_t *>(address(target));
+    const uint64_t count = 8;
+    std::memset(data, 0, target.nbytes());
+    std::memcpy(data + 84480, &count, sizeof(count));
+    std::memcpy(data + 84488, reinterpret_cast<const void *>(address(rows)), rows.nbytes());
+}
+
 struct GateTables {
     static constexpr unsigned Blocks = 120, capacity = 16;
     const Fields &f;

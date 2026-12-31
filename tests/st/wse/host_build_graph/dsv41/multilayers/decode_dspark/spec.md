@@ -82,14 +82,15 @@ a fourth graph containing the three Draft layers and their head.
 | Stage | Input and output boundary | Explicit tensors | Receiver pools | Scalars |
 | ----- | ------------------------- | ---------------: | -------------: | ------: |
 | Embedding | Eight IDs, Target table to X and pre_mix | 480 | 0 | 24 |
-| Target | Embedded boundary to X39, pre_mix39 and F | 2711 | 120 | 0 |
+| Target | Embedded boundary to X39, pre_mix39 and F | 1369 | 120 | 0 |
 | Target Head | X39 and pre_mix39 to P, h and z | 1001 | 0 | 15 |
 | Draft | New Anchor, n and F to C, layer results and scores | 4048 | 0 | 30 |
 
 Read-only weights stay separate from request data and scratch space.
-Each stage owns its bindings. The 120 receiver pools belong to the
-Target graph. Its peak includes the runtime and must fit 160 MiB per
-Core. Draft application storage must fit 158 MiB on each of 120 Cores.
+Each stage owns its bindings. With Engram enabled, Target adds 80 capture
+outputs to the 1289 backbone arguments. The runtime injects 120 receiver
+pools for 1489 tensors in total. Its peak includes the runtime and must
+fit 160 MiB per Core. Draft application storage must fit 158 MiB on each of 120 Cores.
 Cross-stage reuse requires confirmed retirement. Earlier results remain
 private if preparation, execution, validation or cleanup raises.
 

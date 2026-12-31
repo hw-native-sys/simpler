@@ -212,6 +212,7 @@ def weight_matrices(payload, *, slots=range(4)):
 
 
 COMBINE_WORKSPACE_BYTES = 32768
+RESIDENT_COMBINE_BUDGET = 33 * 1024
 ROUTED_UP = tuple(tuple(range(30 * r, 30 * r + 24)) for r in range(3))
 SHARED_UP = tuple(range(90, 120)) + tuple(30 * r + lane for r in range(3) for lane in (24, 25))
 EXPERT_UP = (*ROUTED_UP, SHARED_UP)
@@ -256,6 +257,19 @@ def tail_plan(inputs, pack_cores):
     return dict(wo=hc_ffn.wo_hc_plan(inputs, pack_cores), experts=expert_plan(inputs))
 
 
+def _backbone_expert_kib(rank, selection):
+    """Total Gate and expert budget for a co-located backbone rank."""
+    if rank % 30 == 0:
+        return 908 if rank < 90 else 825
+    if selection:
+        return 382
+    if rank in SHARED_UP:
+        return 459 if rank < 80 else 328
+    if not any(rank in group for group in ROUTED_UP):
+        return 292 if rank < 80 else 161
+    return 376 if rank < 80 else 245
+
+
 def expert_plan(inputs, placement=None):
     """Pack independent model constants by physical Core and size the two workspace slices."""
     from ..gate import program as gate  # noqa: PLC0415
@@ -268,19 +282,13 @@ def expert_plan(inputs, placement=None):
     payload = dict(
         expert_weights=inputs["expert_weights"], options=dict(seed=inputs["options"].get("expert_seed", 41112))
     )
-    model, sizes = _pack_experts(
-        payload, owners, model, sizes, 16, keep=keep, preloaded=False, dispatch_owners=gate_owners
-    )
-    if inputs.get("graph_inputs"):
-        # Backbone ranks keep dispatch and unpublished expert results in the same private arena.
-        if owners != gate_owners:
-            raise ValueError("backbone requires co-located Gate and expert ranks")
-        for rank, core in enumerate(owners):
-            sizes[core] += 6144 if rank < 80 else 4096
-            if rank % 30 == 0:
-                sizes[core] += 163840 + (512 if rank < 90 else 0)
-            if rank < 90 and rank % 30 < 24:
-                sizes[core] += 84736
+    if not inputs.get("graph_inputs"):
+        return _pack_experts(payload, owners, model, sizes, 16, keep=keep, preloaded=False, dispatch_owners=gate_owners)
+    if owners != gate_owners:
+        raise ValueError("backbone requires co-located Gate and expert ranks")
+    selection = gate.selection_cores(inputs, gate_owners)
+    _pack_experts(payload, owners, model, None, 16, keep=keep, preloaded=False)
+    sizes = {core: _backbone_expert_kib(rank, core in selection) * 1024 for rank, core in enumerate(owners)}
     return model, sizes
 
 
@@ -580,19 +588,21 @@ def prepare_draft_inputs(batch, inputs, *, placement=None):
     return binding
 
 
-def tail_graph_fields(inputs, pack_cores):
+def tail_graph_fields(inputs):
     """Return initialized rows and output owners, in the same rank order as bind_graph."""
     from ..gate import program as gate  # noqa: PLC0415
 
-    fields = hc_ffn.graph_fields(inputs, pack_cores)
+    fields = {}
     owners = expert_owners(placement=inputs.get("stage_placements", {}).get("gate"))
     names = ("requests", "external_q", "external_s") * 2 + ("requests",)
     for name, (slot, data, _) in zip(names, gate.request_columns(inputs), strict=True):
         fields[f"Gate.{name}[{slot}]"] = {owners[30 * slot]: data}
     fields["Gate.selection"] = dict.fromkeys(gate.selection_cores(inputs, owners))
-    fields["Gate.dispatch.shared"] = dict.fromkeys((owners[r] for r in EXPERT_UP[3]), gate.shared_dispatch(inputs))
     experts = expert_owners(placement=inputs.get("stage_placements", {}).get("ffn"))
-    if not inputs.get("graph_inputs"):
+    if inputs.get("graph_inputs"):
+        fields["Gate.requests[3]"] = {owners[90]: np.asarray(inputs["options"]["slot_rows"][3], "<u4").tobytes()}
+    else:
+        fields["Gate.dispatch.shared"] = dict.fromkeys((owners[r] for r in SHARED_UP), gate.shared_dispatch(inputs))
         fields["Gate.pair"] = dict.fromkeys(owners[::30][:3])
         fields["Gate.selected"] = dict(fields["Gate.pair"])
         fields["Gate.dispatch.routed"] = dict.fromkeys(owners[r] for ranks in EXPERT_UP[:3] for r in ranks)
@@ -600,7 +610,7 @@ def tail_graph_fields(inputs, pack_cores):
         fields["FFN.output.shared"] = {experts[90]: bytes(163840)}
         fields["FFN.local.routed"] = dict.fromkeys(experts[:80])
         fields["FFN.local.shared"] = dict.fromkeys(experts[80:])
-    fields["FFN.packed.routed"] = dict.fromkeys(experts[:80])
+        fields["FFN.packed.routed"] = dict.fromkeys(experts[:80])
     fields["FFN.packed.shared"] = dict.fromkeys(experts[80:])
     return fields
 
@@ -677,11 +687,12 @@ def _pack_experts(payload, owners, model, sizes, capacity, *, keep, preloaded, d
     matrices = weight_matrices(encode_weights(payload))
     for rank, core in enumerate(owners):
         pieces = [model.get(core, b"")]
-        size = 21504 + capacity * (10240 if rank % 30 == 0 else 5120)
+        if sizes is not None:
+            size = 21504 + capacity * (10240 if rank % 30 == 0 else 5120)
         for slot, members in enumerate(EXPERT_UP):
             if rank not in members:
                 continue
-            if dispatch_owners is not None and all(core != dispatch_owners[b] for b in members):
+            if sizes is not None and dispatch_owners is not None and all(core != dispatch_owners[b] for b in members):
                 size += (capacity * 5280 + 8 + 8 * capacity * keep + 63) // 64 * 64
             width = 2304 // len(members)
             start = members.index(rank) * width
@@ -690,7 +701,8 @@ def _pack_experts(payload, owners, model, sizes, capacity, *, keep, preloaded, d
                 pieces.extend(
                     [w[:, start // pack : (start + width) // pack].tobytes(), scale[start : start + width].tobytes()]
                 )
-            size += (capacity * (66 if slot == 3 else 99) + 63) // 64 * 64
+            if sizes is not None:
+                size += (capacity * (66 if slot == 3 else 99) + 63) // 64 * 64
         for slot, group in enumerate(DOWN_GROUPS):
             if rank not in group:
                 continue
@@ -701,13 +713,16 @@ def _pack_experts(payload, owners, model, sizes, capacity, *, keep, preloaded, d
             pieces.extend(
                 [w[:, start // pack : (start + width) // pack].tobytes(), scale[start : start + width].tobytes()]
             )
+            if sizes is None:
+                continue
             size += capacity * 2376
             if not preloaded and rank not in EXPERT_UP[slot]:
                 size += 192 if keep else 64
             if not keep:
                 size += width * capacity * 2
         model[core] = b"".join(pieces)
-        sizes[core] = sizes.get(core, 0) + size
+        if sizes is not None:
+            sizes[core] = sizes.get(core, 0) + size
     return model, sizes
 
 

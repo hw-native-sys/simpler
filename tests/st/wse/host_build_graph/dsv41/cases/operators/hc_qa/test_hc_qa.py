@@ -20,7 +20,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_valida
 from tests.st.wse.host_build_graph.dsv41.cases.operators.hc_qa import golden
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program
 
-# Rank zero has seven Gather children. The ready flag occupies its own cache line.
+# Rank zero has seven Gather children.
 STAT_NOTIFY_OFFSET = 71680 + 64
 GATHER_CHILDREN = 7
 

@@ -41,6 +41,7 @@ enum Mode { C2, Swa, Draft, Custom };
 using Deployment = window_cache::Deployment;
 inline constexpr unsigned QueryBytes = 100352, HiddenBytes = 4096;
 inline constexpr unsigned HiddenPayload = 2048, QrPayload = 10560, CompactPayload = 32768;
+inline constexpr unsigned ProjectedQueryBytes = 8 * 512 * sizeof(uint16_t);
 inline unsigned hc_bytes(unsigned o) { return o % 30 < 20 ? hc_qa::compact::WEIGHT_BYTES : 0; }
 inline unsigned weight_bytes(unsigned o, const Deployment &d) { return hc_bytes(o) + window_qkv::weight_bytes(d, o); }
 inline unsigned weight_bytes(unsigned o, Mode mode = C2) {
@@ -173,13 +174,9 @@ inline const auto &bind_qr(MlaInputs &front, const std::array<unsigned, 64> &cor
 inline void bind_outputs(MlaInputs &f) {
     const auto &d = f.w.deployment;
     std::array<bool, 120> seen{};
+    hc_qa::bind_outputs(f.hc, f.norm, f.qa, f.coeff);
     for (unsigned r = 0; r < 80; ++r) {
-        const auto &frame = f.hc.frame[r];
-        using namespace hc_qa::compact;
         f.residual[r] = f.hc.x[r];
-        f.norm[r] = frame.slice(0, NORM, NORM + 1024);
-        f.qa[r] = frame.slice(0, QA, QA + 20480);
-        f.coeff[r] = frame.slice(0, COEFFICIENTS, COEFFICIENTS + 768);
         f.window[r] = f.w.window[receiver_index(r)];
     }
     for (unsigned r = 0; r < 64; ++r) {
@@ -239,26 +236,34 @@ inline void bind_graph(MlaInputs &f, const Row &row, const Residual *previous) {
     configure(f, C2);
     f.managed = row.managed;
     f.w.resident_norm = true;
+    f.w.byte_slots = true;
     f.w.compensated = row.variant.compensated_query();
     auto &d = f.w.deployment;
     auto owner = [](unsigned core) {
         if (core >= 120) throw std::invalid_argument("invalid graph core");
         return 30 * (core / 30) + core % 30;
     };
+    std::array<unsigned, 120> ends{};
+    auto take = [&](unsigned o, unsigned bytes) {
+        const auto &ws = f.workspace.at(o);
+        const unsigned start = (ends[o] + 127u) & ~127u;
+        if (start > ws.nbytes() || bytes > ws.nbytes() - start) throw std::invalid_argument("short MLA workspace");
+        ends[o] = start + bytes;
+        return ws.slice(0, start, ends[o]);
+    };
     for (unsigned o = 0; o < 120; ++o) {
         auto c = d.cores[o];
         f.models[o] = row.model("mla", c);
         f.workspace[o] = row.workspace("mla", c);
-        if (o % 3 == 2) f.w.mask[o / 3] = row("K221.gather_mask", c);
+        ends[o] = workspace_bytes(o);
+        if (ends[o] > f.workspace[o].nbytes()) throw std::invalid_argument("short MLA workspace");
+        if (!window_cache::receiver(o % 30)) f.w.mask[o / 3] = take(o, sizeof(uint32_t));
     }
     for (unsigned r = 0; r < 80; ++r) {
         const auto c = f.hc.cores[r];
-        f.hc.frame[r] = row("HCQA.work", c);
-        if constexpr (Row::managed) {
-            const auto o = owner(c), start = workspace_bytes(o);
-            if (f.workspace[o].nbytes() != start + 256) throw std::invalid_argument("invalid MLA packet budget");
-            f.w.packet[r] = f.workspace[o].slice(0, start, start + 132);
-        } else f.w.packet[r] = row("QANorm.packet", c);
+        f.hc.frame[r] = take(owner(c), hc_qa::compact::FRAME_BYTES);
+        if constexpr (Row::managed) f.w.packet[r] = take(owner(c), 132);
+        else f.w.packet[r] = row("QANorm.packet", c);
         const auto j = receiver_index(r), receiver = d.cores[receiver_owner(j)];
         f.w.window[j] = row("Window", receiver);
         f.w.slots[j] = row("slots", receiver);
@@ -273,13 +278,14 @@ inline void bind_graph(MlaInputs &f, const Row &row, const Residual *previous) {
         if (!f.managed) f.hidden[r] = row("MLA.hidden", row.kv[r]);
     }
     for (unsigned r = 0; r < 64; ++r) {
-        f.w.query[d.query_index(r)] = row("QKV.query", row.query[r]);
+        // K17/K137 write BF16 bytes. K216 reads the physical source offsets from its gather table.
+        f.w.query[d.query_index(r)] = take(d.query[r], ProjectedQueryBytes);
         f.w.rotation[d.rotation_index(r)] = row("rotation", row.query[r]);
     }
     for (unsigned r = 0; r < 40; ++r) {
-        f.w.kv[d.kv_index(r)] = row("QKV.kv", row.kv[r]);
+        f.w.kv[d.kv_index(r)] = take(d.kv[r], window_qkv::L::CommOffset + window_qkv::L::KV_WORKSPACE_BYTES);
         if (r < 32) {
-            f.w.shard[d.shard_index(r)] = row("Window.shard", row.kv[r]);
+            f.w.shard[d.shard_index(r)] = take(d.kv[r], window_cache::layout::ShardBytes);
             f.w.rotation[24 * (r % 4) + 16 + d.shard_index(r) % 8] = row("rotation", row.kv[r]);
         }
     }
@@ -679,7 +685,7 @@ inline void detail::QrPlan::broadcast() {
 namespace detail {
 struct QueryPlan {
     static constexpr unsigned Targets = 80, Sources = 64, N = 120;
-    static constexpr uint32_t GatherPayload = 8192u, A2APayload = 4096u, BcastPayload = CompactPayload;
+    static constexpr uint32_t GatherPayload = ProjectedQueryBytes, A2APayload = 4096u, BcastPayload = CompactPayload;
     static constexpr uint32_t Buf0Off = 0u, Buf1Off = Buf0Off + 32768u, Buf2Off = Buf1Off + 32768u;
     static constexpr uint32_t BufScrOff = Buf1Off, MetaBase = Buf2Off + 32768u, MetaBytes = 1472u, MinWs = 100352u;
     static constexpr uint32_t GatherNotifyOff = MetaBase + 0u, A2ANotifyOff = MetaBase + 64u,
