@@ -59,10 +59,12 @@ public:
         return generation_;
     }
 
-    bool has_cached_launch_state() const {
+    std::shared_ptr<const CachedAicpuLaunchState> cached_launch_state() const {
         std::lock_guard<std::mutex> lock(mutex_);
-        return launch_state_ != nullptr;
+        return launch_state_;
     }
+
+    bool has_cached_launch_state() const { return cached_launch_state() != nullptr; }
 
     bool has_cached_topology() const {
         std::lock_guard<std::mutex> lock(mutex_);

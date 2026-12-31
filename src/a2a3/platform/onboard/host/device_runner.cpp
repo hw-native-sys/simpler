@@ -1788,9 +1788,15 @@ int DeviceRunner::init_chip_swimlane(
         return mem_alloc_.free(dev_ptr);
     };
 
+    auto frequency = [this] {
+        simpler::dfx::FrequencyCpus cpus{};
+        for (const auto &cpu : aicpu_topology_)
+            cpus.add(cpu.cpu_id, cpu.cpu_id);
+        return frequency_reader(cpus);
+    };
     int rc = chip_swimlane_collector_.initialize(
         num_aicore, aicpu_thread_num, device_id, chip_swimlane_level, alloc_cb, register_cb, free_cb,
-        unregister_collector_memory
+        unregister_collector_memory, frequency
     );
     if (rc != 0) {
         return rc;

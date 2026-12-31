@@ -47,6 +47,7 @@
 #include "context_preparation.h"
 #include "callable.h"
 #include "fixture.h"
+#include "profiler_test_allocator.h"
 #include "device_runner.h"
 #include "host_log.h"
 #include "executor_elf.h"
@@ -643,6 +644,189 @@ public:
     }
 };
 }  // namespace
+
+class FrequencyRunner : public Runner {
+public:
+    using DeviceRunnerBase::bind_dfx_execution;
+    using DeviceRunnerBase::chip_swimlane_collector_;
+    using DeviceRunnerBase::dfx_execution_;
+    using DeviceRunnerBase::frequency_reader;
+    using DeviceRunnerBase::mem_alloc_;
+    using DeviceRunnerBase::open_dfx_execution;
+
+    int abandon_after_reset() {
+        EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        begin_fatal_close();
+        device_health_.retire_generation();
+        native_admission_transport::release_provider_state();
+        return abandon_common_after_device_failure();
+    }
+};
+
+TEST_F(NativeAdmissionTest, EndQueueAndCoreSwimlaneTakePriorityOverTheOptionalFrequencyRing) {
+    FrequencyRunner runner;
+    auto &collector = runner.chip_swimlane_collector_;
+    simpler::dfx::FrequencyCpus cpus{};
+    cpus.add(3, 2);
+    cpus.add(4, 3);
+    // The queue and either ring fit. Core Swimlane commits its backing
+    // between binding the END queue and opening the execution.
+    const auto initial = control().bytes;
+    constexpr size_t core_bytes = sizeof(simpler::dfx::FrequencyRing);
+    control().ceiling = initial + sizeof(DfxExecutionEndQueue) + core_bytes;
+    auto release = [](void *ptr) {
+        std::free(ptr);
+        return 0;
+    };
+    ASSERT_EQ(
+        collector.initialize(
+            1, 1, 0, ChipSwimlaneLevel::TASK_TIMING, profiler_test_calloc, nullptr, release, nullptr,
+            [&] {
+                return runner.frequency_reader(cpus);
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(control().bytes, initial);
+    KernelArgs args{};
+    constexpr auto features =
+        dfx_feature_bit(DfxExecutionFeature::ChipSwimlane) | dfx_feature_bit(DfxExecutionFeature::CoreSwimlane);
+    control().fail_allocation = control().allocations + 1;
+    EXPECT_NE(runner.bind_dfx_execution(args, features), 0);
+    EXPECT_EQ(control().bytes, initial);
+    control().fail_allocation = 0;
+    ASSERT_EQ(runner.bind_dfx_execution(args, features), 0);
+    EXPECT_NE(args.dfx_execution_control, 0u);
+    EXPECT_EQ(control().bytes, initial + sizeof(DfxExecutionEndQueue));
+    auto *core = runner.mem_alloc_.alloc(core_bytes);
+    EXPECT_NE(core, nullptr);
+    const auto attempts = control().allocations;
+    EXPECT_EQ(runner.open_dfx_execution(args), 0);
+    EXPECT_EQ(control().allocations, attempts + 1);
+    EXPECT_EQ(control().bytes, control().ceiling);
+    auto *header = get_chip_swimlane_header(collector.get_chip_swimlane_setup_device_ptr());
+    EXPECT_EQ(header->frequency_ring, 0u);
+    runner.dfx_execution_.cancel(args.dfx_recording_key);
+    if (core) EXPECT_EQ(runner.mem_alloc_.free(core), 0);
+    // An ordinary retry cannot change the ring of an already open collector.
+    EXPECT_EQ(runner.open_dfx_execution(args), 0);
+    EXPECT_EQ(header->frequency_ring, 0u);
+    runner.dfx_execution_.cancel(args.dfx_recording_key);
+    EXPECT_EQ(collector.finalize(nullptr, release), 0);
+    EXPECT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, FrequencyRingRollbackAndReusePreserveTheProgramBudget) {
+    FrequencyRunner runner;
+    simpler::dfx::FrequencyCpus cpus{};
+    const auto before = control().bytes;
+    EXPECT_EQ(runner.frequency_reader(cpus).ring, nullptr);
+    cpus.add(3, 2);
+    cpus.add(4, 3);
+    control().fail_allocation = control().allocations + 1;
+    EXPECT_EQ(runner.frequency_reader(cpus).ring, nullptr);
+    control().fail_allocation = 0;
+    control().copy_rc = -871;
+    EXPECT_EQ(runner.frequency_reader(cpus).ring, nullptr);
+    EXPECT_EQ(control().bytes, before);
+    control().copy_rc = 0;
+
+    auto reader = runner.frequency_reader(cpus);
+    ASSERT_NE(reader.ring, nullptr);
+    EXPECT_EQ(reader.ring->cursor, 0u);
+    simpler::dfx::FrequencyCpus published{};
+    ASSERT_EQ(reader.copy(&published, &reader.ring->cpus, sizeof(published)), 0);
+    EXPECT_EQ(std::memcmp(&published, &cpus, sizeof(cpus)), 0);
+    const auto allocations = control().allocations;
+    EXPECT_EQ(runner.frequency_reader(cpus).ring, reader.ring);
+    EXPECT_EQ(control().allocations, allocations);
+    EXPECT_EQ(control().capture_mode_exchanges, 0u);
+    EXPECT_EQ(runner.finalize(), 0);
+}
+
+TEST_F(NativeAdmissionTest, FrequencyRingReleaseRetriesTheSameBlockUntilSuccess) {
+    FrequencyRunner runner;
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
+    simpler::dfx::FrequencyCpus cpus{};
+    cpus.add(3, 2);
+    const auto reader = runner.frequency_reader(cpus);
+    ASSERT_NE(reader.ring, nullptr);
+    auto &c = control();
+    c.selected_free = const_cast<simpler::dfx::FrequencyRing *>(reader.ring);
+    c.selected_free_rc = -827;
+    for (unsigned attempt = 1; attempt <= 2; ++attempt) {
+        EXPECT_EQ(runner.finalize(), -827);
+        EXPECT_EQ(c.selected_free_attempts, attempt);
+        EXPECT_TRUE(runner.mem_alloc_.tracks_allocation(c.selected_free));
+    }
+    c.selected_free_rc = 0;
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_EQ(c.selected_free_attempts, 3u);
+}
+
+TEST_F(NativeAdmissionTest, FrequencyRingFailedRollbackNeverPublishesPartialStorage) {
+    for (bool allocation_error : {false, true}) {
+        SCOPED_TRACE(allocation_error);
+        FrequencyRunner runner;
+        simpler::dfx::FrequencyCpus cpus{};
+        cpus.add(3, 2);
+        auto &c = control();
+        c.allocation_failure_with_storage = allocation_error;
+        c.fail_allocation = allocation_error ? c.allocations + 1 : 0;
+        c.copy_rc = allocation_error ? 0 : -871;
+        c.free_rc = -827;
+        const auto attempts = c.allocations;
+        EXPECT_EQ(runner.frequency_reader(cpus).ring, nullptr);
+        c.copy_rc = 0;
+        EXPECT_EQ(runner.frequency_reader(cpus).ring, nullptr);
+        EXPECT_EQ(c.allocations, attempts + 1);
+        EXPECT_EQ(runner.finalize(), -827);
+        c.free_rc = 0;
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(c.bytes, 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, FrequencyRingAbandonedAfterResetNeverCallsFree) {
+    FrequencyRunner runner;
+    simpler::dfx::FrequencyCpus cpus{};
+    cpus.add(3, 2);
+    const auto reader = runner.frequency_reader(cpus);
+    ASSERT_NE(reader.ring, nullptr);
+    control().selected_free = const_cast<simpler::dfx::FrequencyRing *>(reader.ring);
+    EXPECT_EQ(runner.abandon_after_reset(), 0);
+    EXPECT_EQ(control().selected_free_attempts, 0u);
+}
+
+TEST_F(NativeAdmissionTest, FrequencyDownloadRestoresKernelCaptureModeEvenOnCopyFailure) {
+    FrequencyRunner runner;
+    ASSERT_EQ(runner.latch_test_kernel(), 0);
+    simpler::dfx::FrequencyCpus cpus{};
+    cpus.add(3, 2);
+    cpus.add(4, 3);
+    const auto reader = runner.frequency_reader(cpus);
+    ASSERT_NE(reader.ring, nullptr);
+    uint64_t cursor = 42;
+    auto download = [&] {
+        return reader.copy(&cursor, &reader.ring->cursor, sizeof(cursor));
+    };
+    const auto copies = control().d2h_calls;
+    control().fail_capture_mode_exchange = 1;
+    EXPECT_EQ(download(), -872);
+    EXPECT_EQ(control().d2h_calls, copies);
+    control().copy_rc = -871;
+    EXPECT_EQ(download(), -871);
+    EXPECT_EQ(control().capture_mode_exchanges, 3u);
+    control().copy_rc = 0;
+    EXPECT_EQ(download(), 0);
+    EXPECT_EQ(cursor, 0u);
+    EXPECT_EQ(control().capture_mode_exchanges, 5u);
+    auto mode = ACL_MODEL_RI_CAPTURE_MODE_GLOBAL;
+    ASSERT_EQ(aclmdlRICaptureThreadExchangeMode(&mode), 0);
+    EXPECT_EQ(mode, ACL_MODEL_RI_CAPTURE_MODE_GLOBAL);
+    EXPECT_EQ(runner.finalize(), 0);
+}
 
 TEST_F(NativeAdmissionTest, ExecutionGateStreamRefusalOwnsNoDeviceResources) {
     control().fail_stream_create = 1;

@@ -131,7 +131,7 @@ backward-compatible with the old boolean behavior).
 | Level | Collects | Notes |
 | ----- | -------- | ----- |
 | 0 | Nothing (disabled) | Default when flag is absent |
-| 1 | AICore timing only (start_time_us/end_time_us/task_id/func_id/core_type) | No Scheduler timestamps |
+| 1 | AICore timing and optional AI Core frequency samples | No Scheduler timestamps |
 | 2 | + Scheduler per-task dispatch_time_us, finish_time_us | Producer is identified as `aicpu` or `aicore` |
 | 3 | + scheduler phases (`scheduler_records`) | Does not enable orchestrator collection; an independently enabled HBG Host pool can still export Host records |
 | 4 | + orchestrator phases (Host for HBG, AICPU for TMR) | Full collection |
@@ -140,6 +140,54 @@ L1 groups worker lanes by core type, with AIC first and AIV second.
 Each type is numbered from zero using the complete captured core list, so idle
 cores keep their indices. A 32-AIC, 64-AIV capture shows active lanes from
 `AIC0`–`AIC31` followed by `AIV0`–`AIV63`. Task details retain the global worker ID.
+
+#### AI Core frequency sampling
+
+On A3 and A5 hardware, levels 1–4 request one AI Core frequency sample
+per millisecond. On each launch, the filter gate assigns the schedulers
+and orchestrator first. It then selects at most one remaining callback
+on an unused physical AICPU core. This excludes SMT siblings of active
+cores. If no such callback exists or the gate cannot verify placement,
+the launch skips sampling. Simulation and level 0 also skip sampling.
+
+The sampler reads `MODULE_TYPE_AICORE` / `INFO_TYPE_CURRENT_FREQ` on
+the device. Each value is a device-wide reading in MHz. The optional
+`soc_frequency` object in `chip_swimlane_records.json` stores `period_ns`
+and `aicore_mhz` pairs of `[device_cycle, MHz]`. The timestamp is the
+midpoint of the device counter readings around the query. Use these
+cycles for timing because the actual interval can exceed the target.
+
+The selected callback polls the hardware counter until all schedulers
+and the orchestrator finish. It skips missed deadlines and stops if it
+detects migration to another CPU. The sampler publishes its range
+before the runtime writes END. Runs share a ring, but no samples are
+taken between launches.
+
+HAL queries are synchronous and have no sampler-side timeout. An
+in-flight query must return before the sampler can finish its callback.
+A blocked query holds up END and the next launch, and can cause the
+current launch to hit the device operation timeout. The 1 ms target
+does not bound this delay. At INFO level, the device log records the
+execution sequence and either the reason for skipping sampling or the
+sampler CPU, query count, valid point count and longest HAL query in
+device counter ticks (`max_hal_ticks`).
+
+The converter places the AI Core counter in Worker View without
+changing the Chip, Host or multi-Rank timeline origin. It omits points
+outside the execution interval `[start_cycle, end_cycle)` or before the
+display origin. When the end cycle is unavailable, it applies only the
+lower bounds.
+On an uncalibrated HBG timeline, the converter also clips device samples
+at the start of the device segment so they cannot appear during Host
+orchestration.
+Recorded windows without AI Core tasks use a separate `soc_frequency`
+lane when samples remain.
+
+A short run can have no visible points. Failed queries and overwritten
+points leave gaps. The converter never fills them with zero or an
+estimate. If a raw pair is malformed or the cycles do not increase
+strictly, the converter ignores that file's entire optional series and
+still renders its tasks.
 
 For a native L1 or L2 Perfetto file, install `perfetto==0.59.1` and run
 `python -m simpler_setup.tools.swimlane_converter chip_swimlane_records.json -o graph.pftrace`.
@@ -364,7 +412,7 @@ scheduler phase records only at level >= 3, and orchestrator phase
 records only at level >= 4.
 
 The JSON output `"chip_swimlane_level"` field is the captured perf_level:
-`1` = AICore timing only, `2` = +Scheduler per-task dispatch/finish,
+`1` = AICore timing and optional AI Core frequency, `2` = +Scheduler per-task dispatch/finish,
 `3` = +scheduler phases, `4` = +orchestrator phases.
 
 Chip-swimlane collection is disabled when `--rounds > 1` so benchmark
@@ -1396,18 +1444,17 @@ Use this when:
 - A workload is so large that the dep_gen replay validation gate
   would dominate the swimlane run time.
 
-**Low-distortion workflow (minimal capture, names recovered
-offline):** When you want the least possible perturbation — skip the
-`dep_gen` replay overhead on the measured run, and/or use a low
-swimlane perf_level (e.g. level 1, AICore timing only) — run the perf
-capture *without* `--enable-dep-gen`. The resulting trace has no arrows.
+**Recover task names offline.** Use level 1 without `--enable-dep-gen`
+to omit scheduler timestamps and dependency replay. This capture still
+includes frequency polling on supported hardware. For baseline timing,
+run separately with chip swimlane disabled. The resulting trace has no arrows.
 Tasks without captured kernel IDs show `task(<task-id>)`. To recover names and
 arrows afterward, take a `deps.json` from a separate `dep_gen` capture
 of the same topology, drop it next to your `chip_swimlane_records.json`
 (or point `--deps-json` at it), and re-run the converter:
 
 ```bash
-# Low-overhead perf run — no dep_gen, low level.
+# Capture task timings and available frequency samples without dep_gen.
 python test_my_case.py --platform a2a3 --enable-chip-swimlane 1
 
 # Separately (once per topology), capture the graph.
@@ -1914,7 +1961,29 @@ chip swimlane is opt-in and zero-overhead when disabled — without
 `--enable-chip-swimlane` neither host nor device allocates the L2
 perf shared region and the timing-write code paths are skipped.
 
-When enabled, the dominant per-task overhead is:
+During execution, the sampler reuses a launched AICPU thread and
+busy-polls the counter between HAL queries. The device ring holds
+65,536 points (1 MiB plus 128 bytes of metadata), covering about
+65.5 seconds of active sampling at the target period. The runtime
+allocates this optional ring after the required collector pools,
+terminal banks, END queue and any requested Core Swimlane storage for
+that launch. A ring allocated on an earlier run stays resident until
+Worker teardown. If the writer falls behind, it exports only the points
+that have not been overwritten.
+
+The replay and sealed-run writers share the existing 1 MiB scratch
+allowance. A full frequency window leaves the budget for execution
+receipts unchanged. Failure to allocate, clear or upload the ring logs a
+warning. The collector skips sampling until a collector rebuild or Worker
+reinitialization. Ordinary runs and replays do not retry setup. If an A5
+ring address upload fails, the Worker retains the allocation for reuse
+on a rebuild and releases it at teardown. A failed free during rollback
+or teardown retains the address for retry without exposing partial
+storage to the collector. After a confirmed device reset, the Worker
+discards the address without another device call. The shutdown summary counts
+windows with no samples, failed reads or validation, and overwritten points.
+
+The per-task overhead includes the following operations.
 
 - `get_sys_cnt()` reads at task start / end on AICore.
 - Two cache-line writes into the WIP slot.

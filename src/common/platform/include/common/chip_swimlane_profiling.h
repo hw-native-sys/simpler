@@ -661,6 +661,7 @@ struct ChipSwimlaneDataHeader {
      * yet initialized.
      */
     uint32_t handoff_schema;
+    uint64_t frequency_ring;  // Optional Chip-owned AI Core samples in GM.
 
 } __attribute__((aligned(64)));
 
@@ -688,6 +689,13 @@ static_assert(
         offsetof(ChipSwimlaneDataHeader, num_phase_cores) + sizeof(uint32_t),
     "ChipSwimlaneDataHeader: core_to_thread[] must follow num_phase_cores"
 );
+static_assert(
+    offsetof(ChipSwimlaneDataHeader, frequency_ring) ==
+        ((offsetof(ChipSwimlaneDataHeader, handoff_schema) + sizeof(uint32_t) + 7) & ~size_t{7}),
+    "ChipSwimlaneDataHeader::frequency_ring offset drift"
+);
+static_assert(__is_trivially_copyable(ChipSwimlaneDataHeader), "ChipSwimlaneDataHeader must be memcpy-able");
+static_assert(__is_standard_layout(ChipSwimlaneDataHeader), "ChipSwimlaneDataHeader must be standard-layout");
 static_assert(sizeof(ChipSwimlaneDataHeader) % 64 == 0, "ChipSwimlaneDataHeader must be 64-byte aligned");
 
 // =============================================================================

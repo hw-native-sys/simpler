@@ -2185,8 +2185,17 @@ int DeviceRunner::init_chip_swimlane(
     auto free_cb = [this](void *dev_ptr) -> int {
         return mem_alloc_.free(dev_ptr);
     };
+    auto frequency = [this] {
+        simpler::dfx::FrequencyCpus cpus{};
+        if (auto state = aicpu_launch_state_cache_.cached_launch_state()) {
+            for (const auto &cpu : state->topology.os_schedulable_cpus)
+                cpus.add(cpu.cpu_id, cpu.phy_cpu_id);
+        }
+        return frequency_reader(cpus);
+    };
     int rc = chip_swimlane_collector_.initialize(
-        num_aicore, aicpu_thread_num, device_id, chip_swimlane_level, alloc_cb, /*register_cb=*/nullptr, free_cb
+        num_aicore, aicpu_thread_num, device_id, chip_swimlane_level, alloc_cb, /*register_cb=*/nullptr, free_cb,
+        nullptr, frequency
     );
     if (rc == 0) {
         kernel_args.args.chip_swimlane_data_base =

@@ -47,6 +47,7 @@
 #include "common/chip_swimlane_extension.h"
 #include "common/chip_swimlane_profiling.h"
 #include "host/chip_swimlane_runs.h"
+#include "host/soc_frequency.h"
 #include "host/host_phase_records.h"
 #include "host/dfx_execution_publish.h"
 #include "host/dfx_execution_service.h"
@@ -521,8 +522,17 @@ public:
     int initialize(
         int num_aicore, int aicpu_thread_num, int device_id, ChipSwimlaneLevel chip_swimlane_level,
         const ChipSwimlaneAllocCallback &alloc_cb, ChipSwimlaneRegisterCallback register_cb,
-        const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb = nullptr
+        const ChipSwimlaneFreeCallback &free_cb, ChipSwimlaneUnregisterCallback unregister_cb = nullptr,
+        std::function<simpler::dfx::FrequencyReader()> frequency = {}
     );
+
+    // Bind the optional ring only after every enabled collector has its required backing.
+    void bind_frequency() {
+        if (!frequency_export_.open) return;
+        // Use A3's registered Host view or upload just the GM field on A5.
+        auto *base = copy_to_device_ ? perf_shared_mem_dev_ : shm_host_;
+        frequency_export_.bind(get_chip_swimlane_header(base)->frequency_ring, copy_to_device_, device_id_);
+    }
 
     /**
      * Open a host collection window: clear previous export records, counters
@@ -1289,12 +1299,9 @@ public:
     /**
      * Write `<output_prefix>/chip_swimlane_records.json` from sealed data.
      *
-     * Static so that the writer reads no collector state at all: the JSON is a
-     * function of the sealed run and of nothing else.
-     *
      * @return 0 on success, error code on failure
      */
-    static int write_swimlane_json(const RunExport &data);
+    static int write_swimlane_json(const RunExport &data, simpler::dfx::FrequencyExport *sampling = nullptr);
 
     /**
      * @return Per-core ChipSwimlaneAicpuTaskRecord vectors (indexed by core_index). For tests.
@@ -2247,6 +2254,7 @@ private:
     // the collector's finalize calls after `stop()` has joined every reader.
     std::atomic<bool> release_deferred_{false};
     simpler::dfx::runs::HostBudget host_budget_;
+    simpler::dfx::FrequencyExport frequency_export_;
     simpler::dfx::runs::ErrorSummary run_errors_;
     std::atomic<uint64_t> close_watermark_{0};
     std::atomic<uint64_t> late_after_seal_{0};
