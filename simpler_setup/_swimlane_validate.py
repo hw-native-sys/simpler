@@ -6,18 +6,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Shared chip_swimlane post-case validation.
+"""Validate TMR chip swimlane captures and cross-check the analysis tools.
 
-The vector_example and paged_attention swimlane tests run the same capture →
-tool smoke → differential gate sequence; the only difference between them is
-the workload itself. The helpers below are workload-agnostic so each test
-file owns only its CALLABLE + cases.
-
-The differential gate is the load-bearing assertion: it parses the script's
-printed Pop / Fanout / Fanin totals and cross-checks them against an oracle
-computed straight from the raw artifacts. The paged_attention test exercises
-the per-task dedup branch in ``compute_dag_stats_from_deps`` because mixed
-AIC+AIV tasks produce multiple perf rows per ``task_id``.
+The vector and chained MIX workloads share the same capture format. MIX
+emits multiple perf rows per task, so the independent edge counts must
+deduplicate task IDs before comparing the tool's fanout and fanin totals.
 """
 
 from __future__ import annotations
@@ -48,9 +41,18 @@ _REQUIRED_TASK_FIELDS = (
 )
 
 
-def validate_perf_artifact(case_label: str, *, since: float, expected_task_count: int | None = None) -> None:
-    """Locate this invocation's output dir for ``case_label`` and run the full
-    capture-→-tools-→-differential sequence.
+def validate_perf_artifact(
+    case_label: str,
+    *,
+    since: float,
+    expected_level: int,
+    expect_deps: bool,
+    expected_task_count: int | None = None,
+    require_core_owners: bool = False,
+    expected_complete_finishes: int | None = None,
+    required_sched_phases: tuple[str, ...] = (),
+) -> None:
+    """Validate the capture and run the tools supported by its effective options.
 
     Args:
         case_label: full SceneTest case label (``f"{cls_name}_{case_name}"``)
@@ -60,9 +62,18 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
             would also match stale dirs from prior runs/sessions with the same
             label, letting their artifacts stand in for a missing current-run
             output and mask a capture regression.
+        expected_level: requested capture level, checked before selecting level-specific assertions.
+        expect_deps: require the DAG when dependency capture was enabled.
         expected_task_count: when provided, assert ``len(tasks) == N``.
             Workloads whose task count varies with sim/onboard timing should
             leave this ``None`` and rely on the differential gate.
+        require_core_owners: check scheduler ownership of every active core
+            when the capture includes the core-to-thread map (level 3 or higher).
+        expected_complete_finishes: when provided, assert the sum of
+            Complete-phase ``tasks_processed`` values. This is a FIN/retire
+            count, so an SPMD workload can exceed its logical task count.
+        required_sched_phases: scheduler phases that must each carry positive
+            ``tasks_processed`` work in this capture.
     """
     safe_label = _sanitize_for_filename(case_label)
     matches = [p for p in _outputs_dir().glob(f"{safe_label}_*") if p.stat().st_mtime >= since]
@@ -79,6 +90,7 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
     data = read_perf_data(perf)
     level = data.get("chip_swimlane_level")
     assert level in (1, 2, 3, 4), f"unexpected chip_swimlane_level: {level}"
+    assert level == expected_level, f"expected chip_swimlane_level {expected_level}, got {level} under {perf}"
     collection = raw["metadata"]["collection"]
     end = collection["execution_end"]
     assert "run_epoch" not in collection and end["sequence"] > 0, collection
@@ -93,7 +105,7 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
         scheduler_rows = raw["scheduler_tasks"]["records"]
         assert scheduler_rows and all(len(row) == 4 for row in scheduler_rows)
         assert all(end["start_cycle"] <= row[2] <= row[3] <= end["end_cycle"] for row in scheduler_rows), end
-    if level >= 3:
+    if require_core_owners and level >= 3:
         # The exported table can include unused platform slots past the active cores.
         num_cores = raw["metadata"]["num_cores"]
         owners = data["core_to_thread"]
@@ -107,6 +119,28 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
         assert len(tasks) == expected_task_count, (
             f"got {len(tasks)} perf records, expected {expected_task_count} under {perf}"
         )
+    # Scheduler phases (including Complete and Release) are only recorded at level 3 and above.
+    if level < 3:
+        expected_complete_finishes = None
+        required_sched_phases = ()
+    if expected_complete_finishes is not None:
+        complete_finishes = sum(
+            int(record.get("tasks_processed", 0))
+            for thread_records in data.get("scheduler_records", [])
+            for record in thread_records
+            if record.get("phase") == "complete"
+        )
+        assert complete_finishes == expected_complete_finishes, (
+            f"got {complete_finishes} Complete FINs, expected {expected_complete_finishes} under {perf}"
+        )
+    for phase in required_sched_phases:
+        phase_work = sum(
+            int(record.get("tasks_processed", 0))
+            for thread_records in data.get("scheduler_records", [])
+            for record in thread_records
+            if record.get("phase") == phase
+        )
+        assert phase_work > 0, f"scheduler phase {phase!r} carried no work under {perf}"
     # Spot-check a single record's required fields — guards against drift in
     # the swimlane schema that swimlane_converter.py / deps_viewer.py rely on.
     first = tasks[0]
@@ -129,6 +163,9 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
         check=True,
         timeout=60,
     )
+
+    if not expect_deps:
+        return
 
     # ---- Tool smoke: sched_overhead_analysis ----
     # pop_hit / pop_miss come from the dispatch-phase extras the runtime writes
@@ -156,10 +193,14 @@ def validate_perf_artifact(case_label: str, *, since: float, expected_task_count
         f"that the tool was invoked wrongly. Grep the step's output for 'count mismatch' / 'silent_loss' to "
         f"see what the collector lost."
     )
+    if level < 2:  # No dispatch timings for scheduler analysis.
+        return
     sched_cmd += ["--deps-json", str(deps_sibling)]
     result = subprocess.run(sched_cmd, check=True, timeout=120, capture_output=True, text=True)
     for header in ("Part 1:", "Part 2:", "Part 5:", "Part 6:"):
         assert header in result.stdout, f"sched_overhead missing section header '{header}'\nstdout:\n{result.stdout}"
+    if level < 3:  # Level 2 has task timings but no scheduler loop or phase counters.
+        return
     # Bad pattern: AICPU didn't capture real cycle counters → tool "succeeds"
     # but every metric is 0. Match the loop-iteration line printed unconditionally
     # in Part 6 and assert its value is non-zero (reported in ns now).

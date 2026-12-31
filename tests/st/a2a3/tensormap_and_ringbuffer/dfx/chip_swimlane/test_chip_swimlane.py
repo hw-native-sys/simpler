@@ -11,7 +11,7 @@
 ``chip_swimlane_records.json``.
 
 Re-uses ``vector_example`` as a known-good 5-task AIV-only workload. When the
-``--enable-chip-swimlane`` flag is on, the helper in :mod:`_swimlane_validate`
+``--enable-chip-swimlane`` flag is on, the helper in :mod:`simpler_setup._swimlane_validate`
 asserts schema, runs the converter / sched_overhead tool smokes, and fires a
 differential gate over Pop / Fanout / Fanin. These manual cases are excluded
 from the default ``pytest tests/st`` invocation; use ``--manual include`` to
@@ -30,10 +30,9 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup._swimlane_validate import validate_perf_artifact
 from simpler_setup.scene_test import build_output_prefix
 from simpler_setup.tools.dfx_output import execution_directories
-
-from ._swimlane_validate import validate_perf_artifact
 
 KERNELS_BASE = "../../../../../../examples/a2a3/tensormap_and_ringbuffer/vector_example/kernels"
 # example_orchestration.cpp issues 5 submit_task calls.
@@ -97,11 +96,17 @@ class TestChipSwimlane(SceneTestCase):
         # invocation's output dir rather than a stale same-label leftover.
         run_marker = int(time.time())  # floor to whole seconds: safe if outputs/ ever lands on a coarse-mtime fs
         super().test_run(st_platform, st_worker, request)
-        if not request.config.getoption("--enable-chip-swimlane", default=0):
+        level = self._effective_enable_chip_swimlane(request)
+        if not level:
             return
         for case in self._matching_cases(st_platform, request):
             validate_perf_artifact(
-                f"TestChipSwimlane_{case['name']}", since=run_marker, expected_task_count=_EXPECTED_TASK_COUNT
+                f"TestChipSwimlane_{case['name']}",
+                since=run_marker,
+                expected_level=level,
+                expect_deps=self._effective_enable_dep_gen(request),
+                expected_task_count=_EXPECTED_TASK_COUNT,
+                require_core_owners=True,
             )
 
 

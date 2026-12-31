@@ -277,12 +277,9 @@ jobs:
           # test_runtime_failure_fixture.py imports the resident failure scene.
           A5_CPU_FIXTURES+='|^tests/st/a5/host_build_graph/resident_failure/test_resident_failure[.]py$'
           a5_fixture_changes=$(printf '%s\n' "$CODE" | grep -E "$A5_FIXTURES|$A5_CPU_FIXTURES" || true)
-          if [ -n "$UT_REMAINING" ] || [ -n "$a5_fixture_changes" ]; then
-            echo "ut_affected=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ut_affected=false" >> "$GITHUB_OUTPUT"
-            echo "All changes are scene-test/example-only or non-code; skipping unit tests"
-          fi
+          # test_chip_swimlane_collection.py collects both TMR suites in each platform's CPU test.
+          TMR_SWIMLANE_PY='^tests/st/(a2a3|a5)/tensormap_and_ringbuffer/dfx/chip_swimlane/.*[.]py$'
+          swimlane_changes=$(printf '%s\n' "$CODE" | grep -E "$TMR_SWIMLANE_PY" || true)
 
           # Use only paths that can affect UT. A scene from another platform in
           # the same PR must not select that platform's CPU suite or devices.
@@ -297,7 +294,7 @@ jobs:
             if [ "$arch" = a5 ] && [ -n "$a5_fixture_changes" ]; then
               arch_ut=$(printf '%s\n' "$arch_ut" "$a5_fixture_changes")
             fi
-            if [ -n "$arch_ut" ]; then
+            if [[ -n "$arch_ut" || ( "$arch" != wse && -n "$swimlane_changes" ) ]]; then
               ut_arches+=("$arch")
             fi
             if [ "$arch" = wse ]; then continue; fi
@@ -324,6 +321,12 @@ jobs:
             ' >> "$GITHUB_OUTPUT"
           done
           (IFS=,; echo "ut_arches=${ut_arches[*]}") >> "$GITHUB_OUTPUT"
+          if [ "${#ut_arches[@]}" -gt 0 ]; then
+            echo "ut_affected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ut_affected=false" >> "$GITHUB_OUTPUT"
+            echo "All changes are scene-test/example-only or non-code; skipping unit tests"
+          fi
 
           # Corpus axis: product-build jobs read neither examples/ nor tests/
           # as a corpus, so a diff confined to either partition cannot reach

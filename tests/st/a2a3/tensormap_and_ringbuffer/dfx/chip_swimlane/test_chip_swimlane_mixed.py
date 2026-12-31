@@ -12,7 +12,7 @@
 Companion to ``test_chip_swimlane.py``. vector_example is AIV-only and emits
 one perf row per ``task_id`` — the dedup branch in
 ``compute_dag_stats_from_deps`` (and the matching dedup in the oracle
-inside :mod:`_swimlane_validate`) sits idle. ``chained_mix_orch.cpp`` runs
+inside :mod:`simpler_setup._swimlane_validate`) sits idle. ``chained_mix_orch.cpp`` runs
 3 MIX tasks where each step's output feeds the next step's input, so
 the workload produces *both*:
 
@@ -32,10 +32,9 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup._swimlane_validate import validate_perf_artifact
 from simpler_setup.scene_test import _outputs_dir, _sanitize_for_filename
 from simpler_setup.tools.dfx_output import single_execution_directory
-
-from ._swimlane_validate import validate_perf_artifact
 
 _MATMUL_SIZE = 128
 _TILE_ELEMS = _MATMUL_SIZE * _MATMUL_SIZE
@@ -139,18 +138,26 @@ class TestChipSwimlaneMixed(SceneTestCase):
         run_marker = int(time.time())  # floor to whole seconds: safe if outputs/ ever lands on a coarse-mtime fs
         super().test_run(st_platform, st_worker, request)
         matched = self._matching_cases(st_platform, request)
-        if request.config.getoption("--enable-chip-swimlane", default=False):
+        level = self._effective_enable_chip_swimlane(request)
+        if level:
             for case in matched:
                 # Rely on the differential gate (Pop / Fanout / Fanin) —
                 # the chain produces 3 MIX task_ids × 2 subtask rows = 6
                 # perf rows and 2 deps.json edges, so the dedup branch in
                 # the oracle has an arithmetically observable effect.
-                validate_perf_artifact(f"TestChipSwimlaneMixed_{case['name']}", since=run_marker)
+                validate_perf_artifact(
+                    f"TestChipSwimlaneMixed_{case['name']}",
+                    since=run_marker,
+                    expected_level=level,
+                    expect_deps=self._effective_enable_dep_gen(request),
+                    require_core_owners=True,
+                )
         # The modes that record every task give the func_id array its regression
         # barrier on the cooperative-mix path; this reads the manifest only, so
         # it needs full task coverage rather than payload (single-kernel
         # coverage lives in test_args_dump).
-        if request.config.getoption("--dump-args", default="off") in ("hybrid", "full"):
+        dump_mode = request.config.getoption("--dump-args", default="off")
+        if dump_mode in ("hybrid", "full") and request.config.getoption("--rounds", default=1) <= 1:
             for case in matched:
                 self._validate_dump_func_ids(case, run_marker)
 
