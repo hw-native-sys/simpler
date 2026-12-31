@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import re
 import struct
 from dataclasses import replace
@@ -833,7 +834,72 @@ def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admissi
         assert worker._live_global_domains == {}
         assert resources.live_global_domains == {}
     finally:
-        _close_failure_injection_worker(worker, resources)
+        with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
+            _close_failure_injection_worker(worker, resources)
+    assert [node for phase, node in calls if phase is ControlName.UNMAP_DOMAIN] == list(node_ids)
+
+
+@pytest.mark.parametrize("terminal", [False, True])
+def test_unpublished_domain_rollback_resumes_before_transport_teardown(monkeypatch, terminal):
+    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
+    from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
+
+    worker, resources, nodes = _failure_injection_worker()
+    _install_global_domain_failure_injector(
+        monkeypatch, worker, fail_phase=GlobalDomainPhase.IMPORT, fail_node=nodes[1]
+    )
+    original = worker._global_domain_control
+    unmap, release = ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN
+    calls, fences = [], []
+
+    def defer(node, op, payload):
+        if op in (unmap, release):
+            calls.append((node, op))
+            if op == unmap and node == nodes[1]:
+                if len(calls) == 2:
+                    return b"\x01"
+                if terminal:
+                    raise RuntimeError("lost UNMAP reply")
+        return original(node, op, payload)
+
+    monkeypatch.setattr(worker, "_global_domain_control", defer)
+    monkeypatch.setattr(
+        worker, "_set_global_execution_fence", lambda uid, members, active: fences.append((uid, active))
+    )
+    try:
+        with pytest.raises(RuntimeError, match="injected IMPORT failure"):
+            worker._allocate_global_domain(
+                name="rollback",
+                members=tuple((node, 0) for node in nodes),
+                window_size=4096,
+                buffers=[CommBufferSpec("payload", "uint8", 4096, 4096)],
+                retain_after_run=False,
+            )
+        assert not worker._live_global_domains and not resources.live_global_domains
+        assert calls == [(node, unmap) for node in nodes]
+        (command,) = worker._global_domain_cleanup
+        assert fences == [(command.domain_id, True)]
+        journal = worker._cleanup_journal
+        assert journal.has_kind("domain-deferred")
+        error = journal.drive_kinds({"domain-deferred"})
+        assert not journal.has_kind("domain-deferred")
+        assert journal.drive_kinds({"domain-deferred"}) is None
+        expected = [(nodes[0], unmap), (nodes[1], unmap), (nodes[1], unmap)]
+        if terminal:
+            assert "lost UNMAP reply" in str(error)
+            assert worker._ordered_cleanup_error is not None
+            assert calls == expected and fences == [(command.domain_id, True)]
+        else:
+            assert error is None and not worker._global_domain_cleanup
+            assert calls == expected + [(node, release) for node in nodes]
+            assert fences == [(command.domain_id, True), (command.domain_id, False)]
+    finally:
+        with (
+            pytest.raises(RuntimeError, match="window reclamation is unconfirmed")
+            if terminal
+            else contextlib.nullcontext()
+        ):
+            _close_failure_injection_worker(worker, resources)
 
 
 def test_peer_import_failure_rolls_back_local_node(monkeypatch):
@@ -1010,6 +1076,45 @@ def test_global_domain_unmap_failure_on_remote_node(monkeypatch):
         with pytest.raises(RuntimeError, match="UNMAP_DOMAIN failed"):
             worker._reclaim_global_domain_nodes(GlobalDomainReleaseCommand(1, 1), (0, 1))
         assert calls == [(0, ControlName.UNMAP_DOMAIN), (1, ControlName.UNMAP_DOMAIN)]
+    finally:
+        worker.close()
+
+
+def test_global_release_resumes_only_missing_confirmations(monkeypatch):
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
+    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
+    from simpler.worker import CommTeardownDeferred  # noqa: PLC0415
+
+    worker = Worker(WorkerSpec(4))
+    command = GlobalDomainReleaseCommand(19, 3)
+    calls = []
+    unmap, release = ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN
+    deferred = {(1, unmap), (0, release)}
+
+    def control(node, operation, _payload):
+        key = node, operation
+        calls.append(key)
+        if key in deferred:
+            deferred.remove(key)
+            return b"\x01"
+        return b""
+
+    monkeypatch.setattr(worker, "_global_domain_control", control)
+    try:
+        for phase in (unmap, release):
+            with pytest.raises(CommTeardownDeferred, match=phase.name):
+                worker._reclaim_global_domain_nodes(command, (0, 1, 2))
+        worker._reclaim_global_domain_nodes(command, (0, 1, 2))
+        assert calls == [
+            (0, unmap),
+            (1, unmap),
+            (2, unmap),
+            (1, unmap),
+            (0, release),
+            (1, release),
+            (2, release),
+            (0, release),
+        ]
     finally:
         worker.close()
 
@@ -1376,7 +1481,7 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
                     0x2000,
                     4096,
                 )
-            assert control == CTRL_GLOBAL_DOMAIN_RELEASE
+            assert control in (CTRL_GLOBAL_DOMAIN_UNMAP, CTRL_GLOBAL_DOMAIN_RELEASE)
             return b""
 
     worker = Worker(WorkerSpec(3, children=[WorkerSpec(2, device_id=i) for i in range(2)]), transport="mailbox")
@@ -1434,7 +1539,9 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
                 0,
             )
     finally:
-        worker._release_global_domain_node(GlobalDomainReleaseCommand(prepare.domain_id, prepare.generation))
+        release = GlobalDomainReleaseCommand(prepare.domain_id, prepare.generation)
+        worker._release_global_domain_node(release, unmap_only=True)
+        worker._release_global_domain_node(release)
         worker._worker = None
         worker.close()
 
@@ -1462,8 +1569,10 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
         fail_second = True
 
         def control_payload(self, _kind, worker_id, control, _payload, timeout):
+            if control == CTRL_GLOBAL_DOMAIN_UNMAP:
+                return b""
             assert control == CTRL_GLOBAL_DOMAIN_RELEASE
-            timeouts.append(timeout)
+            timeouts.append((worker_id, timeout))
             if self.fail_second and worker_id == 1:
                 raise RuntimeError("partial release failed")
             return b""
@@ -1509,8 +1618,13 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
         for operation in (borrowed.release, borrowed.__enter__):
             with pytest.raises(RuntimeError, match="borrowed"):
                 operation()
+        release = GlobalDomainReleaseCommand(imported.domain_id, imported.generation)
+        with pytest.raises(RuntimeError, match="before unmap confirmation"):
+            worker._release_global_domain_node(release)
+        assert not timeouts
+        worker._release_global_domain_node(release, unmap_only=True)
         with pytest.raises(RuntimeError, match="partial release failed"):
-            worker._release_global_domain_node(GlobalDomainReleaseCommand(imported.domain_id, imported.generation))
+            worker._release_global_domain_node(release)
 
         assert state.phase is GlobalDomainPhase.ABORT
         assert not view.committed
@@ -1528,7 +1642,7 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
         worker._release_global_domain_node(GlobalDomainReleaseCommand(imported.domain_id, imported.generation))
         assert worker._global_node_domains == {}
         assert borrowed.freed
-        assert timeouts == [6.5, 6.5, 6.5, 6.5]
+        assert timeouts == [(0, 6.5), (1, 6.5), (1, 6.5)]
     finally:
         worker._global_node_domains.clear()
         worker._worker = None

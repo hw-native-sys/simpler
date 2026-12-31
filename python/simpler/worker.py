@@ -126,6 +126,8 @@ from ._host_exports import HostMemfd
 from ._host_trace_detail import detail_enabled as _host_trace_detail
 from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
 from ._parent_cancel import MailboxCancellation, ParentCancellation, bind_parent_run
+from ._reclamation import PhasedReclamation
+from ._reclamation import raise_first as _raise_first
 from ._registration_scope import (
     WorkerRef,
     check_callback_result,
@@ -1162,10 +1164,31 @@ class _MpiDirectSessionRuntime:
 _DomainAllocationKey = Union[int, tuple[bytes, int, int]]
 
 
+class _GlobalDomainCleanup:
+    """The coordinator owns the all-node barrier. Each node tracks its own ranks."""
+
+    def __init__(self, participants):
+        self._phases = PhasedReclamation(participants, ("unmap", "release"))
+
+    def confirm(self, operation: str, send: Callable[[int], None], *, unmap: bool) -> None:
+        phase = "unmap" if unmap else "release"
+        errors = self._phases.confirm(phase, send)
+        if not errors:
+            return
+        terminal = next((e for e in errors.values() if not isinstance(e, CommTeardownDeferred)), None)
+        reason = terminal if terminal is not None else next(iter(errors.values()))
+        pending = list(self._phases.pending(phase))
+        message = f"Global CommDomain {operation} failed: {reason} (unconfirmed participants {pending})"
+        if terminal is None:
+            raise CommTeardownDeferred(message) from reason
+        raise RuntimeError(message) from reason
+
+
 @dataclass
 class _GlobalNodeDomainState:
     command: GlobalDomainCommand
     prepared_domain_ranks: set[int] = field(default_factory=set)
+    cleanup: _GlobalDomainCleanup | None = None
     descriptors: dict[int, GlobalDomainDescriptor] = field(default_factory=dict)
     local_window_bases: dict[int, int] = field(default_factory=dict)
     mapping_sizes: dict[int, int] = field(default_factory=dict)
@@ -1271,24 +1294,6 @@ def _domain_reply_ownership(reply_shm: SharedMemory | SharedMemoryAttachment | N
     if buf is None:
         return 0
     return struct.unpack_from("<Q", buf, _OFF_DOMAIN_REPLY_COMMITTED)[0]
-
-
-def _raise_first(step, items) -> None:
-    """Apply ``step`` to every item, then raise the first error it produced.
-
-    Teardown of a resource set is terminal: one handle that cannot be reclaimed
-    must not strand the rest, and it must not be reported as success either —
-    an unreclaimed device resource is what poisons the worker for its successor.
-    """
-    first_error: BaseException | None = None
-    for item in items:
-        try:
-            step(item)
-        except BaseException as exc:  # noqa: BLE001
-            if first_error is None:
-                first_error = exc
-    if first_error is not None:
-        raise first_error
 
 
 def _raise_cleanup_first(step, items, resources: _RunResources | None = None) -> None:
@@ -7166,6 +7171,7 @@ class Worker:
         self._domain_free_results: dict[int, BaseException | None] = {}
         self._global_domain_free_mu = threading.Lock()
         self._global_domain_free_results: dict[int, BaseException | None] = {}
+        self._global_domain_cleanup: dict[GlobalDomainReleaseCommand, _GlobalDomainCleanup] = {}
         self._alloc_id_lock = threading.Lock()
         # Base HCCL/sim communicator is built lazily on the first
         # ``orch.allocate_domain`` call (see ``_ensure_comm_base``).  We
@@ -11404,17 +11410,17 @@ class Worker:
         with self._ccu_terminal_lock:
             if self._ccu_terminal_error is None:
                 workers = _ccu_workers(self)
-                pending_reclaim = set(workers)
-                pending_producer_confirmations = set(workers)
-                pending_mission_stops = set(workers)
+                phases = (_CCU_CONFIRM_PRODUCERS_STOPPED, _CCU_STOP_MISSIONS)
+                mpi = bool(getattr(self, "_mpi_direct_worker_ids", ()))
+                operations = (*phases, _CCU_RECLAIM) if mpi else phases
+                cleanup = PhasedReclamation(workers, operations)
 
                 def stop():
                     if not workers:
                         raise RuntimeError("CCU terminal cleanup has no participating chip workers")
-                    self._confirm_ccu_terminal(_CCU_CONFIRM_PRODUCERS_STOPPED, pending_producer_confirmations)
-                    self._confirm_ccu_terminal(_CCU_STOP_MISSIONS, pending_mission_stops)
-                    if getattr(self, "_mpi_direct_worker_ids", ()):
-                        self._confirm_ccu_terminal(_CCU_RECLAIM, pending_reclaim)
+                    for operation in operations:
+                        self._confirm_ccu_terminal(operation, cleanup)
+                    if mpi:
                         return
                     for chip in workers:
                         buf = self._chip_shms[chip].buf
@@ -11436,29 +11442,23 @@ class Worker:
             if error is not None:
                 raise error
 
-    def _confirm_ccu_terminal(self, operation: int, pending: set[int]) -> None:
-        if not pending:
-            return
-        native = self._worker
-        if native is None:
-            raise RuntimeError("CCU terminal cleanup lost its chip transports")
-        chips = sorted(pending)
-        errors: dict[int, BaseException] = {}
+    def _confirm_ccu_terminal(self, operation: int, cleanup: PhasedReclamation[int]) -> None:
+        def send(chip: int) -> None:
+            if self._worker is None:
+                raise RuntimeError("CCU terminal cleanup lost its chip transports")
+            payload = _CCU_DOMAIN_REQUEST.pack(0, 0, operation, bytes(32), 0)
+            reply = _ccu_control(self, chip, payload)
+            if _CCU_DOMAIN_REQUEST.unpack_from(reply)[-1] != 0:
+                raise RuntimeError(f"CCU terminal phase {operation} remains unconfirmed on chip {chip}")
 
-        def send(chip):
-            try:
-                payload = _CCU_DOMAIN_REQUEST.pack(0, 0, operation, bytes(32), 0)
-                reply = _ccu_control(self, chip, payload)
-                if _CCU_DOMAIN_REQUEST.unpack_from(reply)[-1] != 0:
-                    raise RuntimeError(f"CCU terminal phase {operation} remains unconfirmed on chip {chip}")
-            except BaseException as error:
-                errors[chip] = error
-
-        _start_and_join_threads(chips, send, name_prefix="ccu-terminal-")
-        pending.intersection_update(errors)
-        for chip in chips:
-            if chip in errors:
-                raise errors[chip]
+        # Stopping a mission may require progress from peers in the same phase.
+        errors = cleanup.confirm(
+            operation,
+            send,
+            fanout=lambda chips, visit: _start_and_join_threads(chips, visit, name_prefix="ccu-terminal-"),
+        )
+        if errors:
+            raise next(iter(errors.values()))
 
     def _domain_serialization(self):
         return contextlib.nullcontext() if _callback_frame_for(self) is not None else self._submit_mu.exclusive()
@@ -13090,7 +13090,8 @@ class Worker:
             with self._hierarchical_start_cv:
                 if self._accepted_run_handles or self._abandoned_run_handles:
                     if not suppress_errors:
-                        raise RuntimeError("Global CommDomain tasks have not confirmed quiescence")
+                        error = RuntimeError if self._abandoned_run_handles else CommTeardownDeferred
+                        raise error("Global CommDomain tasks have not confirmed quiescence")
                     return
         # Invalidate the public view before the first destructive child call.
         # If fanout later fails, callers can no longer retrieve or use pointers
@@ -13103,44 +13104,41 @@ class Worker:
         self._drop_domain_allocs((state.command.owner_instance_id, command.domain_id, command.generation))
         if self._worker is None and self._chip_worker is None:
             return
-        errors: list[BaseException] = []
-        local_members = tuple(
-            member for member in state.command.members if member.domain_rank in state.prepared_domain_ranks
-        )
-        for member in local_members:
-            if self.level == 3 and member.local_worker_id in self._mpi_direct_worker_ids:
-                try:
-                    self._global_domain_control(
-                        member.local_worker_id,
-                        ControlName.UNMAP_DOMAIN if unmap_only else ControlName.RELEASE_DOMAIN,
-                        encode_release_command(replace(command, domain_id=command.domain_id | NESTED_GLOBAL_DOMAIN_ID)),
-                    )
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
-                continue
+        members = {
+            member.domain_rank: member
+            for member in state.command.members
+            if member.domain_rank in state.prepared_domain_ranks
+        }
+        if state.cleanup is None:
+            state.cleanup = _GlobalDomainCleanup(members)
+
+        def release_rank(rank: int) -> None:
+            worker_id = members[rank].local_worker_id
+            if self.level == 3 and worker_id in self._mpi_direct_worker_ids:
+                self._send_global_domain_cleanup(
+                    worker_id,
+                    ControlName.UNMAP_DOMAIN if unmap_only else ControlName.RELEASE_DOMAIN,
+                    encode_release_command(replace(command, domain_id=command.domain_id | NESTED_GLOBAL_DOMAIN_ID)),
+                )
+                return
             payload = bytearray(LOCAL_RELEASE_REQUEST.size)
             LOCAL_RELEASE_REQUEST.pack_into(
-                payload,
-                0,
-                LOCAL_DOMAIN_MAGIC,
-                GLOBAL_DOMAIN_VERSION,
-                command.domain_id,
-                command.generation,
+                payload, 0, LOCAL_DOMAIN_MAGIC, GLOBAL_DOMAIN_VERSION, command.domain_id, command.generation
             )
-            try:
-                self._global_chip_control(
-                    member.local_worker_id,
-                    CTRL_GLOBAL_DOMAIN_UNMAP if unmap_only else CTRL_GLOBAL_DOMAIN_RELEASE,
-                    payload,
-                )
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-        if not errors and not unmap_only:
+            self._global_chip_control(
+                worker_id, CTRL_GLOBAL_DOMAIN_UNMAP if unmap_only else CTRL_GLOBAL_DOMAIN_RELEASE, payload
+            )
+
+        try:
+            state.cleanup.confirm("node release", release_rank, unmap=unmap_only)
+        except BaseException:
+            if not suppress_errors:
+                raise
+            return
+        if not unmap_only:
             if state.borrowed_handle is not None:
                 state.borrowed_handle._freed = True
             self._global_node_domains.pop(command.domain_id, None)
-        if errors and not suppress_errors:
-            raise RuntimeError(f"Global CommDomain node release failed: {errors[0]}") from errors[0]
 
     def _release_all_global_domain_nodes(self) -> None:
         first_error = None
@@ -13522,14 +13520,32 @@ class Worker:
                 self._reclaim_global_domain_nodes(GlobalDomainReleaseCommand(domain_id, generation), prepared_nodes)
                 self._set_global_execution_fence(domain_id, domain_members_tuple, False)
             except BaseException as abort_error:  # noqa: BLE001
-                self._record_unreclaimable(
-                    f"Global CommDomain {name!r} rollback failed; owner windows must remain reserved",
-                    abort_error,
-                )
+                self._retain_global_rollback(base_command, abort_error)
             raise
 
         resources.live_global_domains[name] = handle
         return handle
+
+    def _retain_global_rollback(self, command: GlobalDomainCommand, error: BaseException) -> None:
+        # The transaction has no public owner. Give the release journal the
+        # original identity and fence, without publishing a usable view.
+        owner = CommDomainHandle(
+            name=command.name,
+            members=command.members,
+            domain_id=command.domain_id,
+            generation=command.generation,
+            _release_fn=None,
+        )
+        owner._released = True
+        key = GlobalDomainReleaseCommand(command.domain_id, command.generation)
+        if isinstance(error, CommTeardownDeferred) and key in self._global_domain_cleanup:
+            # Only attempted nodes are present in the generation's pending sets.
+            self._defer_retryable_domain_release(owner)
+        else:
+            self._record_unreclaimable(
+                f"Global CommDomain {command.name!r} rollback failed; owner windows must remain reserved", error
+            )
+            self._defer_domain_retirement(owner)
 
     def _release_global_domain_handle(
         self,
@@ -13633,21 +13649,27 @@ class Worker:
         if self._live_global_domains.get(handle.name) is handle:
             self._live_global_domains.pop(handle.name)
 
+    def _send_global_domain_cleanup(self, worker_id: int, control, payload: bytes) -> None:
+        reply = self._global_domain_control(worker_id, control, payload)
+        if reply == b"\x01":
+            raise CommTeardownDeferred(f"worker {worker_id} has outstanding domain uses")
+        if reply != b"":
+            raise RuntimeError(f"invalid {control.name} confirmation from worker {worker_id}")
+
     def _reclaim_global_domain_nodes(self, release_command, involved_nodes) -> None:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
         if not involved_nodes:
             return
         command = encode_release_command(release_command)
-        for control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
-            errors: list[BaseException] = []
-            for node_worker_id in involved_nodes:
-                try:
-                    self._global_domain_control(node_worker_id, control_name, command)
-                except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
-            if errors:
-                raise RuntimeError(f"Global CommDomain {control_name.name} failed: {errors[0]}") from errors[0]
+        cleanup = self._global_domain_cleanup.setdefault(release_command, _GlobalDomainCleanup(involved_nodes))
+        for operation in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
+            cleanup.confirm(
+                operation.name,
+                lambda node, op=operation: self._send_global_domain_cleanup(node, op, command),
+                unmap=operation is ControlName.UNMAP_DOMAIN,
+            )
+        del self._global_domain_cleanup[release_command]
 
     def _execute_pending_global_domain_releases(self, resources: _RunResources) -> None:
         with resources.domain_lock:
@@ -16380,8 +16402,7 @@ class Worker:
         try:
             yield pending
         except BaseException:
-            for view in pending.values():
-                view.release()
+            _raise_first(lambda view: view.release(), reversed(pending.values()))
             raise
 
         # Native submission may commit before raising. From here only Run cleanup

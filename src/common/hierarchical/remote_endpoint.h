@@ -270,7 +270,9 @@ private:
 
     struct PendingTask {
         bool occupied{false};
-        bool remote_owns_task{false};
+        enum class Access { LOCAL, SUBMITTED, RETIRED, UNCONFIRMED };
+        Access access{Access::LOCAL};
+        bool needs_fence() const { return access == Access::SUBMITTED || access == Access::UNCONFIRMED; }
         bool launch_reported{false};
         HostStage stage;
         bool l2_draining{false};

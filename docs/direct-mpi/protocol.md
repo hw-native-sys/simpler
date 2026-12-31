@@ -404,6 +404,10 @@ on children that need it. A forwarding L3 can pass its duplicate to L2.
 The ordered CONTROL lane synchronizes descriptor imports with TASK.
 For early imports, a same-host L2 with `HELLO_FEATURE_STAGE_FD` acknowledges
 `TASK_IMPORT_FD` with `TASK_STAGE_ACK` before the scheduler sends `TASK_STAGE`.
+A refused batch consumes its remaining packets and undoes only new mappings,
+in reverse order. For both single and batched imports, failed rollback
+terminates the route after attempting each independent release. Earlier
+imports remain registered for teardown.
 
 - `CONNECT_HOST_FD` (47) establishes one Unix sequence-packet socket per
   same-host edge during initialization. The child connects to the abstract
@@ -486,7 +490,7 @@ endpoint. One generation is active at a time.
 - `READ_HOST_STAGE` (45) uses the same coordinates after a successful TASK.
 - `CLOSE_HOST_STAGE` (46) retires the generation after download or failure.
   An empty success result confirms release. If CLOSE fails partway through,
-  repeating CLOSE with the same token resumes at the first unreleased view.
+  repeating CLOSE with the same token visits only the remaining views.
   A one-byte result of 0x01 means an abandoned execution still holds
   the views. The parent keeps their bytes charged until teardown and
   fails the task without publishing outputs. Only confirmed release after
@@ -655,6 +659,11 @@ fails the task and can coordinate the CCU stop over the same route. The
 executor keeps the token, run and Host mappings until reclamation control
 13 succeeds. A retained receipt never confirms resource release.
 
+When an ordinary Run precedes a CCU task on one L2, staging can validate
+the successor, but native CCU preparation waits for activation after the
+ordinary Run retires. This keeps rollback and the stop barrier with the
+Run that owns the CCU bindings, regardless of which handle L3 waits on first.
+
 Each device reports launch independently, including devices without a
 successor. Completion also confirms acceptance for a fast task. Progress
 and staging receipts leave the ordered completion deadline unchanged.
@@ -774,6 +783,13 @@ Rules:
   code 2 only from L2 and code 3 only from L3. The owning Host blocks
   further work but still allows Region release. Diagnostic text does not
   determine admission.
+- A nested L3 reports code 4 when it retains an abandoned Run's inputs,
+  including a shared FD or borrowed domain with no inline bytes. Code 5
+  carries the same obligation together with the child drain of code 3.
+  The parent records both facts before processing any Host close reply.
+  Neither code establishes physical END. The Worker stops dispatch and
+  keeps the nonterminal Runs that can still depend on that queue alive
+  through tree teardown. Already terminal Runs keep their original result.
 - `error_message` is bounded UTF-8. It should include remote host,
   `worker_id`, callable hashid, and `sequence`.
 - If health expires or the process exits, the parent fabricates an endpoint
@@ -1170,6 +1186,37 @@ lane open. Unconfirmed retirement fails the endpoint without acknowledging
 the task. Completion or a cancellation request alone carries no Fabric
 reclamation proof. A global domain owner releases its window only after
 every participant confirms unmap.
+
+### Recovery by resource
+
+Each Worker records the pending owners for the current session and generation.
+A reply can retire one use without returning the underlying allocation.
+These decisions require no new coordination with unrelated endpoints.
+
+| Resource | Responsible party and confirmation | On failure |
+| -------- | ---------------------------------- | ---------- |
+| Host argument or device loan | The submitting Run keeps its references through last use. Group binding rolls back newly acquired references in reverse order. | An explicit refusal leaves ownership local. An ambiguous TASK or staging send retains the dispatch until confirmed retirement or teardown. |
+| Execution slot and prepared objects | The executor cancels pending members and drains launched work. A wait timeout leaves execution unchanged. | An L2 that cannot prove retirement fails the route. A nested L3 can report failure before draining successors. A cancellation receipt still requires their retirement. |
+| Chunked copy | The receiver owns each view under the OPEN token. The sender keeps the reservation through the last private copy and CLOSE. | Release independent views even if one fails. Retry an answered partial CLOSE on the same token. A missing ordered reply leaves the reservation charged. Never replay TASK or consumed chunks. |
+| Device export | The importer returns the lease and acknowledges the retired export by token and descriptor. | After confirmed retirement retry only the outstanding ACK. An unresolved registration without an identity-safe inverse remains quarantined. |
+| Fabric window | Every node tracks its prepared ranks. The coordinator waits for UNMAP from all involved nodes before RELEASE. | An empty result confirms the phase. A single byte `01` defers it while a use is active. Resume only pending participants. A malformed reply, lost route or uncertain native free leaves the owner quarantined. |
+| CCU terminal cleanup | Confirm all producers stopped (11), stop all missions (12), then reclaim the stopped owners (13). | Peers in one phase progress concurrently. Retry only outstanding participants on the same live session using the idempotent CCU controls. |
+
+Fabric and CCU share a per-transaction record of pending participants.
+Every participant must confirm the current phase before the next one starts.
+An interruption while joining the peers preserves the confirmations already
+received. Each Run retains its own Host mappings until its last use, even
+when the application waits for a failed successor first.
+
+If allocation fails before a global domain is published, the coordinator
+keeps the same generation and execution fence. When a participant explicitly
+defers unmap or release, Worker close resumes the outstanding steps before
+transport teardown. An unknown Fabric release stays unconfirmed and is never replayed.
+
+The original failure remains associated with the task. A cleanup error names
+the outstanding step and participants. Session failure travels on the independent
+failure channel. Missing or mismatched rank reports cannot certify cleanup.
+A recovered heartbeat grants no right to reuse storage.
 
 The parent monitors `HEALTH` frames independently of the ordered command
 lane, including while a task runs. Only a matching `COMPLETION` frame
