@@ -69,6 +69,7 @@
 #include "common/chip_swimlane_profiling.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
+#include "utils/retained_temp_transfer.h"
 #include "host/prepared_run_resources.h"
 #include "host/scratch_pool.h"
 #include "aicore_pmu_lease.h"
@@ -1580,6 +1581,8 @@ public:
             runtime(std::exchange(other.runtime, nullptr)),
             program_uploads(std::move(other.program_uploads)),
             output_staging(std::move(other.output_staging)),
+            output_segments(std::move(other.output_segments)),
+            parallel_output_bytes(std::exchange(other.parallel_output_bytes, 0)),
             phase_staging(std::exchange(other.phase_staging, nullptr)),
             direct_output_copy(std::exchange(other.direct_output_copy, false)),
             config(other.config),
@@ -1632,6 +1635,9 @@ public:
         std::vector<ProgramInputUpload> program_uploads;
         // The stream owns these bytes until its completion is proved. The slot may then reuse them.
         std::shared_ptr<std::byte> output_staging;
+        // One descriptor per output for large staged copies, allocated before launch.
+        std::unique_ptr<simpler::host_transfer::detail::CopySegment[]> output_segments;
+        size_t parallel_output_bytes{0};
         // The timing image follows the tensor slices in the same per-slot pinned allocation.
         std::byte *phase_staging{nullptr};
         // Selected before submission only if the pinned allocation budget is exhausted.

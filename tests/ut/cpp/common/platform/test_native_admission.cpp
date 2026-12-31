@@ -27,6 +27,9 @@
 #include <fstream>
 #include <iterator>
 #include <optional>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <string>
 #include <string_view>
 #include <thread>
@@ -56,12 +59,30 @@
 #include "host/run_stream_pair.h"
 #include "host/kernel_pipeline_contract.h"
 #include "utils/retained_temp_bump.h"
+#include "utils/retained_temp_transfer.h"
 #include "worker/pipeline_contract.h"
 #include "acl/acl.h"
 #define private public
 #include "chip_worker.h"
 #undef private
 #include "chip_run_lane.h"
+
+namespace simpler::host_transfer::detail {
+struct TransferCopyPoolTestPeer {
+    static std::mutex &execution_mutex() { return g_transfer_copy_pool.exec_mu_.mu; }
+
+    static uint64_t completed_generation() {
+        std::lock_guard<std::mutex> execution(execution_mutex());
+        auto *state = g_transfer_copy_pool.state_;
+        if (!state) return 0;
+        std::lock_guard<std::mutex> lock(state->mu);
+        // Each helper acknowledges the published generation after copying its lane.
+        if (state->generation) EXPECT_GT(state->active_lanes, 1u);
+        EXPECT_EQ(state->pending_workers, 0u);
+        return state->generation;
+    }
+};
+}  // namespace simpler::host_transfer::detail
 
 namespace {
 const auto aicpu_executor = native_admission_test::executor_elf(SHT_DYNSYM, {simpler::executor_abi::AICPU_ENTRY});
@@ -3725,6 +3746,122 @@ TEST_F(NativeAdmissionTest, ObservedProgramOutputReusesStagingWithoutPublishingA
         EXPECT_EQ(simpler_wait_run(&runner, call.storage), expected);
         EXPECT_EQ(simpler_finalize_run(&runner, call.storage), expected);
         EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), cancel ? 0x71 : 0x40 + epoch));
+    }
+}
+
+TEST_F(NativeAdmissionTest, A5ProgramOutputScatterUsesPayloadBytesAndWaitsForCompletion) {
+    constexpr std::string_view platform = SIMPLER_PLATFORM_NAME;
+    if ((platform != "a5" && platform != "a5sim") || std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph")
+        GTEST_SKIP();
+
+    using simpler::host_transfer::detail::g_transfer_copy_pool;
+    using Pool = simpler::host_transfer::detail::TransferCopyPoolTestPeer;
+    constexpr size_t threshold = simpler::host_transfer::kParallelCopyMinBytes;
+    bool can_parallelize = std::thread::hardware_concurrency() >= 4;
+#if defined(__linux__)
+    cpu_set_t cpus{};
+    can_parallelize = can_parallelize && sched_getaffinity(0, sizeof(cpus), &cpus) == 0 && CPU_COUNT(&cpus) >= 4;
+#endif
+    simpler::host_transfer::shutdown_transfer_copy_pool();
+    auto cleanup = RAIIScopeGuard([] {
+        simpler::host_transfer::shutdown_transfer_copy_pool();
+    });
+    HeldOutputRunner runner;
+    runner.use_output_argument();
+    // Even the smallest transfer crosses the threshold with padding. Only one
+    // INOUT goes up, so input packing cannot be what started the pool.
+    enum class Action { Wait, Poll, Cancel, Busy, Shutdown };
+    constexpr struct {
+        size_t bytes;
+        Action action;
+    } cases[]{{threshold - 1, Action::Wait},     {threshold, Action::Wait},     {threshold + 31, Action::Poll},
+              {threshold + 31, Action::Cancel},  {threshold - 1, Action::Wait}, {threshold + 31, Action::Busy},
+              {threshold + 31, Action::Shutdown}};
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        SCOPED_TRACE(i);
+        const auto [total, action] = cases[i];
+        const bool cancel = action == Action::Cancel;
+        const bool poll = action == Action::Poll;
+        constexpr size_t first = 19, middle = threshold / 2 - 7;
+        std::vector<uint8_t> inout(middle + 2, 0x71), last(total - first - middle + 2, 0x71);
+        Attempt call(runner, 0, i + 1, first);
+        const auto add = [&](std::vector<uint8_t> &bytes, TensorArgType tag) {
+            ChipTensor tensor;
+            const uint32_t shape[]{static_cast<uint32_t>(bytes.size() - 2)};
+            tensor.init_external(bytes.data() + 1, shape[0], shape, 1, DataType::UINT8, AddressSpace::HOST);
+            tensor.tag = tag;
+            call.args.add_tensor(tensor);
+        };
+        add(inout, TensorArgType::INOUT);
+        add(last, TensorArgType::OUTPUT_EXISTING);
+        ASSERT_EQ(call.prepare(), 0);
+        const auto before = Pool::completed_generation();
+        const size_t downloads = control().async_downloads.size();
+        ASSERT_EQ(simpler_enqueue_run_held(&runner, call.storage, nullptr), 0);
+        ASSERT_GT(control().async_downloads.size(), downloads);
+        const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(call.storage);
+        const auto &prepared = *state->active_execution->prepared;
+        const bool parallel = can_parallelize && total >= threshold;
+        EXPECT_EQ(prepared.output_segments != nullptr, parallel);
+        EXPECT_EQ(prepared.parallel_output_bytes, parallel ? total : 0);
+        EXPECT_EQ(g_transfer_copy_pool.worker_count_for_test() != 0, can_parallelize && i > 0);
+        const auto decision = cancel ? ExecutionGateDecision::Cancel : ExecutionGateDecision::Go;
+        ASSERT_EQ(simpler_release_execution_gate(&runner, call.storage, static_cast<uint32_t>(decision)), 0);
+        auto *gate = reinterpret_cast<ExecutionGateRecord *>(prepared.execution_gate->device_address());
+        gate->aicpu.outcome = gate->aic.outcome = gate->aiv.outcome =
+            static_cast<uint32_t>(cancel ? ExecutionGateOutcome::Cancel : ExecutionGateOutcome::Go);
+        std::array<std::vector<uint8_t>, 3> expected{call.bytes, inout, last};
+        for (int arg = 0; !cancel && arg < 3; ++arg) {
+            const auto &tensor = bound_runtime(call).get_orch_args().tensor(arg);
+            auto *data = expected[arg].data() + (arg != 0);
+            for (size_t j = 0; j < tensor.nbytes(); ++j)
+                data[j] = static_cast<uint8_t>(j + (j >> 8) + 17 * arg + i);
+            std::memcpy(tensor.data_as<void>(), data, tensor.nbytes());
+        }
+        control().events_complete = false;
+        ASSERT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+        EXPECT_EQ(Pool::completed_generation(), before);
+        for (const auto *bytes : {&call.bytes, &inout, &last})
+            EXPECT_TRUE(std::all_of(bytes->begin(), bytes->end(), [](uint8_t b) {
+                return b == 0x71;
+            }));
+        if (action == Action::Shutdown) simpler::host_transfer::shutdown_transfer_copy_pool();
+        std::promise<void> release;
+        std::future<void> holder;
+        if (action == Action::Busy) {
+            std::promise<void> locked;
+            auto ready = locked.get_future();
+            holder =
+                std::async(std::launch::async, [locked = std::move(locked), done = release.get_future()]() mutable {
+                    std::lock_guard<std::mutex> lock(Pool::execution_mutex());
+                    locked.set_value();
+                    EXPECT_EQ(done.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+                });
+            ready.get();
+        }
+        control().events_complete = true;
+        runner.refuse_retirement_owner = true;
+        const int rc =
+            poll ? simpler_poll_run(&runner, call.storage) : simpler_wait_run_completion(&runner, call.storage);
+        const bool no_allocation = std::exchange(refuse_next_host_allocation, false);
+        if (holder.valid()) {
+            release.set_value();
+            holder.get();
+        }
+        ASSERT_EQ(rc, poll ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : 0);
+        const bool dispatched = parallel && (poll || action == Action::Wait);
+        EXPECT_EQ(Pool::completed_generation(), action == Action::Shutdown ? 0 : before + dispatched);
+        EXPECT_FALSE(runner.refuse_retirement_owner);
+        EXPECT_TRUE(no_allocation);
+        ASSERT_EQ(prepared.execution_gate->validate_completed(true, true), 0);
+        for (size_t j = downloads; j < control().async_downloads.size(); ++j)
+            EXPECT_TRUE(control().async_downloads[j].complete);
+        EXPECT_EQ(call.bytes, expected[0]);
+        EXPECT_EQ(inout, expected[1]);
+        EXPECT_EQ(last, expected[2]);
+        if (action == Action::Shutdown) EXPECT_EQ(g_transfer_copy_pool.worker_count_for_test(), 0u);
+        ASSERT_EQ(simpler_wait_run(&runner, call.storage), cancel ? SIMPLER_NATIVE_RUN_CANCELLED : 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), cancel ? SIMPLER_NATIVE_RUN_CANCELLED : 0);
     }
 }
 

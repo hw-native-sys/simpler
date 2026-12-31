@@ -29,6 +29,9 @@
 #include <runtime/rt.h>
 #include <acl/acl.h>
 #include <dlfcn.h>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 #include <unistd.h>
 
 #include <algorithm>
@@ -360,6 +363,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     outcome.receipt = std::move(transaction.receipt);
     if (transaction.progress == LaunchProgress::NotStarted) {
         outcome.prepared->output_staging.reset();
+        outcome.prepared->output_segments.reset();
         outcome.prepared->phase_staging = nullptr;
         outcome.prepared->direct_output_copy = false;
         if (!outcome.prepared->diagnostic_window_open) {
@@ -1930,6 +1934,29 @@ int DeviceRunnerBase::acquire_transfer_storage_locked(
 
 namespace {
 constexpr size_t kDevicePhaseBytes = device_phase_buffer_bytes(PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH);
+constexpr bool kParallelProgramOutputs =
+    (std::string_view(SIMPLER_PLATFORM_NAME) == "a5" || std::string_view(SIMPLER_PLATFORM_NAME) == "a5sim") &&
+    std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+
+namespace transfer = simpler::host_transfer;
+
+void prepare_output_segments(DeviceRunnerBase::PreparedExecution &prepared) {
+    const auto &transfers = prepared.runtime->host_transfers();
+    size_t bytes = 0;
+    for (int i = 0; i < transfers.args->tensor_count(); ++i) {
+        if (transfers.outputs[i]) bytes += transfers.args->tensor(i).nbytes();
+    }
+    if (bytes < transfer::kParallelCopyMinBytes) return;
+#if defined(__linux__)
+    cpu_set_t cpus{};
+    if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0 ||
+        static_cast<size_t>(CPU_COUNT(&cpus)) < transfer::kMaxCopyWorkers)
+        return;
+#endif
+    if (!transfer::detail::g_transfer_copy_pool.prepare()) return;
+    prepared.output_segments.reset(new (std::nothrow) transfer::detail::CopySegment[transfers.outputs.count()]);
+    prepared.parallel_output_bytes = bytes;
+}
 
 // Device slices can be packed in a different order from TaskArgs (e.g. INOUT before OUT).
 // Derive the mapping from the existing bindings, without retaining another per-run argument list.
@@ -1955,6 +1982,21 @@ struct ProgramOutputLayout {
         }
     }
 };
+
+void copy_parallel_outputs(DeviceRunnerBase::PreparedExecution &prepared, const std::shared_ptr<std::byte> &staging) {
+    const auto &transfers = prepared.runtime->host_transfers();
+    const ProgramOutputLayout layout(*prepared.runtime);
+    for (int idx = 0; idx < layout.count; ++idx) {
+        const int i = layout.order[idx];
+        const auto &host = transfers.args->tensor(i);
+        const auto *src = reinterpret_cast<const uint8_t *>(staging.get() + layout.offset[i]);
+        prepared.output_segments[idx] = {host.data_as<uint8_t>(), src, host.nbytes()};
+    }
+    transfer::detail::g_transfer_copy_pool.copy(
+        prepared.output_segments.get(), layout.count, prepared.parallel_output_bytes,
+        transfer::detail::TransferCopyPool::Startup::Prepared
+    );
+}
 }  // namespace
 
 int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
@@ -1981,7 +2023,7 @@ int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
         bytes += kDevicePhaseBytes;
     }
     const auto slot = prepared.pipeline_slot;
-    std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    std::unique_lock<std::mutex> storage_lock(prepared_storage_mutex_);
     if (slot >= host_transfer_staging_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     auto &storage = host_transfer_staging_[slot];
     if (!storage.checked_out || storage.checked_out->load(std::memory_order_acquire))
@@ -2005,6 +2047,12 @@ int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
     if (rc != 0) return rc;
     prepared.output_staging = std::shared_ptr<std::byte>(storage.storage, static_cast<std::byte *>(out));
     if (stage_timing) prepared.phase_staging = prepared.output_staging.get() + phase_offset;
+    if constexpr (kParallelProgramOutputs) {
+        if (phase_offset >= transfer::kParallelCopyMinBytes) {
+            storage_lock.unlock();
+            prepare_output_segments(prepared);
+        }
+    }
     return 0;
 }
 
@@ -2062,6 +2110,9 @@ void DeviceRunnerBase::finish_program_outputs(ActiveExecution &active, const Hos
     }
     if (!staging || !prepared.runtime->has_pending_outputs()) return;
     STRACE("chip.run.copy_staged_outputs");
+    if constexpr (kParallelProgramOutputs) {
+        if (prepared.output_segments) return copy_parallel_outputs(prepared, staging);
+    }
     const auto &transfers = prepared.runtime->host_transfers();
     const ProgramOutputLayout layout(*prepared.runtime);
     for (int i = 0; i < transfers.args->tensor_count(); ++i) {

@@ -237,14 +237,32 @@ storage without creating an RTS capture stream and model for each bind.
 Direct Program submission snapshots readable HOST/H2D tensors up to 4 MiB
 each, including INOUT initial values. The accepted descriptors retain their
 original addresses for overlap checks and D2H. Eligible inputs are packed once
-in IN then INOUT order, with gaps matching the aligned device slices. The
-512 KiB parallel copy threshold affects packing only. Onboard Program preparation
+in IN then INOUT order, with gaps matching the aligned device slices.
+Input packing can use a copy pool starting at 512 KiB. Onboard Program preparation
 records H2D spans backed by retained pinned snapshots for upload at launch on the
 Run's AICPU stream. Borrowed sources and temporary packing buffers still copy
 synchronously during preparation: HBG during bind and TMR just after bind.
 A successful prepare does not establish that device inputs are ready; launch
 orders upload completion before either AICPU or AICore consumption. Larger H2D
 tensors keep the existing transfer path.
+
+Onboard A5 HBG can copy staged OUT and INOUT data in parallel starting at
+512 KiB of tensor bytes per Program per chip, excluding padding and timing
+data. Small outputs, limited CPU availability and a busy pool use serial
+copies. Direct D2H bypasses this copy.
+
+Each shared library owns its copy pool. Temporary input packing and staged
+output copies in `libhost_runtime` share one pool. Direct input snapshots in
+`_task_interface` use a separate pool. Each pool can keep up to three helper
+threads alongside the calling thread. A direct submission with two 256 KiB
+INOUT tensors can therefore leave six helpers alive across the two libraries.
+
+After [physical completion](design/run-completion-fence.md#program-host-output-transfers),
+the runtime skips staged copies for partial launches and cancelled execution
+gates. Otherwise it may write outputs in any order before finalization.
+Keep output buffers alive and exclusive until release. Read them only after
+`run()`, `wait()` or `result()` succeeds. Other failures leave output contents
+unspecified.
 
 The caller can refill a range after a successful submit only if all of its
 uses are snapshotted reads. This includes ready external inputs of local L3
