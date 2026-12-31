@@ -60,11 +60,12 @@ record and tensor backing across retries. An attempt without a saved graph
 returns its staging immediately. Abandoning a saved graph releases its
 unsubmitted references. All slots can borrow the smallest fitting idle input
 block. Growing an input keeps smaller blocks available for other calls until
-allocation pressure requires space. A mixed call normally reserves its output
-first so idle inputs can be reclaimed for that allocation. If the slot
-already holds an oversized idle output block, the call tries to allocate its
-input first. Under pressure it can return that output block and retry, then
-allocate just the output capacity it needs. When an output must grow, the slot
+allocation pressure requires space. A mixed call handles the larger staging
+request first, starting with the input when both sizes are equal. It takes
+an exact cache hit immediately. If the smallest fitting idle block is oversized,
+the call leaves it available for reclamation while it obtains space for the
+other request, then looks again for a block for the first request.
+When an output must grow, the slot
 can likewise return its idle, undersized output block after allocation fails.
 Automatic admission retries with those bytes before trimming another slot.
 Under a fixed grant a failed staging allocation can also retry once after
