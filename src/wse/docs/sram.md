@@ -341,7 +341,7 @@ writing or publishing.
 The helper packs the valid rows and columns in row-major order and
 publishes their byte count after `TSTORE` succeeds. The destination
 must be a contiguous view in remote SRAM. A synchronous store returns
-without a DMA ticket. Both helpers charge the same per-view byte budget.
+without a DMA ticket. Both helpers reserve ranges in the same output view.
 
 ```cpp
 // Fill a 1,024-byte output with one DMA and a partial UINT8 tile.
@@ -388,12 +388,14 @@ do not require a synchronized start.
 
 Each output view has one producing Block. Its final writes must cover
 each byte of the view exactly once. Use the helper for every such write
-and exclude intermediate operations. A total byte count
-alone cannot detect a repeated range hiding a hole. For both dedicated and
-shared counters, WSEsim tracks submitted bytes locally per output argument
-across all producing PEs. The producer never reads the destination counter.
-It rejects excess bytes before issue and checks for missing bytes and
-outstanding DMA tickets at Block exit. Each submission initializes its own counters.
+and exclude intermediate operations. WSEsim reserves each byte range before
+issuing a DMA or a store. Disjoint writes can arrive in any order. An
+overlap or excess byte count fails before publication, and a rejected
+submission releases its reservation. All PEs in the Block share this check
+per output argument, even when several outputs use the same counter.
+The producer never reads the destination counter. Block exit checks for
+missing bytes and outstanding DMA tickets. Each submission initializes its
+own counters.
 
 With the default `DepMode::AUTO`, both helpers perform the write without
 notification and readers wait for writer completion. In either mode explicit controls

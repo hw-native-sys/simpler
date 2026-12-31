@@ -22,6 +22,7 @@
 #include <array>
 #include <map>
 #include <functional>
+#include <iterator>
 #include <cstring>
 #include <memory>
 #include <new>
@@ -211,6 +212,25 @@ uint32_t work_participants(const wse::Work &work) {
 
 using wse::RunAborted;
 
+// A Core runs one Block at a time. Store only split writes in the interval
+// index. A single full-view write exhausts the budget by itself.
+struct OutputWrites {
+    uint32_t issued{};
+    std::map<uint32_t, uint32_t> ranges;
+
+    void reserve(uint32_t offset, uint32_t bytes, uint32_t extent) {
+        if (issued > extent - bytes) throw std::out_of_range("WSE output notification exceeds its view");
+        if (bytes != extent) {
+            const auto next = ranges.lower_bound(offset);
+            if ((next != ranges.end() && next->first < offset + bytes) ||
+                (next != ranges.begin() && std::prev(next)->second > offset))
+                throw std::invalid_argument("overlapping WSE output writes");
+            ranges.emplace_hint(next, offset, offset + bytes);
+        }
+        issued += bytes;
+    }
+};
+
 struct CoreDispatch {
     std::mutex mutex;
     std::condition_variable work_ready;
@@ -218,7 +238,7 @@ struct CoreDispatch {
     uint64_t generation = 0;
     wse::Work *current_work = nullptr;
     uint32_t active_mask = 0;
-    std::array<uint32_t, CORE_MAX_TENSOR_ARGS> issued_bytes{};
+    std::array<OutputWrites, CORE_MAX_TENSOR_ARGS> outputs{};
     uint32_t remaining = 0;
     uint32_t reported_mask = 0;
     bool stopping = false;
@@ -525,7 +545,8 @@ struct WseRun {
             const auto *tensors = reinterpret_cast<const Tensor *>(base + work.tensors_offset);
             for (uint32_t i = 0; i < work.tensor_count; ++i) {
                 if (!table[i]) continue;
-                const auto bytes = core_dispatch(core).issued_bytes[i];
+                auto &output = core_dispatch(core).outputs[i];
+                const auto bytes = output.issued;
                 const auto expected = tensors[i].nbytes();
                 if (bytes != expected)
                     throw std::runtime_error(
@@ -533,6 +554,8 @@ struct WseRun {
                         " block=" + std::to_string(work.block) + " slot=" + std::to_string(i) +
                         " expected=" + std::to_string(expected) + " actual=" + std::to_string(bytes)
                     );
+                output.ranges.clear();
+                output.issued = 0;
             }
         }
         auto &ended =
@@ -564,7 +587,20 @@ struct WseRun {
         context.run_failed = &failed;
         context.output_mask = work.output_mask;
         if (work.has_notify) {
-            context.issued_bytes = core_dispatch(core).issued_bytes.data();
+            // The dispatch lock protects the index only, never the transfer or its notification.
+            context.reserve_output = [](const LocalContext &ctx, uint32_t slot, uint32_t offset, uint32_t bytes,
+                                        uint32_t extent) {
+                auto &dispatch = static_cast<WseRun *>(ctx.notify_context)->core_dispatch(ctx.core_id);
+                std::lock_guard lock(dispatch.mutex);
+                dispatch.outputs[slot].reserve(offset, bytes, extent);
+            };
+            context.cancel_output = [](const LocalContext &ctx, uint32_t slot, uint32_t offset, uint32_t bytes) {
+                auto &dispatch = static_cast<WseRun *>(ctx.notify_context)->core_dispatch(ctx.core_id);
+                std::lock_guard lock(dispatch.mutex);
+                auto &output = dispatch.outputs[slot];
+                output.ranges.erase(offset);
+                output.issued -= bytes;
+            };
             context.notify_context = this;
             context.store_complete = [](void *state, uint32_t receiver, uint64_t counter, uint32_t bytes) {
                 // DMA accounts for its own chunks. A synchronous store contributes once, on success.
@@ -1540,7 +1576,6 @@ static void execute_core_loop(WseRun *run, uint32_t core) {
             run->stamp_work(ready, work, UINT32_MAX, generation);
         }
         run->evaluate_block(work);
-        if (work.has_notify) std::fill_n(run->core_dispatch(core).issued_bytes.begin(), work.tensor_count, 0u);
         lock.unlock();
         if (!work.execute) {
             run->begin_block(stream, core, work, generation);

@@ -46,8 +46,21 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
 
-    if (mode == 11) {
-        const auto offset = 512 * get_pe_id(args);
+    if (mode == 21) {
+        wse::dma_with_notify_sync(args, x, src, 512);
+        wse::dma_with_notify_sync(args, x, src + 512, 512);
+        wse::dma_with_notify_sync(args, y, src, 1024);
+        return;
+    }
+    if (mode == 11 || mode == 22) {
+        const auto offset = mode == 22 ? 0 : 512 * get_pe_id(args);
+        if (mode == 11) {
+            // A rejected submission must leave this PE's range available for retry.
+            try {
+                wse::dma_with_notify_sync(args, x, 0, 512, offset);
+                throw std::runtime_error("DMA accepted a null source");
+            } catch (const std::out_of_range &) {}
+        }
         for (const auto *view : {&x, &y})
             wse::dma_with_notify_sync(args, *view, src + offset, 512, offset);
         return;
@@ -73,7 +86,7 @@ extern "C" void kernel_entry(int64_t *args) {
                 throw std::runtime_error("TSTORE accepted a remote 4-bit tile");
             }
         }
-        if (mode != 16) wse::tstore_with_notify(args, x, tail, 640);
+        if (mode != 16) wse::tstore_with_notify(args, x, tail, mode == 23 ? 608 : 640);
         if (mode == 17) wse::tstore_with_notify(args, x, tail);
     } else if (mode == 1) {
         // The X readers can finish before this ordinary communication kernel starts Y.

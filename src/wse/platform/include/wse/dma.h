@@ -39,7 +39,7 @@ inline DmaEvent dma_copy_async(const int64_t *args, const DmaTransfer &transfer)
 }
 
 namespace detail {
-// DMA and synchronous stores share one byte limit per original output view.
+// DMA and synchronous stores share one set of final writes per output view.
 template <typename Write>
 inline void write_output(const int64_t *args, const Tensor &output, uint64_t bytes, uint64_t dst_offset, Write write) {
     const auto *local = reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
@@ -58,24 +58,12 @@ inline void write_output(const int64_t *args, const Tensor &output, uint64_t byt
     dst += dst_offset;
     if (!counter) return write(dst, counter);
 
-    // Each view has its own byte budget, including views that share a counter.
-    auto *issued = local->issued_bytes + slot;
-    const auto limit = extent - bytes;
-    if (local->thread_num == 1) {
-        if (*issued > limit) throw std::out_of_range("WSE output notification exceeds its view");
-        write(dst, counter);
-        *issued += bytes;
-        return;
-    }
-    // Reserve before issuing. A rejected operation returns its bytes.
-    auto prior = __atomic_load_n(issued, __ATOMIC_RELAXED);
-    do {
-        if (prior > limit) throw std::out_of_range("WSE output notification exceeds its view");
-    } while (!__atomic_compare_exchange_n(issued, &prior, prior + bytes, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    // Reserve before the engine or TSTORE can publish any bytes.
+    local->reserve_output(*local, slot, dst_offset, bytes, extent);
     try {
         write(dst, counter);
     } catch (...) {
-        __atomic_fetch_sub(issued, bytes, __ATOMIC_RELAXED);
+        local->cancel_output(*local, slot, dst_offset, bytes);
         throw;
     }
 }
