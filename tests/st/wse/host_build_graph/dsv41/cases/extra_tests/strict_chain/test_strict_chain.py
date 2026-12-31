@@ -25,6 +25,7 @@ from simpler.task_interface import CallConfig
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.context import cpu_inputs, make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.context import reference as layer_reference
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import WO_KERNELS
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.layer_outputs import collect
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_predecessor import (
@@ -246,22 +247,37 @@ def _run(root, layer, context, standalone, device, monkeypatch, chip_level):
 
 
 def _dispatch_times(path):
-    """Require matching start/end records for every PE in the dispatched blocks."""
+    """Require matching start/end records for every dispatched execution context."""
     capture = json.loads(path.read_bytes())
+    graph = json.loads(path.with_name("deps.json").read_bytes())
+    wo = {int(t["task_id"]) for t in graph["tasks"] if set(t["kernel_ids"]).intersection(WO_KERNELS)}
+    calendar = json.loads(path.with_name("calendar.json").read_bytes())
+    jobs = [(j["task"], j["block"], core) for core, row in enumerate(calendar["cores"]) for j in row if j["task"] in wo]
+    assert sorted((tid, block) for tid, block, _ in jobs) == sorted(
+        (t["task_id"], block) for t in capture["tasks"] if t["task_id"] in wo for block in range(t["block_num"])
+    )
+
+    def identity(event):
+        if event["task_id"] in wo:
+            return event["task_id"], event["block_idx"], event["core_id"]
+        return event["task_id"], event["block_idx"], event["pe_id"]
+
     begins, ends = {}, {}
     for event in capture["pe_records"]:
         if event["kind"] not in ("KERNEL_BEGIN", "KERNEL_END"):
             continue
-        key = (event["task_id"], event["block_idx"], event["pe_id"])
+        key = identity(event)
         records = begins if event["kind"] == "KERNEL_BEGIN" else ends
         assert key not in records, (path, key)
         records[key] = (event["core_id"], event["monotonic_ns"])
     expected = {
         (task["task_id"], block, pe)
         for task in capture["tasks"]
+        if task["task_id"] not in wo
         for block in range(task["block_num"])
         for pe in range(4)
     }
+    expected.update(jobs)
     assert expected and begins.keys() == ends.keys() == expected, path
     for key, (core, stamp) in begins.items():
         assert ends[key][0] == core and ends[key][1] >= stamp, (path, key)

@@ -12,9 +12,13 @@
 #include "../../../../kernels/incore/kernel.h"
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
+#include "host/raii_scope_guard.h"
+#include "platform/sim/sim_context/cpu_sim_context.h"
 #include <wse/collective.h>
 #include "intrinsic.h"
 #include <wse/group.h>
+#include <wse/pipe_sync.h>
+#include <wse/sa.h>
 #include "../orchestration/layout.h"
 
 namespace {
@@ -30,8 +34,7 @@ using Clipped = M32<float, 32, 32>;
 
 // OCP MX32 quantization, one group per live row. RowMax needs a 32-column
 // carrier, which one TCVT narrows to the single-column cell that the exponent
-// arithmetic and the reciprocal broadcast both require. The clipped values and
-// the scale field 2^(scale-127) stay in tiles for the K128 gather.
+// arithmetic and the reciprocal broadcast both require.
 __attribute__((always_inline)) static void quantize_tile(Rounded &rounded, Clipped &clipped, Col32<float> &code) {
     M32<float, 32, 32> activation, scaled, low;
     M32<__bf16, 32, 32> absolute;
@@ -71,166 +74,192 @@ __attribute__((always_inline)) static void quantize_tile(Rounded &rounded, Clipp
     TCVT(code, field);
 }
 
-using WoBLeft = CubeTileM32<__fp8_e4m3, 8, 128>;
-using WoBLeftScale = CubeTileM32<__fp8_e8m0, 8, 4>;
-using ScaleFields = M32<uint32_t, 4, 4>;
+// Compute W^T X^T. The four 32-channel groups occupy the four M banks of
+// one 128x8 result. A column-major store restores the token-major layout.
+using F8 = __fp8_e4m3;
+using E8 = __fp8_e8m0;
+using Weight = SharedTile<SharedMatrixLeft<F8, 128, 128>>;
+using WeightScale = SharedTile<SharedMatrixLeft<E8, 128, 4>>;
+using Activation = SharedTile<SharedMatrixRight<F8, 8, 128>>;
+using ActivationScale = SharedTile<SharedMatrixRight<E8, 8, 4>>;
+using WideAcc = Tile<Location::Acc, float, 128, 8>;
 
-// Each PE publishes its MX32 group through a shared tile register and reads
-// group k back from PE k, so the K128 left operand never passes through SRAM.
-// Slots fill in ordinal order, and the code assembly produces the K128 operand
-// used by WO-B.
-__attribute__((always_inline)) static WoBLeft gather_codes(Clipped &clipped) {
-    Clipped g0, g1, g2, g3;
-    dsv41::relay_core4(g0, g1, g2, g3, clipped);
-    using Part = CubeTileM32<__fp8_e4m3, 8, 32>;
-    TileWriter<WoBLeft> codes;
-    constexpr unsigned cells = Part::LogicalTileBytes / 128;
-    auto c0 = codes.first<Part>(0);
-    TCVT(c0, g0);
-    auto c1 = codes.middle<Part>(cells);
-    TCVT(c1, g1);
-    auto c2 = codes.middle<Part>(2 * cells);
-    TCVT(c2, g2);
-    auto c3 = codes.last<Part>(3 * cells);
-    TCVT(c3, g3);
-    return codes.finish();
-}
-
-// PE p owns scale column p. Merge the disjoint FP32 bit fields in registers.
-// A second shared assembly can alias the codes parent on the pinned Core4
-// simulator, so this relay uses fresh shared tile registers. TMOV and TOR
-// preserve every bit.
-__attribute__((always_inline)) static ScaleFields gather_scales(Col32<float> &code, unsigned pe) {
-    CubeTileM32<uint32_t, 32, 4, 8, 4> columns;
-    TCI(columns, 0u);
-    ScaleFields expanded, local;
-    PredicateTile<ScaleFields> mask;
-    TCMPS<CmpMode::EQ>(mask, columns, pe);
-    auto scale = reinterpret_tile<uint32_t>(code);
-    Col32<uint32_t> bits;
-    TCVT(bits, scale);
-    TROWEXPAND(expanded, bits);
-    TEXPANDS(local, 0u);
-    TSEL(local, mask, expanded, local);
-
-    ScaleFields g0, g1, g2, g3, low, high, result;
-    dsv41::relay_core4(g0, g1, g2, g3, local);
-    TOR(low, g0, g1);
-    TOR(high, g2, g3);
-    TOR(result, low, high);
-    return result;
-}
-
-// 32 WO-B output channels from col, over this core's whole K128.
-__attribute__((always_inline)) static void
-wo_b_block(__fp8_e4m3 *wb, __fp8_e8m0 *sb, float *partial, unsigned col, WoBLeft &x, WoBLeftScale &xs) {
-    CubeTileN8<__fp8_e4m3, 128, 32> w;
-    CubeTileM32<__fp8_e8m0, 32, 4> ws;
-    CubeAccumulatorM32<float, 8, 32> acc;
-    global_tensor<__fp8_e4m3, RowMajor<128, 5120>> mw(wb + col);
-    global_tensor<__fp8_e8m0, RowMajor<32, 4>> mws(sb + 4 * col);
+static void wo_b_block(F8 *wb, E8 *sb, float *partial, unsigned col, Activation &x, ActivationScale &xs) {
+    Weight w;
+    WeightScale ws;
+    WideAcc acc;
+    global_tensor<F8, RowMajor<128, 128, 5120>> mw(wb + col);
+    global_tensor<E8, RowMajor<128, 4>> mws(sb + 4 * col);
     TLOAD(w, mw);
     TLOAD(ws, mws);
-    TMATMUL_MX(acc, x, xs, w, ws);
-    global_tensor<float, RowMajor<8, 5120>> out(partial + col);
+    TMATMUL_MX<FixpAttr{}.transpose_a()>(acc, w, ws, x, xs);
+    global_tensor<float, ColMajor<128, 8, 5120>> out(partial + col);
     TSTORE(out, acc);
 }
 
-// Physical M32 is 32 rows. ValidRow 8 matches the eight tokens and keeps the
-// descriptor on a full cell, so the BF16 round can stay in the accumulator.
-using WideAcc = Tile<Location::Acc, float, 32, 32, BLayout::CubeM32, 8, 32>;
-
-template <bool Compensated, unsigned K, unsigned Panel = 0>
-__attribute__((always_inline)) static void wo_a_panel(
-    __fp8_e4m3 *codes, __fp8_e8m0 *scales, __fp8_e4m3 *wa, __fp8_e8m0 *sa, unsigned col, WideAcc &previous,
-    WideAcc &correction, Rounded &rounded
-) {
-    using F8 = __fp8_e4m3;
-    using E8 = __fp8_e8m0;
-    CubeTileM32<F8, 8, 128> x;
-    CubeTileM32<E8, 8, 4> xs;
-    CubeTileN8<F8, 128, 32> w;
-    CubeTileM32<E8, 32, 4> ws;
-    WideAcc result;
-    global_tensor<F8, RowMajor<8, K>> mx(codes + Panel * 128);
-    global_tensor<E8, RowMajor<8, K / 32>> ms(scales + Panel * 4);
-    global_tensor<F8, RowMajor<128, 128>> mw(wa + Panel * 128 * 128 + col);
-    global_tensor<E8, RowMajor<32, K / 32>> mws(sa + col * (K / 32) + Panel * 4);
-    TLOAD(x, mx);
-    TLOAD(xs, ms);
-    TLOAD(w, mw);
-    TLOAD(ws, mws);
-    if constexpr (Panel == 0) {
-        TMATMUL_MX(result, x, xs, w, ws);
-        if constexpr (Compensated) TEXPANDS(correction, 0.0f);
-    } else if constexpr (!Compensated) {
-        TMATMUL_MX_ACC(result, previous, x, xs, w, ws, fixp::Options<FixpAttr::keep_acc()>{});
-    } else {
-        // TwoSum retains the low bits of each K128 addition until the final BF16 round.
-        WideAcc panel, panel_hi, sum_hi, sum_lo, panel_lo, error;
-        TMATMUL_MX(panel, x, xs, w, ws);
-        TADD(result, previous, panel);
-        TSUB(panel_hi, result, previous);
-        TSUB(sum_hi, result, panel_hi);
-        TSUB(sum_lo, previous, sum_hi);
-        TSUB(panel_lo, panel, panel_hi);
-        TADD(error, sum_lo, panel_lo);
-        TADD(correction, correction, error);
+template <bool Compensated>
+static void wo_a_panel(F8 *codes, E8 *scales, F8 *wa, E8 *sa, __bf16 *output) {
+    constexpr unsigned K = 4096, Panels = K / 128;
+    WideAcc accumulators[2], correction;
+    for (unsigned panel = 0; panel < Panels; ++panel) {
+        Activation x;
+        ActivationScale xs;
+        Weight w;
+        WeightScale ws;
+        global_tensor<F8, RowMajor<8, 128, K>> mx(codes + panel * 128);
+        global_tensor<E8, RowMajor<8, 4, K / 32>> ms(scales + panel * 4);
+        global_tensor<F8, RowMajor<128, 128>> mw(wa + panel * 128 * 128);
+        global_tensor<E8, RowMajor<128, 4, K / 32>> mws(sa + panel * 4);
+        TLOAD(x, mx);
+        TLOAD(xs, ms);
+        TLOAD(w, mw);
+        TLOAD(ws, mws);
+        auto &result = accumulators[panel % 2];
+        auto &previous = accumulators[1 - panel % 2];
+        if (panel == 0) {
+            TMATMUL_MX<FixpAttr{}.transpose_a()>(result, w, ws, x, xs);
+            if constexpr (Compensated) TEXPANDS(correction, 0.0f);
+        } else if constexpr (!Compensated) {
+            TMATMUL_MX_ACC<FixpAttr::keep_acc().transpose_a()>(result, previous, w, ws, x, xs);
+        } else {
+            // TwoSum retains the low bits of each K128 addition until the final BF16 round.
+            WideAcc product, panel_hi, sum_hi, sum_lo, panel_lo, error;
+            TMATMUL_MX<FixpAttr{}.transpose_a()>(product, w, ws, x, xs);
+            TADD(result, previous, product);
+            TSUB(panel_hi, result, previous);
+            TSUB(sum_hi, result, panel_hi);
+            TSUB(sum_lo, previous, sum_hi);
+            TSUB(panel_lo, product, panel_hi);
+            TADD(error, sum_lo, panel_lo);
+            TADD(correction, correction, error);
+        }
     }
-    if constexpr ((Panel + 1) * 128 < K) {
-        wo_a_panel<Compensated, K, Panel + 1>(codes, scales, wa, sa, col, result, correction, rounded);
-    } else if constexpr (Compensated) {
+    auto &result = accumulators[(Panels - 1) % 2];
+    Tile<Location::Vec, __bf16, 128, 8> rounded;
+    if constexpr (Compensated) {
         WideAcc total;
         TADD(total, result, correction);
         TCVT<LINX_RNE>(rounded, total);
     } else {
         TCVT<LINX_RNE>(rounded, result);
     }
+    global_tensor<__bf16, ColMajor<128, 8>> dst(output);
+    TSTORE(dst, rounded);
 }
 
 template <bool Compensated>
-static void project(
-    unsigned pe, __fp8_e4m3 *codes, __fp8_e8m0 *scales, __fp8_e4m3 *wa, __fp8_e8m0 *sa, __fp8_e4m3 *wb, __fp8_e8m0 *sb,
-    float *partial
-) {
-    WideAcc unused, correction;
-    Rounded rounded;
-    wo_a_panel<Compensated, 4096>(codes, scales, wa, sa, 32 * pe, unused, correction, rounded);
-    Clipped clipped;
-    Col32<float> code;
-    quantize_tile(rounded, clipped, code);
-    WoBLeft x = gather_codes(clipped);
-    ScaleFields fields = gather_scales(code, pe);
-    auto field = reinterpret_tile<float>(fields);
-    // PE p owns the 32-column blocks b with b % 4 == p, so the PE that reduces
-    // a block on its owner wrote it on every producer.
-    // Tile operands are addressed among the 16 most recent results. Each block
-    // adds three, so the left operands, renewed once per pass, reach five blocks.
-    for (unsigned col = 32 * pe; col < 5120; col += 5 * 128) {
-        // Each field holds 2^(scale-127), which E8M0 encodes as the byte itself.
-        // The compiler cannot carry an E8M0 Left tile across iterations, so the
-        // conversion is redone here.
-        WoBLeftScale xs;
-        TCVT(xs, field);
-        wo_b_block(wb, sb, partial, col, x, xs);
-        wo_b_block(wb, sb, partial, col + 128, x, xs);
-        wo_b_block(wb, sb, partial, col + 256, x, xs);
-        wo_b_block(wb, sb, partial, col + 384, x, xs);
-        wo_b_block(wb, sb, partial, col + 512, x, xs);
+static void project(F8 *codes, E8 *scales, F8 *wa, E8 *sa, F8 *wb, E8 *sb, float *partial) {
+    // Right STREGs require TLOAD. The partial area is private until WO-B
+    // finishes, so its prefix can hold the BF16 rows and the four MX32 groups.
+    auto *rows = reinterpret_cast<__bf16 *>(partial);
+    auto *quantized = reinterpret_cast<F8 *>(rows + 8 * 128);
+    auto *exponents = reinterpret_cast<E8 *>(quantized + 8 * 128);
+    wo_a_panel<Compensated>(codes, scales, wa, sa, rows);
+    pipe_sync();
+    for (unsigned group = 0; group < 4; ++group) {
+        Rounded rounded;
+        Clipped clipped;
+        Col32<float> code;
+        global_tensor<__bf16, RowMajor<8, 32, 128>> src(rows + 32 * group);
+        TLOAD(rounded, src);
+        quantize_tile(rounded, clipped, code);
+        CubeTileM32<F8, 8, 32> values;
+        CubeTileM32<E8, 8, 4, 8, 1> scale;
+        TCVT(values, clipped);
+        TCVT(scale, code);
+        global_tensor<F8, RowMajor<8, 32, 128>> dst(quantized + 32 * group);
+        global_tensor<E8, RowMajor<8, 1, 4>> exponent(exponents + group);
+        TSTORE(dst, values);
+        TSTORE(exponent, scale);
     }
+    pipe_sync();
+    Activation x;
+    ActivationScale xs;
+    global_tensor<F8, RowMajor<8, 128>> mx(quantized);
+    global_tensor<E8, RowMajor<8, 4>> ms(exponents);
+    TLOAD(x, mx);
+    TLOAD(xs, ms);
+    // Both input tiles must be resident before the first partial overwrites the prefix.
+    pipe_sync();
+    for (unsigned col = 0; col < 5120; col += 128)
+        wo_b_block(wb, sb, partial, col, x, xs);
 }
 
 static uint8_t *bytes(int64_t arg) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset * get_element_size(tensor.dtype);
 }
-}  // namespace
 
-#include <wse/pipe_sync.h>
+static void exchange_rows(const int64_t *args, unsigned projection, uint8_t *ws) {
+    struct OutHeader {
+        uint32_t send_count;
+        wse::AllToAllVReceive recv;
+        wse::CollectiveGroup<80> group;
+    };
+    if (projection < 64) {
+        const auto *plan = ws + layout::OutputPlan + 64;
+        const auto &hdr = *reinterpret_cast<const OutHeader *>(plan);
+        const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(OutHeader));
+        wse::alltoallv(args, hdr.group, sends, hdr.send_count, hdr.recv);
+    } else {
+        const auto *header = bytes(args[1]);
+        const auto &group = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bytes(args[2]));
+        const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(header + offsetof(OutHeader, recv));
+        wse::alltoallv(args, group, nullptr, *reinterpret_cast<const uint32_t *>(header), recv);
+    }
+}
+
+static void reduce_rows(const int64_t *args, unsigned projection, uint8_t *ws) {
+    for (unsigned half = 0; half < 64; half += 32) {
+        using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
+        using Memory = pto::global_tensor<float, pto::RowMajor<8, 64>>;
+        auto rows = [&](unsigned r) {
+            auto *base = projection < 64 ? ws + layout::Rows + r * 2048 : bytes(args[3 + r / 16]) + (r % 16) * 2048;
+            return reinterpret_cast<float *>(base) + half;
+        };
+        Sum total;
+        Memory first(rows(0));
+        pto::TLOAD(total, first);
+        for (unsigned r = 1; r < 64; ++r) {
+            Sum next;
+            Memory value(rows(r));
+            pto::TLOAD(next, value);
+            pto::TADD(total, total, next);
+        }
+        pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
+        pto::TCVT(rounded, total);
+        pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(reinterpret_cast<__bf16 *>(bytes(args[7])) + half);
+        pto::TSTORE(target, rounded);
+    }
+}
+
+// The two SA counters count one-byte commands, independently of the DMA
+// payload counters. Each acknowledgement precedes reuse of both command bytes.
+struct Handoff {
+    wse::SaHandle sa;
+    uint8_t *request;
+    uint8_t *done;
+
+    void publish(uint8_t *key, uint8_t phase) const {
+        *key = phase;
+        pipe_sync();
+        sa.publish(reinterpret_cast<uintptr_t>(key), 1);
+    }
+
+    void wait(const uint8_t *key, uint8_t phase, unsigned event) const {
+        sa.subscribe(reinterpret_cast<uintptr_t>(key), phase, event);
+        sa.wait(event);
+        if (*key != phase) throw std::logic_error("WO SA phase mismatch");
+    }
+};
+}  // namespace
 
 template <bool Compensated>
 static void wo_entry(int64_t *args) {
-    const unsigned owner = args[8], projection = args[9], id = args[10], pe = get_pe_id();
+    const unsigned owner = args[8], projection = args[9], id = args[10];
+    const bool sender_only = owner == 80;
+    const auto *invocation = wse::invocation();
+    if (!invocation) throw std::logic_error("WO requires a WSE invocation");
     const uint64_t word = static_cast<uint64_t>(args[11]);
     const bool has_exchange = (word & 1u) != 0;
     const unsigned in_send_count = static_cast<unsigned>((word >> 8) & 0xffu);
@@ -250,87 +279,86 @@ static void wo_entry(int64_t *args) {
             wse::alltoallv(args, pair, &send, 1u, {});
         }
     };
-    if (owner == 80) {
-        if (!pe && in_send_count) push_in_sends();
+
+    namespace cpu = pto::linx_cpu;
+    const cpu::BlockConfig config{.blockId = uint64_t(get_block_idx(args)), .coreId = unsigned(get_core_id(args))};
+    cpu::BlockEntries entries{};
+    auto check_slot = [&](unsigned slot) {
+        if (pto::get_thread_idx() != slot || cpu::nativeBankWidth() != (slot == 0 ? 4u : 1u) ||
+            (!sender_only && cpu::blockId() != owner) || cpu::coreId() != local_core)
+            throw std::logic_error("unexpected WO SMT entry");
+    };
+    if (sender_only) {
+        entries[1] = [&] {
+            check_slot(1);
+            push_in_sends();
+        };
+        cpu::runBlock(entries, config);
         return;
     }
+
     auto *arena = bytes(args[0]);
     const auto size = projection < 64 ? reinterpret_cast<const Tensor *>(args[0])->nbytes() - layout::Workspace : 0;
     auto *ws = arena + size;
-    auto barrier = wse::init_group(args, id);
-    operator_linx::invoke(args, [&] {
-        const bool transfer = size > layout::PartialBytes;
+    // InputPlan[0,8) holds DMA counters and [16,40) the input plan.
+    const Handoff handoff{wse::bind_sa(args), ws + layout::InputPlan + 48, ws + layout::InputPlan + 56};
+    const uint8_t rows_phase = has_exchange ? 2 : 1;
+    entries[0] = [&] {
+        check_slot(0);
+        handoff.sa.init(reinterpret_cast<uintptr_t>(handoff.request));
+        handoff.sa.init(reinterpret_cast<uintptr_t>(handoff.done));
+        cpu::syncCore();
+        auto barrier = wse::init_group(args, id);
         if (has_exchange) {
             pipe_sync();
             barrier.sync();
-            if (!pe) {
-                if (in_send_count) push_in_sends();
-                const auto *in_meta = reinterpret_cast<const uint32_t *>(ws + layout::InputPlan + 16);
-                const uint32_t expected = in_meta[0];
-                if (expected) {
-                    const uint32_t notify_off = in_meta[4];
-                    const uint32_t meta_core = in_meta[5];
-                    wse::CollectiveGroup<2> pair{1u, {{{device, in_meta[2]}, {device, meta_core}}}};
-                    wse::alltoallv(args, pair, nullptr, 0u, {notify_off, expected});
-                }
-            }
-            pipe_sync();
+            handoff.publish(handoff.request, 1);
+            handoff.wait(handoff.done, 1, 1);
             barrier.sync();
         }
+        const bool transfer = size > layout::PartialBytes;
         if (projection < 64) {
             project<Compensated>(
-                pe, reinterpret_cast<__fp8_e4m3 *>(transfer ? arena + layout::PartialBytes : bytes(args[1])),
+                reinterpret_cast<__fp8_e4m3 *>(transfer ? arena + layout::PartialBytes : bytes(args[1])),
                 reinterpret_cast<__fp8_e8m0 *>(transfer ? arena + layout::PartialBytes + 32768 : bytes(args[2])),
                 reinterpret_cast<__fp8_e4m3 *>(bytes(args[3])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[4])),
                 reinterpret_cast<__fp8_e4m3 *>(bytes(args[5])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[6])),
                 reinterpret_cast<float *>(arena)
             );
         }
+
         pipe_sync();
         barrier.sync();
-        if (!pe) {
-            struct OutHeader {
-                uint32_t send_count;
-                wse::AllToAllVReceive recv;
-                wse::CollectiveGroup<80> group;
-            };
-            if (projection < 64) {
-                const auto *plan = ws + layout::OutputPlan + 64;
-                const auto &hdr = *reinterpret_cast<const OutHeader *>(plan);
-                const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(OutHeader));
-                wse::alltoallv(args, hdr.group, sends, hdr.send_count, hdr.recv);
-            } else {
-                const auto *header = bytes(args[1]);
-                const auto &group = *reinterpret_cast<const wse::CollectiveGroup<80> *>(bytes(args[2]));
-                const auto &recv = *reinterpret_cast<const wse::AllToAllVReceive *>(header + offsetof(OutHeader, recv));
-                wse::alltoallv(args, group, nullptr, *reinterpret_cast<const uint32_t *>(header), recv);
-            }
-        }
-        pipe_sync();
-        wse::init_block_group(args).sync();
-        if ((pe >> 1) == (owner & 1)) {
-            using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
-            using Memory = pto::global_tensor<float, pto::RowMajor<8, 64>>;
-            const unsigned half = 32 * (pe & 1);
-            auto rows = [&](unsigned r) {
-                auto *base = projection < 64 ? ws + layout::Rows + r * 2048 : bytes(args[3 + r / 16]) + (r % 16) * 2048;
-                return reinterpret_cast<float *>(base) + half;
-            };
-            Sum total;
-            Memory first(rows(0));
-            pto::TLOAD(total, first);
-            for (unsigned r = 1; r < 64; ++r) {
-                Sum next;
-                Memory value(rows(r));
-                pto::TLOAD(next, value);
-                pto::TADD(total, total, next);
-            }
-            pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
-            pto::TCVT(rounded, total);
-            pto::global_tensor<__bf16, pto::RowMajor<8, 64>> target(reinterpret_cast<__bf16 *>(bytes(args[7])) + half);
-            pto::TSTORE(target, rounded);
-        }
+        handoff.publish(handoff.request, rows_phase);
+        handoff.wait(handoff.done, rows_phase, 1);
+        reduce_rows(args, projection, ws);
         pipe_sync();
         barrier.sync();
-    });
+    };
+    // CPUSIM creates a host thread for T1. Carry the issuing Core's DMA
+    // identity and region map into it, with independent SRAM read checks.
+    entries[1] = [&, issuer = *invocation]() mutable {
+        auto *previous = wse::invocation();
+        if (sim_context_bind_invocation_context(&issuer) != 0)
+            throw std::runtime_error("WO failed to bind the SMT1 DMA issuer");
+        auto restore = RAIIScopeGuard([previous] {
+            if (sim_context_bind_invocation_context(previous) != 0) std::terminate();
+        });
+        check_slot(1);
+        cpu::syncCore();
+        if (has_exchange) {
+            handoff.wait(handoff.request, 1, 0);
+            push_in_sends();
+            const auto *meta = reinterpret_cast<const uint32_t *>(ws + layout::InputPlan + 16);
+            if (meta[0]) {
+                wse::CollectiveGroup<2> pair{1u, {{{device, meta[2]}, {device, meta[5]}}}};
+                wse::alltoallv(args, pair, nullptr, 0u, {meta[4], meta[0]});
+            }
+            handoff.publish(handoff.done, 1);
+        }
+        handoff.wait(handoff.request, rows_phase, 0);
+        exchange_rows(args, projection, ws);
+        handoff.publish(handoff.done, rows_phase);
+    };
+    cpu::runBlock(entries, config);
 }

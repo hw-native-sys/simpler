@@ -15,6 +15,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.wo_hc.resident_chain 
     check_completed_chain,
     run_resident_chain,
 )
+from tests.st.wse.host_build_graph.scene_helpers import requested_chip_level
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -25,9 +26,15 @@ pytestmark = [
 
 
 @pytest.mark.parametrize("remapped", [False, True], ids=["default", "remapped"])
-def test_whole_operator_finite_resident_chain(tmp_path, st_platform, st_device_ids, monkeypatch, remapped):
+def test_whole_operator_finite_resident_chain(tmp_path, st_platform, st_device_ids, monkeypatch, remapped, request):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    run_resident_chain(tmp_path, platform=st_platform, device_ids=st_device_ids, remapped=remapped)
+    run_resident_chain(
+        tmp_path,
+        platform=st_platform,
+        device_ids=st_device_ids,
+        remapped=remapped,
+        chip_level=requested_chip_level(request),
+    )
 
 
 @pytest.mark.parametrize("different_cores", [False, True], ids=["reordered", "distinct-core-sets"])

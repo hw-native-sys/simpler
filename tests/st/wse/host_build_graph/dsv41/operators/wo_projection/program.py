@@ -42,8 +42,9 @@ _ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/orchestration.cp
 # ── Program Build ─────────────────────
 
 
-def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None):
+def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None, compensated_wo_a=False):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
+    core = build_field_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root, compensated_wo_a=compensated_wo_a)
     return ChipCallable.build(
         platform=platform,
         signature=[D.INOUT] * 80 + [D.OUT] * 80 + [D.IN] * 192 + [D.SCALAR] * 22,
@@ -52,7 +53,7 @@ def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None):
         binary=KernelCompiler(platform).compile_orchestration(
             "host_build_graph", str(_ORCHESTRATION), build_dir=build_dir
         ),
-        children=[(101, build_field_core(platform, build_dir=build_dir, pto_isa_root=pto_isa_root))],
+        children=[(101, core)],
     )
 
 

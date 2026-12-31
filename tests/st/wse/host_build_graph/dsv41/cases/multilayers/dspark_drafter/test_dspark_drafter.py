@@ -134,6 +134,10 @@ def check_graph(folder, *, device=None):
         intervals[str(begin["task_id"])].append((begin, end))
     for task in tasks:
         spans = intervals[str(task["task_id"])]
+        if task["kernel_ids"][0] == 101:
+            # check_attention_tasks validates the WO Block mapping and Group for each layer.
+            assert len(spans) == task["block_num"] == len({a["core_id"] for a, _ in spans})
+            continue
         assert len(spans) == task["block_num"] * 4 == len({endpoint(a) for a, _ in spans})
     for chain in chains:
         task_barrier._ordered([(tid, task_barrier._bounds(intervals[tid])) for tid in chain])

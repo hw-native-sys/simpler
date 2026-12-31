@@ -78,7 +78,7 @@ public:
         sender_views(144) {}
 
     void submit(const Groups &graph) {
-        launch.thread_num = 4;
+        // One WSE invocation per Core. CPUSIM launches the SMT entries inside it.
         launch.group_ids = {group};
 
         wse::CollectiveGroup<Slots> out_group{};
@@ -166,8 +166,7 @@ private:
         uint64_t shards = 0;
         for (unsigned slot = 0; slot < Slots; ++slot) {
             const unsigned core = cores[slot];
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({device, core, pe});
+            members.push_back({device, core});
             arenas[slot] = in.arenas[slot];
 
             const auto base = arenas[slot].buffer.addr + arenas[slot].start_offset;

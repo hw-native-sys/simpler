@@ -31,6 +31,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_depende
     _ordered,
     _paged_graph,
     check_index_publication,
+    check_wo_calls,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
     CORES,
@@ -211,7 +212,6 @@ def _roles(binding, inputs, placement, remap):
         (216, 4, 3),
         (221, 4, 7),
         (138, 24, 2),
-        (101, 6, 2),
         (234, 5, 2),
         (244, 4, 26),
     ):
@@ -264,10 +264,17 @@ def _check_dispatch(binding, inputs, path, placements=None):
         assert begin["device_id"] == device
         task, cores = tasks[str(begin["task_id"])]
         assert cores[begin["block_idx"]] == begin["core_id"]
+        if task == 101:
+            records[task].append((begin, end))
+            continue
         assert endpoint(begin) == endpoint(end)
         actual[task, begin["core_id"], begin["pe_id"]] += 1
         records[task].append((begin, end))
-    assert actual == Counter((task, core, pe) for task, cores in tasks.values() for core in cores for pe in range(4))
+    (wo_task,) = (tid for tid, (kernel, _) in tasks.items() if kernel == 101)
+    check_wo_calls(records[101], rounds, device, expected[101], wo_task, group=(6, 2))
+    assert actual == Counter(
+        (task, core, pe) for task, cores in tasks.values() if task != 101 for core in cores for pe in range(4)
+    )
     if inputs.options.get("publish_delay_iters"):
         cache = binding.stages["cache"]
         key = SimpleNamespace(
@@ -280,6 +287,8 @@ def _check_dispatch(binding, inputs, path, placements=None):
         arrivals = barrier["arrivals"]
         labels = {tasks[str(event["task_id"])][0] for event in arrivals.values()}
         assert len(labels) == 1
+        if labels == {101}:
+            continue
         if groups is not None and arrivals[0]["kind"] == "group":
             sample = arrivals[0]
             label = labels.pop(), sample["group_id"]
