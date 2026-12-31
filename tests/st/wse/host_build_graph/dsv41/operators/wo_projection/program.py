@@ -57,6 +57,7 @@ def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None):
 
 
 def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, compensated_wo_a=False, compiled=None):
+    """Build the standard or compensated WO variant; compensation applies to WO-A and WO-B."""
     compiler = KernelCompiler(platform)
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)

@@ -44,7 +44,8 @@ def attention_children(*, build_dir):
         *mla.mla_children(build_dir=root / "front", compensated=False, flash_norm=True),
         *mla.history_children("wsesim", root / "front"),
         *sparse.fa_children(build_dir=root / "swa", c2_reuse=False, swa=True, draft=True),
-        *hc_ffn.wo_hc_children(build_dir=root / "tail", compensated_wo_a=False),
+        # The compensated WO variant also uses TwoSum for the 64-rank WO-B sum.
+        *hc_ffn.wo_hc_children(build_dir=root / "tail", compensated_wo_a=True),
     ]
 
 
@@ -448,6 +449,8 @@ def collect_attention(worker, binding, *, diagnostics=False):
         heads = [ep.slice(249984, 32768) for j, ep in enumerate(binding["fa"]) if RECEIVERS[j] % 30 < 6]
         output.update(
             swa=np.stack([_read(worker, ep, "bf16", (32, 512)) for ep in heads]).reshape(8, 64, 512),
+            wo=shards("wo_y", (8, 64)),
+            attention_coeff=_read(worker, binding["hc"][0].slice(48832, 768), "<f4", (8, 24)),
             post_z=shards("post_z", (8, 4, 64)),
             xffn=shards("xffn", (8, 64)),
             ffn_coeff=_read(worker, binding["ffn_coeff"][0], "<f4", (8, 24)),
@@ -455,7 +458,7 @@ def collect_attention(worker, binding, *, diagnostics=False):
     return output
 
 
-def collect_moe(worker, binding, *, observe=False, boundary=True):
+def collect_moe(worker, binding, *, observe=False, boundary=True, summary_only=False):
     def read(field, rank=0):
         ep = binding[field][rank]
         return read_bytes(worker, ep.address, ep.nbytes)
@@ -474,19 +477,20 @@ def collect_moe(worker, binding, *, observe=False, boundary=True):
         dispatch = read("dispatch")
         count = int.from_bytes(dispatch[:8], "little")
         result["rows"] = np.frombuffer(dispatch, "<i4", 8, 8)
-        hidden = read("hidden")
         down = np.concatenate([decode_bf16(read("down", r)).reshape(2, 8, 64) for r in range(SHARDS)], axis=-1)
+        hidden = None if summary_only else read("hidden")
         for i, (name, rank, rows) in enumerate((("local", 0, count), ("shared", 24, QUERIES))):
-            packed = read("packed", rank)
-            result[name + "_input"] = (
-                np.frombuffer(packed, "u1", ROWS * HIDDEN).reshape(ROWS, HIDDEN)[:rows],
-                np.frombuffer(packed, "u1", 8 * 160, ROWS * HIDDEN).reshape(8, 160)[:rows],
-            )
-            offset = i * 8 * (2304 + 72)
-            result[name + "_hidden"] = (
-                np.frombuffer(hidden, "u1", 8 * 2304, offset).reshape(8, 2304)[:rows],
-                np.frombuffer(hidden, "u1", 8 * 72, offset + 8 * 2304).reshape(8, 72)[:rows],
-            )
+            if not summary_only:
+                packed = read("packed", rank)
+                result[name + "_input"] = (
+                    np.frombuffer(packed, "u1", ROWS * HIDDEN).reshape(ROWS, HIDDEN)[:rows],
+                    np.frombuffer(packed, "u1", 8 * 160, ROWS * HIDDEN).reshape(8, 160)[:rows],
+                )
+                offset = i * 8 * (2304 + 72)
+                result[name + "_hidden"] = (
+                    np.frombuffer(hidden, "u1", 8 * 2304, offset).reshape(8, 2304)[:rows],
+                    np.frombuffer(hidden, "u1", 8 * 72, offset + 8 * 2304).reshape(8, 72)[:rows],
+                )
             result[name] = down[i, :rows]
     return result
 
