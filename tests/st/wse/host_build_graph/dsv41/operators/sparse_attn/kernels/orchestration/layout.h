@@ -76,19 +76,14 @@ constexpr uint64_t RELAY_O = PARTIAL_O + 56 * 512 * 4;
 constexpr uint64_t GATHERED_O = PARTIAL_O + 64 * 512 * 4;
 constexpr uint64_t OUTPUT = GATHERED_O + 20 * 512 * 4;
 constexpr uint64_t WORKSPACE_BYTES = OUTPUT + 32 * 512 * 2;
-constexpr unsigned FIELDS = 11;
 constexpr unsigned SINK = 4, DATA = 5, ROW_IDS = 6, PAGES_OR_RESULT = 7;
-constexpr unsigned REDUCTION_ID = 9, PAIR_IDS = 10, BLOCK_FLAGS = 11;
+constexpr unsigned BLOCK_FLAGS = 9;
 constexpr unsigned PAGED_FIELDS = 4;
 constexpr unsigned SINK_BYTES = 128;
 constexpr unsigned MASK_BYTES = 512;
 constexpr unsigned PAIR_BYTES = 80;
 constexpr uint64_t REUSE = 1ull << 40;
 constexpr uint64_t DYNAMIC_COUNTS = 1ull << 41;
-// Reuse the two device-local Scan IDs after their last consumer has drained.
-constexpr unsigned PAIR_GROUP = 0;
-// Local five-Core reduction Groups live above layer (0-7), Scan (8-15, 24) and cache-pair (16-23) IDs.
-constexpr unsigned HEAD_GROUP_BASE = 32;
 constexpr unsigned HEAD_CORES = 5;
 struct PairExchange {
     wse::CollectiveGroup<2> group;

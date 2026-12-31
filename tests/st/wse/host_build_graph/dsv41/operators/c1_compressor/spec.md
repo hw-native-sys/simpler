@@ -2,8 +2,8 @@
 
 ## Projection and resident sources
 
-K60 launches 80 projection Blocks on one Device and one sender Block per external source Core. Group 3 covers all four PEs of
-the 80 actual projection Cores in canonical physical order. The other 40 Cores have no C1 workspace.
+K60 launches 80 projection Blocks on one Device and one sender Block per external source Core.
+The other 40 Cores have no C1 workspace.
 Each K64 logical rank owns one BF16 [8,64] activation and BF16 [64,512] weight matrix. A Host
 activation is initialized in place. A resident HC input names the completed publication, or
 the actual pending normalization operand of the same graph. Displaced completed inputs use a
@@ -11,12 +11,12 @@ paired AllToAllV send into local SRAM before projection. All registered sources 
 until consumption drains.
 
 Each PE keeps its N128 partition through eight N16 Cube blocks. A single Shared load and TMOV
-supply X to all four PEs. After a Group drain, all 80 projection ranks reduce the 16,384-byte
+supply X to all four PEs. After a local Block barrier, PE 0 on each of the 80 ranks reduces the 16,384-byte
 FP32 partial buffer via `wse::allreduce<float>(80, SUM)` into `ReduceDstOff` (offset
 `8192` within each `73,728`-byte batch slice). Each row owner then copies its reduced 512-column
 row back into `partial` before normalization. Only the eight row owners hold gamma for normalization.
 
-Each Block binds eight tensors and seven scalar controls. Projection ranks
+Each Block binds eight tensors and six scalar controls. Projection ranks
 bind a workspace, read-only activation and weights. Each cache writer binds
 one 320-byte GM output and a 1,024-byte K.X output per batch. The remaining
 slots partition the rank's activation and weights into disjoint input slices.
@@ -48,17 +48,17 @@ is the AllToAll source. The K input begins at the same address as the destinatio
 Each PE rounds its projected N128 to BF16 RNE, sums squares and combines four partial sums in
 column order using masked shared TMOV. The device RMS uses epsilon 1e-6. The original independent
 precision reference is described below. Each row owner writes one BF16 [1,512] row.
-The second Group drain protects projection reads before any workspace reuse.
-Both standalone normalization and resident projection use two rounds per batch.
+A Block barrier makes the AllReduce result available to the local readers.
+Each batch has its own reduction destination, scratch space and counters.
 With a second batch the same invocation retains the FP32 rows of both batches
-on their eight receivers. All other projection ranks reuse private partials after the Group drain.
+on their eight receivers. All other projection ranks reuse private partials after local consumption.
 
 For cache writes the eight row owners share the K input sites. PE0 computes the original
 32 by 16 normalization reduction for its entire row. Four PEs then encode a 320-byte GM record
 using the prevalidated page slot. PE3 rotates the final 64 channels. The eight row owners
 (ordered by `row = 0..7`) then execute `wse::alltoall(8, 128 B)` to transpose their unrotated
-BF16 rows into the first eight rows of each padded 128-row K input. The final Group
-drain precedes K132. The `k_prefix0` and `k_prefix1` views point to separate K inputs for the
+BF16 rows into the first eight rows of each padded 128-row K input. TensorMap orders
+K132 after its prefix writers. The `k_prefix0` and `k_prefix1` views point to separate K inputs for the
 two batches of a cross-page invocation.
 
 The following views are observed on the standalone normalization cases. Two-batch cases observe

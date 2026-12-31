@@ -169,7 +169,7 @@ class ExchangePlan:
             if s.source_offset + s.count > self.source_bytes or s.destination_offset + s.count > self.destination_bytes:
                 raise ValueError(self.name + ": buffer overrun")
             if not s.count:
-                continue  # empty task remains in the synchronization membership
+                continue  # Empty transfers retain their endpoints in the placement.
             span = (s.destination_offset, s.destination_offset + s.count)
             written.setdefault(s.receiver, []).append(span)
         for spans in written.values():
@@ -589,7 +589,6 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, producer=(), qa_
             ((e.source, e.target) for e in producer),
             device_ids=devices,
             kernel=120,
-            group=1,
             destinations=tuple(e.target for e in producer),
         )
         binding = prepare_in_graph(batch, inputs, device_ids=devices, placement=placement, producer=fixture, qa=qa)
@@ -676,7 +675,6 @@ def prepare_in_graph(batch, inputs, *, device_ids, placement=None, producer=None
                 moves,
                 device_ids=device_ids,
                 kernel=inputs.get("gather_kernel_id", 1),
-                group=4 + phase,
                 members=tuple(sites),
                 sources=sources,
                 destinations=destinations,
@@ -756,7 +754,6 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
             incoming,
             device_ids=device_ids,
             kernel=gather,
-            group=4,
             members=tuple(sites),
             sources=packets,
             destinations=tuple(e for row in projections for e in row[1:3]),
@@ -766,7 +763,6 @@ def prepare_packet(batch, inputs, *, device_ids, placement=None, kernel=0, gathe
             moves,
             device_ids=device_ids,
             kernel=gather,
-            group=5,
             members=positions,
             sources=tuple(row[0] for row in projections),
             destinations=tuple(row[1] for row in posts),

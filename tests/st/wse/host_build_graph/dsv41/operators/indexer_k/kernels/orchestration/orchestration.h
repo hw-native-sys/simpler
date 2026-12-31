@@ -11,8 +11,6 @@
 #pragma once
 
 #include <array>
-#include <functional>
-
 #include "orchestration_api.h"
 #include "../../../../common/communication/indexer_exchange.h"
 #include <cstring>
@@ -24,7 +22,6 @@
 
 namespace dsv41::indexer_k {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 inline constexpr unsigned Kernel = 132;
 constexpr unsigned kernel_id(bool fused) { return fused ? 250 : Kernel; }
@@ -249,7 +246,7 @@ struct CacheBatch {
     Tensor records{};
 };
 
-inline void submit_pipeline(const Groups &, const ChipTaskArgs &, unsigned &, unsigned &, CacheBatch *batch = nullptr);
+inline void submit_pipeline(const ChipTaskArgs &, unsigned &, unsigned &, CacheBatch *batch = nullptr);
 inline void submit_post(const ChipTaskArgs &, unsigned &, unsigned &);
 inline std::vector<Tensor> delivery_targets(const ChipTaskArgs &args, unsigned first);
 
@@ -257,15 +254,15 @@ inline std::vector<Tensor> delivery_targets(const ChipTaskArgs &args, unsigned f
 
 // Exchanges deliver and publish indirect records. A resident latent needs no delivery.
 inline void orchestrate(
-    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, bool pipeline,
-    bool delivery = false, bool fixture = false, bool writeback = false
+    const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, bool pipeline, bool delivery = false,
+    bool fixture = false, bool writeback = false
 ) {
     std::vector<Tensor> produced;
     if (fixture) {
         if (delivery) {
-            if (scalar + 7 > unsigned(args.scalar_count()) || args.scalar<unsigned>(scalar + 5) != 1)
+            if (scalar + 6 > unsigned(args.scalar_count()) || args.scalar<unsigned>(scalar + 4) != 1)
                 throw std::invalid_argument("expected one latent producer");
-            const auto dst = tensor + args.scalar<unsigned>(scalar + 3) + args.scalar<unsigned>(scalar + 4);
+            const auto dst = tensor + args.scalar<unsigned>(scalar + 2) + args.scalar<unsigned>(scalar + 3);
             if (dst >= unsigned(args.tensor_count())) throw std::invalid_argument("missing latent destination");
             produced.push_back(args.tensor(dst).ref());
         }
@@ -278,14 +275,14 @@ inline void orchestrate(
     }
     const unsigned key_first = tensor, controls = scalar;
     if (delivery) {
-        if (scalar + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("invalid K delivery");
-        unsigned next_tensor = tensor + 24 + 24 * args.scalar<unsigned>(scalar + 6), next_scalar = scalar + 10;
+        if (scalar + 9 > unsigned(args.scalar_count())) throw std::invalid_argument("invalid K delivery");
+        unsigned next_tensor = tensor + 24 + 24 * args.scalar<unsigned>(scalar + 5), next_scalar = scalar + 9;
         indexer_exchange::submit(args, next_tensor, next_scalar, produced, delivery_targets(args, tensor));
         tensor = next_tensor;
         scalar = next_scalar;
     }
     unsigned first = key_first, start = controls;
-    submit_pipeline(graph, args, first, start);
+    submit_pipeline(args, first, start);
     if (!delivery) {
         tensor = first;
         scalar = start;
@@ -324,10 +321,9 @@ inline void bind_graph(KeyInputs &f, const Row &row) {
 
 // K132 consumes the compressor's padded shards. Scan waits for all writes, including rank 7 after broadcast.
 inline void submit_key(
-    const Groups &graph, const KeyInputs &f, const std::array<Tensor, 8> &work, const std::array<Tensor, 8> &weights,
-    unsigned start, unsigned rows = 4
+    const KeyInputs &f, const std::array<Tensor, 8> &work, const std::array<Tensor, 8> &weights, unsigned start,
+    unsigned rows = 4
 ) {
-    constexpr unsigned group = 0;
     if ((rows != 4 && rows != 8) || start > 131072 - rows) throw std::invalid_argument("invalid Full K update");
     const unsigned pages = (start + rows + 127) / 128;
     if (f.transform > 2 || (rows == 4 && f.transform)) throw std::invalid_argument("invalid K transform");
@@ -353,19 +349,12 @@ inline void submit_key(
     const auto home = rt_wse_local_sram(0);
     const auto record_offset = indexer_k::frame_offset(home.base, home.bytes, records, rows * 68, rows * 68, 64);
 
-    // All four PEs participate on each of the eight identity-mapped cores.
-    std::vector<wse::GroupMember> members;
-    for (unsigned rank = 0; rank < 8; ++rank)
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({rank, pe});
-    graph(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<Tensor, 4>, 8> fields;
     std::array<ReplicaViews, 8> replicas;
     stage::KeyFrames frames;
     auto &[frame_ptrs, frame_offs, hdrs] = frames;
     WseLaunchSpec launch;
-    launch.group_ids = {group};
     launch.thread_num = 4;
     for (unsigned rank = 0; rank < 8; ++rank) {
         auto &b = blocks[rank];
@@ -418,7 +407,7 @@ inline void submit_key(
         for (auto &view : replicas[rank])
             b.add_output(view);
         b.add_scalar(
-            rank, group, rows, f.transform ? 0u : 2u, rank ? 0 : address(f.sine, DataType::FLOAT32, rows * 256),
+            rank, rows, f.transform ? 0u : 2u, rank ? 0 : address(f.sine, DataType::FLOAT32, rows * 256),
             rank ? 0 : address(f.cosine, DataType::FLOAT32, rows * 256), rank ? 0 : matrix, delay
         );
         launch.placement.emplace_back(rank);
@@ -547,40 +536,32 @@ inline void submit_post(const ChipTaskArgs &args, unsigned &tensor, unsigned &sc
     if (rt_is_fatal()) throw std::runtime_error("K post submission failed");
 }
 
-inline void
-submit_pipeline(const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, CacheBatch *batch) {
-    if (scalar + 10 > args.scalar_count()) throw std::invalid_argument("short K pipeline");
+inline void submit_pipeline(const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, CacheBatch *batch) {
+    if (scalar + 9 > args.scalar_count()) throw std::invalid_argument("short K pipeline");
     const auto first = scalar;
-    scalar += 10;
+    scalar += 9;
     if (args.scalar<unsigned>(first) != 8) throw std::invalid_argument("invalid K members");
     const unsigned rows = args.scalar<unsigned>(first + 1), mode = args.scalar<unsigned>(first + 2),
                    owner = args.scalar<unsigned>(first + 3);
-    const auto group = args.scalar<unsigned>(first + 4), kernel = args.scalar<unsigned>(first + 5),
-               cache = args.scalar<unsigned>(first + 6);
-    const auto delay = args.scalar<uint64_t>(first + 8);
+    const auto kernel = args.scalar<unsigned>(first + 4), cache = args.scalar<unsigned>(first + 5);
+    const auto delay = args.scalar<uint64_t>(first + 7);
     if (batch && rows != batch->rows) throw std::invalid_argument("cache row count mismatch");
-    if (delay > 16777216 || (delay && !cache) || !rows || rows > 8 || owner >= 8 || mode > 2 || group >= 8 ||
-        cache > 1 || args.scalar<uint64_t>(first + 7) > 131072 - rows ||
+    if (delay > 16777216 || (delay && !cache) || !rows || rows > 8 || owner >= 8 || mode > 2 || cache > 1 ||
+        args.scalar<uint64_t>(first + 6) > 131072 - rows ||
         tensor + 24 + (batch ? 0 : 24 * cache) > unsigned(args.tensor_count()) ||
         (cache && ((rows != 4 && rows != 8) || kernel != Kernel)))
         throw std::invalid_argument("invalid K pipeline placement or writeback");
     auto core_at_rank = [&](unsigned rank) {
-        unsigned core = (args.scalar<uint64_t>(first + 9) >> (rank * 8)) & 255;
+        unsigned core = (args.scalar<uint64_t>(first + 8) >> (rank * 8)) & 255;
         if (core >= 120) throw std::invalid_argument("invalid K core");
         return core;
     };
-    std::vector<wse::GroupMember> members;
-    for (unsigned rank = 0; rank < 8; ++rank)
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core_at_rank(rank), pe});
-    graph(group, members, true);
     std::array<CoreTaskArgs, 8> blocks;
     std::array<std::array<Tensor, 4>, 8> fields;
     std::array<ReplicaViews, 8> replicas;
     stage::KeyFrames frames;
     auto &[frame_ptrs, frame_offs, hdrs] = frames;
     WseLaunchSpec launch;
-    launch.group_ids = {group};
     launch.thread_num = 4;
     for (unsigned rank = 0; rank < 8; ++rank) {
         auto &b = blocks[rank];
@@ -620,7 +601,7 @@ submit_pipeline(const Groups &graph, const ChipTaskArgs &args, unsigned &tensor,
             for (auto &view : replicas[rank])
                 b.add_output(view);
         }
-        b.add_scalar(rank, group, rows, mode, owner, delay);
+        b.add_scalar(rank, rows, mode, owner, delay);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&b);
     }
@@ -635,7 +616,7 @@ submit_pipeline(const Groups &graph, const ChipTaskArgs &args, unsigned &tensor,
     if (rt_is_fatal()) throw std::runtime_error("K pipeline submission failed");
     if (batch) {
         batch->in_place = cache;
-        batch->first_row = args.scalar<unsigned>(first + 7) % 128;
+        batch->first_row = args.scalar<unsigned>(first + 6) % 128;
         batch->record_core = cores[owner];
         batch->records = fields[owner][3];
     }

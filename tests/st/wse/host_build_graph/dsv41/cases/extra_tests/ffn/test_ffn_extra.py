@@ -97,8 +97,7 @@ def _run_resident_dispatch(worker, tmp_path, *, disjoint):
             entry = worker.register(ffn.build_resident(build_dir=tmp_path / "ffn"))
             batch.callback(worker.unregister, entry)
         resources.callback(batch.close)
-        assert (args.tensor_count(), args.scalar_count(), cap) == (352, 16, 16)
-        assert args.scalar(15) == 0
+        assert (args.tensor_count(), args.scalar_count(), cap) == (352, 15, 16)
         for rank, core in enumerate(owners):
             assert (args.scalar(rank // 8) >> (8 * (rank % 8))) & 255 == core
         assert retained <= worker._fixed_allocations.keys()

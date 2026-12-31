@@ -329,15 +329,15 @@ static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
 
 template <bool Compensated>
 void ffn_entry(int64_t *args) {
-    const unsigned capacity = args[6], pe = get_pe_id(), slot = args[8] >> 8, b = args[10];
+    const unsigned capacity = args[6], pe = get_pe_id(), slot = args[8] >> 8, b = args[9];
     const bool keep = args[7], root = b % 30 == 0;
     const auto bytes = [&](unsigned index) {
         const auto &t = *reinterpret_cast<const Tensor *>(args[index]);
         return reinterpret_cast<uint8_t *>(t.buffer.addr + t.start_offset);
     };
-    const bool preloaded = args[11];
+    const bool preloaded = args[10];
     const bool extra = preloaded && dsv41::ffn::extra_counts(b);
-    const unsigned local_slot = args[12];
+    const unsigned local_slot = args[11];
     const unsigned cuts = 4 - (local_slot != 0) - root - 2 * keep - extra;
     auto *plan_base = bytes(0);
     auto *weights = bytes(1);
@@ -352,7 +352,7 @@ void ffn_entry(int64_t *args) {
     auto at = [&](unsigned offset) {
         return tail + (offset - tail_offset);
     };
-    auto *dispatch = args[13] ? at(args[13]) : source;
+    auto *dispatch = args[12] ? at(args[12]) : source;
     dsv41::ffn::ExpertWork layout(b, keep, capacity, preloaded);
     const unsigned up_width = slot == 4 ? 64 : 96;
     const unsigned matrix = slot == 4 ? 327680 : 245760, scale = up_width * 160;
@@ -360,9 +360,7 @@ void ffn_entry(int64_t *args) {
     auto *hidden = slot ? at(layout.hidden) : nullptr;
     using namespace expert120;
     operator_linx::invoke(args, [&] {
-        auto phase = wse::init_group(args, args[9]);
-        pipe_sync();
-        phase.sync();
+        const auto block = wse::init_block_group(args);
         auto run_a2a = [&](const uint8_t *plan, unsigned rows, unsigned total) {
             using Header = dsv41::ffn::GroupHeader<120>;
             const auto &hdr = *reinterpret_cast<const Header *>(plan);
@@ -377,7 +375,7 @@ void ffn_entry(int64_t *args) {
         };
         if (!pe) run_a2a(plan_base + 64, 0, 0);
         pipe_sync();
-        phase.sync();
+        block.sync();
         const uint64_t *counts[4]{};
         unsigned count_index = 0;
         for (unsigned i = 0; i < 4; ++i) {
@@ -398,9 +396,8 @@ void ffn_entry(int64_t *args) {
                 hdr.ag_n[i] = *reinterpret_cast<const uint32_t *>(word);
             }
             __builtin_memcpy(hdr.ag_stride, at(CommHeaderOff + 16), sizeof(CommHeader) - 16);
-            const uint32_t pack_off = DynBaseOff;
-            const uint32_t ag_dst_off = pack_off + PackCapStride * capacity;
-            const uint32_t bc_dst_off = ag_dst_off + AgDstCapStride * capacity;
+            auto *pack = root ? output : at(DynBaseOff);
+            auto *gathered = pack + PackCapStride * capacity;
             const uint32_t g_dst_off = DynBaseOff;
             for (unsigned i = 0; i < 4; ++i) {
                 const uint64_t rows = counts[i] ? *counts[i] : 0;
@@ -411,9 +408,9 @@ void ffn_entry(int64_t *args) {
                     if (slot == i + 1 && rows && !pe) {
                         auto *h = hidden;
                         for (uint64_t row = 0; row < rows; ++row) {
-                            peer::copy_bytes(at(pack_off) + row * stride, h + row * width, width);
+                            peer::copy_bytes(pack + row * stride, h + row * width, width);
                             peer::copy_bytes(
-                                at(pack_off) + row * stride + width, h + capacity * width + row * scale_w, scale_w
+                                pack + row * stride + width, h + capacity * width + row * scale_w, scale_w
                             );
                         }
                         pipe_sync();
@@ -429,7 +426,6 @@ void ffn_entry(int64_t *args) {
                         }
                     }
                     pipe_sync();
-                    phase.sync();
                     if (hdr.bc_n[i] && rows && !pe) {
                         const uint8_t *tbl = at(BcTblBaseOff) + i * BcTblStride;
                         const uint32_t bc_stride = (i == 3) ? SharedPackStride : RoutedPackStride;
@@ -446,12 +442,13 @@ void ffn_entry(int64_t *args) {
                         }
                     }
                     pipe_sync();
-                    phase.sync();
 
                     if (layout.q[i] && rows && !pe) {
                         const uint32_t up_n = (i == 3) ? 36u : 24u;
                         const uint32_t s_pack = (i == 3) ? SharedPackStride : RoutedPackStride;
-                        const uint8_t *src_buf = at(hdr.bc_is_root[i] ? ag_dst_off : bc_dst_off);
+                        const uint8_t *src_buf = hdr.bc_is_root[i] ? gathered :
+                                                 i < 2             ? at(layout.broadcast_offset(i, capacity)) :
+                                                                     gathered + AgDstCapStride * capacity;
                         for (uint64_t row = 0; row < rows; ++row) {
                             for (unsigned u = 0; u < up_n; ++u) {
                                 const uint8_t *p = src_buf + (u * rows + row) * s_pack;
@@ -473,7 +470,6 @@ void ffn_entry(int64_t *args) {
                         }
                     }
                     pipe_sync();
-                    phase.sync();
                     if (hdr.g_is_root[i] && rows && !pe) {
                         const unsigned cols = hdr.g_columns[i];
                         const uint8_t *perm = at(GPermOff) + i * 80u;
@@ -491,10 +487,9 @@ void ffn_entry(int64_t *args) {
                     }
                 }
                 pipe_sync();
-                phase.sync();
             }
             pipe_sync();
-            wse::init_block_group(args).sync();
+            block.sync();
         };
         if (slot) {
             auto *q = dispatch;
@@ -506,7 +501,7 @@ void ffn_entry(int64_t *args) {
             );
         }
         pipe_sync();
-        phase.sync();
+        block.sync();
         exchange_rows(false);
         down::Expert experts[4]{};
         for (unsigned i = 0; i < 4; ++i) {
@@ -527,12 +522,11 @@ void ffn_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        phase.sync();
+        block.sync();
         down::project_entry(experts, pe, capacity);
         pipe_sync();
-        phase.sync();
+        block.sync();
         exchange_rows(true);
-        phase.sync();
         for (unsigned i = 0; i < 4; ++i) {
             if (b == 30 * i) {
                 const unsigned rows = *counts[i];
@@ -545,7 +539,6 @@ void ffn_entry(int64_t *args) {
                 down::pack_local(experts[pe], pe == 3 ? 128 : 64, capacity);
             }
             pipe_sync();
-            phase.sync();
         }
     });
 }

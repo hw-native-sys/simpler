@@ -10,8 +10,6 @@
  */
 #include "orchestration.h"
 #include <memory>
-#include <map>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 namespace {
@@ -21,41 +19,22 @@ constexpr Columns Standalone{{0, 160, 240, 360, 440, 504, 544, 840}, 280, 680, 7
 void decode(const ChipTaskArgs &, MlaInputs &);
 }  // namespace
 
-namespace {
-bool before(const wse::GroupMember &a, const wse::GroupMember &b) {
-    return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-}
-}  // namespace
-
 // ── Program Entries ───────────────────
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    std::map<unsigned, std::vector<wse::GroupMember>> declared;
-    auto groups = [&](unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical) std::sort(members.begin(), members.end(), before);
-        auto &previous = declared[id];
-        if (previous.size() == members.size() &&
-            std::equal(previous.begin(), previous.end(), members.begin(), [](const auto &a, const auto &b) {
-                return !before(a, b) && !before(b, a);
-            }))
-            return;
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("group declaration failed");
-        previous = std::move(members);
-    };
     auto fields = std::make_unique<MlaInputs>();
     decode(args, *fields);
-    orchestrate(groups, *fields);
+    orchestrate(*fields);
 }
 
 // ── Argument Decoding ─────────────────
 
 namespace {
 void decode(const ChipTaskArgs &args, MlaInputs &f) {
-    if (args.tensor_count() != 1176 || args.scalar_count() != 20) throw std::invalid_argument("invalid MLA entry");
+    if (args.tensor_count() != 1176 || args.scalar_count() != 18) throw std::invalid_argument("invalid MLA entry");
     configure(f, Swa);
     auto &d = f.w.deployment;
     f.w.compensated = args.scalar<unsigned>(0);
@@ -70,8 +49,6 @@ void decode(const ChipTaskArgs &args, MlaInputs &f) {
         d.query[r] = region_owner(r % 4, f.hc.cores[r] % 30);
     for (unsigned r = 0; r < 40; ++r)
         d.kv[r] = region_owner(r % 4, window_cache::physical_core_id(args, 13, r, interleaved_owner(r) + 20) % 30);
-    f.hc.group = args.scalar<unsigned>(18);
-    f.w.kv_group = args.scalar<unsigned>(19);
     decode_fields(f, args, Standalone, Custom);
     for (unsigned o = 0; o < 120; ++o) {
         f.models[o] = args.tensor(936 + o).ref();

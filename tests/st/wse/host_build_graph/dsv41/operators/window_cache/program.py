@@ -67,7 +67,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     result = []
     for kernel_id, source, signature in (
         (20, "incore/t20_window_cache.cpp", CACHE_TENSORS + [D.SCALAR] * 3),
-        (221, "incore/t221_window_replicas.cpp", [D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 3),
+        (221, "incore/t221_window_replicas.cpp", [D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 2),
     ):
         result.append(
             (
@@ -92,7 +92,7 @@ def build(platform="wsesim", *, build_dir=None, pto_isa_root=None):
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.OUT] * 32 + [D.INOUT] * 200 + [D.IN] * 176 + [D.INOUT] * 40 + [D.SCALAR] * 18,
+        signature=[D.OUT] * 32 + [D.INOUT] * 200 + [D.IN] * 176 + [D.INOUT] * 40 + [D.SCALAR] * 17,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=KernelCompiler(platform).compile_orchestration(
@@ -146,7 +146,6 @@ def prepare(
     batch=None,
     device_ids=None,
     cores=None,
-    group_id=4,
     rms_epsilon=1e-6,
     valid_rows=8,
     resident=None,
@@ -169,8 +168,8 @@ def prepare(
     encoded = _encode_cache(inputs, batch)
     with preparation(worker, batch, upstream) as active:
         validate_slots(encoded["slots"], valid_rows)
-        if type(group_id) is not int or group_id not in range(8) or not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
-            raise ValueError("invalid Window group or epsilon")
+        if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
+            raise ValueError("invalid Window epsilon")
         owners = tuple(physical_core_id(o, cores) for o in range(120))
         writers = tuple(owners[30 * (r % 4) + 20 + r // 4] for r in range(32))
         receivers = tuple(c for i, c in enumerate(owners) if i % 3 != 2)
@@ -212,7 +211,7 @@ def prepare(
         )
         bind_column(active, args, receivers, 32, read, encoded["slots"].astype("<u4").tobytes(), (8,), DataType.UINT32)
         bind_column(active, args, owners[2::3], 4, mutable, 0, (1,), DataType.UINT32)
-        for word in (group_id, np.float32(rms_epsilon).view("<u4").item(), valid_rows, *physical_core_words(owners)):
+        for word in (np.float32(rms_epsilon).view("<u4").item(), valid_rows, *physical_core_words(owners)):
             args.add_scalar(word)
         return Binding(
             batch=active,

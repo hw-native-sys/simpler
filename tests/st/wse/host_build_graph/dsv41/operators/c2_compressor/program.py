@@ -93,7 +93,7 @@ class Program:
         require_available(binding.worker)
         binding.validate()
         args = binding.arguments
-        return binding.worker.register(self.chip(args.scalar(2), cache=binding.cache is not None))
+        return binding.worker.register(self.chip(args.scalar(1), cache=binding.cache is not None))
 
 
 def c2_children(*, build_dir, graph=False, compiled=None):
@@ -102,7 +102,7 @@ def c2_children(*, build_dir, graph=False, compiled=None):
     (root / "compress").mkdir(parents=True, exist_ok=True)
     compiler = flash_norm_compiler("wsesim", flash_norm=True)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 9,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 8,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/t61_c2_compress.cpp"),
             core_type="",
@@ -119,7 +119,7 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None, flash_norm=Fals
     source = Path(__file__).parent / "kernels/incore/t61_c2_compress.cpp"
     compiler = flash_norm_compiler(platform, flash_norm=flash_norm)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 9,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 8,
         binary=compiler.compile_incore(
             str(source),
             core_type="",
@@ -245,10 +245,10 @@ class Frame:
     def offset(self, name):
         return self.fields.get(name, (0, 0))[0]
 
-    def header(self, slots, gathers, *, paired):
+    def header(self, slots, gathers):
         r = self.role
         destination = self.offset("latent")
-        flags = int(paired) << 31 | (destination // 64) << 16 | (self.offset("scratch") // 64) << 2 | gathers
+        flags = (destination // 64) << 16 | (self.offset("scratch") // 64) << 2 | gathers
         return struct.pack(
             "<16I", r.reducer, r.pool, r.state, r.latent, *(self.offset(f) for f in FIELDS), *slots, flags
         )
@@ -323,13 +323,13 @@ def prepare(
 
 
 BLOCKS = 80
-SCALARS = 7 + 10
+SCALARS = 6 + 10
 
 
 def _plan_role(role, site, rank, activations, *, odd, main, targets):
     f = Frame(role)
     pool = role.pool != MISSING
-    f.reserve("exchange", 155648)
+    f.reserve("exchange", 155648 * len(activations))
     if pool:
         if role.pool == 0 and odd:
             f.reserve("carry", 4096)
@@ -503,7 +503,7 @@ class Binding:
         if self.arguments.scalar_count() != SCALARS + 10 * self.options["batches"]:
             raise ValueError("invalid C2 Root argument layout")
         mask = _writer_mask(self.roles, range(len(self.roles)), self.options["main"])
-        actual = self.arguments.scalar(5) | (self.arguments.scalar(6) << 64)
+        actual = self.arguments.scalar(4) | (self.arguments.scalar(5) << 64)
         if actual != mask:
             raise ValueError("invalid C2 writer mask")
         if self._signature() != self.original:
@@ -544,7 +544,7 @@ def _workspace(binding, rank):
     return frame.slice(0, end).tensor()
 
 
-def arguments(binding, operands, targets, group):
+def arguments(binding, operands, targets):
     prefixes = {r: role.latent for r, role in enumerate(binding.roles) if targets and role.latent != MISSING}
     writers = {r for r, role in enumerate(binding.roles) if binding.options["main"] and role.pool != MISSING}
     args = TaskArgs()
@@ -566,7 +566,6 @@ def arguments(binding, operands, targets, group):
     writer_mask = sum(1 << rank for rank in writers)
     cores = tuple(core for _, core in binding.placement)
     for scalar in (
-        group,
         binding.options["start"],
         batches,
         prefix_mask & ((1 << 64) - 1),
@@ -584,7 +583,7 @@ def arguments(binding, operands, targets, group):
     return args
 
 
-def _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, *, paired):
+def _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write):
     role = plan.role
     selected = [0, 0]
     if role.pool != MISSING:
@@ -595,7 +594,7 @@ def _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, *, pair
             write(fields[r, "rotation"], rotation[role.pool :: 4].tobytes())
             for b, pos in enumerate(slots[role.pool :: 4]):
                 selected[b] = int(pos)
-    write(fields[r, "header"], plan.header(selected, gathers, paired=paired))
+    write(fields[r, "header"], plan.header(selected, gathers))
     for name in ("wk", "wg"):
         write(fields[r, name], encode_bf16(np.asarray(inputs[name])[:, r * 64 : (r + 1) * 64].T))
 
@@ -655,7 +654,7 @@ def _populate(binding, plans, inputs, sources, targets, rotation, slots):
                 e = e.slice(0, 512)
             writes.append(region(name, e.address, e.nbytes))
             batch.output(view(e))
-        _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write, paired=bool(targets) and len(sources) == 2)
+        _bind_rank(fields, inputs, rotation, slots, r, plan, gathers, write)
         for n, source in enumerate(sources):
             x = _activation(binding, source, n, r, gathers, view, write)
             if n and not targets:
@@ -703,7 +702,6 @@ def prepare_in_graph(
     members=None,
     arena_offset=None,
     targets=(),
-    group_id=3,
     binding_type=Binding,
 ):
     """Plan every field before the outer owner initializes the shared SRAM batch."""
@@ -772,7 +770,7 @@ def prepare_in_graph(
         norm_publications=publications,
     )
     operands = _populate(binding, plans, inputs, sources, targets, rotation, slots)
-    binding.arguments = arguments(binding, operands, targets, group_id)
+    binding.arguments = arguments(binding, operands, targets)
     binding.original = binding._signature()
     binding.validate()
     return binding

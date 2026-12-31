@@ -616,13 +616,13 @@ def test_c2_rank_mask():
             writes=(),
         )
         operands = {(0, rank): frame.tensor() for rank, frame in enumerate(frames)}
-        root = c2.arguments(binding, operands, targets, 0)
+        root = c2.arguments(binding, operands, targets)
         assert {rank for rank, role in enumerate(roles) if role.pool != c2.MISSING} == {0, 63, 64, 79}
-        assert root.scalar(5) == (1 << 63) | 1
-        assert root.scalar(6) == (1 << 15) | 1
+        assert root.scalar(4) == (1 << 63) | 1
+        assert root.scalar(5) == (1 << 15) | 1
 
         # Reject bits beyond rank 79 and masks that disagree with the configured roles.
-        for slot, bits in ((6, 1 << 16), (5, 1 << 63), (6, 1), (6, 1 << 15), (5, 1 << 62)):
+        for slot, bits in ((5, 1 << 16), (4, 1 << 63), (5, 1), (5, 1 << 15), (4, 1 << 62)):
             changed = TaskArgs()
             for i in range(root.tensor_count()):
                 changed.add_tensor(root.tensor(i), root.tag(i))

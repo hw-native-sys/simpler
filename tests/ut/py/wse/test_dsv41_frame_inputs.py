@@ -265,8 +265,9 @@ def test_ffn_down_exposes_local_and_packed_shards_only_when_retained(worker, kee
     owners = ffn.expert_owners()
     _, gate_sizes = gate.score_plan(inputs, owners)
     _, sizes = ffn.expert_plan(inputs)
+    # Rank 0 relays four columns for the second routed root. Rank 90 only gathers.
     base = 21504 + 16 * 10240
-    routed = base + 1600 + 3 * 16 * (2304 + 72) + 2 * (192 if keep else 64)
+    routed = base + 16 * (4 * 128 + 48) + 1600 + 3 * 16 * (2304 + 72) + 2 * (192 if keep else 64)
     shared = base + 1088 + 16 * (2304 + 72)
     assert sizes[owners[0]] - gate_sizes[owners[0]] == routed + (0 if keep else 3 * 16 * 64 * 2)
     assert sizes[owners[90]] - gate_sizes[owners[90]] == shared + (0 if keep else 16 * 128 * 2)

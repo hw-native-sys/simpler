@@ -83,11 +83,9 @@ static void sum_qa_chunk(uint8_t *temp, unsigned pe) {
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = address(args[0]);
-    auto *temp = local + args[5];
+    auto *temp = local + args[4];
     const unsigned pe = get_pe_id(args);
-    auto group = wse::init_group(args, args[4]);
     auto block = wse::init_block_group(args);
-    synchronize_inputs(group);
     operator_linx::invoke(args, [&] {
         project_qa_columns(local, address(args[1]), pe);
         pipe_sync();

@@ -11,8 +11,6 @@
 
 #include "orchestration.h"
 #include <memory>
-#include <map>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 
@@ -38,30 +36,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto fields = std::make_unique<Fields>();
     decode_layer(root, *fields, spec);
 
-    // Each group is local to this entry. Preserve ordered endpoints unless the stage requests canonical order.
-    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
-    Groups graph = [&](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
-        auto key = [](const auto &p) {
-            return std::make_tuple(p.core_id, p.pe_id);
-        };
-        if (canonical)
-            std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
-                return key(a) < key(b);
-            });
-        auto it = groups.find(id);
-        if (it != groups.end() && std::equal(
-                                      members.begin(), members.end(), it->second.begin(), it->second.end(),
-                                      [&](const auto &a, const auto &b) {
-                                          return key(a) == key(b);
-                                      }
-                                  ))
-            return;
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("C2 group declaration failed");
-        groups[id] = std::move(members);
-    };
     fields->fa.pool = root.tensor(Pool).ref();
-    orchestrate_reuse(graph, *fields);
+    orchestrate_reuse(*fields);
 }
 
 // ── Argument Decoding ─────────────────
@@ -121,9 +97,6 @@ void decode_layer(const ChipTaskArgs &root, Fields &fields, Signature spec) {
 
     // Both tail ranges use the layer deployment. MLA fixes K26 placement before segment sizing.
     tail.wo.pack_cores = front.pack_cores;
-    tail.wo.projection_group = 6;
-    tail.wo.hc_group = 5;
-    tail.experts.dispatch_group = 4;
     ffn::decode_tail(tail, root, OutputChain, Experts);
     bind_segments(root, fields);
 }

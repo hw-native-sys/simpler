@@ -70,9 +70,8 @@ graph-managed storage and tracks each Tensor through its last reader.
 
 The L0 through L39 submission reserves 43,392 bytes on each of its 120
 Cores for the graph allocator. Each Core can have one Query and at most
-one of Hidden and QR in a layer. The existing Group tasks and their
-dependencies order layer transitions. Blocks that only join a Group
-barrier have no receiver to write.
+one of Hidden and QR in a layer. Task dependencies order layer transitions.
+Only receiver Blocks write the delivered tensors.
 
 Check `l0_l39/summary.json` for the logical count, number of reused
 allocations and peak bytes. The test checks all 7,360 receivers against
@@ -153,7 +152,7 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/multilayers/l20_l24_l
 ## Single-Device Retrieval
 
 Retrieval is exercised through the host-build-graph C1 and C2 cases. The
-deployment builds the scan Groups, local buffers and platform collective plans
+deployment builds the Scan placement, local buffers and platform collective plans
 in C++ orchestration. The cases cover remapped placement, candidate rescoring,
 cross-page selection and replay.
 
@@ -164,7 +163,7 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval \
 
 To join the PE swimlane and native synchronization barriers from one run,
 enable native recording and give the run a fresh capture ID. The combined
-trace covers task startup, Block and Group barriers. It does not instrument
+trace covers task startup and local Block barriers. It does not instrument
 kernel memory instructions or synchronization words.
 
 ```bash
@@ -174,8 +173,8 @@ python -m pytest tests/st/wse/host_build_graph/dsv41/cases/operators/retrieval \
   --platform wsesim --runtime host_build_graph --device 0 --enable-chip-swimlane 2
 ```
 
-Check `calendar.json` for the Core and PE assignments and the `groups` list
-for each Group's region and slot. Inspect `merged_swimlane.json` for the
+Check the Core and PE assignments in `calendar.json` and verify that
+`groups` is empty. Inspect `merged_swimlane.json` for the
 480 kernel intervals and synchronization events. Full instruction tracing
 with DynamoRIO can exceed the simulator's 15-second barrier deadline at this scale.
 
@@ -208,8 +207,8 @@ executing Device, plus sender-only exchange Blocks for any remapped remote sourc
 Core outside the compute set. The original synchronized starts and input reads
 remain in place. All remote WO Input attention and rotation inputs and all remote
 HC FFN resident activations are staged in each consumer's local workspace by the
-C++-planned AllToAllV exchange before the kernel reads them. Input barriers
-protect producer data and exchange completion.
+C++-planned AllToAllV exchange before the kernel reads them. The issuing PE waits
+for the incoming bytes before its Block consumes the data.
 
 - WO Input stages remote attention rows and rotation data with AllToAllV, then
   reads the local copies before packing. PE 0 gathers the eight packets with
@@ -248,8 +247,8 @@ consistent inputs. A failed wait prevents readback and later submissions.
 Keep resources isolated until completion or Worker teardown confirms
 reclamation. A pending unregister retains its token and diagnostic.
 
-Check task dependencies and ordered Group membership in the captured
-calendar. A region has 16 local Group slots. Cross-region Groups share
-eight slots. Verify all prior users have finished before reusing a slot.
+Check the task dependencies and the physical placement in the captured
+calendar. Each collective uses its own ordered Core list. Its completion
+allows local consumers to proceed while other Cores may still be active.
 See the [simulator configuration](../../configs/README.md) and
 [deployment checks](DEPLOYMENT_ACCEPTANCE.md).

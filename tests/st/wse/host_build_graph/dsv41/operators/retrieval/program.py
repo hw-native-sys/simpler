@@ -31,7 +31,6 @@ from ..sparse_attn import program as attention
 CORES = 120
 RETICLES = 4
 DEVICE_CORES = 120
-REGION_CORES = 30
 LOGICAL_OWNERS_PER_REGION = 30
 LI_GROUPS = tuple(tuple(30 * (t // 2) + 3 * (t % 2) + s // 5 + 6 * (s % 5) for s in range(15)) for t in range(8))
 FA_GROUPS = tuple(group[5 * h : 5 * (h + 1)] for group in LI_GROUPS for h in (0, 1))
@@ -41,8 +40,8 @@ HERE = Path(__file__).parent
 
 
 def scan_children(*, build_dir, c1=False):
-    """Build K138 for the layer with eight byte views and two control scalars per block."""
-    signature = [D.INOUT] * 8 + [D.SCALAR] * 2
+    """Build K138 for the layer with eight byte views and one control scalar per block."""
+    signature = [D.INOUT] * 8 + [D.SCALAR]
     return [(138, _core(build_dir, None, "t138_retrieval.cpp", signature, platform="wsesim"))]
 
 
@@ -160,20 +159,6 @@ def choose_sites(slots, fragments, cache_sites, *, pinned):
             options.append((traffic + link, merge != root, merge, moved, assignment))
     _, _, merge, _, assignment = min(options)
     return assignment, merge
-
-
-def check_scan_groups(token_sites, *, lanes=1, layer_barrier=False):
-    """Account for the K138 token Groups and the optional whole-layer barrier."""
-    cross_capacity = 8
-    regions = [sorted({core // REGION_CORES for _, core in sites}) for sites in token_sites]
-    crossing = {token: group for token, group in enumerate(regions) if len(group) > 1}
-    layer_regions = sorted({region for group in regions for region in group}) if layer_barrier else []
-    required = lanes * len(crossing) + int(len(layer_regions) > 1)
-    if required > cross_capacity:
-        raise ValueError(
-            f"K138 needs {required} cross-region Group slots, capacity {cross_capacity}. "
-            f"{lanes} Groups per token (token: regions): {crossing}. Layer Group regions: {layer_regions}"
-        )
 
 
 class RetrievalMode(Enum):
@@ -1038,7 +1023,6 @@ def _direct_plan(scan, local):
         else:
             assignment, merge = choose_sites(slots, parts, local, pinned=observe)
         assignments.append((assignment, merge, parts))
-    check_scan_groups([a for a, _, _ in assignments])
     sizes = {}
     limit = ((start + 8) // ratio + 7) // 8
     padded = max(16, 1 << (max(1, (limit + 14) // 15) - 1).bit_length()) * 8 if observe else 0

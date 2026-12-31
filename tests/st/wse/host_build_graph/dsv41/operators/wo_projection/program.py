@@ -46,7 +46,7 @@ def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.INOUT] * 80 + [D.OUT] * 80 + [D.IN] * 192 + [D.SCALAR] * 22,
+        signature=[D.INOUT] * 80 + [D.OUT] * 80 + [D.IN] * 192 + [D.SCALAR] * 21,
         func_name="field_entry",
         config_name="aicpu_orchestration_config",
         binary=KernelCompiler(platform).compile_orchestration(
@@ -62,7 +62,7 @@ def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, co
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     core = CoreCallable.build(
-        signature=[D.INOUT] + [D.IN] * 2 + [D.INOUT] * 5 + [D.SCALAR] * 8,
+        signature=[D.INOUT] + [D.IN] * 2 + [D.INOUT] * 5 + [D.SCALAR] * 7,
         binary=compiler.compile_incore(
             str(
                 Path(__file__).parent
@@ -83,9 +83,7 @@ def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None, co
 # ── Request Preparation ───────────────
 
 
-def prepare_fields(worker, inputs, *, device_ids=None, pending=None, placement=None, batch=None, group_id=0):
-    if type(group_id) is not int or group_id not in range(8):
-        raise ValueError("WO projection requires one group in 0..7")
+def prepare_fields(worker, inputs, *, device_ids=None, pending=None, placement=None, batch=None):
     device = device_id(worker, device_ids)
     placement = placement_override(placement)
     cores = tuple(physical_core_id(region_owner(r % 4, r // 4), placement) for r in range(80))
@@ -166,7 +164,6 @@ def prepare_fields(worker, inputs, *, device_ids=None, pending=None, placement=N
             )
             args.add_tensor(v.tensor, TensorArgType.INPUT)
         for scalar in (
-            group_id,
             int(bool(remote)),
             mask & ((1 << 64) - 1),
             mask >> 64,

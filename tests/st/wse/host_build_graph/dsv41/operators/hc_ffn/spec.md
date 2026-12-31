@@ -4,9 +4,12 @@ K234 runs one Task on one Device with 80 ordered owners plus actual
 external senders, four PEs per Block. Each owner handles 64 hidden
 channels. The entry takes 80 independent read-only weight records, 80 workspaces and 80 triples
 of residual BF16[8,4,64], attention BF16[8,64] and coefficients
-FP32[8,24], followed by three columns of 80 outputs. A Group scalar precedes 80 packed Core, remote mask and
-workspace offset words. Remote inputs use paired AllToAllV transfers
+FP32[8,24], followed by three columns of 80 outputs. The 80 scalar words pack the Core, remote mask and
+workspace offset. Remote inputs use paired AllToAllV transfers
 of 4096, 1024 and 768 bytes respectively with per-field notifications.
+An owner enters the exchange when its receive mask or outgoing count is
+nonzero. PE 0 sends before waiting for incoming fields. All four local
+PEs then join the Block barrier before consuming the inputs.
 The workspace includes 64 bytes of exchange state after the collective
 storage and requires layout::REQUIRED bytes aligned to 64.
 
@@ -18,7 +21,7 @@ products combine in a balanced FP32 tree. Statistics widen to FP64
 for butterfly AllReduce. RMS normalization rounds the inverse RMS
 to FP32 before scaling and applying gamma.
 
-The leaf takes eight tensors and nine scalars. The post_z [8,4,64],
+The leaf takes eight tensors and eight scalars. The post_z [8,4,64],
 xffn [8,64] and ffn_coeff [8,24] results are independent outputs.
 They contain BF16, BF16 and FP32 data. In C2, xffn is a U8[1024]
 record for Gate. The coefficient input is U8[768] from HCQA.
@@ -38,5 +41,5 @@ different Cores. Only colocated stages share a model column or a scratch
 column. Remapped deployments keep independent pack, projection and HC
 orders. Draft supplies native BF16 and FP32 results, with offsets in
 elements and tensor dependencies through the final MoE readers.
-The resident chain checks K234's eight Tensor and nine Scalar slots
+The resident chain checks K234's eight Tensor and eight Scalar slots
 before registration.

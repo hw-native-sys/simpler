@@ -73,7 +73,7 @@ def fa_children(*, build_dir, c2_reuse=False, swa=False, draft=False, c1=False, 
         extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         build_dir=str(build_dir),
     )
-    signature = [D.INOUT] + [D.IN] * 2 + [D.INOUT] + [D.IN] * 3 + [D.INOUT, D.INOUT] + [D.SCALAR] * 15
+    signature = [D.INOUT] + [D.IN] * 2 + [D.INOUT] + [D.IN] * 3 + [D.INOUT, D.INOUT] + [D.SCALAR] * 13
     core = CoreCallable.build(signature=signature, binary=binary)
     if compiled is not None:
         compiled[134, c2_reuse] = core
@@ -234,9 +234,7 @@ class Binding(dict):
             raise ValueError("attention binding is no longer live")
 
 
-def prepare(
-    worker, inputs, *, device_ids=None, group_id=2, placement=None, batch=None, publish=False, c2_reuse_mla=False
-):
+def prepare(worker, inputs, *, device_ids=None, placement=None, batch=None, c2_reuse_mla=False):
     """Prepare the packed window or hybrid operator with a separate immutable sink per core."""
     _require_worker(worker)
     device = device_id(worker, device_ids)
@@ -248,9 +246,9 @@ def prepare(
         raise ValueError("attention batch belongs to another Worker")
     if "cache" not in values and ("pool" in values or "main_cache" in values):
         if batch is not None:
-            return _prepare_paged(batch, values, device, mapping, group_id, c2_reuse_mla)
+            return _prepare_paged(batch, values, device, mapping, c2_reuse_mla)
         with SramBinding(worker) as active:
-            result = _prepare_paged(active, values, device, mapping, group_id, c2_reuse_mla)
+            result = _prepare_paged(active, values, device, mapping, c2_reuse_mla)
         try:
             publish_pool(result)
             return result
@@ -302,14 +300,14 @@ def prepare(
                 add(records)
             if not lane:
                 outputs.append(add(32768, tag=TensorArgType.OUTPUT_EXISTING))
-        _placement_words(args, group_id, cores)
+        _placement_words(args, cores)
         return Binding(
             tasks=args,
             entry="aicpu_orchestration_entry",
             worker=worker,
             batch=active,
             outputs={"attention": tuple(outputs)},
-            signature=signature + [D.SCALAR] * 11,
+            signature=signature + [D.SCALAR] * 10,
             c2_reuse_mla=c2_reuse_mla,
             cores=cores,
             device_ids=(device,),
@@ -448,13 +446,6 @@ def _group_plan(inputs, mapping, dynamic, c2_reuse_mla, counts):
         roots = tuple(physical_core_id(o, mapping) for o in inputs["roots"])
         if len(set(roots)) != 8 or set(roots).intersection(cores) or min(counts) < 8:
             raise ValueError("external roots require disjoint senders with at least eight live IDs")
-    required = sum(len({c // 30 for c in cores[i : i + 5]}) > 1 for i in range(0, 80, 5))
-    for t, n in enumerate(counts):
-        required += (
-            len({cores[10 * t + h * 5 + lane] // 30 for h in range(2) for lane in range(1, (n + 127) // 128 + 1)}) > 1
-        )
-    if required > 8:
-        raise ValueError(f"K134 needs {required} cross-region Group slots, capacity 8")
     return cores, roots
 
 
@@ -704,8 +695,7 @@ def _hold_pool(batch, inputs, pool):
     return source
 
 
-def _placement_words(args, group_id, cores, counts=(), roots=()):
-    args.add_scalar(group_id)
+def _placement_words(args, cores, counts=(), roots=()):
     for base in range(0, 80, 8):
         args.add_scalar(sum(c << (8 * i) for i, c in enumerate(cores[base : base + 8])))
     for n in counts:
@@ -730,7 +720,7 @@ def _segment(inputs, counts, dynamic, roots, t, h, lane):
     return n, reader, words, segment, role
 
 
-def _prepare_paged(batch, inputs, device, mapping, group_id, c2_reuse_mla):
+def _prepare_paged(batch, inputs, device, mapping, c2_reuse_mla):
     """Bind each local decoder. Only active primary lanes receive page and ID inputs."""
     worker = batch.worker
     _require_worker(worker)
@@ -815,12 +805,12 @@ def _prepare_paged(batch, inputs, device, mapping, group_id, c2_reuse_mla):
             fields["selection"] = inputs["selection_fa"][key]
     if dynamic:
         _validate_rescan(inputs, cores)
-    _placement_words(args, group_id, cores, counts, roots)
+    _placement_words(args, cores, counts, roots)
     return Binding(
         worker=worker,
         batch=batch,
         tasks=args,
-        signature=signature + [D.SCALAR] * (19 + bool(roots)),
+        signature=signature + [D.SCALAR] * (18 + bool(roots)),
         entry="external_attention_entry" if roots else "paged_attention_entry",
         cores=cores,
         source=source,

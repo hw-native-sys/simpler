@@ -460,7 +460,7 @@ def deploy(worker, inputs, *, built, device_ids=None, config=None, global_offset
     binding = prepare(worker, inputs, built=built, device_ids=device_ids, global_offset=global_offset)
     execute(binding, config)
     try:
-        binding.stages.update(placements={}, projection_group=6)
+        binding.stages["placements"] = {}
         binding.outputs = resident_outputs(binding)
         return binding
     except BaseException:

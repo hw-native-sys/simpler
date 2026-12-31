@@ -108,7 +108,7 @@ def test_prefix_slots(tmp_path, st_platform, st_device_ids):
             binding = program.prepare(worker, inputs, valid_rows=n)
             try:
                 (args,) = binding["root_args"]
-                assert (args.tensor_count(), args.scalar_count(), args.scalar(2)) == (448, 18, n)
+                assert (args.tensor_count(), args.scalar_count(), args.scalar(1)) == (448, 17, n)
                 expected = golden.window_cache(kv, gamma, *rotation.transpose(2, 0, 1), initial, slots[:n])
                 endpoints = binding.output_endpoints
                 for run in (1, 2):

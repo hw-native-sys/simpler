@@ -963,8 +963,8 @@ inline void select_global(
 template <int C>
 inline void
 run(int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, uint8_t *query, const BF *weight,
-    const uint32_t *pages, const uint32_t *candidates, unsigned pe, const wse::BlockGroup &block,
-    const wse::Group &group, uint8_t *keys, uint8_t *scales_base, int32_t *header_out, int32_t *pool_out) {
+    const uint32_t *pages, const uint32_t *candidates, unsigned pe, const wse::BlockGroup &block, uint8_t *keys,
+    uint8_t *scales_base, int32_t *header_out, int32_t *pool_out) {
     auto *scratch = reinterpret_cast<Scratch<C> *>(frame + p.scratch);
     if (p.capacity != C || reinterpret_cast<uintptr_t>(scratch) % alignof(Scratch<C>)) __builtin_trap();
     const auto slice = span(p.member.visible, p.member.stripe, candidates);
@@ -977,17 +977,17 @@ run(int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, uint8_t *quer
         select_local(p, slice, frame, scores, ids, *scratch, pe, block);
     }
     const auto flags = p.member.roles;
-    if (flags & Role::Gather) {
+    if ((flags & Role::Gather) && slice.rows) {
         pipe_sync();
-        group.sync();
+        block.sync();
     }
     Totals n;
     if (flags & (Role::Gather | Role::Merge)) n = gather(args, p, comm, candidates, pe);
-    if (flags & Role::Gather) {
-        pipe_sync();
-        group.sync();
-    }
     if (flags & Role::Merge) {
+        if (flags & Role::Gather) {
+            pipe_sync();
+            block.sync();
+        }
         auto *ids = reinterpret_cast<int32_t *>(frame + p.compact_ids);
         auto *scores = reinterpret_cast<BF *>(frame + p.compact_scores);
         const bool cutoff = !(flags & Role::C1);
@@ -1069,10 +1069,8 @@ inline void score_local(
 }
 
 template <int C>
-inline void select(
-    int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, unsigned pe, const wse::BlockGroup &block,
-    const wse::Group &group
-) {
+inline void
+select(int64_t *args, CommArena *comm, const Plan &p, uint8_t *frame, unsigned pe, const wse::BlockGroup &block) {
     using namespace index_scan_tile;
     const auto flags = p.member.roles;
     auto *scratch =
@@ -1091,17 +1089,17 @@ inline void select(
             field<uint8_t>(args, 5)
         );
     select_local(p, slice, frame, local_scores, nullptr, *scratch, pe, block);
-    if (flags & Gather) {
+    if ((flags & Gather) && slice.rows) {
         pipe_sync();
-        group.sync();
+        block.sync();
     }
     Totals n;
     if (flags & (Gather | Merge)) n = gather(args, p, comm, nullptr, pe);
-    if (flags & Gather) {
-        pipe_sync();
-        group.sync();
-    }
     if (flags & Merge) {
+        if (flags & Gather) {
+            pipe_sync();
+            block.sync();
+        }
         auto *ids = reinterpret_cast<int32_t *>(frame + p.compact_ids);
         auto *scores = reinterpret_cast<BF *>(frame + p.compact_scores);
         auto *header = field<int32_t>(args, 6);

@@ -53,9 +53,8 @@ def _check_exchange(worker, exchange, sources, destinations):
     for record in exchange.transfers:
         expected[record[1].core].append(record)
     active = sorted(expected)
-    assert [args.scalar(i) for i in range(7)] == [
+    assert [args.scalar(i) for i in range(6)] == [
         1,
-        exchange.group,
         2,
         len(exchange.rows[0]),
         len(sources),
@@ -63,7 +62,7 @@ def _check_exchange(worker, exchange, sources, destinations):
         len(active),
     ]
     cores = (*exchange.rows[0], *(ep.core for ep in sources), *(ep.core for ep in destinations), *active)
-    positions = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(7, args.scalar_count()))
+    positions = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(6, args.scalar_count()))
     assert positions == bytes(cores) + bytes(-len(cores) % 8)
     start = args.tensor_count() - len(active)
     for i, core in enumerate(active):

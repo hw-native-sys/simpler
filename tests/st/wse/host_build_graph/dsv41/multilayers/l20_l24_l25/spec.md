@@ -51,7 +51,7 @@ K and the last Scan or FA read. Candidate headers preserve the host-owned
 -1 tail beyond the 128 block IDs. Each layer has a separate K136 receiver
 workspace. The three outgoing 1024-byte transfers to a common destination
 retain slot order and their shared notification. Each next HC reads both
-x and pre-mix only after the preceding Combine barrier.
+x and pre-mix only after the preceding Combine task completes.
 
 The single L20 activation case uses the same call sequence through its
 first Combine, with 8 history positions and 2,927 tensors. The three-layer

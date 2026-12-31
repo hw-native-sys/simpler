@@ -19,8 +19,11 @@ from simpler.task_interface import TensorArgType
 from simpler_setup.tools.wse.barrier_records import associate, endpoint, read_records
 from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
+    _bounds,
     _independent,
+    _ordered,
     check_index_publication,
+    check_local_barriers,
     track_transfers,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import physical_core_id
@@ -67,7 +70,7 @@ def _check_write(plan, stage, write):
     layout = root.scalar(4)
     records = stage.outputs["records"]
     assert not any(image.readers for image in plan.images)
-    assert stage.arguments.scalar(6) == int(bool(stage.targets))
+    assert stage.arguments.scalar(5) == int(bool(stage.targets))
     if plan.scan is not None:
         assert bool(stage.targets) == (set(replicas.values()) == {(0, i) for i in range(8)})
     if stage.targets:
@@ -323,39 +326,16 @@ def _sync(path, plan, lookup):
             continue
         expected = {(i, (device, core, pe)) for i, core in enumerate(cores) for pe in range(4)}
         assert actual[device, tid] == expected
-    if plan.keys[0].arguments.scalar(8):
-        check_index_publication(
-            kernels,
-            rounds,
-            {tid: role for (_, tid), role in lookup.items()},
-            plan.keys[0],
-            tuple(physical_core_id(i) for i in range(120)),
-            layer_barrier=False,
-        )
-    observed = Counter()
-    for barrier in rounds:
-        assert barrier["complete"]
-        sample = barrier["arrivals"][0]
-        if sample["kind"] != "group":
-            continue
-        group = sample["group_id"]
-        kernel = lookup[sample["device_id"], str(sample["task_id"])][0]
-        if kernel not in (60, 61, 62, 132):
-            continue
-        cohort = {p for task, sites in actual.items() if lookup[task][0] == kernel for _, p in sites}
-        assert {endpoint(event) for event in barrier["arrivals"].values()} == cohort
-        for index, item in barrier["arrivals"].items():
-            assert endpoint(item) == endpoint(barrier["releases"][index])
-            assert lookup[item["device_id"], str(item["task_id"])][0] == kernel
-        observed[kernel, group] += 1
-    batches = len(plan.keys)
-    expected = {(132, 0): batches}
-    if not plan.keys[0].targets:
-        expected[62, 4] = 2 * batches
-    if plan.compressor is not None:
-        k = 60 if plan.keys[0].rows == 8 else 61
-        expected[k, 3] = (3 if k == 60 else 7) * batches
-    assert dict(observed) == expected, (observed, expected)
+    if plan.keys[0].arguments.scalar(7):
+        check_index_publication(rounds, {tid: role for (_, tid), role in lookup.items()}, plan.keys[0])
+        stages = defaultdict(list)
+        for begin, end in kernels.values():
+            role, _ = lookup[begin["device_id"], str(begin["task_id"])]
+            stages[role].append((begin, end))
+        readers = {endpoint(begin) for begin, _ in stages[138]}
+        assert readers == {(plan.cache.devices[0], core, pe) for core in range(120) for pe in range(4)}
+        _ordered([(role, _bounds(stages[role])) for role in (132, 138)])
+    check_local_barriers(rounds)
 
 
 def check_run(path, plan, events):

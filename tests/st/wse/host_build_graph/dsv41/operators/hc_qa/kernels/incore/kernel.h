@@ -261,11 +261,6 @@ static constexpr unsigned FrontMembers = 80;
 static constexpr unsigned HiddenShard = 5120 / FrontMembers;
 static constexpr unsigned PanelK = 128;
 
-inline void synchronize_inputs(const wse::Group &group) {
-    pipe_sync();
-    group.sync();
-}
-
 inline const Tensor &tensor(int64_t arg) { return *reinterpret_cast<const Tensor *>(arg); }
 
 inline uint8_t *address(int64_t arg) {

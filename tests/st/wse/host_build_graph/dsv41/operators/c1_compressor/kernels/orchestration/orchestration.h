@@ -11,7 +11,6 @@
 #pragma once
 
 #include <array>
-#include <functional>
 #include <map>
 #include "orchestration_api.h"
 #include <cstring>
@@ -27,7 +26,6 @@
 
 namespace dsv41::c1_compressor {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 constexpr unsigned interleaved_owner(unsigned rank) { return 30 * (rank % 4) + rank / 4; }
 constexpr unsigned physical_core_id(unsigned owner) { return 30 * (owner / 30) + owner % 30; }
@@ -44,13 +42,13 @@ struct C1Inputs : indexer_k::KeyInputs {
 inline unsigned weight_bytes(unsigned o, unsigned transform = 0);
 inline unsigned workspace_bytes(unsigned o, unsigned transform = 0);
 
-inline void submit_compress(const Groups &graph, const C1Inputs &f);
+inline void submit_compress(const C1Inputs &f);
 
 // ── Business Orchestration ────────────
 
 // The eight published K.X prefixes share their roots with the padded projection inputs.
-inline void orchestrate(const Groups &graph, const C1Inputs &f) {
-    submit_compress(graph, f);
+inline void orchestrate(const C1Inputs &f) {
+    submit_compress(f);
     // Each K slice ends at its own segment boundary, after any workspace alignment gap.
     std::array<Tensor, 8> work, weights;
     for (unsigned o = 0; o < 8; ++o) {
@@ -59,7 +57,7 @@ inline void orchestrate(const Groups &graph, const C1Inputs &f) {
         end = weight_bytes(o, f.transform);
         weights[o] = f.models[o].slice(0, end - indexer_k::weight_bytes(o, f.transform), end);
     }
-    indexer_k::submit_key(graph, f, work, weights, f.start, 8);
+    indexer_k::submit_key(f, work, weights, f.start, 8);
 }
 
 // ── Field Decoding ────────────────────
@@ -144,18 +142,14 @@ inline uint64_t destination(const Tensor &tensor) {
     return tensor.buffer.addr + tensor.start_offset * sizeof(uint16_t);
 }
 
-inline void
-submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches, const Groups &graph, unsigned group) {
+inline void submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches) {
     indexer_k::CompressionSources<Blocks, PhysicalCoreCount> sources;
     std::array<indexer_k::CompressionViews, Blocks> views;
     std::array<CoreTaskArgs, Blocks> blocks;
     std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
-    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    members.reserve(Blocks * launch.thread_num);
-    launch.group_ids = {group};
     wse::CollectiveGroup<Blocks> cohort_group{};
     std::array<unsigned, 8> row_owners{};
     row_owners.fill(Blocks);
@@ -194,9 +188,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
             block, shard.workspace, shard.weights, *inputs[0], inputs[1], writer ? &shard.prefix[0] : nullptr,
             writer && batches == 2 ? &shard.prefix[1] : nullptr, writer ? pool : nullptr, layout.slots, address_only
         );
-        block.add_scalar(rank, rotation, group, unsigned(mode), batches, 0u, 0u);
-        for (unsigned pe = 0; pe < launch.thread_num; ++pe)
-            members.push_back({core, pe});
+        block.add_scalar(rank, rotation, unsigned(mode), batches, 0u, 0u);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
@@ -330,7 +322,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
         auto &args = sender.args;
         const unsigned count = static_cast<unsigned>(sender.sends.size());
         sender.views.bind_sender(args, sender.plan, sender.sources, sender.slots, count);
-        args.add_scalar(uint64_t(Blocks), uint64_t(sc & 0xffu) << 32, uint64_t(count));
+        args.add_scalar(uint64_t(Blocks), uint64_t(sc) | (uint64_t(count) << 32));
         for (unsigned i = 0; i < MaxExtSends; ++i) {
             if (i < count) {
                 const auto &s = sender.sends[i];
@@ -346,7 +338,6 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
         launch.block_args.push_back(&args);
     }
 
-    graph(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
@@ -354,7 +345,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
     if (rt_is_fatal()) throw std::runtime_error("compressor submission failed");
 }
 
-inline void submit_compress(const Groups &graph, const C1Inputs &f) {
+inline void submit_compress(const C1Inputs &f) {
     Shards shards;
     const unsigned pages = f.pool.nbytes() / (320 * 128);
     indexer_k::address(f.pool, DataType::UINT8, pages * 320 * 128);
@@ -390,20 +381,18 @@ inline void submit_compress(const Groups &graph, const C1Inputs &f) {
         }
         std::memcpy(reinterpret_cast<void *>(base), &l, sizeof(l));
     }
-    submit_compress(shards, &f.pool, Mode::Cache, 1, graph, 3);
+    submit_compress(shards, &f.pool, Mode::Cache, 1);
 }
 
 inline void submit_direct(
-    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
-    const std::vector<Tensor> &prefix_views = {}
+    const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const std::vector<Tensor> &prefix_views = {}
 ) {
-    constexpr unsigned Header = 5;
+    constexpr unsigned Header = 4;
     if (scalar + Header + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("short compressor header");
     const unsigned first = scalar;
-    const auto group = args.scalar<unsigned>(scalar++), mode = args.scalar<unsigned>(scalar++),
-               batches = args.scalar<unsigned>(scalar++);
+    const auto mode = args.scalar<unsigned>(scalar++), batches = args.scalar<unsigned>(scalar++);
     const auto prefix_lo = args.scalar<uint64_t>(scalar++), prefix_hi = args.scalar<uint64_t>(scalar++);
-    if (group >= WSE_GROUP_COUNT || batches == 0 || batches > 2 || prefix_hi >> 16 || mode > unsigned(Mode::Cache))
+    if (batches == 0 || batches > 2 || prefix_hi >> 16 || mode > unsigned(Mode::Cache))
         throw std::invalid_argument("invalid C1 header");
 
     const unsigned prefix_count = __builtin_popcountll(prefix_lo) + __builtin_popcountll(prefix_hi);
@@ -458,6 +447,6 @@ inline void submit_direct(
         }
         if (has_prefix) ++next_prefix;
     }
-    submit_compress(shards, home, static_cast<Mode>(mode), batches, graph, group);
+    submit_compress(shards, home, static_cast<Mode>(mode), batches);
 }
 }  // namespace dsv41::c1_compressor

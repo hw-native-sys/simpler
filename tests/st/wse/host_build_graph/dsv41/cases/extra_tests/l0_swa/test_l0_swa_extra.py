@@ -77,8 +77,8 @@ def test_changed_input(tmp_path, st_platform, st_device_ids, monkeypatch):
         assert_front_branch_independence(capture / "deps.json")
         trace = generate_group_trace(capture)["metadata"]
         assert trace["status"] == "complete", trace["diagnostics"]
-        assert trace["dispatches"] == 1 and trace["barrier_rounds"] > 0
-        assert trace["member_waits"] > 0 and trace["kernel_intervals"] > 0
+        assert trace["dispatches"] == 1 and trace["barrier_rounds"] == 0
+        assert trace["block_rounds"] > 0 and trace["kernel_intervals"] > 0
 
     with Worker(**worker_options) as worker:
         worker.init()

@@ -61,10 +61,10 @@ TensorMap overlap. The graph check verifies the exact overlapping spans.
 
 ## Distributed publication
 
-K62 uses 120 Blocks and Group 4. The record owner broadcasts to the
+K62 uses 120 Blocks. The record owner broadcasts to the
 eight replica owners in physical order. The source may also own a replica.
 Each writer stores two runs of split codes, split scales and packed
-codes and scales. The final group synchronization completes those stores.
+codes and scales. TensorMap orders the consumers after those stores.
 
 Each Block binds 12 U8 views and two scalar controls. All ranks consume
 the 12-byte role header in disjoint pieces. Active ranks read the

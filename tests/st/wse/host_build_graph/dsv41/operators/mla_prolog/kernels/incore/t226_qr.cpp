@@ -34,19 +34,16 @@ struct QrHeader {
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    auto group = wse::init_group(args, args[3]);
     auto block = wse::init_block_group(args);
     const unsigned pe = get_pe_id();
-    pipe_sync();
-    group.sync();
     const auto &frame = *reinterpret_cast<const Tensor *>(args[1]);
     auto *ws = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
-    const bool receiver = args[4] == 1;
+    const bool receiver = args[3] == 1;
     const auto &delivery = *reinterpret_cast<const Tensor *>(args[2]);
     const auto *remote = reinterpret_cast<const uint8_t *>(delivery.buffer.addr + delivery.start_offset);
     const auto *hdr = receiver ? reinterpret_cast<const QrHeader *>(ws + HeaderOff) : nullptr;
     const bool query = receiver ? hdr->is_query : *reinterpret_cast<const uint32_t *>(remote);
-    const auto *gather = args[4] == 2 ? ws : ws + GatherTblOff;
+    const auto *gather = args[3] == 2 ? ws : ws + GatherTblOff;
     if (pe == 0) {
         const auto *g_grp = reinterpret_cast<const wse::CollectiveGroup<80> *>(gather);
         constexpr size_t GBufOff = (sizeof(wse::CollectiveGroup<80>) + 3u) & ~3u;
@@ -88,5 +85,4 @@ extern "C" void kernel_entry(int64_t *args) {
     }
     pipe_sync();
     block.sync();
-    group.sync();
 }

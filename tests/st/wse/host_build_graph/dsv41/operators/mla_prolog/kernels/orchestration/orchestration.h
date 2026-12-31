@@ -29,8 +29,6 @@ using window_cache::interleaved_owner;
 using window_cache::PhysicalCoreCount;
 using window_cache::region_owner;
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 // The layer supplies the first tensor slot of each column in its own entry signature.
 struct Columns {
     window_qkv::Columns w;
@@ -57,6 +55,7 @@ inline unsigned weight_bytes(unsigned o, Mode mode = C2) {
 inline unsigned workspace_bytes(unsigned o) { return window_qkv::workspace_bytes(o) + QueryBytes + HiddenBytes; }
 struct MlaInputs {
     bool split = false, managed = false;
+    std::array<bool, 120> separate_delivery{};
     std::array<Tensor, 120> q_workspace, hidden_workspace;
     hc_qa::Fields hc;
     window_qkv::Fields w;
@@ -68,18 +67,18 @@ struct MlaInputs {
 };
 
 inline void partition(MlaInputs &f);
-inline void deliver_hidden(const Groups &graph, const MlaInputs &f);
-inline void deliver_qr(const Groups &graph, const MlaInputs &f);
-inline void gather_query(const Groups &graph, const MlaInputs &f);
+inline void deliver_hidden(const MlaInputs &f);
+inline void deliver_qr(const MlaInputs &f);
+inline void gather_query(const MlaInputs &f);
 
-inline void orchestrate_norm(const Groups &graph, MlaInputs &f);
-inline void orchestrate_hidden(const Groups &graph, const MlaInputs &f);
-inline void orchestrate_kv(const Groups &graph, MlaInputs &f);
-inline void orchestrate_update(const Groups &graph, MlaInputs &f);
-inline void orchestrate_projection(const Groups &graph, MlaInputs &f);
-inline void orchestrate_qa(const Groups &graph, MlaInputs &f);
-inline void orchestrate_qr(const Groups &graph, const MlaInputs &f);
-inline void orchestrate_q(const Groups &graph, MlaInputs &f);
+inline void orchestrate_norm(MlaInputs &f);
+inline void orchestrate_hidden(const MlaInputs &f);
+inline void orchestrate_kv(MlaInputs &f);
+inline void orchestrate_update(MlaInputs &f);
+inline void orchestrate_projection(MlaInputs &f);
+inline void orchestrate_qa(MlaInputs &f);
+inline void orchestrate_qr(const MlaInputs &f);
+inline void orchestrate_q(MlaInputs &f);
 
 // ── Business Orchestration ────────────
 
@@ -91,37 +90,37 @@ inline Tensor receiver(unsigned core, uint32_t bytes) {
 }
 
 // Without an Indexer, only the query projection reads QR.
-inline void orchestrate(const Groups &graph, MlaInputs &f) {
+inline void orchestrate(MlaInputs &f) {
     if (f.managed)
         for (unsigned r = 0; r < f.qr.size(); ++r)
             f.qr[r] = receiver(f.query_cores[r], QrPayload);
-    orchestrate_norm(graph, f);
-    orchestrate_hidden(graph, f);
-    orchestrate_projection(graph, f);
-    orchestrate_qa(graph, f);
-    orchestrate_kv(graph, f);
-    orchestrate_update(graph, f);
-    orchestrate_qr(graph, f);
-    orchestrate_q(graph, f);
-    gather_query(graph, f);
+    orchestrate_norm(f);
+    orchestrate_hidden(f);
+    orchestrate_projection(f);
+    orchestrate_qa(f);
+    orchestrate_kv(f);
+    orchestrate_update(f);
+    orchestrate_qr(f);
+    orchestrate_q(f);
+    gather_query(f);
 }
 
 // Partition once before K201. The layer retains models and both workspaces through their last consumers.
-inline void orchestrate_norm(const Groups &graph, MlaInputs &f) {
+inline void orchestrate_norm(MlaInputs &f) {
     partition(f);
-    hc_qa::orchestrate_norm(graph, f.hc);
+    hc_qa::orchestrate_norm(f.hc);
 }
 
 // K229 pairs normalized shards for KV projection and the subsequent window update.
-inline void orchestrate_hidden(const Groups &graph, const MlaInputs &f) { deliver_hidden(graph, f); }
-inline void orchestrate_kv(const Groups &graph, MlaInputs &f) { window_qkv::project_kv(graph, f.w, f.hidden); }
-inline void orchestrate_update(const Groups &graph, MlaInputs &f) { window_qkv::compute(graph, f.w); }
+inline void orchestrate_hidden(const MlaInputs &f) { deliver_hidden(f); }
+inline void orchestrate_kv(MlaInputs &f) { window_qkv::project_kv(f.w, f.hidden); }
+inline void orchestrate_update(MlaInputs &f) { window_qkv::compute(f.w); }
 
 // K1 produces QA in the HC frame. K14 writes 132 bytes per rank for K226 and query projection.
-inline void orchestrate_projection(const Groups &graph, MlaInputs &f) { hc_qa::orchestrate_projection(graph, f.hc); }
-inline void orchestrate_qa(const Groups &graph, MlaInputs &f) { window_qkv::normalize(graph, f.w, f.qa); }
-inline void orchestrate_qr(const Groups &graph, const MlaInputs &f) { deliver_qr(graph, f); }
-inline void orchestrate_q(const Groups &graph, MlaInputs &f) { window_qkv::project_query(graph, f.w, f.qr); }
+inline void orchestrate_projection(MlaInputs &f) { hc_qa::orchestrate_projection(f.hc); }
+inline void orchestrate_qa(MlaInputs &f) { window_qkv::normalize(f.w, f.qa); }
+inline void orchestrate_qr(const MlaInputs &f) { deliver_qr(f); }
+inline void orchestrate_q(MlaInputs &f) { window_qkv::project_query(f.w, f.qr); }
 
 // ── Field Decoding ────────────────────
 
@@ -130,7 +129,6 @@ inline void configure(MlaInputs &f, Mode mode, const std::array<unsigned, 120> &
     d.cores = cores;
     f.split = f.w.separate = mode == Draft;
     f.w.compensated = mode == C2;
-    f.hc.group = mode == Draft ? 1 : mode == Swa ? 2 : 3;
     f.hc.mask = mode == Draft ? 3 : 0;
     constexpr float epsilon = 1e-20f;
     std::memcpy(&f.hc.epsilon, &epsilon, sizeof(epsilon));
@@ -251,11 +249,18 @@ inline void bind_graph(MlaInputs &f, const Row &row, const Residual *previous) {
         f.workspace[o] = row.workspace("mla", c);
         if (o % 3 == 2) f.w.mask[o / 3] = row("K221.gather_mask", c);
     }
+    if constexpr (Row::managed) {
+        for (unsigned col : {0u, 7u, 8u, 15u})
+            for (unsigned region = 0; region < 4; ++region) {
+                const auto o = owner(row.query[4 * col + region]);
+                f.separate_delivery[o] = o % 3 != 2;
+            }
+    }
     for (unsigned r = 0; r < 80; ++r) {
         const auto c = f.hc.cores[r];
         f.hc.frame[r] = row("HCQA.work", c);
         if constexpr (Row::managed) {
-            const auto o = owner(c), start = workspace_bytes(o);
+            const auto o = owner(c), start = workspace_bytes(o) + f.separate_delivery[o] * CompactPayload;
             if (f.workspace[o].nbytes() != start + 256) throw std::invalid_argument("invalid MLA packet budget");
             f.w.packet[r] = f.workspace[o].slice(0, start, start + 132);
         } else f.w.packet[r] = row("QANorm.packet", c);
@@ -318,7 +323,7 @@ inline void partition(MlaInputs &f) {
 inline Tensor query_workspace(const MlaInputs &f, unsigned o) {
     if (f.split) return f.q_workspace[o];
     const auto start = window_qkv::workspace_bytes(o);
-    return f.workspace[o].slice(0, start, start + QueryBytes);
+    return f.workspace[o].slice(0, start, start + QueryBytes + f.separate_delivery[o] * CompactPayload);
 }
 
 namespace detail {
@@ -353,11 +358,9 @@ inline void check_receiver(const Tensor &view, unsigned bytes, bool managed) {
 }
 
 // K229 pairs 80 sources into 40 hidden shards. All 120 blocks participate in group 4.
-inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
+inline void deliver_hidden(const MlaInputs &f) {
     constexpr size_t N = 120;
     constexpr unsigned Targets = 40, Sources = 80;
-    constexpr unsigned group = 4;
-    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(N);
     std::vector<Tensor> frames(N);
     std::array<uint8_t *, N> plan_ptrs{};
@@ -366,7 +369,6 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
     wse::CollectiveGroup<N> cgroup{};
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
     std::array<unsigned, N> cores{};
     for (unsigned i = 0; i < N; ++i) {
         cores[i] = f.w.deployment.cores[i];
@@ -375,11 +377,9 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
     // Reserve the last 4096 bytes for notification state and the per-source send plan.
     for (unsigned i = 0; i < N; ++i) {
         const auto core = cores[i];
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         auto &ws = frames[i];
 
-        const auto end = workspace_bytes(i);
+        const auto end = workspace_bytes(i) + f.separate_delivery[i] * CompactPayload;
         ws = f.split ? f.hidden_workspace[i] : f.workspace[i].slice(0, end - HiddenBytes, end);
         const auto base = ws.buffer.addr + ws.start_offset;
         notifies[i] = detail::sram_off(core, base, HiddenBytes);
@@ -403,7 +403,7 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
             ws = ws.slice(0, 56, 64 + sizeof(cgroup) + 12 + sizeof(wse::AllToAllVSend));
             blocks[i].add_input(ws, f.norm[source - f.hc.cores.begin()]);
         }
-        blocks[i].add_scalar(group, unsigned(target != kv.end()));
+        blocks[i].add_scalar(unsigned(target != kv.end()));
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[i]);
     }
@@ -447,7 +447,6 @@ inline void deliver_hidden(const Groups &graph, const MlaInputs &f) {
         detail::write_hidden_plan(cgroup, i, plan_ptrs[i], cap_bytes[i], sends[i], notifies[i], incoming[i]);
 
     // The KV projection consumes both halves after the synchronized K229 task.
-    graph(group, members, true);
     CoreTaskArgs launch_args;
     launch_args.launch_spec.set_block_num(N);
     launch_args.launch_spec.set_require_sync_start(true);
@@ -486,7 +485,6 @@ struct QrPlan {
         uint32_t reserved[13];
     };
     static_assert(sizeof(QrHeader) == 64);
-    static constexpr unsigned group = 3;
     std::array<unsigned, N> cores{};
     std::array<uint8_t *, N> ws_ptrs{};
     std::array<uint32_t, N> ws_offs{};
@@ -500,11 +498,9 @@ struct QrPlan {
 }  // namespace detail
 
 // K226 QR: wse::gather(80, 132 B) -> root un-permute -> wse::broadcast(64, 10,560 B).
-inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
+inline void deliver_qr(const MlaInputs &f) {
     using Plan = detail::QrPlan;
     constexpr auto N = Plan::N;
-    const auto group = f.hc.group;
-    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(N);
     std::array<Tensor, N> headers;
     std::array<Tensor, N> frames;
@@ -513,7 +509,6 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
     core_to_rank.fill(-1);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
     for (unsigned i = 0; i < N; ++i) {
         // QR gathers in reticle order, with the sixteen query cores first in each reticle.
         unsigned owner = 0;
@@ -527,8 +522,6 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
         const unsigned core = plan.cores[i] = d.cores[owner];
         if (core >= PhysicalCoreCount || core_to_rank[core] >= 0) throw std::invalid_argument("duplicate MLA QR Core");
         core_to_rank[core] = static_cast<int>(i);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         frames[i] = query_workspace(f, owner);
         if (frames[i].nbytes() < Plan::MinWs) throw std::invalid_argument("short MLA QR workspace");
         const auto addr = frames[i].buffer.addr + frames[i].start_offset;
@@ -591,7 +584,7 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
             else block.add_input(frame);
             block.add_input(headers[i]);
         }
-        block.add_scalar(group, out ? 1u : req.counter_count ? 0u : 2u);
+        block.add_scalar(out ? 1u : req.counter_count ? 0u : 2u);
     }
     plan.gather();
     plan.broadcast();
@@ -600,7 +593,6 @@ inline void deliver_qr(const Groups &graph, const MlaInputs &f) {
             reinterpret_cast<Plan::QrHeader *>(plan.ws_ptrs[i] + Plan::HeaderOff)->reserved_delivery = 1;
 
     // K216 reuses the query workspace only after K226 and query projection.
-    graph(group, members, true);
     CoreTaskArgs launch_args;
     launch_args.launch_spec.set_block_num(N);
     launch_args.launch_spec.set_require_sync_start(true);
@@ -681,7 +673,7 @@ struct QueryPlan {
     static constexpr unsigned Targets = 80, Sources = 64, N = 120;
     static constexpr uint32_t GatherPayload = 8192u, A2APayload = 4096u, BcastPayload = CompactPayload;
     static constexpr uint32_t Buf0Off = 0u, Buf1Off = Buf0Off + 32768u, Buf2Off = Buf1Off + 32768u;
-    static constexpr uint32_t BufScrOff = Buf1Off, MetaBase = Buf2Off + 32768u, MetaBytes = 1472u, MinWs = 100352u;
+    static constexpr uint32_t BufScrOff = Buf1Off, MetaBase = Buf2Off + 32768u, MetaBytes = 1472u, MinWs = QueryBytes;
     static constexpr uint32_t GatherNotifyOff = MetaBase + 0u, A2ANotifyOff = MetaBase + 64u,
                               BcastNotifyOff = MetaBase + 128u;
     static constexpr uint32_t HeaderOff = MinWs - 64u;
@@ -695,11 +687,11 @@ struct QueryPlan {
         uint32_t bcast_recv_g;
         uint32_t bcast_root_n;
         uint32_t bcast_recv_n;
-        uint32_t reserved_delivery;
-        uint32_t reserved[9];
+        uint32_t delivery_offset;
+        uint32_t reverse_heads;
+        uint32_t reserved[8];
     };
     static_assert(sizeof(QueryHeader) == 64);
-    static constexpr unsigned group = 4;
     std::array<unsigned, N> cores{};
     std::array<uint8_t *, N> ws_ptrs{};
     std::array<uint32_t, N> ws_offs{};
@@ -720,11 +712,9 @@ struct QueryPlan {
 }  // namespace detail
 
 // K216 Query: 16x gather(4, 8,192 B) -> 2x alltoall(8, 4,096 B) -> 16x broadcast(5 or 6, 32,768 B).
-inline void gather_query(const Groups &graph, const MlaInputs &f) {
+inline void gather_query(const MlaInputs &f) {
     using Plan = detail::QueryPlan;
     constexpr auto N = Plan::N;
-    constexpr auto group = Plan::group;
-    std::vector<wse::GroupMember> members;
     Plan plan;
     std::vector<CoreTaskArgs> blocks(N);
     std::vector<std::array<Tensor, 3>> views(N);
@@ -732,21 +722,18 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
     std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
     launch.thread_num = 4;
-    launch.group_ids = {group};
     for (unsigned i = 0; i < N; ++i) {
         const auto core = plan.cores[i] = f.w.deployment.cores[i];
         if (core >= PhysicalCoreCount || core_to_rank[core] >= 0)
             throw std::invalid_argument("duplicate MLA query Core");
         core_to_rank[core] = static_cast<int>(i);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         const auto frame = query_workspace(f, i);
         const auto addr = frame.buffer.addr + frame.start_offset;
         const auto win = rt_wse_local_sram(core);
         plan.ws_offs[i] = frame_offset(win.base, win.bytes, addr, frame.nbytes(), Plan::MinWs, 64);
         plan.ws_ptrs[i] = reinterpret_cast<uint8_t *>(addr);
         std::memset(plan.ws_ptrs[i] + Plan::MetaBase, 0, Plan::MetaBytes);
-        plan.headers[i] = {0u, 0u, Plan::Absent, Plan::Absent, 0u, 0u, 0u, {}};
+        plan.headers[i] = {0u, 0u, Plan::Absent, Plan::Absent, 0u, 0u, 0u, 0u, {}};
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[i]);
     }
@@ -774,11 +761,11 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
         if (f.managed && i % 3 == 2) continue;
         const unsigned t = f.managed ? 4 * (2 * ((i % 30) / 3) + i % 3) + i / 30 : i;
         const unsigned block = 20 * (t % 4) + 5 * ((t / 4) % 4) + t / 16;
-        const auto [r, off] = f.managed ? std::make_pair(i, plan.ws_offs[i] + Plan::Buf2Off) :
+        if (f.managed) plan.headers[i].delivery_offset = f.separate_delivery[i] ? QueryBytes : Plan::Buf2Off;
+        const auto [r, off] = f.managed ? std::make_pair(i, plan.ws_offs[i] + plan.headers[i].delivery_offset) :
                                           find_owner(f.compact[block], Plan::BcastPayload);
         if (r != receiver_owner(receiver_index(block))) throw std::invalid_argument("wrong Query receiver");
         check_receiver(f.compact[block], Plan::BcastPayload, f.managed);
-        plan.headers[r].reserved_delivery = f.managed;
         plan.dst_ranks[t] = r;
         plan.dst_offs[t] = off;
         const unsigned token = 2 * (t % 4) + (t / 8) % 2;
@@ -809,7 +796,7 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
                 ws.slice(0, header + 12, header + 16)
             };
             op.add_input(v[0], v[1], v[2]);
-            op.add_scalar(group, 0u);
+            op.add_scalar(0u);
             continue;
         }
         const unsigned begin = h.is_rep      ? 0u :
@@ -817,7 +804,7 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
                                receiver      ? (f.managed ? Plan::Buf2Off : Plan::BcastNotifyOff) :
                                                Plan::GatherTblOff;
         unsigned end = Plan::GatherTblOff + sizeof(wse::CollectiveGroup<4>) + 4 * sizeof(wse::CollectiveBuffer);
-        if (source && receiver) end = header + 28;
+        if (source && receiver) end = f.separate_delivery[i] ? QueryBytes + CompactPayload : header + 32;
         else if (receiver || h.is_rep) {
             const unsigned n = receiver ? h.bcast_recv_n : h.bcast_root_n;
             end = (receiver ? Plan::BcastRecvTblOff : Plan::BcastRootTblOff) +
@@ -832,7 +819,7 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
             const auto b = 20 * (i / 30) + 5 * (j % 4) + j / 4;
             op.add_output(f.compact[b]);
         } else {
-            v[1] = ws.slice(0, header, header + 24);
+            v[1] = ws.slice(0, header, header + 32);
             op.add_input(v[1]);
         }
         if (source) op.add_input(*source);
@@ -840,9 +827,8 @@ inline void gather_query(const Groups &graph, const MlaInputs &f) {
             v[2] = ws.slice(0, header, header + 28);
             op.add_input(v[2]);
         }
-        op.add_scalar(group, (begin << 2) | (unsigned(source != nullptr) << 1) | unsigned(receiver));
+        op.add_scalar((begin << 2) | (unsigned(source != nullptr) << 1) | unsigned(receiver));
     }
-    graph(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(N);
     invocation.launch_spec.set_require_sync_start(true);
@@ -858,7 +844,8 @@ inline void detail::QueryPlan::gather(unsigned domain, Representatives &rep_rank
         std::array<wse::CollectiveBuffer, 4> g_bufs{};
         std::array<unsigned, 4> members_r{};
         for (unsigned m = 0; m < 4; ++m) {
-            const unsigned head = 4 * (4 * h + m) + d;
+            // The last source of the second quartet is outside the indexed FA receivers.
+            const unsigned head = 4 * (4 * h + (h ? 3 - m : m)) + d;
             const unsigned s_idx = 32 * domain + head;
             const unsigned r = members_r[m] = src_ranks[s_idx];
             g_grp.members[m] = {cores[r]};
@@ -883,6 +870,9 @@ inline void detail::QueryPlan::gather(unsigned domain, Representatives &rep_rank
             detail::write_table(ws_ptrs[r] + GatherTblOff, g_grp, m, g_bufs);
         }
         rep_ranks[s] = members_r[0];
+        headers[members_r[0]].reverse_heads = h;
+        if (headers[members_r[0]].delivery_offset == Buf2Off)
+            throw std::invalid_argument("overlapping MLA broadcast and AllToAll");
     }
 }
 

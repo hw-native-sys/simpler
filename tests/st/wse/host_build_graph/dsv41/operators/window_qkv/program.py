@@ -73,9 +73,9 @@ def window_children(*, build_dir, flash_norm=True, qa_kernel=14, compensated=Tru
         (14, "qa_norm", "t14_qa_norm", [D.IN, D.OUT, D.IN] + [D.SCALAR] * 2),
         (17, "window_qkv", "t17_window_query", [D.OUT] + [D.IN] * 3),
         (137, "window_qkv", "t137_window_query_compensated", [D.OUT] + [D.IN] * 3),
-        (18, "window_qkv", "t18_window_kv", [D.OUT, D.IN, D.IN, D.OUT, D.INOUT] + [D.SCALAR] * 3),
+        (18, "window_qkv", "t18_window_kv", [D.OUT, D.IN, D.IN, D.OUT, D.INOUT] + [D.SCALAR] * 2),
         (20, "window_cache", "t20_window_cache", [D.IN] * 3 + [D.OUT] + [D.SCALAR] * 3),
-        (221, "window_cache", "t221_window_replicas", [D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 3),
+        (221, "window_cache", "t221_window_replicas", [D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 2),
     ):
         if not managed and kernel == (17 if compensated else 137):
             continue
@@ -105,7 +105,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     for kernel_id, source, signature in (
         (17, "incore/t17_window_query.cpp", [D.OUT] + [D.IN] * 3),
         (137, "incore/t137_window_query_compensated.cpp", [D.OUT] + [D.IN] * 3),
-        (18, "incore/t18_window_kv.cpp", [D.OUT, D.IN, D.IN, D.OUT, D.INOUT] + [D.SCALAR] * 3),
+        (18, "incore/t18_window_kv.cpp", [D.OUT, D.IN, D.IN, D.OUT, D.INOUT] + [D.SCALAR] * 2),
     ):
         result.append(
             (
@@ -131,7 +131,7 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None):
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.OUT] * 64 + [D.INOUT] * 40 + [D.IN] * 272 + [D.SCALAR] * 15,
+        signature=[D.OUT] * 64 + [D.INOUT] * 40 + [D.IN] * 272 + [D.SCALAR] * 14,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
@@ -215,7 +215,6 @@ def prepare(
     core_ids=None,
     query_cores=None,
     kv_cores=None,
-    group_id=5,
     compensated=False,
 ):
     device = device_id(worker, device_ids)
@@ -261,9 +260,7 @@ def prepare(
             lambda r: encoded["wkv"][128 * r : 128 * (r + 1)].tobytes()
             + encoded["skv"][:, 4 * r : 4 * r + 4].tobytes(),
         )
-        if type(group_id) is not int or group_id not in range(8):
-            raise ValueError("invalid KV group")
-        for word in (int(compensated), group_id, *physical_core_words(query + kv)):
+        for word in (int(compensated), *physical_core_words(query + kv)):
             args.add_scalar(word)
         rotation, owned = allocate_frames(active, kv[:32], 2048)
         cleanup.callback(owned.pop_all().close)

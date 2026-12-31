@@ -347,7 +347,7 @@ def _pages(table, start, rows):
 
 def _writeback(batch, cache, producer):
     index = cache.index
-    start, rows = producer.arguments.scalar(7), producer.rows
+    start, rows = producer.arguments.scalar(6), producer.rows
     spans = key.index_target_spans(batch.worker, index, start, rows)
     if len(spans) != rows or any(len(part) != 32 for part in spans):
         raise ValueError("cache writeback requires eight full split and combined replicas")
@@ -372,9 +372,7 @@ def _writeback(batch, cache, producer):
 def _prepare_scan(batch, inputs, scope, cache):
     devices = cache.devices
     start = inputs["batches"][0]["start"]
-    qw = indexer_qw.prepare_host(
-        batch, inputs["query"], fused_q=True, device_ids=devices, scope_owners=scope, group_ids=(3, 4)
-    )
+    qw = indexer_qw.prepare_host(batch, inputs["query"], fused_q=True, device_ids=devices, scope_owners=scope)
     slots = tuple(tuple((0, physical_core_id(scope[owner])) for owner in group) for group in LI_GROUPS)
     receivers = tuple(
         tuple(core for token in range(2 * panel, 2 * panel + 2) for _, core in slots[token][:10]) for panel in range(4)
@@ -428,7 +426,7 @@ def _keys(batch, inputs, cache, rows, members, owner, cores):
             values["index_cache"] = cache.index
             values["publish_delay_iters"] = inputs.get("publish_delay_iters", 0)
         start = data["start"] // (8 // rows)
-        values.update(start=start, kernel_id=132, group_id=0, k_members=members, k_owner=owner, observe_input=True)
+        values.update(start=start, kernel_id=132, k_members=members, k_owner=owner, observe_input=True)
         selected = (*cores, *(physical_core_id(i) for i in range(CORES) if physical_core_id(i) not in cores))
         stages.append(key.prepare_pipeline(batch, values, device_ids=cache.devices, placement=selected))
     return tuple(stages)

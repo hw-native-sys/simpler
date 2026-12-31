@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check each compressor's actual K writeback and the subsequent cache readers."""
 
+import uuid
 from unittest.mock import patch
 
 import pytest
@@ -42,6 +43,9 @@ pytestmark = [
     ],
 )
 def test_whole_case(case, placement, tmp_path, st_platform, st_device_ids, monkeypatch):
+    if case == "delayed_index_writer":
+        monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
+        monkeypatch.setenv("SIMPLER_WSE_MEMORY_CAPTURE_ID", uuid.uuid4().hex)
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
@@ -74,7 +78,7 @@ def test_whole_case(case, placement, tmp_path, st_platform, st_device_ids, monke
             try:
                 submit.assert_called_once()
                 for key in plan.keys:
-                    assert key.arguments.scalar(8) == inputs.get("publish_delay_iters", 0)
+                    assert key.arguments.scalar(7) == inputs.get("publish_delay_iters", 0)
                 graph = check_dispatch(capture, plan)
                 if placement != "default":
                     _check_placement(plan, scan, scope, placement, graph)

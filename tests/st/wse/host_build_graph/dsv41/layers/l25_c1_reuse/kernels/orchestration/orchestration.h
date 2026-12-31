@@ -27,14 +27,14 @@ struct Fields {
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate(const c1::Groups &graph, Fields &fields) {
+inline void orchestrate(Fields &fields) {
     auto &[front, fa, tail] = fields;
     fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
     // The private window may progress while the predecessor publishes the selection.
-    mla_prolog::orchestrate(graph, front);
+    mla_prolog::orchestrate(front);
     fa.window = front.window;
-    sparse_attn::orchestrate(graph, fa);
-    ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
+    sparse_attn::orchestrate(fa);
+    ffn::orchestrate_tail(tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 
 // ── Field Decoding ────────────────────

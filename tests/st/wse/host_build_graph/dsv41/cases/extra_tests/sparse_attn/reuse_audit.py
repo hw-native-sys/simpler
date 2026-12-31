@@ -151,10 +151,9 @@ def check_reuse_inputs(worker, binding, inputs, placement=None):
         worker.device_memory().get_base_addr(memory="global").base,
         inputs["pool"].nbytes,
     )
-    assert task.scalar_count() == (20 if "roots" in inputs else 19)
-    assert int(task.scalar(0)) == 2
+    assert task.scalar_count() == (19 if "roots" in inputs else 18)
     if "roots" in inputs:
-        assert int(task.scalar(19)) == sum(
+        assert int(task.scalar(18)) == sum(
             physical_core_id(owner, placement) << (8 * t) for t, owner in enumerate(inputs["roots"])
         )
     assert binding["source"].published and binding["source"].upload is None
@@ -164,8 +163,8 @@ def check_reuse_inputs(worker, binding, inputs, placement=None):
         half, lane = divmod(local, 5)
         owner = FA_GROUPS[2 * token + half][lane]
         core = physical_core_id(owner, placement)
-        assert (int(task.scalar(1 + block // 8)) >> (8 * (block % 8))) & 255 == core
-        assert int(task.scalar(11 + token)) == len(inputs["ids"][token])
+        assert (int(task.scalar(block // 8)) >> (8 * (block % 8))) & 255 == core
+        assert int(task.scalar(10 + token)) == len(inputs["ids"][token])
         fields = binding["endpoints"][token, half, lane]
         indices = np.asarray(inputs["ids"][token], "<i4")
         selected = indices[128 * (lane - 1) : 128 * lane] if lane else None

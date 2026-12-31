@@ -9,7 +9,7 @@
 
 """One C1 graph with shared history and a separate selection for each search."""
 
-from collections import Counter, defaultdict
+from collections import defaultdict
 from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
@@ -96,7 +96,6 @@ class Chain:
     remapped: bool
     transform: int = 0
     placements: dict = field(default_factory=dict)
-    groups: dict = field(default_factory=dict)
     projections: dict = field(default_factory=dict)
     budgets: list = field(default_factory=list)
     rows: dict = field(default_factory=dict)
@@ -130,31 +129,6 @@ def _layer_placements(stage_placements):
             raise ValueError(f"layer {layer} requires a dictionary of stage placements")
         placements[layer] = validate_stage_placements(stages)
     return placements
-
-
-def _tail_groups(placements):
-    """A cross-region slot has one ordered membership for the entire Run."""
-
-    def members(placement):
-        return tuple(sorted((placement or CORES)[30 * (rank % 4) + rank // 4] for rank in range(80)))
-
-    # Group 3 is the dense HC/Combine set. Groups 5 and 6 can remain live
-    # across layers. IDs 0 and 1 also name local Scan/FA groups, so each
-    # can carry only one additional cross-region declaration.
-    dense = members(None)
-    layouts = {
-        n: tuple(members(placements.get(n, {}).get(stage)) for stage in ("wo_projection", "hc_ffn"))
-        for n in (20, 24, 25)
-    }
-    # Consecutive WO and HC declarations with the same members share one native definition.
-    counts = Counter(row for pair in layouts.values() for row in dict.fromkeys(pair) if row != dense)
-    groups = {dense: 3}
-    for (row, uses), slot in zip(counts.most_common(), (6, 5, 1, 0)):
-        if slot >= 5 or uses == 1:
-            groups[row] = slot
-    if counts.keys() - groups.keys():
-        raise ValueError("resident tail placements exceed the available cross-Device Groups")
-    return {n: tuple(groups[row] for row in pair) for n, pair in layouts.items()}
 
 
 def _specs(start):
@@ -311,7 +285,6 @@ def _layer(batch, values, number, sites):
 
 def prepare(batch, model, values, placements):
     model.placements = placements
-    model.groups = _tail_groups(placements)
     fields = defaultdict(lambda: defaultdict(dict))
     plans = {}
     for n, sample in values.items():
@@ -613,7 +586,6 @@ def deploy(
     """Prepare all generations in one batch. The caller retains the completed batch for observation."""
     full.require_available(worker)
     placements = _layer_placements(stage_placements)
-    _tail_groups(placements)
     device = worker._config.get("device_id", 0)
     if worker.level != 2 or device_ids is not None and tuple(device_ids) != (device,):
         raise ValueError("expected one C1 Worker")
@@ -685,7 +657,7 @@ def _results(binding):
         layer.capture_prefix = binding.capture_prefix
         sites = model.placements.get(n, {})
         stages = layer.stages
-        stages.update(placements=sites, projection_group=model.groups[n][0])
+        stages["placements"] = sites
 
         def column(name, number=n):
             return {c: ep for (owner, key, c), ep in model.rows.items() if owner == number and key == name}
@@ -796,7 +768,6 @@ def _write_layout(path, model):
                         array(kv),
                         array(pack),
                         *deployments,
-                        *model.groups[n],
                     )
                 )
                 + ",",

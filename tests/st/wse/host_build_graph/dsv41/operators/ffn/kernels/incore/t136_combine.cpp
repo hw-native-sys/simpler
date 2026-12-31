@@ -39,7 +39,7 @@ void combine_expert_residual(
         return v.buffer.addr + v.start_offset;
     };
     auto source = [&](unsigned field) {
-        const unsigned slot = args[15 + field];
+        const unsigned slot = args[14 + field];
         return slot >= 16384 ? reinterpret_cast<uint64_t>(arena + slot) : data(slot);
     };
     for (unsigned token = pe; token < tokens; token += 4) {
@@ -59,7 +59,7 @@ void combine_expert_residual(
             if (expert < local_experts) {
                 values = reinterpret_cast<BF *>(source(expert)) + token * width;
             } else {
-                const unsigned first = args[20], piece = std::min<unsigned>(token, 11 - first);
+                const unsigned first = args[19], piece = std::min<unsigned>(token, 11 - first);
                 const auto row = (token - piece) * (top_k - local_experts) + expert - local_experts;
                 values = reinterpret_cast<BF *>(data(first + piece)) + row * width;
             }
@@ -97,10 +97,10 @@ extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {
         if (rank >= 80) {
             if (!pe) {
-                const unsigned count = args[15];
+                const unsigned count = args[14];
                 for (unsigned i = 0; i < count; ++i) {
-                    const uint64_t s0 = static_cast<uint64_t>(args[16 + 2 * i]);
-                    const uint64_t s1 = static_cast<uint64_t>(args[17 + 2 * i]);
+                    const uint64_t s0 = static_cast<uint64_t>(args[15 + 2 * i]);
+                    const uint64_t s1 = static_cast<uint64_t>(args[16 + 2 * i]);
                     const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
                     const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
                     const auto sent = dsv41::ffn::SenderWord::unpack(s1);
@@ -133,8 +133,6 @@ extern "C" void kernel_entry(int64_t *args) {
             wse::alltoallv(args, hdr, sends, send_count, recv);
         }
         pipe_sync();
-        auto group = wse::init_group(args, args[14]);
-        group.sync();
         const auto &sel_hdr =
             *reinterpret_cast<const dsv41::ffn::SelGatherHeader *>(arena + dsv41::ffn::SelGatherHdrOff);
         if (!pe && sel_hdr.gather_n) {
@@ -173,7 +171,6 @@ extern "C" void kernel_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        group.sync();
         if (!pe && sel_hdr.is_root) {
             for (unsigned t = 0; t < 8; ++t)
                 peer::copy_bytes(
@@ -196,6 +193,5 @@ extern "C" void kernel_entry(int64_t *args) {
             args, arena, selections, reinterpret_cast<BF *>(field(1)), pe, field(2), reinterpret_cast<float *>(field(3))
         );
         pipe_sync();
-        group.sync();
     });
 }

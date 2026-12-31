@@ -55,8 +55,8 @@ can select any visible block until candidate IDs arrive. A single contiguous
 view can include gaps between disjoint mapped pages. The kernel still reads
 only the requested rows.
 
-K138 uses eight byte tensors and two scalars per block. The first scalar
-selects the token and layer groups. The second carries the communication offset and role controls. Each block uses disjoint views of its own fields.
+K138 uses eight byte tensors and one scalar per block. The scalar
+carries the communication offset and role controls. Each block uses disjoint views of its own fields.
 
 | Role | Slots 0 through 7 |
 | ---- | ----------------- |
@@ -76,11 +76,10 @@ offset 192. The token root copies its own head locally.
 A single synchronous task waits for K and Post through the supplied split
 cache and projection views. In the standalone writeback case it reads
 the split replicas produced by K132 or K62. Its eight ordered groups
-each have 15 blocks of four PEs. All blocks enter the layer barrier before
-serving requests. Active stripes score in input order and select locally.
+each have 15 blocks of four PEs. Active stripes score in input order and select locally.
 Long batches gather IDs and scores before global selection. Each root
 copies once to its own FA head and sends nine prefixes in stripe order.
-The token barrier and final layer barrier complete before the next task.
+Task completion covers all cache servers and FA deliveries.
 K134 reads the primary FA heads on their original cores. The layer keeps
 the workspace through communication readback. The pair owner retains all
 eight roots and 80 heads through the last dependent run and its checks.
@@ -99,7 +98,7 @@ For token t let v = start + t + 1. Full assigns the interval of blocks
 Each block contains up to eight rows. The rescan partitions by the actual
 candidate count and moves a partial block to the end of its own stripe.
 Capacity bounds cover all counts up to min(b, 2048). A zero-row participant
-still joins the two gather barriers and both publication barriers. An empty
+can serve requests or receive a header. An empty
 merge can consume a candidate header without a page, Q or W. A rescan
 stripe with zero selection capacity consumes a plan fragment in the
 candidate slot and still participates in its communication groups.

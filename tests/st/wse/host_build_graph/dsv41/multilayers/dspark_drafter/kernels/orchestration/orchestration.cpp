@@ -69,9 +69,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
 
     projection::deploy(f.features, f.projection_w, f.gamma, f.c, f.projection_ws, f.dense, f.n);
     embedding::deploy(f.table, f.embedding_ws, f.x, f.mix, f.cores, 7, f.ids);
-    dspark_swa::Groups groups;
     for (unsigned i = 0; i < 3; ++i) {
-        dspark_swa::orchestrate(std::ref(groups), f.layers[i]);
+        dspark_swa::orchestrate(f.layers[i]);
         f.experts(i, draft::submit);
     }
     output_head::deploy(last.x, last.pre_mix, f.head_gamma, f.head_w, f.h, f.z, f.logits, f.head_ws, f.cores);

@@ -9,21 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration.h"
-#include <memory>
-#include <map>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 
 namespace {
 using namespace dsv41::hc_qa;
 void decode_fields(const ChipTaskArgs &args, dsv41::hc_qa::Fields &fields);
-}  // namespace
-
-namespace {
-bool before(const wse::GroupMember &a, const wse::GroupMember &b) {
-    return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-}
 }  // namespace
 
 // ── Program Entries ───────────────────
@@ -35,24 +26,11 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     using namespace dsv41;
-    if (args.scalar_count() != 13 || args.tensor_count() != 320) throw std::invalid_argument("invalid HC QA arguments");
-    std::map<unsigned, std::vector<wse::GroupMember>> declared;
-    auto groups = [&](unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical) std::sort(members.begin(), members.end(), before);
-        auto &previous = declared[id];
-        if (previous.size() == members.size() &&
-            std::equal(previous.begin(), previous.end(), members.begin(), [](const auto &a, const auto &b) {
-                return !before(a, b) && !before(b, a);
-            }))
-            return;
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("group declaration failed");
-        previous = std::move(members);
-    };
+    if (args.scalar_count() != 12 || args.tensor_count() != 320) throw std::invalid_argument("invalid HC QA arguments");
     hc_qa::Fields fields{};
     decode_fields(args, fields);
-    hc_qa::orchestrate_norm(groups, fields);
-    hc_qa::orchestrate_projection(groups, fields);
+    hc_qa::orchestrate_norm(fields);
+    hc_qa::orchestrate_projection(fields);
 }
 
 // ── Argument Decoding ─────────────────
@@ -60,13 +38,12 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
 namespace {
 void decode_fields(const ChipTaskArgs &args, dsv41::hc_qa::Fields &fields) {
     using namespace dsv41;
-    // Group, FP32 epsilon bits and resident mask precede ten packed core words.
-    fields.group = args.scalar<unsigned>(0);
-    fields.epsilon = args.scalar<unsigned>(1);
-    fields.mask = args.scalar<unsigned>(2);
+    // FP32 epsilon bits and resident mask precede ten packed core words.
+    fields.epsilon = args.scalar<unsigned>(0);
+    fields.mask = args.scalar<unsigned>(1);
     // Only frames are writable. The leaf checks local ranges and resolves borrowed inputs before submission.
     for (unsigned r = 0; r < 80; ++r) {
-        fields.cores[r] = physical_core_id(args, 3, r, interleaved_owner(r));
+        fields.cores[r] = physical_core_id(args, 2, r, interleaved_owner(r));
         fields.frame[r] = args.tensor(r).ref();
         fields.weights[r] = args.tensor(80 + r).ref();
         fields.x[r] = args.tensor(160 + r).ref();

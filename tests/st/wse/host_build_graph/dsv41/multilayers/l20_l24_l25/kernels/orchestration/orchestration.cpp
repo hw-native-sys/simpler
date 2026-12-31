@@ -30,7 +30,7 @@ struct Chain {
 
 constexpr bool Single = std::size(Layers) == 1;
 void decode(const ChipTaskArgs &root, Chain &chain);
-void orchestrate(const c1::Groups &graph, Chain &chain);
+void orchestrate(Chain &chain);
 }  // namespace
 
 // ── Program Entries ───────────────────
@@ -47,11 +47,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         throw std::invalid_argument("invalid C1 chain signature");
     auto chain = std::make_unique<Chain>();
     decode(root, *chain);
-    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
-    const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupMember> &members, bool canonical) {
-        c1::define_group(groups, id, members, canonical);
-    };
-    orchestrate(graph, *chain);
+    orchestrate(*chain);
 }
 
 // ── Argument Decoding ─────────────────
@@ -136,14 +132,14 @@ void decode(const ChipTaskArgs &root, Chain &chain) {
 
 // ── Business Orchestration ────────────
 
-void orchestrate(const c1::Groups &graph, Chain &chain) {
+void orchestrate(Chain &chain) {
     auto &[full, reindex, reuse, first, second, third] = chain;
-    c1_full::orchestrate(graph, full);
-    ffn::orchestrate_combine(graph, full.tail.experts, first);
+    c1_full::orchestrate(full);
+    ffn::orchestrate_combine(full.tail.experts, first);
     if constexpr (Single) return;
-    c1_reindex::orchestrate(graph, reindex);
-    ffn::orchestrate_combine(graph, reindex.tail.experts, second);
-    c1_reuse::orchestrate(graph, reuse);
-    ffn::orchestrate_combine(graph, reuse.tail.experts, third);
+    c1_reindex::orchestrate(reindex);
+    ffn::orchestrate_combine(reindex.tail.experts, second);
+    c1_reuse::orchestrate(reuse);
+    ffn::orchestrate_combine(reuse.tail.experts, third);
 }
 }  // namespace

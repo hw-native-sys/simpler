@@ -26,9 +26,8 @@ extern "C" void kernel_entry(int64_t *args) {
         return *reinterpret_cast<const Tensor *>(args[index]);
     };
     const unsigned pe = get_pe_id(args);
-    auto group = wse::init_group(args, args[4]);
     auto *ws = address(tensor(2));
-    const bool receiver = args[5];
+    const bool receiver = args[4];
     const auto fourth_bytes = tensor(3).nbytes();
     const bool source = fourth_bytes == L::ShardBytes;
     const bool split_table = !receiver && (fourth_bytes == sizeof(L::Table<8>) || fourth_bytes == sizeof(L::Table<9>));
@@ -39,8 +38,6 @@ extern "C" void kernel_entry(int64_t *args) {
     auto word = [&](unsigned offset) {
         return *reinterpret_cast<const uint32_t *>(field(offset));
     };
-    pipe_sync();
-    group.sync();
     for (unsigned ret = 0; ret < 4; ++ret) {
         if (!pe &&
             ((receiver ? hdr->gather_mask : *reinterpret_cast<const uint32_t *>(address(tensor(1)))) & (1u << ret))) {
@@ -58,8 +55,6 @@ extern "C" void kernel_entry(int64_t *args) {
                 wse::gather(args, t.group, t.buffers, L::ShardBytes);
             }
         }
-        pipe_sync();
-        group.sync();
     }
     const bool representative =
         receiver || source || split_table ?
@@ -90,7 +85,6 @@ extern "C" void kernel_entry(int64_t *args) {
         }
     }
     pipe_sync();
-    group.sync();
     if (!pe && (receiver ? hdr->is_recv : *reinterpret_cast<const uint32_t *>(address(tensor(0))))) {
         const auto *table = source ? ws + L::BcastTblOff : address(tensor(3));
         const auto &bc = *reinterpret_cast<const L::Table<20> *>(table);
@@ -103,7 +97,7 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto &slots = tensor(1);
         auto *slot_data = reinterpret_cast<const uint32_t *>(address(slots));
         const auto *sources = ws + L::BcastDstOff;
-        const unsigned valid_rows = args[6];
+        const unsigned valid_rows = args[5];
         unsigned written[8];
         for (unsigned token = 0; token < valid_rows; ++token) {
             written[token] = slot_data[token * slots.strides[0]];
@@ -121,5 +115,4 @@ extern "C" void kernel_entry(int64_t *args) {
         }
     }
     pipe_sync();
-    group.sync();
 }

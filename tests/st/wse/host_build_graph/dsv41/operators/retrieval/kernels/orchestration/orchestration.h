@@ -18,13 +18,11 @@
 #include <vector>
 
 #include "orchestration_api.h"
-#include <functional>
 #include "layout.h"
 
 // ── Business Types ────────────────────
 
 namespace dsv41::retrieval {
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 using simpler::hbg::Tensor;
 
 struct ScanInputs {
@@ -47,7 +45,7 @@ struct ScanInputs {
 };
 
 // ── Business Orchestration ────────────
-inline void orchestrate(const Groups &graph, const ScanInputs &in);
+inline void orchestrate(const ScanInputs &in);
 
 // ── Field Decoding ────────────────────
 
@@ -249,36 +247,23 @@ struct Scan {
     WseLaunchSpec launch;
 };
 
-inline void prepare_scan(Scan &scan, const Groups &graph, const ScanInputs &in) {
+inline void prepare_scan(Scan &scan, const ScanInputs &in) {
     auto &[blocks, launch] = scan;
     blocks = std::vector<Block>(120);
     launch.thread_num = 4;
-    std::vector<wse::GroupMember> layer;
-    // Each token group includes all 15 stripes and four PEs per stripe, including idle receivers.
     for (unsigned t = 0; t < 8; ++t) {
-        std::vector<wse::GroupMember> group;
-        launch.group_ids.push_back(8 + t);
         for (unsigned s = 0; s < Stripes; ++s) {
             auto &b = blocks[t * Stripes + s];
             if (in.c1 || in.direct || in.remapped || in.start == 1023) prepare_c1(b, in, t, s);
             else prepare(b, in, t, s);
             launch.placement.emplace_back(b.core);
             launch.block_args.push_back(&b.args);
-            for (unsigned pe = 0; pe < 4; ++pe)
-                group.push_back({b.core, pe});
         }
-        layer.insert(layer.end(), group.begin(), group.end());
-        graph(8 + t, group, false);
     }
     // Cache readers and selection destinations use the offsets of the already bound blocks.
     connect_cache(in, blocks);
     for (unsigned t = 0; t < 8; ++t)
         connect_token(blocks.data() + t * Stripes);
-    // Eight tokens x fifteen stripes cover all 120 Cores, so every server and receiver is a stripe.
-    if (!in.direct) {
-        launch.group_ids.push_back(DirectLayerGroup);
-        graph(DirectLayerGroup, layer, true);
-    }
 }
 
 inline uint64_t address(const Tensor &v) { return v.buffer.addr + v.start_offset * get_element_size(v.dtype); }
@@ -498,7 +483,6 @@ inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
         else if (!(mask & (1u << i)) && ((i == 6 && !in.rescan) || (i == 7 && has_head))) b.args.add_output(v[i]);
         else b.args.add_input(v[i]);
     }
-    b.args.add_scalar((8 + t) | (in.direct ? 0u : DirectLayerGroup << 8));
     b.args.add_scalar((uint64_t(1) << 63) | (uint64_t(mask) << 32) | (comm - prefix));
 }
 
@@ -630,7 +614,6 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
             args.add_inout(v[i]);
         else args.add_input(v[i]);
     }
-    args.add_scalar((8 + t) | (DirectLayerGroup << 8));
     args.add_scalar(uint64_t(comm) | (uint64_t(active) << 32));
 }
 
@@ -796,9 +779,9 @@ inline void connect_token(Block *blocks) {
 
 }  // namespace c2
 
-inline void orchestrate(const Groups &graph, const ScanInputs &in) {
+inline void orchestrate(const ScanInputs &in) {
     c2::Scan scan;
-    c2::prepare_scan(scan, graph, in);
+    c2::prepare_scan(scan, in);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(scan.launch.block_args.size());
     invocation.launch_spec.set_require_sync_start(true);

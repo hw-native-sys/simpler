@@ -6,7 +6,7 @@ The L2 Full and L3 Reuse layer entries submit K134 once. Each of the 80 blocks s
 
 The layer reserves one 128-byte read-only FP32 sink record per participating core in ModelWeights. Half `h` uses heads `32h..32h+31`. Workspace occupies 209024 bytes on each compressed lane and 249984 on each window lane. Its initial Query padding is zero. The communication tables, notifications, FP32 partials, relay rows and gather destination stay live until publication.
 
-K134 binds nine tensors and fifteen scalars per block. Slots 0–3 hold writable Workspace, compact Query, eight UINT64 metadata words and 128 FP32 mask values. Slots 4–8 use byte views.
+K134 binds nine tensors and thirteen scalars per block. Slots 0–3 hold writable Workspace, compact Query, eight UINT64 metadata words and 128 FP32 mask values. Slots 4–8 use byte views.
 
 | Role | 4 | 5 | 6 | 7 | 8 |
 | ---- | - | - | - | - | - |
@@ -27,7 +27,7 @@ Page indices and signed positions or IDs retain their four-byte little-endian en
 * L2 and resident L3 bind only the live IDs of each lane, up to 128. The first ID in lane `l` starts at word `1+128(l−1)` of the local header. The page list covers every visible row. L3 borrows the same completed generation.
 * Independent L3 consumes a headerless local segment of at most 128 IDs. Its page count is one plus the highest segment ID divided by 128, rounded down. The two halves each receive an independent record output of 320 bytes per ID.
 
-The token group `16+t` synchronizes before and after paired delivery. PE0 sends 320 bytes per selected row after block synchronization. The head groups 32–47 retain Max AllGather, Mass Gather, PV synchronization, eight output gathers and the release broadcasts between rounds. Empty lanes still participate in the head reductions and final publication on group 2. K26 depends on the published task.
+PE0 sends 320 bytes per selected row after block synchronization. On the receiving Core, the four PEs wait for PE0 to complete the receive. Each five-Core head runs Max AllGather, Mass Gather, PV synchronization, eight output gathers and the release broadcasts between rounds. Empty lanes participate in the head reductions. K26 depends on K134 completion.
 
 ## C1 and SWA
 
@@ -64,15 +64,15 @@ record operand. Each PE reads its assigned part of the sink.
 
 Across batches, Source::Roots identifies eight completed token headers.
 The first primary lane receives Count with the first ID segment. Later
-lanes receive only their own IDs. Each participating pair waits before
+lanes receive only their own IDs. Each primary waits for its receive before
 using its local segment. The source remains live through K134 completion.
 
 The independent C2 reuse deployment with eight external sender cores has
 80 compute blocks and eight pure senders. The full 640-row sample binds
-553 tensors, zero automatic pools and 20 scalar words. Word 0 selects the
-group, words 1 through 10 encode physical lane placement, words 11 through
-18 hold the eight counts, and word 19 carries eight sender cores in
-little-endian order. The GM pool is first. Per block, workspace, sink,
+553 tensors, zero automatic pools and 19 scalar words. Words 0 through 9 encode
+physical lane placement, words 10 through 17 hold the eight counts,
+and word 18 carries eight sender cores in little-endian order.
+The GM pool is first. Per block, workspace, sink,
 query, metadata and mask precede the role fields. Window lanes add window,
 positions and result. Active compressed lanes add records. A primary also
 binds pages. Its first segment binds the token header once.

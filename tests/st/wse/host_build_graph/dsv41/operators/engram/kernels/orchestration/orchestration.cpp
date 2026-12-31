@@ -9,26 +9,12 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration.h"
-#include <memory>
-#include <map>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 namespace {
 using namespace dsv41;
 using namespace dsv41::engram;
 void decode(const ChipTaskArgs &, Fields &);
-}  // namespace
-
-namespace {
-bool before(const wse::GroupMember &a, const wse::GroupMember &b) {
-    return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-}
-void groups(unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-    if (canonical) std::sort(members.begin(), members.end(), before);
-    rt_define_wse_group(id, std::move(members));
-    if (rt_is_fatal()) throw std::runtime_error("group declaration failed");
-}
 }  // namespace
 
 // ── Program Entries ───────────────────
@@ -39,18 +25,17 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     Fields f;
     decode(args, f);
-    orchestrate(groups, f);
+    orchestrate(f);
 }
 
 // ── Argument Decoding ─────────────────
 
 namespace {
 void decode(const ChipTaskArgs &args, Fields &f) {
-    if (args.tensor_count() != 424 || args.scalar_count() != 12) throw std::invalid_argument("invalid Engram entry");
-    f.group = args.scalar<unsigned>(0);
-    f.observe = args.scalar<unsigned>(1);
+    if (args.tensor_count() != 424 || args.scalar_count() != 11) throw std::invalid_argument("invalid Engram entry");
+    f.observe = args.scalar<unsigned>(0);
     for (unsigned r = 0; r < 80; ++r) {
-        f.cores[r] = (args.scalar<uint64_t>(2 + r / 8) >> (8 * (r % 8))) & 255;
+        f.cores[r] = (args.scalar<uint64_t>(1 + r / 8) >> (8 * (r % 8))) & 255;
         f.x[r] = args.tensor(r).ref();
         f.y[r] = args.tensor(80 + r).ref();
         f.models[r] = args.tensor(160 + r).ref();

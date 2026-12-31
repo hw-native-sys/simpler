@@ -10,8 +10,6 @@
  */
 #include "orchestration.h"
 #include <memory>
-#include <map>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 namespace {
@@ -24,17 +22,6 @@ struct Update {
 void decode(const ChipTaskArgs &, Update &);
 }  // namespace
 
-namespace {
-bool before(const wse::GroupMember &a, const wse::GroupMember &b) {
-    return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-}
-void groups(unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-    if (canonical) std::sort(members.begin(), members.end(), before);
-    rt_define_wse_group(id, std::move(members));
-    if (rt_is_fatal()) throw std::runtime_error("group declaration failed");
-}
-}  // namespace
-
 // ── Program Entries ───────────────────
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
@@ -43,21 +30,20 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto f = std::make_unique<Update>();
     decode(args, *f);
-    update(groups, f->fields, f->sums, f->rotations, f->gamma);
+    update(f->fields, f->sums, f->rotations, f->gamma);
 }
 
 // ── Argument Decoding ─────────────────
 
 namespace {
 void decode(const ChipTaskArgs &args, Update &u) {
-    if (args.tensor_count() != 448 || args.scalar_count() != 18) throw std::invalid_argument("invalid cache entry");
+    if (args.tensor_count() != 448 || args.scalar_count() != 17) throw std::invalid_argument("invalid cache entry");
     auto &f = u.fields;
-    f.replica_group = args.scalar<unsigned>(0);
-    const auto bits = args.scalar<unsigned>(1);
+    const auto bits = args.scalar<unsigned>(0);
     std::memcpy(&f.epsilon, &bits, sizeof(bits));
-    f.valid_rows = args.scalar<unsigned>(2);
+    f.valid_rows = args.scalar<unsigned>(1);
     for (unsigned i = 0; i < 120; ++i) {
-        f.deployment.cores[i] = physical_core_id(args, 3, i, i);
+        f.deployment.cores[i] = physical_core_id(args, 2, i, i);
         f.workspace[i] = args.tensor(112 + i).ref();
     }
     for (unsigned j = 0; j < 80; ++j) {

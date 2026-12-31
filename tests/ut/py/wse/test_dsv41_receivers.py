@@ -69,12 +69,17 @@ def test_reuse_requires_completion_of_both_readers():
     values = [dict(slot, first_task=0, last_task=2), dict(slot, first_task=4, last_task=5)]
     # Tasks 1 and 2 read independently. Task 4 reuses their slot through the join at task 3.
     bindings = [
-        dict(task=t, blocks=[dict(views=[dict(base=4096, offset=10240 if t == 2 else 0)])]) for t in (0, 1, 2, 4, 5)
+        dict(task=t, blocks=[dict(core=0, views=[dict(base=4096, offset=10240 if t == 2 else 0)])])
+        for t in (0, 1, 2, 4, 5)
     ]
     waits = [[], [0], [0], [1, 2], [3], [4]]
-    calendar = dict(waits=waits, bindings=bindings)
+    cores = [[dict(task=t) for t in (0, 1, 2, 4, 5)]]
+    calendar = dict(waits=waits, bindings=bindings, cores=cores)
     audit_reuse(values, calendar)
+    # The local Block for task 1 still retires before the writer even without a task-wide wait.
     waits[3] = [2]
+    audit_reuse(values, calendar)
+    cores[0] = [dict(task=t) for t in (0, 2, 4, 1, 5)]
     with pytest.raises(AssertionError, match="reuses SRAM"):
         audit_reuse(values, calendar)
 

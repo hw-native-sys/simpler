@@ -29,7 +29,7 @@ def build_fields(*, build_dir, resident=False):
     compiler = KernelCompiler("wsesim")
     path = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    signature = [D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT, D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 5
+    signature = [D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT, D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 4
     binary = compiler.compile_incore(
         str(path / "incore/t238_gate.cpp"),
         core_type="",
@@ -44,7 +44,7 @@ def build_fields(*, build_dir, resident=False):
         + [D.IN] * 167
         + [D.OUT] * 83
         + [D.INOUT] * 36
-        + [D.SCALAR] * (26 if resident else 16),
+        + [D.SCALAR] * (25 if resident else 15),
         children=[(238, core)],
         func_name="gate_fields_entry",
         config_name="gate_fields_config",
@@ -125,10 +125,8 @@ def score_plan(inputs, owners, *, standalone=False):
 # ── Request Preparation ───────────────
 
 
-def prepare_fields(batch, inputs, placement=None, *, group_ids=(0, 1), cleanup=None):
+def prepare_fields(batch, inputs, placement=None, *, cleanup=None):
     """Borrow resident X through completion. A supplied cleanup holds dispatch through the expert Run."""
-    if len(group_ids) != 2 or group_ids[0] == group_ids[1] or any(g not in range(8) for g in group_ids):
-        raise ValueError("Gate requires two distinct groups")
     owners = expert_owners(placement=placement)
     data = dict(gate=(inputs["weights"], inputs["bias"]), options=inputs["options"], ep_mx=inputs["external_mx"])
     local = inputs["local"]
@@ -168,7 +166,6 @@ def prepare_fields(batch, inputs, placement=None, *, group_ids=(0, 1), cleanup=N
     if sources:
         for word in physical_core_words(ep.core for ep in sources):
             args.add_scalar(word)
-    args.add_scalar(group_ids[0] + 8 * group_ids[1])
     return args, fields
 
 

@@ -60,7 +60,7 @@ def build(binding=None, *, build_dir):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     return ChipCallable.build(
         platform="wsesim",
-        signature=[D.INOUT] * 80 + [D.IN] * 240 + [D.SCALAR] * 13,
+        signature=[D.INOUT] * 80 + [D.IN] * 240 + [D.SCALAR] * 12,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=KernelCompiler("wsesim").compile_orchestration(
@@ -77,8 +77,8 @@ def kernel_needs(build_dir):
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     result = []
     for kernel_id, source, signature in (
-        (1, "t1_qa_projection.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 4),
-        (201, "t201_hc_norm.cpp", [D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 6),
+        (1, "t1_qa_projection.cpp", [D.INOUT, D.IN] + [D.SCALAR] * 3),
+        (201, "t201_hc_norm.cpp", [D.INOUT, D.IN, D.IN, D.IN] + [D.SCALAR] * 5),
     ):
         binary = compiler.compile_incore(
             str(root / source),
@@ -147,11 +147,11 @@ def hc_qa_plan(inputs, placement=None):
 # ── Request Preparation ───────────────
 
 
-def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, group_id=0):
+def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6):
     placement = cores
     """Prepare one independent invocation with rank-ordered fixed SRAM columns."""
-    if not np.isfinite(rms_epsilon) or rms_epsilon <= 0 or type(group_id) is not int or group_id not in range(8):
-        raise ValueError("invalid HC QA epsilon or group")
+    if not np.isfinite(rms_epsilon) or rms_epsilon <= 0:
+        raise ValueError("invalid HC QA epsilon")
     if isinstance(inputs, tuple):
         inputs = dict(zip(OPERANDS, inputs[0], strict=True))
     sources = bind_resident_inputs(inputs)
@@ -194,7 +194,7 @@ def prepare(worker, inputs, *, cores=None, device_ids=None, rms_epsilon=1e-6, gr
         # Mask bits select resident x and pre_mix. The ten placement words follow the FP32 epsilon bits and mask.
         mask = int("x" in sources) + 2 * int("pre_mix" in sources)
         epsilon = np.asarray(rms_epsilon, dtype="<f4").view("<u4").item()
-        for word in (group_id, epsilon, mask, *physical_core_words(cores)):
+        for word in (epsilon, mask, *physical_core_words(cores)):
             args.add_scalar(word)
         binding = Binding(
             worker=worker,

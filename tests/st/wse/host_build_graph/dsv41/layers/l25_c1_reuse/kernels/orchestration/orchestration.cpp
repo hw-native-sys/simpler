@@ -30,11 +30,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const auto spec = signature(root);
     auto fields = std::make_unique<Fields>();
     decode_layer(root, *fields, spec);
-    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
-    const c1::Groups graph = [&](uint32_t id, const std::vector<wse::GroupMember> &members, bool canonical) {
-        c1::define_group(groups, id, members, canonical);
-    };
-    orchestrate(graph, *fields);
+    orchestrate(*fields);
 }
 
 // ── Argument Decoding ─────────────────
@@ -54,9 +50,6 @@ void decode_layer(const ChipTaskArgs &root, Fields &fields, Signature spec) {
 
     // The independent layer terminates at LocalExperts.
     tail.wo.pack_cores = front.pack_cores;
-    tail.wo.projection_group = 6;
-    tail.wo.hc_group = 5;
-    tail.experts.dispatch_group = 4;
     ffn::decode_tail(tail, root, OutputChain, Experts);
     auto &[wo, experts] = tail;
 

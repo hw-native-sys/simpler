@@ -70,7 +70,6 @@ def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform, broadcast
                 [(Endpoint(source, 1, 0, 36, device), Endpoint(target, 1, 0, 36, device))],
                 device_ids=(device,),
                 kernel=1,
-                group=0,
             )
 
         # The newly allocated target has no live readers. Initialize its guard bytes before binding writes.
@@ -92,9 +91,9 @@ def test_unaligned_segment_tails(tmp_path, st_device_ids, st_platform, broadcast
             batch.callback(memory.free_local, (source, target))
             batch.input(source.tensor((len(payload),), DataType.UINT8), child=0, core=0, address=source, data=payload)
             with pytest.raises(ValueError, match="overlap"):
-                indexer_exchange.prepare(batch, [*moves, moves[0]], device_ids=(device,), kernel=1, group=0)
+                indexer_exchange.prepare(batch, [*moves, moves[0]], device_ids=(device,), kernel=1)
             exchange = indexer_exchange.prepare(
-                batch, moves, device_ids=(device,), kernel=1, group=0, members=((0, 0), (0, 36), (0, 119))
+                batch, moves, device_ids=(device,), kernel=1, members=((0, 0), (0, 36), (0, 119))
             )
         try:
             chip, args = producer_entry(st_platform, tmp_path, exchange)
@@ -124,7 +123,6 @@ def test_bf16_exchange_with_sync_only_core(tmp_path, st_device_ids, st_platform)
                 [(Endpoint(source, 128, 0, 0, device), Endpoint(target, 128, 0, 36, device))],
                 device_ids=(device,),
                 kernel=1,
-                group=0,
                 members=members,
                 dtype=dtype,
             )

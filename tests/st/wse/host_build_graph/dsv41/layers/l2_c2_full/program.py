@@ -1121,7 +1121,6 @@ def _scan_layout(options, placements):
         sites.append(positions)
         rows.append(tuple(f.rows for f in fragments))
         merges.append(merge)
-    retrieval.check_scan_groups(sites, layer_barrier=True)
     return ScanLayout(
         start,
         tuple(slots),

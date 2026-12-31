@@ -305,13 +305,12 @@ inline void apply_gate(
     pipe_sync();
     const auto &table = directory.statistics;
     auto block = wse::init_block_group(args);
-    auto group = wse::init_group(args, args[12]);
     auto *f64_src = reinterpret_cast<double *>(arena + layout::StatsF64Src) + pe * StatsWidth;
     auto *f64_dst = reinterpret_cast<double *>(arena + layout::StatsF64Dst) + pe * StatsWidth;
     for (unsigned i = 0; i < StatsWidth; ++i)
         f64_src[i] = static_cast<double>(stats[i]);
     pipe_sync();
-    group.sync();
+    block.sync();
     if (!pe) wse::allreduce<double>(args, table.group, table.buffers, layout::StatsF64Bytes, wse::ReduceOp::SUM);
     pipe_sync();
     block.sync();
@@ -358,7 +357,7 @@ void lookup_local(int64_t *args, unsigned pe, uint8_t *arena) {
             const unsigned first = 8 * (order - 1) + pe * heads_per_pe;
             for (unsigned bucket = first; bucket < first + heads_per_pe; ++bucket) {
                 const int32_t row = rolling % buckets[bucket] + offsets[bucket];
-                if (args[14]) reinterpret_cast<int32_t *>(arena + layout::RowSrc)[token * HashCols + bucket] = row;
+                if (args[13]) reinterpret_cast<int32_t *>(arena + layout::RowSrc)[token * HashCols + bucket] = row;
                 const unsigned index = table_index(reinterpret_cast<int32_t *>(tensor(args[10])), count, row);
                 auto *packet = arena + layout::PacketSrc + token * PacketRowBytes;
                 copy_row<RowWidth>(packet + bucket * RowWidth, codes + index * RowWidth);
@@ -377,15 +376,12 @@ extern "C" void engram_compute(int64_t *args) {
     auto *x = reinterpret_cast<BF *>(input->buffer.addr + input->start_offset * get_element_size(input->dtype));
     const auto &directory = *reinterpret_cast<const layout::Directory *>(tensor(args[2]));
     auto *y = reinterpret_cast<BF *>(tensor(args[3]));
-    const unsigned rank = args[13], pe = get_pe_id();
-    const bool write_lookup = args[14];
+    const unsigned rank = args[12], pe = get_pe_id();
+    const bool write_lookup = args[13];
 
     const Model model{args, rank < LookupOwners, tensor(args[11]) + (rank < LookupOwners ? ScaleOffset : 0)};
     auto block = wse::init_block_group(args);
-    auto group = wse::init_group(args, args[12]);
     if (rank >= Owners || reinterpret_cast<Tensor *>(args[2])->nbytes() != layout::DirectoryBytes) __builtin_trap();
-    pipe_sync();
-    group.sync();
     if (rank < LookupOwners) lookup_local(args, pe, arena);
     pipe_sync();
     block.sync();

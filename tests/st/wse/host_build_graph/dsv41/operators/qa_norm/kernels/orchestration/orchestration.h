@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <functional>
 #include <algorithm>
 #include "orchestration_api.h"
 #include "layout.h"
@@ -61,8 +60,6 @@ inline uint32_t frame_offset(
     return static_cast<uint32_t>(address - window);
 }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 struct Fields {
     std::array<Tensor, 80> packet;
     std::array<unsigned, 80> cores;
@@ -82,7 +79,7 @@ inline void normalize(const Fields &, const Inputs &, const Inputs &);
 inline void decode_fields(const ChipTaskArgs &, Fields &, Inputs &, Inputs &, unsigned &, unsigned &);
 
 // ── Business Orchestration ────────────
-inline void orchestrate(const Groups &, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
+inline void orchestrate(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
     Fields fields;
     Inputs qa, gamma;
     decode_fields(root, fields, qa, gamma, tensor, scalar);

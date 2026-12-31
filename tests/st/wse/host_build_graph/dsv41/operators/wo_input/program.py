@@ -44,7 +44,7 @@ def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None, attention_c
     binary = KernelCompiler(platform).compile_orchestration("host_build_graph", str(source), build_dir=build_dir)
     return ChipCallable.build(
         platform=platform,
-        signature=[D.INOUT] * 128 + [D.IN] * (64 + attention_count) + [D.SCALAR] * 12,
+        signature=[D.INOUT] * 128 + [D.IN] * (64 + attention_count) + [D.SCALAR] * 10,
         func_name="field_entry",
         config_name="aicpu_orchestration_config",
         binary=binary,
@@ -58,7 +58,7 @@ def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.INOUT] * 2 + [D.IN] * 9 + [D.SCALAR] * 14,
+        signature=[D.INOUT] * 2 + [D.IN] * 9 + [D.SCALAR] * 13,
         binary=compiler.compile_incore(
             str(Path(__file__).parent / "kernels/incore/t26_wo_input.cpp"),
             core_type="",
@@ -72,10 +72,8 @@ def build_field_core(platform="wsesim", *, build_dir=None, pto_isa_root=None):
 # ── Request Preparation ───────────────
 
 
-def prepare_fields(worker, inputs, *, device_ids=None, placement=None, batch=None, group_id=0):
+def prepare_fields(worker, inputs, *, device_ids=None, placement=None, batch=None):
     """Bind preloaded heads or resident attention roots and the rank-local rotation records."""
-    if type(group_id) is not int or group_id not in range(8):
-        raise ValueError("WO input requires one group in 0..7")
     device = device_id(worker, device_ids)
     placement = placement_override(placement)
     cores = tuple(physical_core_id(region_owner(i // 16, i % 16), placement) for i in range(64))
@@ -146,13 +144,12 @@ def prepare_fields(worker, inputs, *, device_ids=None, placement=None, batch=Non
             remote=mask,
             attention=resident,
             frame_bytes=FRAME_BYTES,
-            group_id=group_id,
         )
 
 
-def arguments(binding, *, group_id, local_packets=False):
+def arguments(binding):
     args = TaskArgs()
-    _fill_root(args, binding, group_id=group_id, local_packets=local_packets)
+    _fill_root(args, binding)
     return args
 
 
@@ -163,13 +160,7 @@ def launch_device(worker, handle, binding, config=None):
     """Return the pending Run. The caller waits before host reads or reuse of the batch."""
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
-    root = TaskArgs()
-    _fill_root(
-        root,
-        binding,
-        group_id=binding["group_id"],
-        local_packets=binding.get("local_packets", False),
-    )
+    root = arguments(binding)
     return binding["batch"].launch(handle, root, config)
 
 
@@ -212,11 +203,7 @@ def _encode(value, name):
     return np.asarray(data, dtype="<f4").reshape(8, 32, 2).tobytes()
 
 
-def _fill_root(args, binding, *, group_id, local_packets=False):
-    if type(group_id) is not int or group_id not in range(8):
-        raise ValueError("WO input requires its actual 64-owner Group ID")
-    if type(local_packets) is not bool or (local_packets and (len(binding["attention"]) != 16 or binding["remote"])):
-        raise ValueError("local WO packet groups require synchronized attention roots and local rotation")
+def _fill_root(args, binding):
     for address in binding["windows"]:
         tag = TensorArgType.OUTPUT_EXISTING if binding["attention"] else TensorArgType.INOUT
         args.add_tensor(address.tensor((binding["frame_bytes"],), DataType.UINT8), tag)
@@ -226,9 +213,7 @@ def _fill_root(args, binding, *, group_id, local_packets=False):
         args.add_tensor(source.tensor, TensorArgType.INPUT)
     for source in binding["attention"]:
         args.add_tensor(source.tensor, TensorArgType.INPUT)
-    args.add_scalar(group_id)
     args.add_scalar(len(binding["attention"]))
-    args.add_scalar(int(local_packets))
     args.add_scalar(int(binding["remote"]))
     for word in physical_core_words(binding["cores"]):
         args.add_scalar(word)

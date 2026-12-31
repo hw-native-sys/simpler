@@ -1,6 +1,6 @@
 # Indexer head weights
 
-K131 runs 80 synchronous Blocks of four PEs in Group 3. The default
+K131 runs 80 synchronous Blocks of four PEs. The default
 physical Core of rank r is 30 × (r mod 4) + floor(r / 4). Projection
 reads a BF16[8,64] normalized shard and a separate read-only
 BF16[32,64] model panel. Standalone reduction can instead consume
@@ -14,7 +14,7 @@ remaining ranks in original order. After a block barrier the owner
 applies the 1/64 factor and writes all eight BF16[32] rows to one
 512-byte output. Post borrows that result through its final send.
 
-K131 uses eight Tensor and two scalar slots. The reduction table is read
+K131 uses eight Tensor slots and one scalar. The reduction table is read
 only. With c children in the owner-first tree, each rank produces
 (c+1) × 1024 scratch bytes within this task. Only ranks with children
 update counters, using 8c bytes. Neither scratch nor the projected partial

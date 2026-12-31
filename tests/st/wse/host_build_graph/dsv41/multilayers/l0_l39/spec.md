@@ -86,7 +86,7 @@ combine. The case does not simulate inter-rank dispatch and combine traffic.
 
 For every L24 invocation in the complete graph, L23 supplies the activation.
 L20 supplies the cache, split index and original candidate records. K136
-on group 3 delivers the activation after the packed rows arrive. The routed
+delivers the activation after the packed rows arrive. The routed
 sender, the expert owner Core that holds the packed rows, transmits three
 1024-byte records in slot order to the K136 receiver Core with one
 notification threshold of 3072 bytes. For each of L36–38,

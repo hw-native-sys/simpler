@@ -56,7 +56,7 @@ def test_resident_fields(tmp_path, st_platform, st_device_ids):
                 batch = binding["batch"]
                 try:
                     args = binding["args"]
-                    assert (args.tensor_count(), args.scalar_count(), args.scalar(2)) == (320, 13, mask)
+                    assert (args.tensor_count(), args.scalar_count(), args.scalar(1)) == (320, 12, mask)
                     batch.wait(batch.launch(handle, args, CallConfig()), timeout=300)
                     for rank, frame in enumerate(binding["locations"]["frame"]):
                         assert frame.core == cores[30 * (rank % 4) + rank // 4]

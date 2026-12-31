@@ -20,8 +20,6 @@
 namespace dsv41::retrieval {
 inline constexpr unsigned Stripes = 15;
 inline constexpr unsigned Fields = 5;
-// Low bit selects the local token group. Higher bits name the optional full-die group.
-inline constexpr unsigned DirectLayerGroup = 24;
 inline constexpr uint32_t Absent = UINT32_MAX;
 inline constexpr uint32_t ServerArenaBytes = 24576;
 inline constexpr uint32_t CommLeafBytes = 16384;

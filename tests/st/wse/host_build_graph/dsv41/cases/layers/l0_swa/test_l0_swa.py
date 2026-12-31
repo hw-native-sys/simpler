@@ -126,10 +126,8 @@ def check_graphs(work, *, engram=False):
     for name in graph_checks:
         doc = json.loads((work / name).read_bytes())
         indexes = {kid: str(t["task_id"]) for t in doc["tasks"] for kid in t["kernel_ids"] if kid > 0}
-        # Standalone K26 uses a single group even when every attention source is local.
         calendar = json.loads((work / name).with_name("calendar.json").read_bytes())
-        groups = [g["group_id"] for g in calendar["groups"] if str(g["task"]) == indexes[26]]
-        assert groups == [0], groups
+        assert not calendar["groups"]
         assert 136 not in indexes
         assert (104 in indexes) == engram
         if engram:

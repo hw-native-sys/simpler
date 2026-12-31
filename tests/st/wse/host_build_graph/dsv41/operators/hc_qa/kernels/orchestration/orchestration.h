@@ -14,8 +14,8 @@
 #include <cstring>
 #include <stdexcept>
 #include <vector>
-#include <functional>
 #include <algorithm>
+#include <tuple>
 #include "orchestration_api.h"
 
 namespace dsv41::hc_qa {
@@ -87,12 +87,10 @@ struct Placement {
     auto key() const { return std::tie(core); }
 };
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 struct Fields {
     std::array<Tensor, 80> frame, weights, x, pre_mix;
     std::array<unsigned, 80> cores;
-    unsigned group, epsilon, mask;
+    unsigned epsilon, mask;
 };
 
 using Shards = std::array<Tensor, compact::RANKS>;
@@ -118,18 +116,16 @@ inline void bind_engram(Fields &f, Shards &residual, Shards &input, Shards &outp
 
 namespace detail {
 inline constexpr unsigned Owners = 80, Projection = 1, Norm = 201;
-inline void submit_stage(const Groups &graph, const Fields &fields, bool normalizing);
+inline void submit_stage(const Fields &fields, bool normalizing);
 }  // namespace detail
 
 // ── Business Orchestration ────────────
 
 // K229 consumes Norm while K1 reads the packed activations and statistics.
-inline void orchestrate_norm(const Groups &graph, const Fields &fields) { detail::submit_stage(graph, fields, true); }
+inline void orchestrate_norm(const Fields &fields) { detail::submit_stage(fields, true); }
 
 // K1 depends on K201. Keep the frame live for QA normalization and the layer's coefficient readers.
-inline void orchestrate_projection(const Groups &graph, const Fields &fields) {
-    detail::submit_stage(graph, fields, false);
-}
+inline void orchestrate_projection(const Fields &fields) { detail::submit_stage(fields, false); }
 
 // ── Leaf Tasks ────────────────────────
 
@@ -150,25 +146,21 @@ struct Communication {
     void write_inputs(unsigned mask, const RankViews &views);
 };
 
-inline void submit_stage(const Groups &graph, const Fields &fields, bool normalizing) {
-    const auto group = fields.group, mask = fields.mask;
-    if (group >= WSE_GROUP_COUNT || mask & ~3u) throw std::invalid_argument("invalid HC QA Group or mask");
+inline void submit_stage(const Fields &fields, bool normalizing) {
+    const auto mask = fields.mask;
+    if (mask & ~3u) throw std::invalid_argument("invalid HC QA mask");
     std::array<bool, PhysicalCoreCount> seen{};
     std::vector<CoreTaskArgs> blocks(Owners);
     RankViews views(Owners);
-    std::vector<wse::GroupMember> members;
     Communication comm;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
 
     // Validate each owner and bind its four PEs and argument views in the same pass.
     for (unsigned rank = 0; rank < Owners; ++rank) {
         const unsigned core = fields.cores[rank];
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid HC QA core");
         seen[core] = true;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         auto &v = views[rank];
         v[0] = fields.frame[rank];
 
@@ -180,6 +172,8 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         const auto addr = v[0].buffer.addr + v[0].start_offset;
         const auto frame_off = frame_offset(win.base, win.bytes, addr, v[0].nbytes(), compact::FRAME_BYTES, 64);
         comm.bind(rank, core, frame_off, win.base);
+        // Each graph build precedes its DMA submissions. K1 continues the counters started by K201.
+        if (normalizing) std::memset(comm.frame_ptrs[rank] + compact::COMM_NOTIFY, 0, compact::COMM_NOTIFY_BYTES);
 
         // K201 reads Engram x separately. K1 starts after Norm, which has independent readers.
         auto &block = blocks[rank];
@@ -214,12 +208,12 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
             }
             v[3] = weight.slice(0, 0, compact::PROJECTION);
             block.add_input(v[1], v[2], v[3]);
-            block.add_scalar(rank, 0u, group, fields.epsilon, mask);
+            block.add_scalar(rank, 0u, fields.epsilon, mask);
         } else {
             // The K1 slice includes all four tenth panels and excludes the record padding.
             v[3] = weight.slice(0, compact::PROJECTION, compact::WEIGHT_END);
             block.add_input(v[3]);
-            block.add_scalar(rank, 0u, group);
+            block.add_scalar(rank, 0u);
         }
         block.add_scalar(compact::PRIVATE_BYTES - prefix);
         launch.placement.emplace_back(core);
@@ -232,7 +226,6 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
     }
 
     // Both stages require all owners at start. Submission errors propagate to the enclosing composition.
-    graph(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Owners);
     invocation.launch_spec.set_require_sync_start(true);

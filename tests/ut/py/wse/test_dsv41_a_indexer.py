@@ -120,7 +120,7 @@ def test_indexer_exchange_decode_checks_active_receivers():
     sources = (30,)
     destinations = (5, 119)
     placement = (*cores, *sources, *destinations, *destinations)
-    scalars = [1, 3, 2, len(cores), 1, 2, 2, *physical_core_words(placement, distinct=False)]
+    scalars = [1, 2, len(cores), 1, 2, 2, *physical_core_words(placement, distinct=False)]
     tensors = [
         *(dict(window=core, tag=2, shapes=[32768]) for core in cores),
         dict(window=30, tag=0, shapes=[128]),
@@ -128,7 +128,7 @@ def test_indexer_exchange_decode_checks_active_receivers():
         *(dict(window=core, tag=0, shapes=[1, 5]) for core in destinations),
     ]
     record = dict(scalars=scalars, tensors=tensors)
-    assert decode(record, "qr", 0, DEVICES) == Stage("qr", 1, cores, 3, 2)
+    assert decode(record, "qr", 0, DEVICES) == Stage("qr", 1, cores)
     tensors[-1]["window"] = 5
     with pytest.raises(AssertionError, match="nonlocal operand"):
         decode(record, "qr", 0, DEVICES)

@@ -31,17 +31,13 @@ bytes, so accidental reads fail the exact checks.
 
 The in-core IDs are Q 0, exchange 1, Weights 2, K 3 and QA normalization
 14. The QR and RoPE readers depend on the respective writes. W and K
-read independent inputs. The scope's four-PE members, including empty
-receivers, join ready and consumed Group barriers around each exchange
-within the Device. Each Exchange Block has 12 Tensor slots. An idle
-participant reads the group, dispatch and pair counts from the first
-24 bytes of its private header. It has no data or notification operands.
+read independent inputs. Each Exchange Block has 12 Tensor slots. Idle participants
+read the 20-byte plan header and declare no payload accesses.
 
 The root carries all tensors before any scalars. The first two scalars
 select QA and latent delivery. The remaining fields follow the order QA
 (when present), Q, Weights, K and then K delivery (when present).
-The default ordinary and bound placements use 520 tensors and 59 scalars,
-and 889 tensors and 114 scalars, respectively. A QR packet written by QA
+A QR packet written by QA
 appears only once in the root. Each K receiver similarly shares its
 delivery destination with its projection input. Readback checks the
 exchange directory rows, source and destination Core order, offsets and

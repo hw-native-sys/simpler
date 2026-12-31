@@ -157,16 +157,11 @@ static void sum_statistics(uint8_t *local, unsigned pe) {
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = address(args[0]);
-    const unsigned prefix = layout::PRIVATE_BYTES - args[9];
+    const unsigned prefix = layout::PRIVATE_BYTES - args[8];
     const unsigned pe = get_pe_id(args);
-    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[7]));
-    auto group = wse::init_group(args, args[6]);
+    const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[6]));
     auto block = wse::init_block_group(args);
-    synchronize_inputs(group);
-    // All ranks retire the previous launch before clearing arrivals and saved targets.
-    peer::zero_bytes(local + (layout::COMM_NOTIFY - prefix), layout::COMM_NOTIFY_BYTES, pe);
-    synchronize_inputs(group);
-    if (args[8]) {
+    if (args[7]) {
         const uint32_t remote_mask = *reinterpret_cast<const uint32_t *>(local + (layout::INPUT_MASK_OFF - prefix));
         const auto *plan = local + (layout::INPUT_PLAN_OFF - prefix);
         const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<FrontMembers> *>(plan);
@@ -175,7 +170,7 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto *sends = reinterpret_cast<const wse::AllToAllVSend *>(plan + sizeof(hdr) + 12);
         if (!pe && (send_count || recv.remote_bytes)) wse::alltoallv(args, hdr, sends, send_count, recv);
         for (unsigned field = 0; field < 2; ++field) {
-            if (!((args[8] & ~remote_mask) & (1u << field))) continue;
+            if (!((args[7] & ~remote_mask) & (1u << field))) continue;
             const auto &t = tensor(args[1 + field]);
             const auto *src_base =
                 reinterpret_cast<const uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
@@ -202,8 +197,8 @@ extern "C" void kernel_entry(int64_t *args) {
         block.sync();
     }
     operator_linx::invoke(args, [&] {
-        auto *x = (args[8] & 1) ? local : address(args[1]);
-        auto *pre_mix = (args[8] & 2) ? local + (4096u - prefix) : address(args[2]);
+        auto *x = (args[7] & 1) ? local : address(args[1]);
+        auto *pre_mix = (args[7] & 2) ? local + (4096u - prefix) : address(args[2]);
         prepare_local(
             local, prefix, address(args[3]), pe, reinterpret_cast<BF *>(x), reinterpret_cast<float *>(pre_mix)
         );
@@ -214,7 +209,7 @@ extern "C" void kernel_entry(int64_t *args) {
         if (pe == 0) wse::gather(args, stat_table.group, stat_table.buffers, layout::STAT_PAYLOAD);
         pipe_sync();
         block.sync();
-        if (stat_table.group.rank() == 0) sum_statistics(local + args[9], pe);
+        if (stat_table.group.rank() == 0) sum_statistics(local + args[8], pe);
         pipe_sync();
         block.sync();
         if (pe == 0) {

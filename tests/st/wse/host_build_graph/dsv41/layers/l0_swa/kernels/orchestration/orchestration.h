@@ -10,7 +10,6 @@
  */
 
 #pragma once
-#include <functional>
 #include <vector>
 #include "layout.h"
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
@@ -21,8 +20,6 @@
 namespace dsv41::l0_swa {
 
 // ── Business Types ────────────────────
-
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     mla_prolog::MlaInputs front;
@@ -43,15 +40,15 @@ inline void validate_private_windows(const Fields &first, const Fields &second) 
         }
 }
 
-inline void orchestrate(const Groups &graph, Fields &fields, bool use_engram) {
-    if (use_engram) engram::orchestrate(graph, fields.lookup);
+inline void orchestrate(Fields &fields, bool use_engram) {
+    if (use_engram) engram::orchestrate(fields.lookup);
     auto &front = fields.front;
     fields.fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fields.fa));
-    mla_prolog::orchestrate(graph, front);
+    mla_prolog::orchestrate(front);
     // K134 waits for both the gathered queries and this layer's newly replicated window.
     fields.fa.window = front.window;
-    sparse_attn::orchestrate(graph, fields.fa);
-    ffn::orchestrate_tail(graph, fields.tail, front.rotation, front.residual, front.coeff, fields.fa.result);
+    sparse_attn::orchestrate(fields.fa);
+    ffn::orchestrate_tail(fields.tail, front.rotation, front.residual, front.coeff, fields.fa.result);
 }
 
 // ── Field Decoding ────────────────────

@@ -15,14 +15,11 @@
 #include <wse/pipe_sync.h>
 
 extern "C" void kernel_entry(int64_t *args) {
-    auto group = wse::init_group(args, args[2]);
     auto block = wse::init_block_group(args);
     const unsigned pe = get_pe_id();
-    pipe_sync();
-    group.sync();
     const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     auto *ws = reinterpret_cast<uint8_t *>(frame.buffer.addr + frame.start_offset);
-    const bool receiver = args[3];
+    const bool receiver = args[2];
     if (pe == 0) {
         const auto *plan = ws + (receiver ? 64u : 8u);
         const auto &hdr = *reinterpret_cast<const wse::CollectiveGroup<120> *>(plan);
@@ -43,5 +40,4 @@ extern "C" void kernel_entry(int64_t *args) {
     }
     pipe_sync();
     block.sync();
-    group.sync();
 }

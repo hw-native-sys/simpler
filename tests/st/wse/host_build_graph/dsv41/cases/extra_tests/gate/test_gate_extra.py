@@ -69,8 +69,7 @@ def test_resident_hc_ffn(worker, tmp_path, monkeypatch):
         with preparation(worker, None, producer) as batch:
             args, fields = gate.prepare_fields(batch, dict(sample, local=original))
         resources.callback(batch.close)
-        assert (args.tensor_count(), args.scalar_count()) == (406, 26)
-        assert args.scalar(25) == 8
+        assert (args.tensor_count(), args.scalar_count()) == (406, 25)
         assert allocations <= worker._fixed_allocations.keys()
         for rank, (source, endpoint) in enumerate(zip(fields["sources"], original, strict=True)):
             assert same_span(source, endpoint)

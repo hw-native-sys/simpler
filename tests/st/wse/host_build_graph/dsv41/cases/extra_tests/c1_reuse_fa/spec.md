@@ -19,7 +19,7 @@ up to 512 ordered positions and -1 padding. With Host IDs, only the actual
 index segment for each active primary is initialized. Lane 0 reads the
 visible window. Each active compressed pair shares a page lookup and a
 home-GM read through the indexed-row multicast. The two receivers decode
-their own local bytes after the paired barrier in kernel 134. A dynamic
+their own local bytes after delivery and a local Block barrier in kernel 134. A dynamic
 receiver reads its own count from the L24 header. A static receiver uses
 its planned width. Empty lanes still join the five-Core reduction.
 

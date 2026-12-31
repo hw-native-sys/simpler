@@ -30,10 +30,9 @@ void pipeline(int64_t *args) {
     constexpr int Offset = Cache ? 12 : 4;
     operator_linx::invoke(args, [&] {
         const auto *params = args + Offset;
-        const unsigned pe = get_pe_id(), rank = params[0], owner = Full ? 0 : params[4], rows = params[2],
-                       mode = params[3];
+        const unsigned pe = get_pe_id(), rank = params[0], owner = Full ? 0 : params[3], rows = params[1],
+                       mode = params[2];
         auto block = wse::init_block_group(args);
-        auto group = wse::init_group(args, params[1]);
         auto *base = address<uint8_t>(args[0]);
         const auto &layout = *reinterpret_cast<const dsv41::indexer_k::Layout *>(base);
         auto *weights = address<uint8_t>(args[2]);
@@ -41,8 +40,6 @@ void pipeline(int64_t *args) {
         auto *partial = reinterpret_cast<float *>(base + layout.partial);
         const auto &coll = *reinterpret_cast<const dsv41::indexer_k::CollectiveTables *>(base + layout.lanes);
         auto *comm = !Cache && rank != owner ? address<uint8_t>(args[3]) : base + layout.comm;
-        pipe_sync();
-        group.sync();
         dsv41_li_frontend::wk_partial<64>(
             partial, Full ? reinterpret_cast<__bf16 *>(address<uint8_t>(args[1])) : address<__bf16>(args[1]),
             reinterpret_cast<__bf16 *>(weights), 0, 128, 64, 128
@@ -81,9 +78,9 @@ void pipeline(int64_t *args) {
             dsv41_li_frontend::KPostArgs post{
                 partial,
                 reinterpret_cast<__bf16 *>(weights + 16384),
-                reinterpret_cast<float *>(Full ? reinterpret_cast<uint8_t *>(params[4]) : base + layout.sine),
-                reinterpret_cast<float *>(Full ? reinterpret_cast<uint8_t *>(params[5]) : base + layout.cosine),
-                mode != 2 ? (Full && params[6] ? reinterpret_cast<__bf16 *>(params[6]) :
+                reinterpret_cast<float *>(Full ? reinterpret_cast<uint8_t *>(params[3]) : base + layout.sine),
+                reinterpret_cast<float *>(Full ? reinterpret_cast<uint8_t *>(params[4]) : base + layout.cosine),
+                mode != 2 ? (Full && params[5] ? reinterpret_cast<__bf16 *>(params[5]) :
                                                  reinterpret_cast<__bf16 *>(weights + 16640)) :
                             nullptr,
                 rope,
@@ -103,8 +100,8 @@ void pipeline(int64_t *args) {
             pipe_sync();
             block.sync();
             // A local rendezvous marks the delayed replica in the synchronization trace.
-            if (rank == 7 && params[Full ? 7 : 5]) {
-                for (int64_t i = 0; i < params[Full ? 7 : 5]; ++i)
+            if (rank == 7 && params[Full ? 6 : 4]) {
+                for (int64_t i = 0; i < params[Full ? 6 : 4]; ++i)
                     pipe_sync();
                 block.sync();
             }

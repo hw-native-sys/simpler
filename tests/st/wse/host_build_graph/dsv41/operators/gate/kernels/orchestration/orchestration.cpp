@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include <tuple>
 #include "orchestration.h"
 
 // ── Entry Contracts ───────────────────
@@ -16,7 +15,7 @@
 namespace {
 using dsv41::gate::stage::Fields;
 constexpr unsigned GateTensors = 406;
-constexpr unsigned LocalScalars = 15 + 1;
+constexpr unsigned LocalScalars = 15;
 constexpr unsigned ResidentScalars = LocalScalars + 10;
 void decode_gate(const ChipTaskArgs &root, Fields &f);
 }  // namespace
@@ -39,16 +38,7 @@ extern "C" void gate_fields_entry(const ChipTaskArgs &root) {
     f.standalone = true;
     decode_gate(root, f);
 
-    // K238 checks all owner spans and installs the two distinct groups before its only submission.
-    auto graph = [](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical)
-            std::sort(members.begin(), members.end(), [](const auto &a, const auto &b) {
-                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-            });
-        rt_define_wse_group(id, std::move(members));
-        if (rt_is_fatal()) throw std::runtime_error("Gate group declaration failed");
-    };
-    dsv41::gate::stage::orchestrate(graph, f);
+    dsv41::gate::stage::orchestrate(f);
 }
 
 // ── Argument Decoding ─────────────────
@@ -63,11 +53,6 @@ void decode_gate(const ChipTaskArgs &root, Fields &f) {
             throw std::invalid_argument("Gate field shape");
         return v;
     };
-
-    const auto groups = root.scalar<uint64_t>(root.scalar_count() - 1);
-    if (groups >= 64) throw std::invalid_argument("Gate group encoding");
-    f.score_group = groups % 8;
-    f.dispatch_group = groups / 8;
 
     auto core = [&](unsigned i) {
         return unsigned((root.scalar<uint64_t>(i / 8) >> (8 * (i % 8))) & 255u);

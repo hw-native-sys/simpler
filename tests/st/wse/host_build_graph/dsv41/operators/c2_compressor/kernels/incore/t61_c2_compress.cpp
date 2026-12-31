@@ -180,11 +180,11 @@ __attribute__((noinline)) void write_main_row(
 
 void pool_and_normalize(
     uint8_t *base, const Layout &layout, unsigned pe, bool odd, float *carry, uint64_t home, uint8_t *prefix,
-    const float *rotation, float *gamma
+    const float *rotation, float *gamma, uint8_t *ws
 ) {
     const unsigned col = pe * ColsPerPe;
     const unsigned right_token = 2 * layout.pool + 1 - unsigned(odd);
-    auto *right = reinterpret_cast<float *>(base + layout.exchange + ArDstOff) + right_token * Channels + col;
+    auto *right = reinterpret_cast<float *>(ws + ArDstOff) + right_token * Channels + col;
     const auto from_carry = odd && layout.pool == 0;
     auto *left = from_carry ? carry + col : right - Channels;
     auto *left_gate = left + (from_carry ? Channels : Rows * Channels);
@@ -199,8 +199,8 @@ void pool_and_normalize(
     auto *a = output(2 * pe), *b = output(2 * pe + 1);
     normalize_and_store(first, second, gamma + col, a, b);
     pipe_sync();
-    peer::copy_bytes(base + layout.exchange + PoolPackOff + (2 * pe) * 128, a, 128);
-    peer::copy_bytes(base + layout.exchange + PoolPackOff + (2 * pe + 1) * 128, b, 128);
+    peer::copy_bytes(ws + PoolPackOff + (2 * pe) * 128, a, 128);
+    peer::copy_bytes(ws + PoolPackOff + (2 * pe + 1) * 128, b, 128);
     if (home) {
         pipe_sync();
         write_main_row(
@@ -234,10 +234,10 @@ void compress(int64_t *args) {
     };
     if (params[0] == 80) {
         if (!get_pe_id()) {
-            const uint64_t dev_core = static_cast<uint64_t>(params[1]);
-            const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
-            const unsigned count = static_cast<unsigned>(params[2]);
-            uint32_t first_notify = static_cast<uint32_t>(params[4]);
+            const uint64_t sender = static_cast<uint64_t>(params[1]);
+            const uint32_t local_core = static_cast<uint32_t>(sender);
+            const unsigned count = static_cast<unsigned>(sender >> 32);
+            uint32_t first_notify = static_cast<uint32_t>(params[3]);
             if (!dsv41::indexer_k::byte_sender<Tensor>(args, count)) {
                 base = dsv41::indexer_k::compressor_span<Tensor>(args, 0, (1u << 3) | (count == 1 ? 1u << 4 : 0), 1024);
                 dsv41::indexer_k::compressor_span<Tensor>(
@@ -245,13 +245,13 @@ void compress(int64_t *args) {
                 );
                 // The receive notification immediately precedes the input plan by InputPlanOff bytes.
                 const auto *plan = data(*reinterpret_cast<const Tensor *>(args[2]));
-                first_notify = static_cast<uint32_t>(params[3] >> 32) + reinterpret_cast<uintptr_t>(plan) -
+                first_notify = static_cast<uint32_t>(params[2] >> 32) + reinterpret_cast<uintptr_t>(plan) -
                                reinterpret_cast<uintptr_t>(base) - InputPlanOff;
             }
             for (unsigned i = 0; i < count; ++i) {
-                const uint64_t w0 = static_cast<uint64_t>(params[3 + 3 * i]);
-                const uint64_t w1 = static_cast<uint64_t>(params[4 + 3 * i]);
-                const uint64_t w2 = static_cast<uint64_t>(params[5 + 3 * i]);
+                const uint64_t w0 = static_cast<uint64_t>(params[2 + 3 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(params[3 + 3 * i]);
+                const uint64_t w2 = static_cast<uint64_t>(params[4 + 3 * i]);
                 StridedSend s{
                     static_cast<uint32_t>((w1 >> 32) & 0xffu), static_cast<uint32_t>(w0),
                     static_cast<uint32_t>(w0 >> 32),           i ? static_cast<uint32_t>(w1) : first_notify,
@@ -264,32 +264,31 @@ void compress(int64_t *args) {
         return;
     }
     const auto &layout = *reinterpret_cast<const Layout *>(base);
-    auto *ws = base + layout.exchange;
-    const auto &hdr = *reinterpret_cast<const CommHeader *>(ws + HeaderOff);
     const unsigned pe = get_pe_id(), rank = params[0];
-    const bool odd = params[2];
-    auto barrier = wse::init_group(args, params[1]);
+    const bool odd = params[1];
     auto block = wse::init_block_group(args);
-    auto *prefix = params[3] ? field(6) : nullptr;
-    const unsigned batches = params[8] ? params[8] : 1;
-    const bool local = params[8] != 0;
-    const auto gm_rows = params[4] ? batches : 0;
+    auto *prefix = params[2] ? field(6) : nullptr;
+    const unsigned batches = params[7] ? params[7] : 1;
+    const bool local = params[7] != 0;
+    const auto gm_rows = params[3] ? batches : 0;
     auto *weights = dsv41::indexer_k::compressor_span<Tensor>(
         args, 2, (gm_rows ? 0 : 1u << 3) | (gm_rows == 2 ? 0 : 1u << 4), 131072 + (layout.pool != Missing ? 2048 : 0)
     );
     auto *activation = dsv41::indexer_k::compressor_span<Tensor>(
-        args, 1, (batches == 1 ? 1u << 5 : 0) | (params[3] ? 0 : 1u << 6) | (params[3] && batches == 2 ? 0 : 1u << 7),
+        args, 1, (batches == 1 ? 1u << 5 : 0) | (params[2] ? 0 : 1u << 6) | (params[2] && batches == 2 ? 0 : 1u << 7),
         1024
     );
-    auto *k = !local && rank < 8 ? reinterpret_cast<float *>(params[5]) : reinterpret_cast<float *>(base + 64);
+    auto *k = !local && rank < 8 ? reinterpret_cast<float *>(params[4]) : reinterpret_cast<float *>(base + 64);
     auto *g = k + Rows * Channels;
-    if (local && !prefix) prefix = base + (((layout.flags >> 16) & 0x7fff) * 64);
+    if (local && !prefix) prefix = base + (layout.flags >> 16) * 64;
     for (unsigned batch = 0; batch < batches; ++batch) {
+        auto *ws = base + layout.exchange + batch * ExchangeBytes;
+        const auto &hdr = *reinterpret_cast<const CommHeader *>(ws + HeaderOff);
         const bool final = batch + 1 == batches;
-        if (batch && params[3]) prefix = field(7);
+        if (batch && params[2]) prefix = field(7);
         auto *x = batch ? field(5) : activation;
         if (!pe) {
-            const auto *plan = ws + batch * InputBatchStride + InputPlanOff;
+            const auto *plan = ws + InputPlanOff;
             const auto &in = *reinterpret_cast<const InputPhase *>(plan);
             const auto *sends = reinterpret_cast<const StridedSend *>(plan + sizeof(InputPhase));
             for (unsigned i = 0; i < in.send_count; ++i)
@@ -307,23 +306,23 @@ void compress(int64_t *args) {
             reinterpret_cast<BF *>(weights + 65536) + 128 * pe, k + 128 * pe, g + 128 * pe
         );
         pipe_sync();
-        barrier.sync();
+        block.sync();
         if (!pe) {
             const auto &ar = *reinterpret_cast<const Table<80> *>(ws + ReduceTblOff);
             wse::allreduce<float>(args, ar.group, ar.buffers, ReducePayload, wse::ReduceOp::SUM);
         }
         pipe_sync();
-        barrier.sync();
+        block.sync();
 
         if (layout.pool != Missing) {
             pipe_sync();
             auto *carry = local ? reinterpret_cast<float *>(base + (batch ? layout.next_carry : layout.carry)) :
-                                  reinterpret_cast<float *>(params[7]);
+                                  reinterpret_cast<float *>(params[6]);
             auto *rotation = local ? reinterpret_cast<const float *>(base + layout.rotation) + 64 * batch :
-                                     reinterpret_cast<const float *>(params[6]);
+                                     reinterpret_cast<const float *>(params[5]);
             pool_and_normalize(
-                base, layout, pe, odd, carry, params[4] ? reinterpret_cast<uint64_t>(field(3 + batch)) : 0, prefix,
-                rotation, reinterpret_cast<float *>(weights + 131072)
+                base, layout, pe, odd, carry, params[3] ? reinterpret_cast<uint64_t>(field(3 + batch)) : 0, prefix,
+                rotation, reinterpret_cast<float *>(weights + 131072), ws
             );
             if (!final && odd && layout.pool == 0) {
                 const uint8_t *ar_dst = ws + ArDstOff;
@@ -344,15 +343,13 @@ void compress(int64_t *args) {
             peer::copy_bytes(dest + 256, ar_dst + 16384 + (6 + odd) * 2048 + src_col, 256);
         }
         pipe_sync();
-        barrier.sync();
-        if (hdr.run_phase4_mask & (1u << batch)) {
-            if (!pe && layout.pool != Missing) {
+        if (!pe && (hdr.run_phase4_mask & (1u << batch))) {
+            if (layout.pool != Missing) {
                 const auto &g4 = *reinterpret_cast<const Table<4> *>(ws + GatherTblOff);
                 wse::gather(args, g4.group, g4.buffers, 1024u);
             }
             pipe_sync();
-            barrier.sync();
-            if (!pe && hdr.is_pool0) {
+            if (hdr.is_pool0) {
                 for (unsigned s = 0; s < 8; ++s) {
                     const unsigned pos = hdr.scatter_pos[s];
                     for (unsigned p = 0; p < 4; ++p)
@@ -362,7 +359,7 @@ void compress(int64_t *args) {
                 }
                 pipe_sync();
             }
-            if (!pe && hdr.scatter_n) {
+            if (hdr.scatter_n) {
                 if (hdr.scatter_n == 8u) {
                     const auto &sc = *reinterpret_cast<const Table<8> *>(ws + ScatterTblOff);
                     wse::scatter(args, sc.group, sc.buffers, 512u);
@@ -372,18 +369,11 @@ void compress(int64_t *args) {
                 }
             }
             pipe_sync();
-            barrier.sync();
-            if (!pe && hdr.has_latent) peer::copy_bytes(prefix, ws + ScatterDstOff, 512u);
+            if (hdr.has_latent) peer::copy_bytes(prefix, ws + ScatterDstOff, 512u);
             pipe_sync();
-            barrier.sync();
-        }
-        if (!final && (layout.flags & 0x80000000u)) {
-            pipe_sync();
-            barrier.sync();
         }
     }
     pipe_sync();
-    barrier.sync();
 }
 }  // namespace
 extern "C" void c2_compress(int64_t *args) {

@@ -26,11 +26,11 @@ barrier publishes each row before the four PEs read their assigned data.
 Ordered rank `r` owns K64 columns `[64*r,64*(r+1))` of BF16 X and WK.
 L2 places all eight ranks on Cores 0–7 of child 0. Standalone calls
 preserve explicit placements or select eight Cores from that child's
-thirty Cores using live input and replica traffic. One local Group
-covers all 32 PEs in rank and PE order. X has 1–8 valid rows padded with zeros to `[128,64]`. WK has
+thirty Cores using live input and replica traffic.
+Each Core runs four PEs. X has 1–8 valid rows padded with zeros to `[128,64]`. WK has
 shape `[128,64]`. The projection generates FP32 `[128,128]` partials.
 The owner gathers the eight sets of partials, restores logical rank order
-and adds 32 columns per PE in FP32. All eight members participate in the synchronization.
+and adds 32 columns per PE in FP32.
 The postprocessing kernel loads each gamma slice once for all live rows.
 Mode 2 skips the Hadamard matrix upload.
 
@@ -74,7 +74,7 @@ cache owners instead delivers each row's 64 code bytes and four E8M0 bytes
 through an exchange in the same graph. Each receiver stores both formats from
 that load. A direct local input needs no delivery task.
 
-Full K uses 12 tensor arguments and eight scalars per Block. The first four
+Full K uses 12 tensor arguments and seven scalars per Block. The first four
 views identify the workspace, padded X, read-only weights and the broadcast
 record. A layer allocates K.X as a 16,384-byte transfer record. Each of its
 128 rows contains 64 BF16 values in their original order. C1 publishes the
@@ -87,7 +87,7 @@ codes and grouped scales. Each pair of runs splits at the next eight-row
 boundary when crossed, otherwise at the midpoint. Neither run crosses a
 page. The last replica completes its stores before the dependent task starts.
 
-Standalone K has six scalars per Block and uses the same twelve slots for
+Standalone K has five scalars per Block and uses the same twelve slots for
 in-place writeback. Without local replicas it uses four tensors. The fourth
 slot is the owner's record output or a peer's communication region.
 An optional delivery writes live X rows and an external publication reads

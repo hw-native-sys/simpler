@@ -23,7 +23,7 @@
 namespace dsv41::compressor_writeback {
 // ── Business Types ────────────────────
 using simpler::hbg::Tensor;
-inline constexpr unsigned Kernel = 62, Group = 4;
+inline constexpr unsigned Kernel = 62;
 
 template <size_t N>
 inline void
@@ -47,8 +47,8 @@ struct Writeback {
 };
 
 inline void prepare_writeback(
-    Writeback &task, const indexer_k::Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
-    const Tensor &records, uint64_t replicas, unsigned rows, unsigned first, unsigned record_core
+    Writeback &task, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const Tensor &records,
+    uint64_t replicas, unsigned rows, unsigned first, unsigned record_core
 ) {
     constexpr unsigned Count = Writeback::Count;
     if (tensor + Count > unsigned(args.tensor_count()) || scalar + Writeback::PageWords > unsigned(args.scalar_count()))
@@ -62,10 +62,8 @@ inline void prepare_writeback(
     std::array<uint8_t *, Count> ws_ptrs{};
     std::array<uint32_t, Count> ws_offs{}, table_bytes{};
     std::array<WritebackHeader, Count> headers{};
-    std::vector<wse::GroupMember> members;
     std::vector<unsigned> pub_order;
     launch.thread_num = 4;
-    launch.group_ids = {Group};
 
     const auto rank = [](unsigned core) {
         if (core >= Count) throw std::invalid_argument("invalid cache site");
@@ -163,12 +161,9 @@ inline void prepare_writeback(
             for (auto &slice : slices[r])
                 block.add_output(slice);
         block.add_scalar(rows, parts);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({r, pe});
         launch.placement.emplace_back(r);
         launch.block_args.push_back(&block);
     }
-    graph(Group, members, true);
 }
 
 // ── Leaf Tasks ────────────────────────

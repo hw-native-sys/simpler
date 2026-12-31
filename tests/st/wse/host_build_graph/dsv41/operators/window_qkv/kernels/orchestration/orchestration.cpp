@@ -10,8 +10,6 @@
  */
 #include "orchestration.h"
 #include <memory>
-#include <map>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 namespace {
@@ -25,17 +23,6 @@ struct Projection {
 void decode(const ChipTaskArgs &, Projection &);
 }  // namespace
 
-namespace {
-bool before(const wse::GroupMember &a, const wse::GroupMember &b) {
-    return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-}
-void groups(unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-    if (canonical) std::sort(members.begin(), members.end(), before);
-    rt_define_wse_group(id, std::move(members));
-    if (rt_is_fatal()) throw std::runtime_error("group declaration failed");
-}
-}  // namespace
-
 // ── Program Entries ───────────────────
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &args) {
     return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
@@ -44,29 +31,28 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto f = std::make_unique<Projection>();
     decode(args, *f);
-    project_query(groups, f->fields, f->qr);
-    project_kv(groups, f->fields, f->hidden);
+    project_query(f->fields, f->qr);
+    project_kv(f->fields, f->hidden);
 }
 
 // ── Argument Decoding ─────────────────
 
 namespace {
 void decode(const ChipTaskArgs &args, Projection &p) {
-    if (args.tensor_count() != 376 || args.scalar_count() != 15) throw std::invalid_argument("invalid QKV entry");
+    if (args.tensor_count() != 376 || args.scalar_count() != 14) throw std::invalid_argument("invalid QKV entry");
     auto &f = p.fields;
     f.separate = true;
     f.compensated = args.scalar<unsigned>(0);
-    f.kv_group = args.scalar<unsigned>(1);
     auto &d = f.deployment;
     for (unsigned r = 0; r < 64; ++r) {
-        d.cores[d.query[r]] = window_cache::physical_core_id(args, 2, r, d.query[r]);
+        d.cores[d.query[r]] = window_cache::physical_core_id(args, 1, r, d.query[r]);
         f.query[d.query_index(r)] = args.tensor(r).ref();
         p.qr[r] = args.tensor(104 + r).ref();
         f.query_weight[r] = args.tensor(168 + r).ref();
         f.rotation[d.rotation_index(r)] = args.tensor(232 + r).ref();
     }
     for (unsigned r = 0; r < 40; ++r) {
-        d.cores[d.kv[r]] = window_cache::physical_core_id(args, 2, 64 + r, d.kv[r]);
+        d.cores[d.kv[r]] = window_cache::physical_core_id(args, 1, 64 + r, d.kv[r]);
         f.kv[d.kv_index(r)] = args.tensor(64 + r).ref();
         p.hidden[r] = args.tensor(296 + r).ref();
         f.kv_weight[r] = args.tensor(336 + r).ref();

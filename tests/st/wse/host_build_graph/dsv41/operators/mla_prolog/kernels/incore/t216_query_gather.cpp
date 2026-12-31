@@ -40,12 +40,9 @@ void run_bcast(int64_t *args, const uint8_t *tbl) {
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    auto group = wse::init_group(args, args[3]);
     auto block = wse::init_block_group(args);
     const unsigned pe = get_pe_id();
-    pipe_sync();
-    group.sync();
-    const unsigned role = args[4];
+    const unsigned role = args[3];
     const bool receiver = role & 1u;
     const bool source = role & 2u;
     auto address = [&](unsigned index) {
@@ -72,9 +69,10 @@ extern "C" void kernel_entry(int64_t *args) {
             // Transpose [4 heads, 8 tokens, 1024 B] -> [8 tokens, 4 heads, 1024 B].
             for (unsigned t = 0; t < 8u; ++t) {
                 for (unsigned m = 0; m < 4u; ++m) {
+                    const unsigned source_head = flags[7] ? 3 - m : m;
                     wse::detail::tile_copy(
                         reinterpret_cast<uint64_t>(field(Buf1Off) + (t * 4u + m) * 1024u),
-                        reinterpret_cast<uint64_t>(field(Buf0Off) + (m * 8u + t) * 1024u), 1024u
+                        reinterpret_cast<uint64_t>(field(Buf0Off) + (source_head * 8u + t) * 1024u), 1024u
                     );
                 }
             }
@@ -95,11 +93,6 @@ extern "C" void kernel_entry(int64_t *args) {
                 }
             }
         }
-    }
-    pipe_sync();
-    block.sync();
-    group.sync();
-    if (pe == 0) {
         // Rank 0 of wse::broadcast never waits on receivers; issue all 16 roots concurrently, then receive.
         if (root != Absent) {
             if (flags[4] == 5u) run_bcast<5>(args, field(BcastRootTblOff));
@@ -118,11 +111,10 @@ extern "C" void kernel_entry(int64_t *args) {
         const auto &out = *reinterpret_cast<const Tensor *>(args[1]);
         constexpr uint32_t Chunk = BcastPayload / 4u;
         wse::detail::tile_copy(
-            out.buffer.addr + out.start_offset + pe * Chunk, reinterpret_cast<uint64_t>(field(Buf2Off) + pe * Chunk),
+            out.buffer.addr + out.start_offset + pe * Chunk, reinterpret_cast<uint64_t>(field(flags[6]) + pe * Chunk),
             Chunk
         );
     }
     pipe_sync();
     block.sync();
-    group.sync();
 }

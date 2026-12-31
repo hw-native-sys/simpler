@@ -33,15 +33,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     }
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("unexpected Scan fields");
-    auto groups = [](uint32_t id, const std::vector<wse::GroupMember> &members, bool canonical) {
-        auto ordered = members;
-        if (canonical)
-            std::sort(ordered.begin(), ordered.end(), [](auto &a, auto &b) {
-                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-            });
-        rt_define_wse_group(id, ordered);
-        if (rt_is_fatal()) throw std::runtime_error("invalid Scan group");
-    };
-    retrieval::orchestrate(groups, scan);
-    if (attention) sparse_attn::orchestrate(groups, fa);
+    retrieval::orchestrate(scan);
+    if (attention) sparse_attn::orchestrate(fa);
 }

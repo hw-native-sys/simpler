@@ -9,7 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <functional>
 #include <algorithm>
 #include "orchestration_api.h"
 #include "layout.h"
@@ -63,8 +62,6 @@ inline uint32_t frame_offset(
     return static_cast<uint32_t>(address - window);
 }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 inline bool receiver(unsigned core) { return core % 3 != 2; }
 struct Deployment {
     std::array<unsigned, 120> cores{};
@@ -96,7 +93,7 @@ struct Deployment {
 };
 struct Fields {
     Deployment deployment;
-    unsigned valid_rows = 8, replica_group = 4;
+    unsigned valid_rows = 8;
     float epsilon = 1e-20f;
     std::array<Tensor, 80> window, slots;
     std::array<Tensor, 40> mask;
@@ -180,25 +177,19 @@ inline void compute(
 
 inline void prepare_exchange(const Fields &args, std::array<Span, 120> &spans);
 
-// K221 synchronizes all 120 owners in group 4. The 80 receivers update the
-// eight requested slots in place. FA may read them only after K221 completes.
-inline void replicate(const Groups &graph, const Fields &args) {
+// FA reads the updated slots on all 80 receivers after K221 completes.
+inline void replicate(const Fields &args) {
     std::array<Span, 120> spans{};
     prepare_exchange(args, spans);
-    const auto group = args.replica_group;
     const auto valid_rows = args.valid_rows;
     std::vector<CoreTaskArgs> replicas(120);
     std::vector<std::array<Tensor, 4>> views(120);
-    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
     for (unsigned slot = 0; slot < 120; ++slot) {
         const unsigned reticle = slot / LogicalCoresPerRegion, local = slot % LogicalCoresPerRegion;
         const auto core = args.deployment.cores[slot];
         const unsigned receiver_idx = reticle * 20 + 2 * (local / 3) + (local % 3 == 1);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         auto &v = views[slot];
         auto &op = replicas[slot];
         const auto &ws = args.workspace[slot];
@@ -236,24 +227,23 @@ inline void replicate(const Groups &graph, const Fields &args) {
         if (receiver(local) || span.writable) op.add_inout(v[2]);
         else op.add_input(v[2]);
         op.add_input(v[3]);
-        op.add_scalar(group, unsigned(receiver(local)), valid_rows);
+        op.add_scalar(unsigned(receiver(local)), valid_rows);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&op);
     }
     CoreTaskArgs replicate;
     replicate.launch_spec.set_block_num(replicas.size());
     replicate.launch_spec.set_require_sync_start(true);
-    graph(group, members, true);
     rt_submit_wse_task(221, replicate, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_cache task");
 }
 
 inline void update(
-    const Groups &graph, const Fields &fields, const std::array<Tensor, 32> &sums,
-    const std::array<Tensor, 32> &rotations, const std::array<Tensor, 32> &gamma
+    const Fields &fields, const std::array<Tensor, 32> &sums, const std::array<Tensor, 32> &rotations,
+    const std::array<Tensor, 32> &gamma
 ) {
     compute(fields, sums, rotations, gamma);
-    replicate(graph, fields);
+    replicate(fields);
 }
 
 template <size_t N>

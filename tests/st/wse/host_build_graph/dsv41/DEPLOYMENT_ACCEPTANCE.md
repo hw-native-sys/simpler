@@ -25,27 +25,17 @@ graph pools, and 512 Scalar arguments. Both simulation profiles reserve
   AUTO predecessors can also appear as explicit after Runtime merging.
   Post consumes W and QB directly in indexed layers. K221 waits for K20
   through its 32 shard views and has no Query predecessor.
-- Compare the real physical sites with the generated binding descriptors.
-  Include every Q, K, weight, selection and output role. Check K138
-  token membership, cache-pair and attention rounds, and PE participation.
-  Verify that each reused physical Group slot has retired all prior users.
-  The default layout selects 120 Cores. The explicit placement tests use
+- Compare the physical sites with the binding descriptors. Include every
+  Q, K, weight, selection and output role. Check the K138 token membership,
+  cache pairs and K134 head placement. Exercise cross-region layouts and
   noncontiguous Cores, including Core 119.
-- Before initialization, reject Scan and Attention placements requiring more
-  than eight cross-region Group slots. Layer Scan accounts for one Group per
-  crossing token and the whole-layer barrier. Full-history Retrieval accounts
-  for four PE Groups per crossing token. Paged Attention accounts for each
-  crossing five-Core reduction Group, each token's active cache-pair members,
-  and (in composed layers) the single whole-attention publication Group.
-- In K134, each of the sixteen five-Core attention head Groups (20 PEs) runs
-  19 reduction rounds on its own local Group. Standalone attention finishes
-  the final round locally, while composed layers publish all 16 roots once on
-  the shared attention Group before WO reads them.
-- Enable `SIMPLER_WSE_CAPTURE_SYNC=1` for barrier evidence. Match
-  `deps.json`, `calendar.json`, the SRAM report and synchronization events
-  from the same dispatch. Inspect arrivals, releases and epochs against the
-  Task and Group membership. Instruction and link traffic require separate
-  measurements.
+- Verify that `calendar.json` has no Group bindings. Check that the final
+  K132 writer completes before the first K138 reader and that K134
+  completes before WO reads the sixteen roots.
+- Set `SIMPLER_WSE_CAPTURE_SYNC=1` and a fresh `SIMPLER_WSE_MEMORY_CAPTURE_ID`.
+  Match `deps.json`, `calendar.json`, the SRAM report and synchronization
+  events from the same dispatch. Expect zero Group rounds and four local
+  PEs per Block barrier. Check each arrival against its release.
 
 ## Numerical checks and resident handoffs
 

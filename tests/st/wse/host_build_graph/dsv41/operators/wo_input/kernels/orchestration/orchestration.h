@@ -10,7 +10,6 @@
  */
 #pragma once
 #include "orchestration_api.h"
-#include <functional>
 #include <tuple>
 #include <wse/collective_group.h>
 #include <algorithm>
@@ -24,7 +23,6 @@
 // ── Business Types ────────────────────
 
 namespace dsv41::wo_input {
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Placement {
     uint32_t core, offset;
@@ -115,8 +113,6 @@ struct Inputs {
     std::array<Tensor, 64> io, workspace, rotation;
     std::vector<Tensor> fa;
     std::array<unsigned, 64> cores;
-    unsigned group;
-    bool local_packets;
     uint64_t remote_mask;
 };
 
@@ -133,15 +129,10 @@ public:
         sender_views(120),
         views(Owners) {}
 
-    void submit(const Groups &graph) {
+    void submit() {
         core_to_idx.fill(-1);
 
         launch.thread_num = 4;
-        if (group + (local_packets ? 3 : 0) >= WSE_GROUP_COUNT)
-            throw std::invalid_argument("invalid WO packet Group IDs");
-        for (unsigned i = 0; i < (local_packets ? 4u : 1u); ++i)
-            launch.group_ids.push_back(group + i);
-
         bind_owners();
 
         dsv41::wo_input::prepare_tables<layout::RANKS>(
@@ -156,13 +147,10 @@ public:
         plan_rotation();
         plan_attention();
 
-        // Owners and external senders share the 11-tensor, 14-scalar signature.
+        // Owners and external senders share the 11-tensor, 13-scalar signature.
         bind_blocks(base_group);
         bind_senders();
 
-        // The group starts together. Packed records remain live through WO projection.
-        for (unsigned i = 0; i < launch.group_ids.size(); ++i)
-            graph(launch.group_ids[i], members[i], true);
         CoreTaskArgs invocation;
         invocation.launch_spec.set_block_num(launch.placement.size());
         invocation.launch_spec.set_require_sync_start(true);
@@ -172,8 +160,7 @@ public:
 
 private:
     const Inputs &in;
-    const unsigned attention = static_cast<unsigned>(in.fa.size()), group = in.group;
-    const bool local_packets = in.local_packets;
+    const unsigned attention = static_cast<unsigned>(in.fa.size());
     const uint64_t remote_mask = in.remote_mask;
     const bool has_exchange = attention != 0 || remote_mask != 0;
     struct ScalarSend {
@@ -182,7 +169,6 @@ private:
     static constexpr unsigned MaxExtSends = 6;
     static constexpr unsigned Owners = 64;
 
-    std::array<std::vector<wse::GroupMember>, 4> members;
     std::vector<CoreTaskArgs> blocks;
     std::vector<std::array<Tensor, 11>> sender_views;
     unsigned next_block = Owners;
@@ -205,14 +191,11 @@ private:
         for (unsigned index = 0; index < Owners; ++index) {
             const unsigned reticle = index / 16, block = index % 16;
             const unsigned rank = (block / 8) * 32 + reticle * 8 + block % 8;
-            const unsigned cohort = local_packets ? reticle : 0;
             const auto core = in.cores[index];
             if (core >= 120 || core_to_idx[core] >= 0) throw std::invalid_argument("duplicate WO input Core");
             core_to_idx[core] = static_cast<int>(index);
             cores[index] = core;
             ranks[index] = rank;
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members[cohort].push_back({core, pe});
             auto &v = views[index];
             v[0] = in.io[index];
             v[1] = in.workspace[index];
@@ -360,7 +343,7 @@ private:
     }
 
     void plan_attention() {
-        // Attention delivery: 1-hop external heads into relay's GATHERED (for 16 roots)
+        // Attention delivery: 1-hop external heads into the relay's unfilled code rows (for 16 roots)
         // or REQUIRED (for single full source), then 64-rank wse::alltoallv to all 64 compute cores.
         if (attention == 16) {
             for (unsigned h = 0; h < 16; ++h) {
@@ -372,9 +355,7 @@ private:
                 unsigned relay = ext ? h : static_cast<unsigned>(core_to_idx[sc]);
                 uint32_t relay_src_off = src_off;
                 if (ext) {
-                    if (local_packets)
-                        throw std::invalid_argument("local WO packet groups cannot relay external attention roots");
-                    const uint32_t stage_off = placement[relay].offset + layout::GATHERED;
+                    const uint32_t stage_off = io_offs[relay] + layout::CODES;
                     const uint32_t hop_notify = placement[relay].offset + layout::EXCHANGE + layout::ATTN_HOP_NOTIFY;
                     add_ext(sc, {src_off, stage_off, hop_notify, cores[relay], 32768u});
                     headers[relay].flags |= 2u;
@@ -429,12 +410,9 @@ private:
         }
         if (attention) {
             check_disjoint(attn_sends, attn_expected, "WO attention alltoallv");
-            bool any_attn_hop = false;
-            for (unsigned idx = 0; idx < Owners; ++idx)
-                any_attn_hop |= (headers[idx].flags & 2u) != 0;
             for (unsigned idx = 0; idx < Owners; ++idx) {
                 if (attn_sends[idx].size() > 512) throw std::invalid_argument("WO attention send table overflow");
-                headers[idx].flags |= 4u | (any_attn_hop ? 8u : 0u);
+                headers[idx].flags |= 4u;
                 headers[idx].attn_dist_bytes = attn_expected[idx];
                 headers[idx].attn_send_count = static_cast<uint32_t>(attn_sends[idx].size());
                 if (!attn_sends[idx].empty()) {
@@ -454,13 +432,11 @@ private:
             base_group.local_rank = index;
             std::memcpy(frames[index] + layout::EXCHANGE + layout::ATTN_GROUP, &base_group, sizeof(base_group));
             std::memcpy(frames[index] + layout::EXCHANGE + layout::ROT_META, &headers[index], sizeof(headers[index]));
-            const unsigned cohort = local_packets ? index / 16 : 0;
             auto &v = views[index];
             blocks[index].add_output(v[0]);
             blocks[index].add_inout(v[1]);
             for (unsigned field = 2; field < v.size(); ++field)
                 blocks[index].add_input(v[field]);
-            blocks[index].add_scalar(group + cohort);
             blocks[index].add_scalar(
                 ((remote_mask >> index) & 1u) | (attention ? 2u : 0u) | (has_exchange ? 4u : 0u) |
                 (rot_expected[index] << 8)
@@ -494,8 +470,7 @@ private:
             }
             split_sources(sender, sender_views[sc], sources);
             const unsigned count = static_cast<unsigned>(ext_sends[sc].size());
-            sender.add_scalar(uint64_t(group) | (uint64_t(sc & 0xffu) << 8));
-            sender.add_scalar(8u | (count << 8));
+            sender.add_scalar(8u | (count << 8) | (sc << 16));
             for (unsigned i = 0; i < MaxExtSends; ++i) {
                 if (i < count) {
                     const auto &s = ext_sends[sc][i];

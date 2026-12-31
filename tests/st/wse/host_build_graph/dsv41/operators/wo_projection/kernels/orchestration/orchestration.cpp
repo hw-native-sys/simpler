@@ -26,32 +26,20 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
     return {.expected_arg_count = args.tensor_count() + args.scalar_count()};
 }
 
-extern "C" void field_entry(const ChipTaskArgs &args) {
-    const auto graph = [](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical)
-            std::sort(members.begin(), members.end(), [](const auto &a, const auto &b) {
-                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-            });
-        rt_define_wse_group(id, std::move(members));
-        if (rt_is_fatal()) throw std::runtime_error("Group declaration failed");
-    };
-    ProjectionTask{decode(args)}.submit(graph);
-}
+extern "C" void field_entry(const ChipTaskArgs &args) { ProjectionTask{decode(args)}.submit(); }
 
 // ── Argument Decoding ─────────────────
 
 namespace {
 Inputs decode(const ChipTaskArgs &args) {
-    constexpr unsigned Header = 4, RankWords = Projections / 8, PlacementWords = Slots / 8;
+    constexpr unsigned Header = 3, RankWords = Projections / 8, PlacementWords = Slots / 8;
     if (args.tensor_count() != Tensors || args.scalar_count() != Header + RankWords + PlacementWords)
         throw std::invalid_argument("invalid WO projection arguments");
 
-    const unsigned group = args.scalar<unsigned>(0);
-    const unsigned exchange = args.scalar<unsigned>(1);
-    const uint64_t mask_lo = args.scalar<uint64_t>(2);
-    const uint64_t mask_hi = args.scalar<uint64_t>(3);
-    if (group >= WSE_GROUP_COUNT || exchange > 1 || (mask_hi >> 16) ||
-        __builtin_popcountll(mask_lo) + __builtin_popcountll(mask_hi) != Projections)
+    const unsigned exchange = args.scalar<unsigned>(0);
+    const uint64_t mask_lo = args.scalar<uint64_t>(1);
+    const uint64_t mask_hi = args.scalar<uint64_t>(2);
+    if (exchange > 1 || (mask_hi >> 16) || __builtin_popcountll(mask_lo) + __builtin_popcountll(mask_hi) != Projections)
         throw std::invalid_argument("invalid WO projection header");
 
     auto has_projection = [&](unsigned slot) {
@@ -62,7 +50,6 @@ Inputs decode(const ChipTaskArgs &args) {
         return static_cast<unsigned>((word >> (8 * (selected % 8))) & 0xffu);
     };
     Inputs in{};
-    in.group = group;
     in.exchange = exchange;
     unsigned selected = 0;
     for (unsigned slot = 0; slot < Slots; ++slot) {

@@ -219,21 +219,18 @@ def prepare(worker, inputs, *, device_ids=None, q_placement=None, scope_owners=r
     return binding
 
 
-def prepare_host(
-    batch, query, *, device_ids, scope_owners=range(120), q_placement=None, group_ids=(3, 4), fused_q=False
-):
+def prepare_host(batch, query, *, device_ids, scope_owners=range(120), q_placement=None, fused_q=False):
     """Independent QW supplies all stripes. K131 keeps its original 80 cores and rank 37."""
     owners = tuple(scope_owners)
     placement = tuple(30 * (o // 30) + o % 30 for o in range(120)) if q_placement is None else tuple(q_placement)
     if (
         len(owners) != 120
         or set(owners) != set(range(120))
-        or tuple(group_ids) != (3, 4)
         or len(placement) != 120
         or len(set(placement)) != 120
         or any(type(k) is not int or not 0 <= k < 120 for k in placement)
     ):
-        raise ValueError("Expected 120 distinct Scan sites and groups 3,4")
+        raise ValueError("Expected 120 distinct Scan sites")
     x = bf16(query["x"])
     ww = bf16(query["ww"])
     code, scale = map(np.asarray, (query["qr"], query["qs"]))
