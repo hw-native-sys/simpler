@@ -78,13 +78,21 @@ public:
     // {ci, N/3+2ci, N/3+2ci+1} (blocked layout: [0,N/3) AIC, [N/3,N) AIV). Matches
     // assign_cores_to_threads' round-robin so handshake warms the same
     // core_exec_states_ the thread later dispatches from.
-    void handshake_owned_clusters(Runtime *runtime, int32_t tidx, int32_t active_threads);
-    // Barrier-free counterpart of assign_cores_to_threads: thread tidx populates
-    // its own CoreTracker + per-core payload state for the clusters it owns, right
-    // after handshaking them — no all-thread barrier or leader post_handshake_init.
+    // Optional on_first_failure fires once immediately on the first invalid
+    // core report so barrier-free peers stop before slower cores report.
+    void handshake_owned_clusters(
+        Runtime *runtime, int32_t tidx, int32_t active_threads, void (*on_first_failure)(void *) = nullptr,
+        void *on_first_failure_ctx = nullptr
+    );
+    // Per-core payload setup for the clusters this thread owns (barrier-free
+    // decoupled path). CoreTrackers are pre-populated in pre_handshake_init() so
+    // peers can inspect ownership without racing initialization; each thread
+    // fills its own payload state right after handshaking its clusters and then
+    // publishes RETIREMENT_READY.
     void assign_own_clusters(Runtime *runtime, int32_t tidx);
     // Latch completion + shutdown cores on a handshake failure seen without the
-    // barrier (non-DFX path). Idempotent.
+    // all-scheduler barrier (decoupled path without runtime DFX features).
+    // Idempotent.
     void abort_and_shutdown(Runtime *runtime);
     // The DFX leader publishes the core mapping and initializes profiling
     // after all scheduler threads have finished assigning cores.
