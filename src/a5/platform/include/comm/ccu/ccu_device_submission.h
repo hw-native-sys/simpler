@@ -93,51 +93,6 @@ ccu_control(const volatile SIMPLER_CCU_SUBMIT_GM SimplerCcuWorkspace *workspace,
     return control;
 }
 
-struct DeviceSubmissionIo {
-    static SIMPLER_CCU_SUBMIT_DEVICE void publish(volatile SIMPLER_CCU_SUBMIT_GM void *address, uint64_t bytes) {
-#if defined(__CCE_AICORE__)
-        (void)bytes;
-        dcci(const_cast<SIMPLER_CCU_SUBMIT_GM void *>(address), cache_line_t::ENTIRE_DATA_CACHE);
-        dsb(DSB_DDR);
-#else
-        (void)address;
-        (void)bytes;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-    }
-};
-
-template <typename Io = DeviceSubmissionIo, typename RegisterCompletion>
-SIMPLER_CCU_SUBMIT_DEVICE bool submit_mission(
-    const volatile SIMPLER_CCU_SUBMIT_GM SimplerCcuControl *mission, const void *parameters, uint64_t parameter_size,
-    RegisterCompletion &&register_completion
-) {
-    if (mission == nullptr || mission->struct_size != sizeof(*mission) || mission->run_generation == 0 ||
-        mission->flags != 0 || mission->parameter_addr == 0 || mission->parameter_alignment == 0 ||
-        (mission->parameter_alignment & (mission->parameter_alignment - 1)) != 0 ||
-        mission->parameter_addr % mission->parameter_alignment != 0 || mission->parameter_size != parameter_size ||
-        (parameter_size != 0 && parameters == nullptr))
-        return false;
-    const uint64_t addresses[]{mission->ready.address, mission->trigger.address, mission->done.address};
-    if (mission->ready.mask != SIMPLER_CCU_EVENT_MASK || mission->trigger.mask != SIMPLER_CCU_EVENT_MASK ||
-        mission->done.mask != SIMPLER_CCU_EVENT_MASK)
-        return false;
-    for (uint32_t i = 0; i < 3; ++i) {
-        if (addresses[i] == 0 || addresses[i] % alignof(uint64_t) != 0) return false;
-        for (uint32_t j = 0; j < i; ++j)
-            if (addresses[i] == addresses[j]) return false;
-    }
-    if (!register_completion(mission->done.address, mission->done.mask)) return false;
-    auto *destination = reinterpret_cast<volatile SIMPLER_CCU_SUBMIT_GM uint8_t *>(mission->parameter_addr);
-    const auto *source = static_cast<const uint8_t *>(parameters);
-    for (uint64_t i = 0; i < parameter_size; ++i)
-        destination[i] = source[i];
-    Io::publish(destination, parameter_size);
-    auto *trigger = reinterpret_cast<volatile SIMPLER_CCU_SUBMIT_GM uint64_t *>(mission->trigger.address);
-    *trigger = (uint64_t{1} << 63) | mission->trigger.mask;
-    Io::publish(trigger, sizeof(*trigger));
-    return true;
-}
 }  // namespace simpler::ccu
 #undef SIMPLER_CCU_SUBMIT_DEVICE
 #undef SIMPLER_CCU_SUBMIT_GM

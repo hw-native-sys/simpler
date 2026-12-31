@@ -308,61 +308,112 @@ simpler::comm::async::SubmitResult submit_tput(Writer &writer, int elements) {
     );
 }
 
+struct CcuSubmission : FakeWriter {
+    uint64_t ready{}, trigger{}, done{}, parameters[2]{};
+    SimplerCcuControl control{
+        sizeof(control),
+        0,
+        7,
+        8,
+        0,
+        reinterpret_cast<uint64_t>(parameters),
+        sizeof(parameters),
+        0,
+        {reinterpret_cast<uint64_t>(&ready), 1},
+        {reinterpret_cast<uint64_t>(&trigger), 1},
+        {reinterpret_cast<uint64_t>(&done), 1}
+    };
+    SimplerCcuWorkspace workspace{sizeof(workspace), 1, 7, reinterpret_cast<uint64_t>(&control), sizeof(control)};
+    CommContext domain{};
+
+    CcuSubmission() {
+        domain.rankNum = 1;
+        set_comm_workspace(domain, CommWorkspaceKind::CCU, reinterpret_cast<uint64_t>(&workspace), sizeof(workspace));
+    }
+
+    void publish() {
+        EXPECT_EQ(parameters[0], 0u);
+        EXPECT_EQ(trigger, 0u);
+        FakeWriter::publish();
+    }
+
+    auto submit() {
+        const uint64_t input[]{19, 23};
+        return simpler::comm::async::submit_request(*this, CcuTrigger(&domain, 0, input, sizeof(input)));
+    }
+};
+
 }  // namespace
 
-TEST(AsyncProtocol, CcuSubmitStoresTheHistoricalEngineId) {
-    FakeWriter writer;
-    const auto result = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(result.state, SubmitState::ACCEPTED);
-    EXPECT_EQ(writer.fail_count, 0);
+TEST(AsyncProtocol, CcuSubmitPublishesDoneBeforeParametersAndTrigger) {
+    CcuSubmission writer;
+    using Arg = simpler::ccu::CcuCallArg;
+    Arg args[]{{Arg::Kind::Scalar, 0, 19, 0}, {Arg::Kind::Scalar, 0, 23, 0}};
+    const auto request = CcuTrigger(&writer.domain, 0, args);
+    args[0].value = 99;
+    EXPECT_EQ(writer.publish_count, 0);
+    EXPECT_EQ(writer.trigger, 0u);
+    ASSERT_EQ(simpler::comm::async::submit_request(writer, request).state, SubmitState::ACCEPTED);
     EXPECT_EQ(writer.publish_count, 1);
     ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].addr, writer.control.done.address);
     EXPECT_EQ(writer.tokens[0].engine, 3u);
     EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
     EXPECT_EQ(writer.tokens[0].backend_cookie, SIMPLER_CCU_EVENT_MASK);
+    EXPECT_EQ(writer.parameters[0], 19u);
+    EXPECT_EQ(writer.parameters[1], 23u);
+    EXPECT_EQ(writer.trigger, (uint64_t{1} << 63) | 1);
+}
 
-    writer = {};
-    const auto rejected =
-        simpler::comm::async::ccu::submit_request(writer, simpler::comm::async::ccu::mission(0x40, 2));
-    EXPECT_TRUE(rejected.failed());
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
+TEST(AsyncProtocol, CcuRejectsInvalidEventsBeforeRegisteringDone) {
+    CcuSubmission high_mask, aliased, invalid_done;
+    high_mask.control.trigger.mask |= uint64_t{1} << 32;
+    aliased.control.done.address = aliased.control.trigger.address;
+    invalid_done.control.done.mask = 2;
+    for (auto *test : {&high_mask, &aliased, &invalid_done}) {
+        auto &writer = *test;
+        EXPECT_EQ(writer.submit().error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        EXPECT_TRUE(writer.tokens.empty());
+        EXPECT_EQ(writer.publish_count, 1);
+        EXPECT_EQ(writer.trigger, 0u);
+        EXPECT_EQ(writer.parameters[0], 0u);
+    }
+}
+
+TEST(AsyncProtocol, CcuRejectsInvalidWindowsEvenForAnEmptyPayload) {
+    CcuSubmission writer;
+    writer.control.parameter_size = 0;
+    using Arg = simpler::ccu::CcuCallArg;
+    const Arg args[]{{Arg::Kind::Window, 1, 0, 64}};
+    const auto request = CcuTrigger(&writer.domain, 0, args);
+    EXPECT_TRUE(simpler::comm::async::submit_request(writer, request).failed());
     EXPECT_TRUE(writer.tokens.empty());
+    EXPECT_EQ(writer.trigger, 0u);
 }
 
 TEST(AsyncProtocol, CcuSubmitReportsRegistrationFailures) {
-    FakeWriter writer;
-    writer.commit_limit = 0;
-    auto commit_failed = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(commit_failed.state, SubmitState::REJECTED);
-    EXPECT_EQ(commit_failed.registered_count, 0u);
-    EXPECT_EQ(commit_failed.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
-
-    writer = {};
-    writer.capacity = 0;
-    auto ccu_overflow = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(ccu_overflow.state, SubmitState::REJECTED);
-    EXPECT_EQ(ccu_overflow.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
-
-    writer = {};
-    writer.finish_fails = true;
-    auto ccu_finish = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(ccu_finish.state, SubmitState::PARTIAL_FAILURE);
-    EXPECT_EQ(ccu_finish.registered_count, 1u);
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
+    CcuSubmission rejected;
+    rejected.commit_limit = 0;
+    const auto result = rejected.submit();
+    EXPECT_EQ(result.state, SubmitState::REJECTED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(result.registered_count, 0u);
+    EXPECT_EQ(result.submitted_count, 0u);
+    CcuSubmission overflow;
+    overflow.capacity = 0;
+    EXPECT_EQ(overflow.submit().error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    CcuSubmission partial;
+    partial.finish_fails = true;
+    const auto failed = partial.submit();
+    EXPECT_EQ(failed.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(failed.registered_count, 1u);
+    EXPECT_EQ(failed.submitted_count, 0u);
+    for (auto *writer : {&rejected, &overflow, &partial}) {
+        EXPECT_EQ(writer->fail_count, 1);
+        EXPECT_EQ(writer->publish_count, 1);
+        EXPECT_EQ(writer->parameters[0], 0u);
+        EXPECT_EQ(writer->trigger, 0u);
+    }
 }
 
 TEST(AsyncProtocol, CcuPollConsumesTheEventOnce) {
@@ -383,17 +434,6 @@ TEST(AsyncProtocol, CcuPollConsumesTheEventOnce) {
     } stuck;
     stuck.write(0x40, SIMPLER_CCU_EVENT_MASK);
     EXPECT_EQ(simpler::comm::async::poll_completion(token, stuck, env).state, CompletionPollState::FAILED);
-}
-
-TEST(AsyncProtocol, UnifiedEntryDispatchesTheCcuMission) {
-    FakeWriter writer;
-    const auto mission =
-        simpler::comm::async::submit_request(writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK));
-    EXPECT_EQ(mission.state, SubmitState::ACCEPTED);
-    EXPECT_EQ(writer.publish_count, 1);
-    ASSERT_EQ(writer.tokens.size(), 1u);
-    EXPECT_EQ(writer.tokens[0].engine, 3u);
-    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
 }
 
 TEST(AsyncProtocol, UrmaAndRdmaRejectAnUnusableToken) {

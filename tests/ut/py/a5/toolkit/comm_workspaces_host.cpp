@@ -1907,15 +1907,12 @@ int main(int argc, char **argv) {
     assert(dlsym(RTLD_DEFAULT, "GetRoceIpFromXml") == reinterpret_cast<void *>(&GetRoceIpFromXml));
 #ifdef SIMPLER_TEST_CCU_BACKEND
     assert(argc == 3);
-    if (std::string(argv[2]).find("retry_") == 0) {
-        test_ccu_abort_retry(argv[2]);
-        return 0;
-    }
-    if (std::string(argv[2]) == "modes") {
-        test_ccu_communicator_modes(argv[1]);
-        return 0;
-    }
-    test_ccu_channel_rollback(argv[1], std::string(argv[2]) == "destroy_failure");
+    const std::string scenario(argv[2]);
+    if (scenario.find("retry_") == 0) test_ccu_abort_retry(argv[2]);
+    else if (scenario == "modes") test_ccu_communicator_modes(argv[1]);
+    else if (scenario == "channel_die") test_ccu_channel_die();
+    else if (scenario == "memory_tokens") test_ccu_memory_tokens();
+    else test_ccu_channel_rollback(argv[1], scenario == "destroy_failure");
     return 0;
 #endif
     if (argc == 2) {

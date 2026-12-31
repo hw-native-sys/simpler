@@ -227,19 +227,21 @@ uses bit 0. SDK handles are not device addresses.
 
 Domain member order determines logical rank: `[0, 2]` and `[2, 0]` have
 different channel orders. The base communicator mapping remains internal.
-The current backend supports at most 64 ranks and one common IO die per
-registration. Missing links, unsupported die placement or insufficient HCOMM
-resources fail explicitly; the backend must not silently substitute a ring.
-The user kernel chooses its peer from the channel table.
+The backend supports at most 64 ranks. Simpler acquires peer channels on the
+domain's HCOMM subcommunicator and passes the peer handles to PTO-ISA's
+`QueryCcuChannelsDie` to verify they share one IO die. Simpler maps the handles
+back to logical ranks. Missing links, unsupported die placement or insufficient
+HCOMM resources fail explicitly. The backend never substitutes a ring.
+The native kernel chooses its peer from the channel table.
 
 ## Windows and device workspace
 
-`allocate_domain(..., workspace_engines=("ccu",))` allocates W, obtains each
-owner's `HcommCcuGetMemToken(address, size)`, and exchanges address, valid byte
-range, token and physical L2 rank across domain members. Empty workspace
-configuration requests no CCU resources. The Python domain association prepares
-no callable registration; the native window allocator never launches CCU
-programs. CCU Host windows and RDMA combinations
+`allocate_domain(..., workspace_engines=("ccu",))` allocates W. Each owner
+queries its window token through PTO-ISA's `CcuDevice::MemToken`. Domain
+members exchange the address, valid byte range, token and physical L2 rank.
+An empty workspace configuration requests no CCU resources. The Python
+domain association prepares no callable registration. The native window
+allocator never launches CCU programs. CCU Host windows and RDMA combinations
 are currently unsupported.
 
 `CommContext.workspaces[CCU] = {addr, size}` points to a
@@ -250,26 +252,36 @@ URMA descriptors cannot substitute for CCU credentials.
 
 At the execution boundary the workspace also references the current run's
 ordered control table and `run_generation`. Each control contains the
-parameter slot's address, size, alignment and token, a run command address, plus ready/trigger/done
+parameter slot's address, size, alignment and token plus ready/trigger/done
 device Event descriptors. Host-only module owners, streams, SDK handles and
 registration caches stay on Host. `CommContext` has no CCU-specific top-level
 fields and is 1104 bytes in this build.
 
-AIV resolves `comm_ctx -> workspaces[CCU] -> controls[ccu_id]` with size,
-alignment, bounds and generation checks. The typed
-`submit_ccu_mission(async_ctx, comm_ctx, ccu_id, call_args)` takes positional
-`CcuCallArg` values. A window reference expands to two words: owner address
-plus byte offset, and the W token. A scalar expands to one word. Peer indices
-are ordinary scalar domain-logical ranks; the kernel or generated code must
-ensure they are within the channel table bounds. References are checked before
-completion admission or parameter publication. The native module declares
-the expanded parameter size and consumes these words in the same order.
+AIV kernels build a request and submit it through the common communication API.
+
+```cpp
+const auto request = CcuTrigger(comm_ctx, ccu_id, call_args);
+const bool submitted = send_request_entry(async_ctx, request);
+```
+
+The typed builder snapshots positional `CcuCallArg` values. Each window expands
+to its owner address plus byte offset and its W token. Scalars occupy one word.
+The kernel supplies peer indices as domain-logical ranks within the channel
+table. The module declares the expanded size and consumes the words in order.
+`CcuTrigger(comm_ctx, ccu_id, data, bytes)` borrows a prepacked buffer until
+submission returns. Neither builder writes the mission slot or fires the gate.
+
+Submission checks the current control at `workspaces[CCU] -> controls[ccu_id]`
+including its generation, event descriptors, alignment and parameter size.
+Invalid arguments or failed completion admission leave the slot and gate
+untouched. PyPTO's typed `submit_ccu_mission` uses this same submission path.
 
 ## Prepare and activation
 
-Prepare allocates an independent parameter buffer P, its token, descriptors
-and launch arguments for each execution. Preparing B while A executes does not
-clear Events, write A's P, change a domain's active controls or launch B.
+Prepare allocates an independent parameter buffer P, queries its token with
+`CcuDevice::MemToken` and builds descriptors and launch arguments for each
+execution. Preparing B while A executes does not clear Events, write A's P,
+change a domain's active controls or launch B.
 Each preparation retains its own generation and resource references.
 
 `SimplerCcuLaunchArguments` contains two 64-bit launch words:
@@ -335,12 +347,20 @@ represent the user definition's initialization or any peer's readiness.
 Resource sizing and registration use the same READY prefix and user definition.
 Modules declare the THREE_EVENTS capability and the two launch words above.
 
-1. AIV registers the asynchronous done condition, publishes parameters to P and
-   then records trigger.
-2. The user kernel consumes trigger, reads P, executes the request and publishes
+The code generator (for example, PyPTO) supplies the native instruction
+definition and the matching AIV caller. Simpler registers and launches the
+definition through HCOMM on the domain's existing resources. The two launch
+words and the done Event differ from the program-specific launch arguments
+and completion records used by PTO-ISA's `RegisterCcu` and `LaunchCcu`.
+
+1. The submitting AIV registers the asynchronous done condition and publishes
+   parameters to P before calling PTO-ISA's `CkeTrigger`. The ISA encodes the
+   gate write and orders its visibility. Launch does not select an AIV block.
+2. The native kernel consumes trigger, reads P, executes the request and publishes
    done with output visibility. It can then wait for another request or return.
-3. AICPU waits for ordinary task completion and done, clears and confirms done,
-   and retires the asynchronous condition before releasing dependent tasks.
+3. The TMR AICPU scheduler or the HBG AICore observer consumes done and confirms
+   the clear. Dependent tasks require both ordinary task completion and retirement
+   of the asynchronous condition.
 4. At L2 END, Host finishes the execution collection only after all asynchronous
    requests have completed and every associated mission has confirmed termination.
 5. Host allows a 1 ms natural-exit wait after L2 completion. If a mission
@@ -399,8 +419,8 @@ or release SDK-internal physical resources. SDK-owned assigned instances are
 reclaimed through communicator destruction rather than a second instance
 destroy. A visible cleanup error preserves the remaining simpler owners.
 
-Users serialize requests to a single mission through full asynchronous task
-completion before publishing new parameters. The runtime does not automatically queue competing requests to one mission and
-does not currently promise to detect violations. Independent missions can execute
-concurrently. The first version uses three Events and one parameter slot per
-mission.
+Different AIV blocks can submit successive requests to the same mission. Each
+mission has one parameter slot and three Events. Callers must wait for full
+asynchronous task completion before reusing the slot. The runtime does not
+queue competing requests or guarantee conflict detection. Independent missions
+can execute concurrently.

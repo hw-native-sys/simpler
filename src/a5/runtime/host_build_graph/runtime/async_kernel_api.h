@@ -15,41 +15,20 @@
 #include <pto/comm/pto_comm_inst.hpp>
 
 #include "async_context.h"
-#include "comm/ccu/ccu_device_submission.h"
-#include "platform_comm/comm_context.h"
 
 #include "comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/counter/submit.h"
 #include "platform_comm/async/hbg_writer.h"
 
-inline __aicore__ bool submit_ccu_mission(
-    AsyncCtx &ctx, const __gm__ CommContext *domain, uint32_t ccu_id, const void *parameters, uint64_t parameter_size
-) {
-    const auto *workspace = simpler::ccu::ccu_workspace(domain);
-    const auto *mission = simpler::ccu::ccu_control(workspace, ccu_id);
-    auto register_ccu_completion = [&](uint64_t address, uint64_t mask) __aicore__ {
-        if (ctx.resident_enabled != 1) return false;
-        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
-        const auto result =
-            simpler::comm::async::ccu::submit_request(writer, simpler::comm::async::ccu::mission(address, mask));
-        return !result.failed();
-    };
-    const bool submitted = simpler::ccu::submit_mission(mission, parameters, parameter_size, register_ccu_completion);
-    if (!submitted) pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    return submitted;
-}
-
-template <size_t N>
-inline __aicore__ bool submit_ccu_mission(
-    AsyncCtx &ctx, const __gm__ CommContext *domain, uint32_t ccu_id, const simpler::ccu::CcuCallArg (&call_args)[N]
-) {
-    uint64_t words[N * 2]{};
-    uint64_t bytes = 0;
-    if (!simpler::ccu::resolve_call_args(domain, call_args, words, bytes)) {
+template <typename Args>
+inline __aicore__ bool
+send_request_entry(AsyncCtx &ctx, const simpler::comm::async::ccu::MissionRequest<Args> &request) {
+    if (ctx.resident_enabled != 1) {
         pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         return false;
     }
-    return submit_ccu_mission(ctx, domain, ccu_id, words, bytes);
+    simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+    return !simpler::comm::async::submit_request(writer, request).failed();
 }
 
 inline __aicore__ void

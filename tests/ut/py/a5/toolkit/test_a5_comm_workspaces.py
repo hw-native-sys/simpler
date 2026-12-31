@@ -349,9 +349,10 @@ def test_legacy_ccu_channel_rollback_retains_unconfirmed_resources(ccu_failure_b
 
 @pytest.mark.requires_toolkit
 @pytest.mark.platforms(["a5"])
-def test_domain_and_registration_communicators_use_domain_mode(ccu_failure_binary):
+@pytest.mark.parametrize("scenario", ["modes", "channel_die", "memory_tokens"])
+def test_ccu_domain_resources(ccu_failure_binary, scenario):
     binary, module, env = ccu_failure_binary
-    subprocess.run([str(binary), str(module), "modes"], env=env, check=True, timeout=20)
+    subprocess.run([str(binary), str(module), scenario], env=env, check=True, timeout=20)
 
 
 @pytest.mark.requires_toolkit
