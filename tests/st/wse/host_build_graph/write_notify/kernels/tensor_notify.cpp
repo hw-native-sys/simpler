@@ -40,7 +40,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     writer.add_scalar(args.scalar<int32_t>(1));
     writer.add_scalar(mode);
     WseLaunchSpec launch{.placement = {{6}}};
-    if (mode == 11) launch.placement = {{6, {0, 1}}};
+    if (mode == 11 || mode == 22) launch.placement = {{6, {0, 1}}};
     if (direct) launch.placement = {{6, {3}}};
     const auto sender = rt_submit_wse_task(0, writer, launch).task_id();
     if (rt_is_fatal() || direct) return;

@@ -88,8 +88,9 @@ struct LocalContext {
     const uint64_t *output_counters{};
     int32_t core_id{-1};
     int32_t kernel_error{};
-    // Per-output byte totals shared by the PEs of this producing Block.
-    uint32_t *issued_bytes{};
+    // All participating PEs reserve final writes against the same output slots.
+    void (*reserve_output)(const LocalContext &, uint32_t slot, uint32_t offset, uint32_t bytes, uint32_t extent){};
+    void (*cancel_output)(const LocalContext &, uint32_t slot, uint32_t offset, uint32_t bytes){};
     // Synchronous final stores signal the same receiver as DMA, without a ticket.
     void *notify_context{};
     void (*store_complete)(void *, uint32_t core, uint64_t counter, uint32_t bytes){};
