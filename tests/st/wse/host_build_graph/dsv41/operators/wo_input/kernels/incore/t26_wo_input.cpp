@@ -190,15 +190,15 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<uint8_t *>(t.buffer.addr) + t.start_offset * get_element_size(t.dtype);
     };
     const unsigned pe = get_pe_id();
-    const unsigned transfers = args[12];
+    const unsigned transfers = args[11];
     if (transfers & 8u) {
         if (!pe) {
             const uint64_t tag = static_cast<uint64_t>(args[11]);
-            const uint32_t local_core = static_cast<uint32_t>((tag >> 8) & 0xffu);
-            const unsigned send_count = transfers >> 8;
+            const uint32_t local_core = static_cast<uint32_t>((tag >> 16) & 0xffu);
+            const unsigned send_count = (transfers >> 8) & 0xffu;
             for (unsigned i = 0; i < send_count; ++i) {
-                const uint64_t w0 = static_cast<uint64_t>(args[13 + 2 * i]);
-                const uint64_t w1 = static_cast<uint64_t>(args[14 + 2 * i]);
+                const uint64_t w0 = static_cast<uint64_t>(args[12 + 2 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(args[13 + 2 * i]);
                 const uint32_t src_off = static_cast<uint32_t>(w0);
                 const uint32_t dst_off = static_cast<uint32_t>(w0 >> 32);
                 const uint32_t notify_off = static_cast<uint32_t>(w1);
@@ -214,10 +214,7 @@ extern "C" void kernel_entry(int64_t *args) {
     }
     auto *io = bytes(0);
     auto *arena = bytes(1);
-    auto group = wse::init_group(args, args[11]);
     auto block = wse::init_block_group(args);
-    pipe_sync();
-    group.sync();
     if (transfers & 4u) {
         const auto &hdr =
             *reinterpret_cast<const layout::ExchangeHeader *>(arena + layout::EXCHANGE + layout::ROT_META);
@@ -251,11 +248,6 @@ extern "C" void kernel_entry(int64_t *args) {
             }
         }
         if (hdr.flags & 4u) {
-            // Wait for any 1-hop external attention head to land in GATHERED before scattering rows.
-            if (hdr.flags & 8u) {
-                pipe_sync();
-                group.sync();
-            }
             if (!pe) {
                 const auto *sends =
                     reinterpret_cast<const wse::AllToAllVSend *>(arena + layout::EXCHANGE + layout::ATTN_SENDS);
@@ -264,18 +256,12 @@ extern "C" void kernel_entry(int64_t *args) {
                     {ex_off + layout::ATTN_DIST_NOTIFY, hdr.attn_dist_bytes}
                 );
             }
-            if (hdr.flags & 8u) {
-                pipe_sync();
-                group.sync();
-            }
         }
         pipe_sync();
         block.sync();
     }
     auto *rotation = bytes(2);
     if (transfers & 1) rotation = arena + layout::ROTATION;
-    pipe_sync();
-    block.sync();
     auto local_head = [&](unsigned token) {
         return reinterpret_cast<Bf16 *>((transfers & 2) ? io + layout::HEADS + token * 1024 : bytes(3 + token));
     };

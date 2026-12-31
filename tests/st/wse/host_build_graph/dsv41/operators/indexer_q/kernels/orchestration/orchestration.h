@@ -56,10 +56,8 @@ deliver(indexer_exchange::Exchange &fixture, indexer_exchange::Exchange &qr, uns
 inline Stage decode_stage(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned n, const Stage *local);
 
 // ── Business Orchestration ────────────
-inline void orchestrate(
-    const indexer_head_weights::Groups &, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar,
-    const std::vector<Tensor> &packets
-) {
+inline void
+orchestrate(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, const std::vector<Tensor> &packets) {
     if (scalar + 5 > root.scalar_count()) throw std::invalid_argument("missing Q stages");
     const auto mask = root.scalar<unsigned>(scalar++);
     const bool packet = root.scalar<unsigned>(scalar++);

@@ -98,8 +98,14 @@ def kernel_build(monkeypatch, tmp_path):
 def test_chain_rejects_missing_compensated_projection_before_preparing_inputs(kernel_build):
     built = chain.build(build_dir=kernel_build)
     missing = replace(built, children=tuple(pair for pair in built.children if pair[0] != 247))
+    placements = {
+        n: {"wo_projection": _shifted_placement(j), "hc_ffn": _shifted_placement(j + 3)}
+        for j, n in enumerate((20, 24, 25), start=1)
+    }
+    worker = _worker()
     with pytest.raises(ValueError, match="247"):
-        chain.deploy(_worker(), {20: {}, 24: {}, 25: {}}, built=missing, build_dir=None)
+        chain.deploy(worker, {20: {}, 24: {}, 25: {}}, built=missing, build_dir=None, stage_placements=placements)
+    worker.register.assert_not_called()
 
 
 def test_reject_full_chain_with_single_layer_kernels(kernel_build):
@@ -140,42 +146,6 @@ def test_backbone_rejects_same_abi_swap_at_build(kernel_build, monkeypatch, a, b
 def _shifted_placement(shift):
     cores = tuple(physical_core_id(owner) for owner in range(CORES))
     return tuple(cores[(owner + shift) % CORES] for owner in range(CORES))
-
-
-def test_remapped_collectives_have_one_membership_per_cross_device_slot():
-    cores = tuple(physical_core_id(owner) for owner in range(CORES))
-    layouts = {
-        n: {"wo_projection": tuple(cores[(7 * owner + n) % CORES] for owner in range(CORES))} for n in (20, 24, 25)
-    }
-    groups = chain._tail_groups(chain._layer_placements(layouts))
-    assert groups == {20: (6, 3), 24: (5, 3), 25: (1, 3)}
-    same = list(layouts[20]["wo_projection"])
-    same[0], same[1] = same[1], same[0]
-    layouts[25]["wo_projection"] = tuple(same)
-    groups = chain._tail_groups(layouts)
-    assert groups[25] == groups[20] != groups[24]
-
-
-def test_same_layer_wo_and_hc_share_a_single_use_group():
-    placements = {}
-    for start, layer in enumerate((20, 24, 25), 1):
-        shifted = _shifted_placement(start)
-        reordered = list(shifted)
-        reordered[0], reordered[1] = reordered[1], reordered[0]
-        placements[layer] = {"wo_projection": shifted, "hc_ffn": tuple(reordered)}
-    groups = chain._tail_groups(chain._layer_placements(placements))
-    assert groups == {20: (6, 6), 24: (5, 5), 25: (1, 1)}
-
-
-def test_reject_excess_group_memberships_before_preparing_layers():
-    placements = {
-        n: {"wo_projection": _shifted_placement(j), "hc_ffn": _shifted_placement(j + 3)}
-        for j, n in enumerate((20, 24, 25), start=1)
-    }
-    worker = _worker()
-    with pytest.raises(ValueError, match="available cross-Device Groups"):
-        chain.deploy(worker, dict.fromkeys(placements), built={}, build_dir=None, stage_placements=placements)
-    assert not worker.mock_calls
 
 
 @dataclass

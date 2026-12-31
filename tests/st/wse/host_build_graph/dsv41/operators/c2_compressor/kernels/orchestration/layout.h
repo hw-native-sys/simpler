@@ -43,7 +43,6 @@ struct CommHeader {
 static_assert(sizeof(CommHeader) == 64);
 
 inline constexpr uint32_t ExchangeBytes = 155648u;
-inline constexpr uint32_t InputBatchStride = 2048u;
 inline constexpr uint32_t InputPlanOff = 64u;
 inline constexpr uint32_t ReducePayload = 32768u;
 inline constexpr auto ReduceReq = wse::uniform_requirements(80, ReducePayload, wse::allreduce_requirements<float>);

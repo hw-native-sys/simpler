@@ -79,7 +79,7 @@ def resident_compression_bytes(sources, targets):
 def k_children(*, build_dir, fused_k=True, compiled=None):
     """Build the cache-writing K132 leaf with the caller's quantization mode."""
     compiler = Compiler("wsesim", k_postprocess="single_pe_sram", fused_k=fused_k)
-    signature = [D.INOUT, D.IN, D.IN] + [D.OUT] * 9 + [D.SCALAR] * 8
+    signature = [D.INOUT, D.IN, D.IN] + [D.OUT] * 9 + [D.SCALAR] * 7
     core = _kernel(compiler, "t132_k_pipeline.cpp", signature, build_dir, None)
     if compiled is not None:
         compiled[132, fused_k] = core
@@ -88,7 +88,7 @@ def k_children(*, build_dir, fused_k=True, compiled=None):
 
 def _pipeline_signature(cache):
     outputs = [D.OUT] * 9 if cache else [D.INOUT]
-    return [D.INOUT, D.IN, D.IN, *outputs] + [D.SCALAR] * 6
+    return [D.INOUT, D.IN, D.IN, *outputs] + [D.SCALAR] * 5
 
 
 def children(
@@ -745,7 +745,6 @@ def _arg_list(frames, fields, cores, members, owner, rows, mode, inputs, pages, 
             rows,
             mode,
             members.index(owner),
-            inputs.get("group_id", 0),
             inputs.get("kernel_id", 4),
             int(pages is not None),
             start,
@@ -1003,7 +1002,6 @@ def _delivery(batch, devices, fields, members, rows, inputs, records, direct, pr
         moves,
         device_ids=devices,
         kernel=inputs.get("gather_kernel_id", 1),
-        group=2,
         dtype=DataType.BFLOAT16,
         sources=(producer.transfers[0][1],) if producer else None,
         destinations=destinations,
@@ -1020,7 +1018,7 @@ def _prepare_cache(batch, devices, cache, targets, records, kernel, frame):
             moves.extend(
                 ((records.slice(68 * r, 64), split, packed), (records.slice(68 * r + 64, 4), scale, packed_scale))
             )
-    plan = indexer_exchange.prepare(batch, moves, device_ids=devices, kernel=kernel, group=5, sources=(frame,))
+    plan = indexer_exchange.prepare(batch, moves, device_ids=devices, kernel=kernel, sources=(frame,))
     generation.check(batch.worker, generation.revision, _regions(plan.targets))
     return generation, plan
 
@@ -1187,7 +1185,6 @@ def prepare(
             ((e.source, e.target) for e in producer),
             device_ids=devices,
             kernel=120,
-            group=1,
             dtype=DataType.BFLOAT16,
         )
         binding = prepare_pipeline(

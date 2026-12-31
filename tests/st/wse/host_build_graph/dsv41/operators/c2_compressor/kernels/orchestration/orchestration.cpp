@@ -9,8 +9,6 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration.h"
-#include <algorithm>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
@@ -20,15 +18,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 // ── Program Entries ───────────────────
 extern "C" void dsv41_compressor_61(const ChipTaskArgs &root) {
     unsigned tensor = 0, scalar = 0;
-    auto group = [](unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical)
-            std::sort(members.begin(), members.end(), [](auto a, auto b) {
-                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-            });
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("compressor group definition failed");
-    };
-    dsv41::c2_compressor::submit_direct(group, root, tensor, scalar);
+    dsv41::c2_compressor::submit_direct(root, tensor, scalar);
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("extra compressor fields");
 }

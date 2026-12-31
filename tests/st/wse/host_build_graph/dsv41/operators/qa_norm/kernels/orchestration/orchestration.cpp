@@ -26,6 +26,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     if (!n || n > 80 || args.tensor_count() != n * Columns || args.scalar_count() != 2 + core_words(n))
         throw std::invalid_argument("invalid K14 entry");
     unsigned tensor = 0, scalar = 0;
-    Groups graph;
-    qa_norm::orchestrate(graph, args, tensor, scalar);
+    qa_norm::orchestrate(args, tensor, scalar);
 }

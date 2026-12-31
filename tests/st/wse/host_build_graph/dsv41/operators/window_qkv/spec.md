@@ -17,10 +17,10 @@ column `j` of the corresponding projection row in region `r`. The query
 and rotation roots are sorted by physical core. The KV roots use
 `4 * (local_column - 20) + r`. K26 reuses the query rotation inputs.
 
-K18 binds five tensors and three scalars. It writes codes and scales in
+K18 binds five tensors and two scalars. It writes codes and scales in
 [0,1056) and the FP32 sum in [1088,17472) as separate outputs. The 32
 padding bytes between them stay untouched. Hidden and WKV/SKV are
-read-only. Group 7 AllReduce uses a 53248-byte area starting at 17472.
+read-only. AllReduce uses a 53248-byte area starting at 17472.
 The Kernel's mutable view begins at the table, 64 bytes into that area,
 and covers the result, scratch and notification state. K20 consumes one 2048-byte row
 per writer from the first 32 KV ranks. Only ranks congruent to 3 modulo
@@ -31,7 +31,7 @@ reduction without a cache gamma or rotation field.
 
 The independent Entry binds 64 native BF16 Query outputs, 40 KV work records,
 64 QR packets, 64 Query weights, 64 Query rotations, 40 Hidden inputs
-and 40 KV weights. The compensation switch and group precede thirteen
+and 40 KV weights. The compensation switch precedes thirteen
 placement words. K17 and K137 share the QR and model layout. K18 is
 independent of Query. The 32 rotation copies for Cache remain live with
 the corresponding KV sums. Cache checks the exact coefficient bytes,

@@ -65,7 +65,7 @@ inline constexpr unsigned SharedPackStride = 68;
 inline constexpr unsigned PackCapStride = 128;
 inline constexpr unsigned AgDstCapStride = 2496;
 inline constexpr unsigned BcDstCapStride = 2496;
-inline constexpr unsigned GScratchCapStride = 4096;
+inline constexpr unsigned RoutedReceiveStride = 24 * RoutedPackStride;
 inline constexpr unsigned GDstCapStride = 10240;
 
 struct CommHeader {
@@ -181,11 +181,35 @@ constexpr unsigned extra_counts(unsigned b) {
     const unsigned up = gate::up_slot(b);
     return b < 80 ? 3 - (up && up < 4) : unsigned(up != 4);
 }
+// Interleave halves so that the second half of the routed ranks are leaves
+// of the gather tree. These Cores also hold the rotating WO pack workspaces.
+constexpr unsigned gather_position(unsigned rank, unsigned slot) {
+    if (slot == 3) return (rank + 40 - 90) % 40;
+    const unsigned root = 30 * slot;
+    const unsigned member = rank == root ? 0 : rank == 0 ? root : rank;
+    return 2 * (member % 40) + member / 40;
+}
+
+constexpr unsigned relay_stride(unsigned rank) {
+    if (rank >= 80) return wse::gather_requirements(40, gather_position(rank, 3), 256).scratch_bytes;
+    unsigned bytes = 0;
+    for (unsigned slot = 0; slot < 3; ++slot)
+        bytes += wse::gather_requirements(80, gather_position(rank, slot), 128).scratch_bytes;
+    return bytes;
+}
+
 struct ExpertWork {
-    unsigned activation = 0, hidden, q[4]{}, s[4]{}, count[4]{}, local[4]{}, bytes;
+    unsigned activation = 0, hidden, q[4]{}, s[4]{}, count[4]{}, local[4]{}, bytes, gather_scratch;
+
+    // PE 0 consumes each routed broadcast before unpacking the next slot into the same bytes.
+    constexpr unsigned broadcast_offset(unsigned i, unsigned capacity) const {
+        return q[1] + i * RoutedReceiveStride * capacity;
+    }
+
     constexpr ExpertWork(unsigned b, bool keep, unsigned capacity = 16, bool preloaded = false) :
         hidden(ffn_ws_bytes(capacity, b % 30 == 0)),
-        bytes(hidden) {
+        bytes(hidden),
+        gather_scratch(0) {
         const auto slot = gate::up_slot(b);
         if (slot) bytes += align64(capacity * (slot == 4 ? 66 : 99));
         const unsigned first = b < 80 ? 0 : 3, last = b < 80 ? 3 : 4;
@@ -194,6 +218,9 @@ struct ExpertWork {
             s[i] = bytes + capacity * 2304;
             bytes += capacity * 2376;
         }
+        if (b < 80) bytes += 2 * (RoutedReceiveStride - 2376) * capacity;
+        gather_scratch = bytes;
+        bytes += relay_stride(b) * capacity;
         for (unsigned i = first; i < last; ++i)
             if (!preloaded && slot != i + 1) {
                 count[i] = bytes;

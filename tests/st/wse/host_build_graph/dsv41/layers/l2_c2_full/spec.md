@@ -149,15 +149,15 @@ postprocessing Blocks depends on the actual visible rows.
 K138 waits for K132 and Post. K134 consumes selection, Query and
 Window. The default Scan has 120 Blocks and FA has 80. The 16 FA
 roots feed WO in token and half order, then HC, Gate and FFN.
-K26 only uses local packet groups if all 16 sources are in the pack
-placement and no remote rotation is needed. Standalone execution ends at K244. In the parent graph, K136 consumes
+K26 stages remote attention and rotation inputs before packing.
+Standalone execution ends at K244. In the parent graph, K136 consumes
 the local expert results and publishes the next activation. The three
 1024-byte sends from the packed-row owner Core to the K136 receiver Core
 retain slot order 0, 1, 2.
 
 The delayed-writer regression holds Core 7 after K132 shares the records
 from Core 0. Its four PEs rendezvous locally before writing their replica.
-The trace must show K132 completing before the first Scan barrier release.
+The trace must show K132 completing before the first Scan PE starts.
 The test also compares all split codes, scales and combined records against
 the four source rows at each of the eight physical destinations.
 

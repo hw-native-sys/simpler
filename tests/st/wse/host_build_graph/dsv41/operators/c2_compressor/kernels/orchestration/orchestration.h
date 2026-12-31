@@ -11,7 +11,6 @@
 #pragma once
 
 #include <array>
-#include <functional>
 #include "orchestration_api.h"
 #include <cstring>
 #include <stdexcept>
@@ -26,7 +25,6 @@
 
 namespace dsv41::c2_compressor {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 constexpr unsigned interleaved_owner(unsigned rank) { return 30 * (rank % 4) + rank / 4; }
 constexpr unsigned physical_core_id(unsigned owner) { return 30 * (owner / 30) + owner % 30; }
@@ -44,13 +42,13 @@ struct C2Inputs : indexer_k::KeyInputs {
 
 inline unsigned weight_bytes(unsigned o, bool large);
 inline unsigned workspace_bytes(unsigned o, bool large);
-inline void submit_compress(const Groups &graph, const C2Inputs &f);
+inline void submit_compress(const C2Inputs &f);
 
 // ── Business Orchestration ────────────
 
 // The eight published K.X prefixes share their roots with the padded projection inputs.
-inline void orchestrate(const Groups &graph, const C2Inputs &f) {
-    submit_compress(graph, f);
+inline void orchestrate(const C2Inputs &f) {
+    submit_compress(f);
     // Each K slice ends at its own segment boundary, after any workspace alignment gap.
     std::array<Tensor, 8> work, weights;
     for (unsigned o = 0; o < 8; ++o) {
@@ -59,7 +57,7 @@ inline void orchestrate(const Groups &graph, const C2Inputs &f) {
         end = weight_bytes(o, f.long_context);
         weights[o] = f.models[o].slice(0, end - indexer_k::weight_bytes(o), end);
     }
-    indexer_k::submit_key(graph, f, work, weights, f.start);
+    indexer_k::submit_key(f, work, weights, f.start);
 }
 
 // ── Field Decoding ────────────────────
@@ -149,23 +147,26 @@ struct Exchange {
     wse::CollectiveGroup<Blocks> cohort_group{};
 
     const Layout &layout(unsigned rank) const { return *reinterpret_cast<const Layout *>(bases[rank]); }
-    void install_reduce() const;
-    void install_gather() const;
-    void install_scatter(std::array<CommHeader, Blocks> &comm_hdrs) const;
+    uint64_t workspace(unsigned rank, unsigned batch) const {
+        return bases[rank] + layout(rank).exchange + batch * ExchangeBytes;
+    }
+    void
+    install(const std::array<std::array<Tensor, 3>, Blocks> &fields, unsigned batches, unsigned publish_mask) const;
+    void install_reduce(unsigned batch) const;
+    void install_gather(unsigned batch) const;
+    void install_scatter(unsigned batch, std::array<CommHeader, Blocks> &comm_hdrs) const;
 };
 }  // namespace stage
 
-inline void submit_compress(const Groups &graph, const C2Inputs &f) {
+inline void submit_compress(const C2Inputs &f) {
     constexpr unsigned group = 3;
     const bool large = f.long_context;
     const unsigned start = f.start;
     std::array<std::array<Tensor, 3>, Blocks> fields;
     std::vector<CoreTaskArgs> blocks(Blocks);
     std::array<indexer_k::CompressionViews, Blocks> views;
-    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
     stage::Exchange exchange;
     auto &[bases, kg, cores, pool_owners, latent_owners, cohort_group] = exchange;
 
@@ -222,42 +223,12 @@ inline void submit_compress(const Groups &graph, const C2Inputs &f) {
             block, workspace, weights, input, nullptr, o < 8 ? &prefix : nullptr, nullptr,
             l.pool != Missing ? &f.pool : nullptr, l.slots
         );
-        block.add_scalar(rank, group, !large, o < 8, l.pool != Missing, rank < 8 ? kg[rank] : 0, rotation, carry, 0ull);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
+        block.add_scalar(rank, !large, o < 8, l.pool != Missing, rank < 8 ? kg[rank] : 0, rotation, carry, 0ull);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
 
-    // Validate each local window before clearing per-run inputs and counters.
-    std::array<CommHeader, Blocks> comm_hdrs{};
-    for (unsigned r = 0; r < Blocks; ++r) {
-        (void)rt_wse_local_sram(cores[r]);
-        const auto ws = bases[r] + exchange.layout(r).exchange;
-        if (uint64_t(exchange.layout(r).exchange) + ExchangeBytes > fields[r][0].nbytes())
-            throw std::invalid_argument("C2 exchange exceeds workspace");
-        std::memset(reinterpret_cast<void *>(ws), 0, 2 * InputBatchStride);
-        std::memset(reinterpret_cast<void *>(ws + ReduceNotifyOff), 0, 128);
-        std::memset(reinterpret_cast<void *>(ws + GatherNotifyOff), 0, 64);
-        std::memset(reinterpret_cast<void *>(ws + ScatterNotifyOff), 0, 64);
-        comm_hdrs[r].local_core = cores[r];
-        comm_hdrs[r].is_pool0 = (r == pool_owners[0]) ? 1u : 0u;
-        comm_hdrs[r].has_latent = (exchange.layout(r).latent != Missing) ? 1u : 0u;
-        comm_hdrs[r].run_phase4_mask = 1;
-    }
-
-    exchange.install_reduce();
-    exchange.install_gather();
-    exchange.install_scatter(comm_hdrs);
-
-    // Scatter positions must be installed before the root can transpose the four gathered rows.
-    for (unsigned r = 0; r < Blocks; ++r)
-        std::memcpy(
-            reinterpret_cast<uint8_t *>(bases[r] + exchange.layout(r).exchange + HeaderOff), &comm_hdrs[r],
-            sizeof(CommHeader)
-        );
-
-    graph(group, members, true);
+    exchange.install(fields, 1, 1);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
@@ -271,13 +242,44 @@ inline uint32_t addr_off(unsigned core, uint64_t addr, uint32_t bytes) {
     return indexer_k::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
 }
 
+// A fast peer may write the next batch before this Core finishes the previous one.
+inline void Exchange::install(
+    const std::array<std::array<Tensor, 3>, Blocks> &fields, unsigned batches, unsigned publish_mask
+) const {
+    for (unsigned r = 0; r < Blocks; ++r) {
+        if (uint64_t(layout(r).exchange) + batches * ExchangeBytes > fields[r][0].nbytes())
+            throw std::invalid_argument("C2 exchange exceeds workspace");
+    }
+    for (unsigned batch = 0; batch < batches; ++batch) {
+        std::array<CommHeader, Blocks> comm_hdrs{};
+        for (unsigned r = 0; r < Blocks; ++r) {
+            const auto ws = workspace(r, batch);
+            std::memset(reinterpret_cast<void *>(ws), 0, ReduceTblOff);
+            std::memset(reinterpret_cast<void *>(ws + ReduceNotifyOff), 0, 128);
+            std::memset(reinterpret_cast<void *>(ws + GatherNotifyOff), 0, 64);
+            std::memset(reinterpret_cast<void *>(ws + ScatterNotifyOff), 0, 64);
+            comm_hdrs[r].local_core = cores[r];
+            comm_hdrs[r].is_pool0 = r == pool_owners[0];
+            comm_hdrs[r].has_latent = layout(r).latent != Missing;
+            comm_hdrs[r].run_phase4_mask = publish_mask;
+        }
+        install_reduce(batch);
+        if (publish_mask & (1u << batch)) {
+            install_gather(batch);
+            install_scatter(batch, comm_hdrs);
+        }
+        for (unsigned r = 0; r < Blocks; ++r)
+            std::memcpy(reinterpret_cast<void *>(workspace(r, batch) + HeaderOff), &comm_hdrs[r], sizeof(CommHeader));
+    }
+}
+
 // All 80 members reduce 32768 bytes in rank order, including the eight external projections.
-inline void Exchange::install_reduce() const {
+inline void Exchange::install_reduce(unsigned batch) const {
     wse::CollectiveGroup<Blocks> ar_grp = cohort_group;
     std::array<wse::CollectiveBuffer, Blocks> ar_bufs{};
     for (unsigned r = 0; r < Blocks; ++r) {
         const auto win = rt_wse_local_sram(cores[r]);
-        const uint32_t ws_off = addr_off(cores[r], bases[r] + layout(r).exchange, ExchangeBytes);
+        const uint32_t ws_off = addr_off(cores[r], workspace(r, batch), ExchangeBytes);
         ar_bufs[r] = {
             addr_off(cores[r], kg[r], ReducePayload),
             ReducePayload,
@@ -293,19 +295,19 @@ inline void Exchange::install_reduce() const {
     }
     for (unsigned r = 0; r < Blocks; ++r) {
         ar_grp.local_rank = r;
-        auto &tbl = *reinterpret_cast<Table<Blocks> *>(bases[r] + layout(r).exchange + ReduceTblOff);
+        auto &tbl = *reinterpret_cast<Table<Blocks> *>(workspace(r, batch) + ReduceTblOff);
         tbl.group = ar_grp;
         tbl.buffers = ar_bufs;
     }
 }
 
 // Pool role zero receives four 1024-byte inputs in role order.
-inline void Exchange::install_gather() const {
+inline void Exchange::install_gather(unsigned batch) const {
     wse::CollectiveGroup<4> g_grp{};
     std::array<wse::CollectiveBuffer, 4> g_bufs{};
     for (unsigned p = 0; p < 4; ++p) {
         const unsigned r = pool_owners[p];
-        const uint32_t ws_off = addr_off(cores[r], bases[r] + layout(r).exchange, ExchangeBytes);
+        const uint32_t ws_off = addr_off(cores[r], workspace(r, batch), ExchangeBytes);
         const auto req = wse::gather_requirements(4, p, 1024);
         g_grp.members[p] = {cores[r]};
         g_bufs[p] = {
@@ -324,14 +326,14 @@ inline void Exchange::install_gather() const {
     for (unsigned p = 0; p < 4; ++p) {
         const unsigned r = pool_owners[p];
         g_grp.local_rank = p;
-        auto &tbl = *reinterpret_cast<Table<4> *>(bases[r] + layout(r).exchange + GatherTblOff);
+        auto &tbl = *reinterpret_cast<Table<4> *>(workspace(r, batch) + GatherTblOff);
         tbl.group = g_grp;
         tbl.buffers = g_bufs;
     }
 }
 
 // The transpose uses root-first scatter positions. Each latent owner receives 512 bytes.
-inline void Exchange::install_scatter(std::array<CommHeader, Blocks> &comm_hdrs) const {
+inline void Exchange::install_scatter(unsigned batch, std::array<CommHeader, Blocks> &comm_hdrs) const {
     const unsigned root = pool_owners[0];
     std::vector<unsigned> order;
     order.push_back(root);
@@ -351,7 +353,7 @@ inline void Exchange::install_scatter(std::array<CommHeader, Blocks> &comm_hdrs)
         std::array<wse::CollectiveBuffer, N> sc_bufs{};
         for (size_t i = 0; i < N; ++i) {
             const unsigned r = order[i];
-            const uint32_t ws_off = addr_off(cores[r], bases[r] + layout(r).exchange, ExchangeBytes);
+            const uint32_t ws_off = addr_off(cores[r], workspace(r, batch), ExchangeBytes);
             const auto req = wse::scatter_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), 512);
             sc_grp.members[i] = {cores[r]};
             sc_bufs[i] = {
@@ -371,7 +373,7 @@ inline void Exchange::install_scatter(std::array<CommHeader, Blocks> &comm_hdrs)
             const unsigned r = order[i];
             comm_hdrs[r].scatter_n = static_cast<uint32_t>(N);
             sc_grp.local_rank = static_cast<uint32_t>(i);
-            auto &tbl = *reinterpret_cast<Table<N> *>(bases[r] + layout(r).exchange + ScatterTblOff);
+            auto &tbl = *reinterpret_cast<Table<N> *>(workspace(r, batch) + ScatterTblOff);
             tbl.group = sc_grp;
             tbl.buffers = sc_bufs;
         }
@@ -389,20 +391,18 @@ inline uint64_t destination(const Tensor &tensor) {
 }
 
 inline void submit_direct(
-    const Groups &graph, const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar,
-    const std::vector<Tensor> &prefix_views = {}
+    const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const std::vector<Tensor> &prefix_views = {}
 ) {
-    constexpr unsigned Header = 7, PhysicalCoreCount = 120;
+    constexpr unsigned Header = 6, PhysicalCoreCount = 120;
     if (scalar + Header + 10 > unsigned(args.scalar_count())) throw std::invalid_argument("short compressor header");
     const Tensor *home = nullptr;
     const unsigned first = scalar;
-    const auto group = args.scalar<unsigned>(scalar++), mode = args.scalar<unsigned>(scalar++),
-               batches = args.scalar<unsigned>(scalar++);
+    const auto mode = args.scalar<unsigned>(scalar++), batches = args.scalar<unsigned>(scalar++);
     const auto prefix_lo = args.scalar<uint64_t>(scalar++), prefix_hi = args.scalar<uint64_t>(scalar++);
     const auto writer_lo = args.scalar<uint64_t>(scalar++), writer_hi = args.scalar<uint64_t>(scalar++);
     if (writer_hi >> 16) throw std::invalid_argument("invalid C2 writer mask");
 
-    if (group >= WSE_GROUP_COUNT || batches == 0 || batches > 2 || prefix_hi >> 16 || mode > 131072 - 8 * batches)
+    if (batches == 0 || batches > 2 || prefix_hi >> 16 || mode > 131072 - 8 * batches)
         throw std::invalid_argument("invalid C2 header");
 
     const unsigned prefix_count = __builtin_popcountll(prefix_lo) + __builtin_popcountll(prefix_hi);
@@ -443,10 +443,8 @@ inline void submit_direct(
     std::array<bool, PhysicalCoreCount> seen{};
     std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
-    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
     std::array<uint64_t, Blocks> bases{}, prefixes{};
     std::array<unsigned, Blocks> cores{};
     std::array<unsigned, 64> owners;
@@ -494,9 +492,7 @@ inline void submit_direct(
             block, workspace, weights, *inputs[0], inputs[1], has_prefix ? &prefix_views[next_prefix - 1] : nullptr,
             second, writes_pool ? home : nullptr, l.slots, address_only
         );
-        block.add_scalar(rank, group, mode & 1, has_prefix, writes_pool, 0ull, 0ull, 0ull, batches);
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
+        block.add_scalar(rank, mode & 1, has_prefix, writes_pool, 0ull, 0ull, 0ull, batches);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
@@ -533,23 +529,6 @@ inline void submit_direct(
     for (unsigned r = 0; r < Blocks; ++r)
         any_prefix |= prefixes[r] != 0;
 
-    std::array<CommHeader, Blocks> comm_hdrs{};
-    for (unsigned r = 0; r < Blocks; ++r) {
-        const auto win = rt_wse_local_sram(cores[r]);
-        const auto ws = bases[r] + layout(r).exchange;
-        if (uint64_t(layout(r).exchange) + ExchangeBytes > fields[r][0].nbytes())
-            throw std::invalid_argument("C2 exchange exceeds workspace");
-        std::memset(reinterpret_cast<void *>(ws), 0, 2 * InputBatchStride);
-        std::memset(reinterpret_cast<void *>(ws + ReduceNotifyOff), 0, 128);
-        std::memset(reinterpret_cast<void *>(ws + GatherNotifyOff), 0, 64);
-        std::memset(reinterpret_cast<void *>(ws + ScatterNotifyOff), 0, 64);
-        comm_hdrs[r].local_core = cores[r];
-        comm_hdrs[r].is_pool0 = (r == pool_owners[0]) ? 1u : 0u;
-        comm_hdrs[r].has_latent = (layout(r).latent != Missing) ? 1u : 0u;
-        comm_hdrs[r].run_phase4_mask = (batches == 2 ? (any_prefix ? 3u : 2u) : 1u);
-        (void)win;
-    }
-
     stage::Exchange exchange;
     exchange.bases = bases;
     exchange.cores = cores;
@@ -558,14 +537,8 @@ inline void submit_direct(
     exchange.cohort_group = cohort_group;
     for (unsigned r = 0; r < Blocks; ++r)
         exchange.kg[r] = bases[r] + Partial;
-    exchange.install_reduce();
-    exchange.install_gather();
-    exchange.install_scatter(comm_hdrs);
-
-    for (unsigned r = 0; r < Blocks; ++r)
-        std::memcpy(
-            reinterpret_cast<uint8_t *>(bases[r] + layout(r).exchange + HeaderOff), &comm_hdrs[r], sizeof(CommHeader)
-        );
+    const unsigned publish_mask = any_prefix ? (1u << batches) - 1 : 1u << (batches - 1);
+    exchange.install(fields, batches, publish_mask);
 
     constexpr unsigned MaxExtSends = 2;
     std::array<std::vector<StridedSend>, PhysicalCoreCount> ext_sends;
@@ -579,7 +552,7 @@ inline void submit_direct(
             const auto &l = layout(dst);
             const auto base = bases[dst];
             const auto core = cores[dst];
-            const auto ws = base + l.exchange + b * InputBatchStride;
+            const auto ws = exchange.workspace(dst, b);
             in_phases[dst].local_core = core;
             if (l.flags & (1u << b)) {
                 const auto &x = input_at(b, dst);
@@ -616,11 +589,10 @@ inline void submit_direct(
             }
         }
         for (unsigned r = 0; r < Blocks; ++r) {
-            const auto ws = bases[r] + layout(r).exchange + b * InputBatchStride;
+            const auto ws = exchange.workspace(r, b);
             in_phases[r].send_count = static_cast<uint32_t>(in_sends[r].size());
             const size_t needed = sizeof(InputPhase) + in_sends[r].size() * sizeof(StridedSend);
-            if (needed > InputBatchStride - InputPlanOff)
-                throw std::invalid_argument("C2 input phase exceeds capacity");
+            if (needed > ReduceTblOff - InputPlanOff) throw std::invalid_argument("C2 input phase exceeds capacity");
             auto *dst_ptr = reinterpret_cast<uint8_t *>(ws + InputPlanOff);
             std::memcpy(dst_ptr, &in_phases[r], sizeof(InputPhase));
             if (!in_sends[r].empty())
@@ -634,7 +606,7 @@ inline void submit_direct(
         auto &sender = blocks[next_block++];
         const unsigned count = static_cast<unsigned>(ext_sends[sc].size());
         views[next_block - 1].bind_sender(sender, receive_plans[sc], ext_src_views[sc], receive_slots[sc], count);
-        sender.add_scalar(uint64_t(Blocks), uint64_t(sc & 0xffu) << 32, uint64_t(count));
+        sender.add_scalar(uint64_t(Blocks), uint64_t(sc) | (uint64_t(count) << 32));
         for (unsigned i = 0; i < MaxExtSends; ++i) {
             if (i < count) {
                 const auto &s = ext_sends[sc][i];
@@ -651,7 +623,6 @@ inline void submit_direct(
         launch.block_args.push_back(&sender);
     }
 
-    graph(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);

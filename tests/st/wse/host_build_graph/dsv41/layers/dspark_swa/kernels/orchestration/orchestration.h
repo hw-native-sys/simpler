@@ -13,9 +13,7 @@
 #include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
 #include "../../../../operators/hc_ffn/kernels/orchestration/orchestration.h"
 
-#include <map>
 #include <memory>
-#include <tuple>
 
 namespace dsv41::dspark_swa {
 using simpler::hbg::Tensor;
@@ -35,44 +33,21 @@ struct Layer {
     Placement ranks;
 };
 
-// Both cache branches and all three layers share group 4 for one graph.
-struct Groups {
-    std::map<unsigned, std::vector<wse::GroupMember>> definitions;
-    void operator()(unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
-        auto key = [](const auto &m) {
-            return std::make_tuple(m.core_id, m.pe_id);
-        };
-        if (canonical)
-            std::sort(members.begin(), members.end(), [&](auto &a, auto &b) {
-                return key(a) < key(b);
-            });
-        auto &prior = definitions[id];
-        if (!prior.empty() &&
-            std::equal(prior.begin(), prior.end(), members.begin(), members.end(), [&](auto &a, auto &b) {
-                return key(a) == key(b);
-            }))
-            return;
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("Draft group declaration failed");
-        prior = std::move(members);
-    }
-};
-
 struct Columns {
     unsigned window, hc, qr, slots, rotation;
 };
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate(const mla_prolog::Groups &graph, Layer &layer) {
+inline void orchestrate(Layer &layer) {
     auto &h = layer.history;
     mla_prolog::deliver_context(layer.c, layer.hist_dst, layer.history_workspace, layer.ranks);
 
-    window_qkv::project_kv(graph, h, layer.hist_dst);
-    window_qkv::compute(graph, h);
-    mla_prolog::orchestrate(graph, layer.front);
-    sparse_attn::orchestrate(graph, layer.fa);
-    hc_ffn::orchestrate_wo_hc(graph, layer.tail);
+    window_qkv::project_kv(h, layer.hist_dst);
+    window_qkv::compute(h);
+    mla_prolog::orchestrate(layer.front);
+    sparse_attn::orchestrate(layer.fa);
+    hc_ffn::orchestrate_wo_hc(layer.tail);
 }
 
 // ── Field Decoding ────────────────────
@@ -142,10 +117,6 @@ inline void decode_fields(
     q.valid_rows = 7;
     fa.swa = fa.draft = true;
     fa.cores = cores;
-    pack.local_packets = false;
-    pack.group = 0;
-    wo.group = 5;
-    hc.group = 6;
     constexpr auto bf = DataType::BFLOAT16, fp = DataType::FLOAT32, u32 = DataType::UINT32;
     const auto w = col.window, a = col.hc;
     for (unsigned o = 0; o < 120; ++o) {

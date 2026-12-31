@@ -14,7 +14,6 @@
 #include "intrinsic.h"
 #include <array>
 #include <wse/collective.h>
-#include <wse/group.h>
 #include <wse/pipe_sync.h>
 
 namespace {
@@ -70,9 +69,6 @@ extern "C" void kernel_entry(int64_t *args) {
     if (!broadcast && (fragments >> 16) < offsetof(PlanHeader, header_offset)) __builtin_trap();
     const auto &hdr = *reinterpret_cast<const PlanHeader *>(broadcast ? base : joined);
     if (broadcast != bool(hdr.n_ranks)) __builtin_trap();
-    auto group = wse::init_group(args, hdr.group);
-    pipe_sync();
-    group.sync();
     if (get_pe_id() == 0) {
         if (hdr.n_ranks) {
             const auto *plan = joined;
@@ -156,5 +152,4 @@ extern "C" void kernel_entry(int64_t *args) {
         }
     }
     pipe_sync();
-    group.sync();
 }

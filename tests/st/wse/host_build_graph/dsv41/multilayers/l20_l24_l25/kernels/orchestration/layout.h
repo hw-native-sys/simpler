@@ -18,7 +18,6 @@
 #include <map>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
 
 namespace dsv41::c1_chain {
 namespace variants {
@@ -46,7 +45,6 @@ struct Deployment {
     std::array<unsigned, 40> kv;
     std::array<unsigned, 64> pack;
     std::array<unsigned, 120> wo_input, wo_projection, hc_ffn, gate, ffn;
-    unsigned projection_group, hc_group;
 };
 struct Column {
     const char *name;

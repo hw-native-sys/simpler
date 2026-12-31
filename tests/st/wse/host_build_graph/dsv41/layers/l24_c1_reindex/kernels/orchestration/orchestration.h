@@ -31,25 +31,25 @@ struct Fields {
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate(const c1::Groups &graph, Fields &fields) {
+inline void orchestrate(Fields &fields) {
     auto &[front, index, scan, fa, tail] = fields;
     index.qr = mla_prolog::bind_qr(front, index.query_cores);
     fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
-    mla_prolog::orchestrate_norm(graph, front);
-    mla_prolog::orchestrate_hidden(graph, front);
-    mla_prolog::orchestrate_kv(graph, front);
-    mla_prolog::orchestrate_update(graph, front);
+    mla_prolog::orchestrate_norm(front);
+    mla_prolog::orchestrate_hidden(front);
+    mla_prolog::orchestrate_kv(front);
+    mla_prolog::orchestrate_update(front);
 
-    indexer_qw::orchestrate_with_query(graph, front, index);
+    indexer_qw::orchestrate_with_query(front, index);
 
     // K138 waits for the cache and Post while FA also needs Gather and the private window.
     scan.scan_q = index.scan_q;
     scan.scan_w = index.scan_w;
-    retrieval::orchestrate(graph, scan);
+    retrieval::orchestrate(scan);
     fa.headers = scan.headers;
     fa.window = front.window;
-    sparse_attn::orchestrate(graph, fa);
-    ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
+    sparse_attn::orchestrate(fa);
+    ffn::orchestrate_tail(tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 
 // ── Field Decoding ────────────────────

@@ -32,13 +32,13 @@ ranks append 48 rows of 256 B codes followed by 48 rows of 8 B scales.
 
 ## Execution
 
-K104 uses 80 synchronous blocks with four PEs each and group 3. T0 is
+K104 uses 80 synchronous blocks with four PEs each. T0 is
 the writable work slice, T1 the independent BF16[8,4,64] first.x input,
 T2 the read-only directory, T3 the writable first 4096 bytes of HCQA.work,
 and T4 the mask. Lookup ranks read the six hash fields in T5 through T10
 and the full local model in T11. Other ranks read six consecutive
 327680 B code slices in T5 through T10 and the scales and Gate in T11.
-The three scalars are group, rank and zero for observe.
+The two scalars are rank and zero for observe.
 
 | Ranks | Model bytes | Work bytes | Directory offset | Total workspace bytes |
 | ----- | ----------: | ---------: | ---------------: | --------------------: |
@@ -57,7 +57,7 @@ residual. The batch keeps that slice live through terminal readback.
 
 An active request binds five 80-rank columns in order. They hold input x,
 updated y, model, workspace and mask. The six four-rank columns follow.
-The group and observation switch precede ten physical placement words.
+The observation switch precedes ten physical placement words.
 All-masked input passes through without K104 or a submission.
 
 Observation adds 5120 bytes per core for KV, and rank zero also stores

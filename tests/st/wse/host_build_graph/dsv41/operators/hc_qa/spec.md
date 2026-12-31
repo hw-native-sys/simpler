@@ -4,7 +4,7 @@ The independent program uses `build` and `prepare`. One submission binds
 80 writable frames followed by 80 read-only model records, 80 x shards and
 80 pre_mix copies. Each column uses rank order. Rank r runs on local core
 floor(r/4) in region r%4 unless the supplied placement maps that owner elsewhere.
-The 13 scalar words hold the group, RMS epsilon bits, resident mask and ten
+The 12 scalar words hold RMS epsilon bits, resident mask and ten
 packed core words. The batch owns allocations through wait and readback.
 Borrowed operands must remain live until the last reader finishes.
 
@@ -47,10 +47,10 @@ view, with its temporary area at 83968. K1 binds [6272,215040) starting at the
 statistics, leaving Norm available to independent readers. Its temporary area
 starts at 81792 within this view. All blocks use the same dtype in each slot.
 
-K201 synchronizes the 80 ranks before its four PEs clear the local arrival and
-target words starting at 71744. A second group barrier publishes the reset before
-any input exchange, Gather or Broadcast. The plans and ready flag persist
-across replays. K201 and K1 share counters for 41 rounds per launch.
+During each graph build the Host clears the arrival and target words
+starting at offset 71744 on all 80 Cores before submitting K201. The plans
+and ready flag persist across replays. K201 and K1 share the same counters
+for 41 rounds per launch. K1 continues from the targets left by K201.
 
 K201 gathers and broadcasts eight FP32 rows at 6272. The 1024-byte
 workspace contains 26 values per 32-float row (832 bytes of statistics)

@@ -8,8 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include <algorithm>
-#include <tuple>
 
 #include "../../../operators/hc_ffn/kernels/orchestration/orchestration.h"
 
@@ -23,25 +21,15 @@ void decode_resident(const ChipTaskArgs &args, hc_ffn::WoHcStages &stages);
 // ── Program Entries ───────────────────
 
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 976 + 115};
+    return {.expected_arg_count = 976 + 111};
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     using namespace dsv41;
-    if (args.tensor_count() != 976 || args.scalar_count() != 115) throw std::invalid_argument("WO/HC field count");
+    if (args.tensor_count() != 976 || args.scalar_count() != 111) throw std::invalid_argument("WO/HC field count");
     hc_ffn::WoHcStages stages;
     decode_resident(args, stages);
-    // Pack, projection and HC each declare one distinct group (6, 7 and 0).
-    auto graph = [](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical) {
-            std::sort(members.begin(), members.end(), [](const auto &a, const auto &b) {
-                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-            });
-        }
-        if (!rt_is_fatal()) rt_define_wse_group(id, std::move(members));
-        if (rt_is_fatal()) throw std::runtime_error("WO/HC group declaration failed");
-    };
-    hc_ffn::orchestrate_wo_hc(graph, stages);
+    hc_ffn::orchestrate_wo_hc(stages);
 }
 
 // ── Argument Decoding ─────────────────
@@ -51,28 +39,24 @@ namespace {
 void decode_resident(const ChipTaskArgs &args, hc_ffn::WoHcStages &stages) {
     auto &[pack, wo, hc] = stages;
 
-    pack.group = args.scalar<unsigned>(0);
-    pack.remote_mask = args.scalar<uint64_t>(3);
-    if (args.scalar<unsigned>(1) || args.scalar<unsigned>(2))
-        throw std::invalid_argument("resident case requires preloaded heads");
+    pack.remote_mask = args.scalar<uint64_t>(1);
+    if (args.scalar<unsigned>(0)) throw std::invalid_argument("resident case requires preloaded heads");
     for (unsigned i = 0; i < 64; ++i) {
-        pack.cores[i] = (args.scalar<uint64_t>(4 + i / 8) >> (8 * (i % 8))) & 255;
+        pack.cores[i] = (args.scalar<uint64_t>(2 + i / 8) >> (8 * (i % 8))) & 255;
         pack.io[i] = args.tensor(i).ref();
         pack.workspace[i] = args.tensor(64 + i).ref();
         pack.rotation[i] = args.tensor(128 + i).ref();
     }
-    wo.group = args.scalar<unsigned>(12);
-    wo.exchange = args.scalar<unsigned>(13);
-    hc.group = args.scalar<unsigned>(34);
+    wo.exchange = args.scalar<unsigned>(10);
     unsigned selected = 0;
     for (unsigned r = 0; r < 80; ++r) {
-        wo.cores[r] = (args.scalar<uint64_t>(24 + r / 8) >> (8 * (r % 8))) & 255;
+        wo.cores[r] = (args.scalar<uint64_t>(21 + r / 8) >> (8 * (r % 8))) & 255;
         wo.arenas[r] = args.tensor(192 + r).ref();
         wo.attention[r] = args.tensor(272 + r).ref();
         wo.projection[r] = 64;
-        if ((args.scalar<uint64_t>(14 + r / 64) >> (r % 64)) & 1u) {
+        if ((args.scalar<uint64_t>(11 + r / 64) >> (r % 64)) & 1u) {
             if (selected >= 64) throw std::invalid_argument("excess WO projection");
-            unsigned rank = (args.scalar<uint64_t>(16 + selected / 8) >> (8 * (selected % 8))) & 255u;
+            unsigned rank = (args.scalar<uint64_t>(13 + selected / 8) >> (8 * (selected % 8))) & 255u;
             if (rank >= 64) throw std::invalid_argument("invalid WO rank");
             wo.projection[r] = rank;
             const auto &io = pack.io[16 * ((rank % 32) / 8) + 8 * (rank / 32) + rank % 8];
@@ -91,7 +75,7 @@ void decode_resident(const ChipTaskArgs &args, hc_ffn::WoHcStages &stages) {
         hc.results.post_z[r] = args.tensor(736 + r).ref();
         hc.results.xffn[r] = args.tensor(816 + r).ref();
         hc.results.ffn_coeff[r] = args.tensor(896 + r).ref();
-        hc.placement[r] = args.scalar<uint64_t>(35 + r);
+        hc.placement[r] = args.scalar<uint64_t>(31 + r);
     }
     if (selected != 64) throw std::invalid_argument("missing WO projection");
 }

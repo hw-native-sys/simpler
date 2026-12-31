@@ -2,8 +2,7 @@
 
 ## Shared layer tail
 
-The layer selects local expert outputs, pack cores and communication
-groups. It allocates model and workspace segments using `tail_plan` in
+The layer selects local expert outputs and pack cores. It allocates model and workspace segments using `tail_plan` in
 WO/HC then Gate/expert order. `local_tail_children` selects the matching
 kernel variants. `prepare_tail` reserves both sets of fields in the layer
 batch. Full binds before allocating the segments. Reuse allocates first.
@@ -16,8 +15,7 @@ and readback. A layer that publishes an activation supplies its output views
 to `orchestrate_combine`. Combine reads Gate selections, packed expert rows,
 HC post_z and coefficients, and the remote EP inputs.
 The three-layer and backbone entries bind the rows from
-`tail_graph_fields` with `bind_graph`. The group callback belongs to
-the enclosing entry. Kernel IDs select the compiled WO, Gate and expert
+`tail_graph_fields` with `bind_graph`. Kernel IDs select the compiled WO, Gate and expert
 variants before submission.
 
 ## Program boundaries
@@ -25,20 +23,19 @@ variants before submission.
 `preset_experts_entry` runs the standard expert projection with preloaded
 inputs. Its 440 roots are 120 independent model records, 120 workspaces,
 108 Up activation records, 88 records containing the additional Down counts
-and four result buffers. The 17 Scalars encode 15 words of physical Core
-IDs, the M8-aligned capacity and the dispatch Group ID. Each Up record contains the local codes,
+and four result buffers. The 16 Scalars encode 15 words of physical Core
+IDs and the M8-aligned capacity. Each Up record contains the local codes,
 scales and count. Each count record covers only the other Down roles
 on its Core.
 
 `resident_experts_entry` consumes the 108 original dispatch records from
 a completed Gate call. Its 352 roots contain 120 models, 120 independent
-workspaces, 108 read-only Gate records and four result buffers. The last
-of 16 Scalars selects the Group. The producer retains all dispatch
+workspaces, 108 read-only Gate records and four result buffers. The 15 Scalars encode the Core placement. The producer retains all dispatch
 allocations until the reader completes. Each expert first uses an eligible
 replica on its own Core, then the first eligible replica in the expert group.
 The 120 expert owners cover the whole die, so every dispatch source is an
-owner and transfers stay inside the group. All receivers wait for their
-byte counters before the internal exchange.
+owner. Each receiver waits for the bytes assigned to it in the internal
+AllToAllV plan before using the counts and activations.
 
 `expert_fields_entry` runs Gate and the standard or compensated experts
 in one graph. The local endpoint accepts 450 roots. The first 320 are
@@ -107,14 +104,13 @@ one PE per expert reads the Gate origin map once and packs the eight local
 rows in token order.
 
 When a layer publishes its output, K136 follows K244 in the same graph.
-K244 drains the packed Down writes and synchronizes across all 120 Cores
-before returning. The 80 hidden owners execute K136 in interleaved region order. Additional
+K244 drains the packed Down writes before returning. The 80 hidden owners execute K136 in interleaved region order. Additional
 source Cores participate only in delivery. Each main Block binds a 32 KiB
 communication workspace, 1024-byte shared landing, 4096-byte x output,
-128-byte pre_mix output and eight actual input slices. Its 16 Scalars
+128-byte pre_mix output and eight actual input slices. Its 15 Scalars
 include the local slot or receive offset for each operand. Each external
 sender binds twelve read-only slices and the six ordered descriptor pairs
-in its 16 Scalars. Each unused descriptor pair is zero.
+in its 15 Scalars. Each unused descriptor pair is zero.
 
 In receiver rank order, the plan issues that rank’s three routed slots
 before shared transfers. A shared shard in the receiver group sends the
@@ -144,13 +140,18 @@ Each transfer retains the destination token offset.
 Host EP returns occupy 3072 bytes per Core. The last input is split at
 384-byte token boundaries so every main Block has eight real inputs.
 The published outputs are contiguous BF16 `x[8,4,64]` and FP32 `pre_mix[8,4]` on each
-of the 80 hidden owners. K136 joins the dense HC QA Group once at exit,
-after draining those writes.
+of the 80 hidden owners. K136 drains those writes before returning.
 
-The four H `allgather` + `broadcast` exchanges read immutable Up shards and write separate expert fields.
-Together they cover all 480 PEs, as do the four Down `gather` publications. Each set of
-transfers shares one ready barrier and one completion barrier on the 120-Core
-Group. The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16
+Each routed broadcast can arrive independently. The first two receive
+windows use the space for the next slots' unpacked codes and scales, plus
+48 bytes per row for padding. PE 0 consumes them in order. The third slot
+and shared expert use their own receive window. On each gather root the Up
+exchange occupies the unfilled output while Down shards arrive in scratch.
+Each routed gather swaps its root with rank zero, then interleaves the two
+halves of the rank list. The second half occupies leaf positions. Each Core
+reserves the sum of its relay subtrees across slots. A permutation restores
+the output column order.
+The root Core's four PEs take turns zeroing tail rows with a 16×16 BF16
 zero Tile in M16 layout (512 B). The standalone test reads complete H views on
 the first 20 Up Cores of each expert for comparison with the exact reference.
 

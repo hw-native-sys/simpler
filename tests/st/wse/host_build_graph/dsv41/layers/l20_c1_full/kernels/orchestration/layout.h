@@ -11,18 +11,13 @@
 #pragma once
 
 #include "orchestration_api.h"
-#include <algorithm>
 #include <array>
-#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string_view>
-#include <tuple>
 #include <vector>
 
 namespace dsv41::c1 {
-
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct History {
     const Tensor &pool, &main_pages;
@@ -31,31 +26,6 @@ struct History {
 
     Tensor pages(unsigned start) const { return main_pages.slice(0, 0, 4 * ((start + 128) / 128)); }
 };
-
-// The group history belongs to one entry. Ordered and canonical memberships remain distinct.
-inline void define_group(
-    std::map<uint32_t, std::vector<wse::GroupMember>> &groups, uint32_t id, std::vector<wse::GroupMember> members,
-    bool canonical
-) {
-    auto key = [](const auto &e) {
-        return std::make_tuple(e.core_id, e.pe_id);
-    };
-    if (canonical)
-        std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
-            return key(a) < key(b);
-        });
-    const auto prior = groups.find(id);
-    if (prior != groups.end() && std::equal(
-                                     members.begin(), members.end(), prior->second.begin(), prior->second.end(),
-                                     [&](const auto &a, const auto &b) {
-                                         return key(a) == key(b);
-                                     }
-                                 ))
-        return;
-    rt_define_wse_group(id, members);
-    if (rt_is_fatal()) throw std::runtime_error("C1 group declaration failed");
-    groups[id] = std::move(members);
-}
 
 inline constexpr unsigned Workspace = 80, Pool = 360, OutputChain = 801, Models = 1521, Experts = 1641, Index = 1771;
 

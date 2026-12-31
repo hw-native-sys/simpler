@@ -53,7 +53,7 @@ def _check_direct_inputs(worker, binding, inputs, placement):
         token, local = divmod(block, 10)
         half, lane = divmod(local, 5)
         core = physical_core_id(FA_GROUPS[2 * token + half][lane], placement)
-        assert (int(args.scalar(1 + block // 8)) >> (8 * (block % 8))) & 255 == core
+        assert (int(args.scalar(block // 8)) >> (8 * (block % 8))) & 255 == core
         base = worker.device_memory().get_base_addr(coreid=core)
 
         def operand(index, dtype):
@@ -132,8 +132,7 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, monkeypatch):
         assert {job["task"] for row in calendar["cores"] for job in row} == {0}
         active = [core for core, row in enumerate(calendar["cores"]) if row]
         assert active == sorted(physical_core_id(owner, cores) for row in FA_GROUPS for owner in row)
-        assert len(active) == 80 and len(calendar["groups"]) == 16
-        assert all(group["scope"] == "local" for group in calendar["groups"])
+        assert len(active) == 80 and not calendar["groups"]
         binding["batch"].close()
 
 

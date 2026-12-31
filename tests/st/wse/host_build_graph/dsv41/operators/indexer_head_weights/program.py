@@ -58,7 +58,7 @@ def build_core(platform="wsesim", *, build_dir, pto_isa_root=None):
     source = Path(__file__).parent / "kernels/incore/t131_indexer_weights.cpp"
     compiler = KernelCompiler(platform)
     return CoreCallable.build(
-        signature=[D.IN, D.IN] + [D.INOUT] * 6 + [D.SCALAR] * 2,
+        signature=[D.IN, D.IN] + [D.INOUT] * 6 + [D.SCALAR] * 1,
         binary=compiler.compile_incore(
             str(source),
             core_type="",
@@ -111,7 +111,7 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, upstream=None):
     return binding
 
 
-def prepare_in_graph(worker, inputs, *, batch, device_ids, placement=None, norm_operands=None, group_id=3):
+def prepare_in_graph(worker, inputs, *, batch, device_ids, placement=None, norm_operands=None):
     projection = inputs["mode"] == "projection_pipeline"
     if (
         batch.worker is not worker
@@ -125,8 +125,8 @@ def prepare_in_graph(worker, inputs, *, batch, device_ids, placement=None, norm_
         raise ValueError("Conflicting weights inputs")
     _require_norm(batch, device_ids, norm_operands, projection)
     kernel = inputs.get("kernel_id", 0)
-    if not 0 <= kernel <= 0x7FFFFFFF or not 0 <= group_id < 8:
-        raise ValueError("Invalid weights kernel or group")
+    if not 0 <= kernel <= 0x7FFFFFFF:
+        raise ValueError("Invalid weights kernel")
     body = TaskArgs()
     work = []
     sources = []
@@ -155,7 +155,6 @@ def prepare_in_graph(worker, inputs, *, batch, device_ids, placement=None, norm_
         moves,
         device_ids=device_ids,
         kernel=inputs.get("gather_kernel_id", 1),
-        group=4,
         destinations=tuple(sources),
         dtype=DataType.BFLOAT16,
     )
@@ -167,7 +166,7 @@ def prepare_in_graph(worker, inputs, *, batch, device_ids, placement=None, norm_
         for i in range(task.tensor_count()):
             args.add_tensor(task.tensor(i), task.tag(i))
     args.add_scalar(int(exchange is not None))
-    for word in (kernel, group_id, home, int(projection)):
+    for word in (kernel, home, int(projection)):
         args.add_scalar(word)
     for i in range(0, 80, 8):
         args.add_scalar(int.from_bytes(bytes(cores[i : i + 8]), "little"))

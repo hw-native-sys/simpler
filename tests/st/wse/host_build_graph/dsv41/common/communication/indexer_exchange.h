@@ -23,7 +23,6 @@ inline constexpr uint32_t NotifyAreaBytes = 1280u;  // 160 * 8 B notify slots, 6
 
 struct alignas(64) PlanHeader {
     uint32_t fragments;
-    uint32_t group;
     uint32_t n_ranks;
     uint32_t send_pair_count;
     uint32_t recv_pair_count;
@@ -108,7 +107,7 @@ struct Record {
 };
 
 struct Exchange {
-    unsigned kernel, group, fields;
+    unsigned kernel, fields;
     std::vector<unsigned> cores;
     std::vector<Tensor> frames;
     std::vector<Record> records;
@@ -149,18 +148,16 @@ inline Exchange decode(
         if (tensor >= unsigned(args.tensor_count())) throw std::invalid_argument("missing exchange tensor");
         return args.tensor(tensor++).ref();
     };
-    const auto kernel = word(), group = word(), fields = word(), count = word();
+    const auto kernel = word(), fields = word(), count = word();
     const auto sources = word(), destinations = word(), receivers = word();
     constexpr unsigned Cores = 120;
-    if (kernel > INT32_MAX || group >= WSE_GROUP_COUNT || (fields != 2 && fields != 3) || !count || count > Cores ||
-        !sources || !destinations || !receivers || receivers > count || sources > UINT32_MAX ||
-        destinations > UINT32_MAX)
+    if (kernel > INT32_MAX || (fields != 2 && fields != 3) || !count || count > Cores || !sources || !destinations ||
+        !receivers || receivers > count || sources > UINT32_MAX || destinations > UINT32_MAX)
         throw std::invalid_argument("invalid Indexer exchange placement");
     Exchange result{};
     result.reads.resize(count);
     result.writes.resize(count);
     result.kernel = kernel;
-    result.group = group;
     result.fields = fields;
     uint64_t packed = 0;
     unsigned index = 0;
@@ -172,7 +169,7 @@ inline Exchange decode(
         return core;
     };
 
-    // Synchronization also includes ranks without a local read or write.
+    // The placement includes ranks without a local read or write.
     std::array<int, Cores> ranks;
     ranks.fill(-1);
     for (unsigned i = 0; i < count; ++i) {
@@ -546,24 +543,20 @@ inline void append_segments(
 }
 
 inline Launch prepare(Exchange &exchange, unsigned slots, const std::vector<bool> &consumed = {}) {
-    const auto kernel = exchange.kernel, group = exchange.group, fields = exchange.fields;
+    const auto kernel = exchange.kernel, fields = exchange.fields;
     const auto &cores = exchange.cores;
     const auto &records = exchange.records;
     auto &frames = exchange.frames;
     const unsigned count = cores.size();
-    std::vector<wse::GroupMember> members;
     Launch task(kernel, count);
     auto &blocks = task.blocks;
     std::vector<uint8_t *> plan_ptrs(count);
     std::vector<uint32_t> notify_base_offs(count), ws_offs(count), caps(count), notify_caps(count, NotifyAreaBytes);
     auto &launch = task.launch;
-    launch.group_ids = {group};
 
     // Each member owns 160 counters followed by its header and ordered copy plan.
     for (unsigned i = 0; i < count; ++i) {
         const auto core = cores[i];
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         auto &ws = frames[i];
 
         const auto base = ws.buffer.addr + ws.start_offset;
@@ -704,7 +697,6 @@ inline Launch prepare(Exchange &exchange, unsigned slots, const std::vector<bool
         auto &op = task.operands[r];
         auto &ws = frames[r];
         auto &hdr = *reinterpret_cast<PlanHeader *>(plan_ptrs[r] - sizeof(PlanHeader));
-        hdr.group = group;
         hdr.header_offset = notify_base_offs[r] + NotifyAreaBytes;
         const unsigned plan = NotifyAreaBytes + sizeof(PlanHeader);
         if (hdr.n_ranks) {
@@ -761,13 +753,11 @@ inline Launch prepare(Exchange &exchange, unsigned slots, const std::vector<bool
         op.bind(blocks[r]);
     }
 
-    rt_define_wse_group(group, members);
-    if (rt_is_fatal()) throw std::runtime_error("Indexer group declaration failed");
     task.sync_start = count > 1;
     return task;
 }
 
-// The final group barrier covers all copies before downstream readers can run.
+// TensorMap orders downstream readers after all copies in this task.
 inline void submit(
     const ChipTaskArgs &args, unsigned &tensor, unsigned &scalar, const std::vector<Tensor> &sources = {},
     const std::vector<Tensor> &destinations = {}, unsigned slots = 12

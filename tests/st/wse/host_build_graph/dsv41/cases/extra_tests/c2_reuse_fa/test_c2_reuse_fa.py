@@ -83,36 +83,19 @@ def test_c2_reuse_rebind(tmp_path, st_platform, st_device_ids, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("extra_head", (False, True), ids=("eight-cross-groups", "nine-cross-groups"))
-def test_c2_group_budget(extra_head, tmp_path, st_platform, st_device_ids, monkeypatch):
+def test_c2_cross_region_attention(tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     inputs = golden.make_inputs("full_640")
     placement = [physical_core_id(owner) for owner in range(CORES)]
-    # Rotating lane 1 across regions for 4 tokens creates 4 crossing cache-pair Groups
-    # and 4 crossing five-Core head Groups (8 cross-region slots total).
+    # Rotate cache peers across regions and move one additional head to a spare Core.
     owners = [FA_GROUPS[2 * token + 1][1] for token in range(4)]
     cores = [placement[owner] for owner in owners]
     for owner, core in zip(owners, cores[2:] + cores[:2], strict=True):
         placement[owner] = core
-    if extra_head:
-        # Moving lane 0 of token 4 half 1 to region 0 adds a 5th crossing head Group without
-        # touching its cache-pair Group (9 cross-region slots total). The 120-Core die has no
-        # spare Core, so trade places with an owner outside every FA Group.
-        spare = next(owner for owner in range(30) if all(owner not in group for group in FA_GROUPS))
-        placement[FA_GROUPS[9][0]], placement[spare] = placement[spare], placement[FA_GROUPS[9][0]]
+    spare = next(owner for owner in range(30) if all(owner not in group for group in FA_GROUPS))
+    placement[FA_GROUPS[9][0]], placement[spare] = placement[spare], placement[FA_GROUPS[9][0]]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
-        if extra_head:
-
-            def reject(*args, **kwargs):
-                pytest.fail("K134 uploaded or submitted before checking its Groups")
-
-            monkeypatch.setattr(worker, "copy_to", reject)
-            monkeypatch.setattr(worker, "_submit_locked", reject)
-            with pytest.raises(ValueError, match="K134 needs 9 cross-region Group slots, capacity 8"):
-                attention.prepare(worker, inputs, placement=placement, c2_reuse_mla=True)
-            assert not worker._fixed_allocations
-            return
         binding = attention.prepare(worker, inputs, placement=placement, c2_reuse_mla=True)
         handle = worker.register(attention.build_device(binding, tmp_path / "build"))
         try:

@@ -14,11 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
-    _check_packed_down,
-    _ffn_group_round_count,
-)
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, physical_core_id
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import _bounds, _ordered
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.test_l20_l24_l25 import (
     check_combine_reservation,
     check_combine_row,
@@ -80,20 +76,10 @@ def test_combine_only_reserves_required_fields(layers, scratch):
         check_combine_reservation(11, layers, [*prefix[:-1], (20, "combine", 11, False, 32640), stage], end - 128)
 
 
-def test_combine_rejects_missing_packed_down_sync():
-    devices = (0,)
-    cores = tuple(physical_core_id(owner) for owner in range(CORES))
-    members = [(device, core, pe) for device in devices for core in cores for pe in range(4)]
-    expected = _ffn_group_round_count(True)
-    rounds = []
-    for epoch in range(14, 14 + expected):
-        arrivals = {
-            rank: dict(device_id=device, core_id=core, pe_id=pe, epoch=epoch, monotonic_ns=epoch * 1000 + rank)
-            for rank, (device, core, pe) in enumerate(members)
-        }
-        rounds.append(dict(arrivals=arrivals, last=arrivals[len(members) - 1]))
-
-    first_combine = (14 + expected) * 1000
-    _check_packed_down(rounds, devices, keep_down_shards=True, first_combine=first_combine)
-    with pytest.raises(AssertionError, match=f"K244 expected {expected} complete Group rounds, got {expected - 1}"):
-        _check_packed_down(rounds[:-1], devices, keep_down_shards=True, first_combine=first_combine)
+def test_combine_waits_for_the_last_packed_down_writer():
+    writers = [({"monotonic_ns": 1}, {"monotonic_ns": end}) for end in (8, 5)]
+    readers = [({"monotonic_ns": start}, {"monotonic_ns": 12}) for start in (10, 8)]
+    _ordered([(244, _bounds(writers)), (136, _bounds(readers))])
+    readers[1][0]["monotonic_ns"] = 7
+    with pytest.raises(AssertionError, match="136 began before all 244 PEs returned"):
+        _ordered([(244, _bounds(writers)), (136, _bounds(readers))])

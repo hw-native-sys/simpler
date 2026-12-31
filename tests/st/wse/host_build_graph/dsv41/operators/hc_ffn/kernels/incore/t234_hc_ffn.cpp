@@ -409,15 +409,15 @@ uint8_t *operand_pointer(int64_t value) {
 }  // namespace
 extern "C" void kernel_entry(int64_t *args) {
     using namespace mhc_ref;
-    const unsigned rank = args[8], id = args[9], pe = get_pe_id();
-    const uint64_t word = static_cast<uint64_t>(args[10]);
-    const unsigned mask = static_cast<unsigned>(word & 15u);
+    const unsigned rank = args[8], pe = get_pe_id();
+    const uint64_t word = static_cast<uint64_t>(args[9]);
+    const unsigned mask = static_cast<unsigned>(word & 7u);
     const unsigned send_count = static_cast<unsigned>((word >> 8) & 0xffu);
     const uint32_t local_core = static_cast<uint32_t>((word >> 16) & 0xffu);
     auto push_sends = [&]() {
         for (unsigned i = 0; i < send_count; ++i) {
-            const uint64_t w0 = static_cast<uint64_t>(args[11 + 2 * i]);
-            const uint64_t w1 = static_cast<uint64_t>(args[12 + 2 * i]);
+            const uint64_t w0 = static_cast<uint64_t>(args[10 + 2 * i]);
+            const uint64_t w1 = static_cast<uint64_t>(args[11 + 2 * i]);
             const uint32_t src_off = static_cast<uint32_t>(w0);
             const uint32_t dst_off = static_cast<uint32_t>(w0 >> 32);
             const uint32_t notify_off = static_cast<uint32_t>(w1);
@@ -436,12 +436,8 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *io = operand_pointer(args[0]);
     auto *arena = operand_pointer(args[1]);
     operator_linx::invoke(args, [&] {
-        auto group = wse::init_group(args, id);
         auto block = wse::init_block_group(args);
-        pipe_sync();
-        // Every producer Device reaches this Group after its incoming tasks.
-        group.sync();
-        if (mask & 8u) {
+        if (mask || send_count) {
             if (!pe) {
                 push_sends();
                 const auto *src_cores = reinterpret_cast<const uint32_t *>(arena + layout::EXCHANGE + 32);
@@ -463,8 +459,6 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *residual = reinterpret_cast<BF *>(activation(0));
         auto *attention = reinterpret_cast<BF *>(activation(1));
         auto *coeff = reinterpret_cast<float *>(activation(2));
-        pipe_sync();
-        group.sync();
         auto *work = reinterpret_cast<float *>(arena + layout::WORK);
         auto *statistics = reinterpret_cast<float *>(arena + layout::STATISTICS);
         post_and_mix_ffn(

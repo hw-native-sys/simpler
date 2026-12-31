@@ -186,30 +186,29 @@ def check_attention_tasks(graph, kernels, rounds, device, *, valid_rows, placeme
     for begin, end in kernels.values():
         assert endpoint(begin) == endpoint(end)
         intervals[str(begin["task_id"])].append((begin, end))
-    by_task = defaultdict(list)
-    for barrier in rounds:
-        assert barrier["complete"]
-        by_task[str(barrier["arrivals"][0]["task_id"])].append(barrier)
+    task_barrier.check_local_barriers(rounds)
+    dense = tuple(placement[interleaved_owner(i)] for i in range(80))
+    kv = tuple(placement[interleaved_owner(i)] for i in range(80, 120))
+    attention = tuple(placement[owner] for team in FA_GROUPS for owner in team)
+    owners = {
+        201: dense,
+        229: placement,
+        18: kv,
+        1: dense,
+        226: dense,
+        216: placement,
+        221: placement,
+        26: dense[:64],
+        101: dense,
+        234: dense,
+        134: attention,
+    }
     edges = {(str(e["pred"]), str(e["succ"])) for e in graph["edges"]}
 
     def ordered(*chain):
         assert set(pairwise(chain)) <= edges, (chain, edges)
         task_barrier._ordered([(tid, task_barrier._bounds(intervals[tid])) for tid in chain])
 
-    dense = tuple(placement[interleaved_owner(i)] for i in range(80))
-    kv = tuple(placement[interleaved_owner(i)] for i in range(80, 120))
-    groups = {
-        201: (1, dense, 2),  # Retire the preceding launch and publish the counter reset.
-        229: (4, placement, 2),
-        18: (7, kv, 1),
-        1: (1, dense, 1),
-        226: (1, dense, 2),
-        216: (4, placement, 3),
-        221: (4, placement, 7),
-        26: (0, dense[:64], 1),
-        101: (5, dense, 2),
-        234: (6, dense, 2),
-    }
     for start in starts:
         assert tuple(roles[start : start + len(order)]) == order
         stage = ids[start : start + len(order)]
@@ -230,27 +229,9 @@ def check_attention_tasks(graph, kernels, rounds, device, *, valid_rows, placeme
             assert len(runs) == 4 * tasks[start + i]["block_num"] == len({endpoint(a) for a, _ in runs})
             if role == 231:
                 assert all(a["core_id"] == placement[interleaved_owner(a["block_idx"])] for a, _ in runs)
-            selected = []
-            for barrier in by_task[tid]:
-                arrivals = tuple(barrier["arrivals"].values())
-                first = arrivals[0]
-                assert {str(a["task_id"]) for a in arrivals} == {tid}
-                members = {endpoint(a) for a in arrivals}
-                if first["kind"] == "block":
-                    assert members == task_barrier._members((device,), (first["core_id"],))
-                if first["kind"] != "group":
-                    continue
-                if role == 134:
-                    assert first["group_id"] in {2, *range(32, 48)}
-                else:
-                    assert first["group_id"] == groups[role][0]
-                    assert members == task_barrier._members((device,), groups[role][1])
-                selected.append(barrier)
-            if role == 134:
-                cores = tuple(tuple(placement[owner] for owner in team) for team in FA_GROUPS)
-                task_barrier._check_paged_attention(selected, (device,), cores)
-            elif role in groups:
-                assert len(selected) == groups[role][2], (tid, role, len(selected))
+            if role in owners:
+                actual = {endpoint(begin) for begin, _ in runs}
+                assert task_barrier._members((device,), owners[role]) <= actual, (tid, role)
 
 
 def check_moe(folder, device, *, cores=None):

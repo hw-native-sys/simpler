@@ -13,13 +13,6 @@
 #include "../../../../../operators/c2_compressor/kernels/orchestration/orchestration.h"
 #include "../../../../../operators/indexer_qw/kernels/orchestration/orchestration.h"
 #include "../../../../../operators/retrieval/kernels/orchestration/orchestration.h"
-#include <map>
-#include <tuple>
-// ── Entry Contracts ───────────────────
-namespace {
-using Members = std::vector<wse::GroupMember>;
-auto location(const wse::GroupMember &ep) { return std::tie(ep.core_id, ep.pe_id); }
-}  // namespace
 
 // ── Program Entries ───────────────────
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &root) {
@@ -34,37 +27,18 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const unsigned rows = root.scalar<unsigned>(0), batches = root.scalar<unsigned>(1);
     const bool compressed = root.scalar<unsigned>(2), scan = root.scalar<unsigned>(3);
     if ((rows != 4 && rows != 8) || !batches || batches > 2) throw std::invalid_argument("invalid cache chain");
-    // Reused groups retain their declared order unless the leaf requests canonical membership.
-    std::map<uint32_t, Members> groups;
-    auto graph = [&](uint32_t id, Members members, bool canonical) {
-        if (canonical)
-            std::sort(members.begin(), members.end(), [](auto &a, auto &b) {
-                return location(a) < location(b);
-            });
-        auto previous = groups.find(id);
-        if (previous != groups.end() &&
-            std::equal(
-                members.begin(), members.end(), previous->second.begin(), previous->second.end(), [](auto &a, auto &b) {
-                    return location(a) == location(b);
-                }
-            ))
-            return;
-        if (!rt_is_fatal()) rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("cache group declaration failed");
-        groups[id] = std::move(members);
-    };
 
     if (compressed) {
         // K.X is the only writable prefix. Row owners follow physical placement, not logical K rank.
         std::vector<simpler::hbg::Tensor> prefixes;
-        const unsigned header = rows == 8 ? 5 : 7;
-        const auto lo = root.scalar<uint64_t>(scalar + 3), hi = root.scalar<uint64_t>(scalar + 4);
+        const unsigned header = rows == 8 ? 4 : 6;
+        const auto lo = root.scalar<uint64_t>(scalar + 2), hi = root.scalar<uint64_t>(scalar + 3);
         unsigned first = tensor + 80 * (2 + batches) + 1;
         unsigned controls = scalar + header + 10 * (1 + batches);
         for (unsigned b = 0; b < batches; ++b) {
-            if (first + 24 > unsigned(root.tensor_count()) || controls + 10 > unsigned(root.scalar_count()))
+            if (first + 24 > unsigned(root.tensor_count()) || controls + 9 > unsigned(root.scalar_count()))
                 throw std::invalid_argument("missing K batch");
-            auto cores = root.scalar<uint64_t>(controls + 9);
+            auto cores = root.scalar<uint64_t>(controls + 8);
             for (unsigned rank = 0; rank < 80; ++rank) {
                 if (!((rank < 64 ? lo : hi) >> (rank % 64) & 1)) continue;
                 auto core = (root.scalar<uint64_t>(scalar + header + rank / 8) >> (8 * (rank % 8))) & 255;
@@ -75,20 +49,20 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                 const auto &x = root.tensor(first + 3 * i + 1).ref();
                 prefixes.push_back(x.slice(0, 0, rows));
             }
-            const bool direct = root.scalar<unsigned>(controls + 6);
+            const bool direct = root.scalar<unsigned>(controls + 5);
             first += 24 + (direct ? 0 : compressor_writeback::Writeback::Count);
-            controls += 10 + (direct ? 0 : compressor_writeback::Writeback::PageWords);
+            controls += 9 + (direct ? 0 : compressor_writeback::Writeback::PageWords);
         }
-        if (rows == 8) c1_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
-        else c2_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
+        if (rows == 8) c1_compressor::submit_direct(root, tensor, scalar, prefixes);
+        else c2_compressor::submit_direct(root, tensor, scalar, prefixes);
     }
     for (unsigned b = 0; b < batches; ++b) {
         indexer_k::CacheBatch batch{rows};
-        indexer_k::submit_pipeline(graph, root, tensor, scalar, &batch);
+        indexer_k::submit_pipeline(root, tensor, scalar, &batch);
         if (batch.in_place) continue;
         compressor_writeback::Writeback writeback;
         compressor_writeback::prepare_writeback(
-            writeback, graph, root, tensor, scalar, batch.records, replicas, rows, batch.first_row, batch.record_core
+            writeback, root, tensor, scalar, batch.records, replicas, rows, batch.first_row, batch.record_core
         );
         CoreTaskArgs publish;
         publish.launch_spec.set_block_num(writeback.launch.block_args.size());
@@ -99,7 +73,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     // Projection can run independently. Scan joins publication and Post.
     if (scan) {
         indexer_qw::IndexInputs index;
-        indexer_qw::orchestrate_host(graph, root, tensor, scalar, index);
+        indexer_qw::orchestrate_host(root, tensor, scalar, index);
         retrieval::ScanInputs search;
         const auto sites = root.scalar<uint64_t>(scalar + 3);
         for (unsigned i = 0; i < 8; ++i) {
@@ -119,7 +93,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
             search.scan_q[o] = index.scan_q[producer];
             search.scan_w[o] = index.scan_w[producer];
         }
-        retrieval::orchestrate(graph, search);
+        retrieval::orchestrate(search);
     }
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("extra cache fields");

@@ -10,10 +10,7 @@
  */
 
 #include "orchestration.h"
-#include <algorithm>
-#include <map>
 #include <memory>
-#include <tuple>
 
 // ── Entry Contracts ───────────────────
 
@@ -37,30 +34,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     const bool active = has_engram(root);
     auto fields = std::make_unique<Fields>();
     decode_layer(root, *fields, active);
-    // A domain can be reused only with the same ordered membership in this invocation.
-    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
-    const Groups graph = [&](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
-        const auto key = [](const auto &ep) {
-            return std::make_tuple(ep.core_id, ep.pe_id);
-        };
-        if (canonical)
-            std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
-                return key(a) < key(b);
-            });
-        const auto old = groups.find(id);
-        if (old != groups.end() && std::equal(
-                                       members.begin(), members.end(), old->second.begin(), old->second.end(),
-                                       [&](const auto &a, const auto &b) {
-                                           return key(a) == key(b);
-                                       }
-                                   ))
-            return;
-        if (!rt_is_fatal()) rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("SWA group definition failed");
-        groups[id] = std::move(members);
-    };
-
-    orchestrate(graph, *fields, active);
+    orchestrate(*fields, active);
 }
 
 // ── Argument Decoding ─────────────────
@@ -102,22 +76,15 @@ void decode_layer(const ChipTaskArgs &root, Fields &fields, bool active) {
     const bool remapped = !active && root.tensor(OutputChain + 144).ref().dtype == DataType::UINT8;
     mla_prolog::decode_fields(front, root, FrontColumns, mla_prolog::Swa, remapped);
     sparse_attn::decode_swa(fa, root, Attention, Lookup - Attention);
-    fa.publication = 1;
 
     tail.wo.pack_cores = front.pack_cores;
-    tail.wo.local_packets = false;
-    tail.wo.projection_group = 5;
-    tail.wo.hc_group = 6;
-    tail.experts.dispatch_group = 4;
     ffn::decode_tail(tail, root, OutputChain, Experts);
-    tail.experts.score_group = 3;
     if (remapped) ffn::remap_swa(tail);
     bind_segments(root, fields, active);
 
     // An active lookup publishes the residual into the HC frame before K201 reads it.
     if (active) {
         engram::decode_fields(lookup, root, Lookup);
-        lookup.group = 2;
         for (unsigned r = 0; r < 80; ++r) {
             lookup.x[r] = front.hc.x[r];
             lookup.y[r] = front.hc.frame[r].slice(0, 0, 4096);

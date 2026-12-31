@@ -15,16 +15,9 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
 }
 // ── Program Entries ───────────────────
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
-    const auto graph = [](uint32_t id, auto members, bool) {
-        std::sort(members.begin(), members.end(), [](auto a, auto b) {
-            return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-        });
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("W group failed");
-    };
     unsigned tensor = 0, scalar = 0;
     dsv41::indexer_qw::IndexInputs f{};
-    dsv41::indexer_qw::orchestrate_host(graph, root, tensor, scalar, f);
+    dsv41::indexer_qw::orchestrate_host(root, tensor, scalar, f);
     if (tensor != root.tensor_count() || scalar != root.scalar_count())
         throw std::invalid_argument("unexpected QW arguments");
 }

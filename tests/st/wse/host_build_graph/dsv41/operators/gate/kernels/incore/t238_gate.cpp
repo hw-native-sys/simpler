@@ -193,7 +193,7 @@ extern "C" void kernel_entry(int64_t *args) {
     // Slot 10 is a scalar in both signatures: two EP ranks or the published capacity of sixteen.
     const bool keep = args[10] == 16;
     const unsigned tensors = 9 + keep;
-    const unsigned cap = args[tensors], external = args[tensors + 1], ids = args[tensors + 4], pe = get_pe_id();
+    const unsigned cap = args[tensors], external = args[tensors + 1], pe = get_pe_id();
 
     const uint64_t word = args[tensors + 3];
     const unsigned score = (word >> 8) & 127, slot = (word >> 16) & 7, lane = (word >> 19) & 127;
@@ -245,11 +245,9 @@ extern "C" void kernel_entry(int64_t *args) {
             wse::alltoallv(args, pair, nullptr, 0u, {controls[1], HiddenChunkBytes});
         }
         pipe_sync();
-        wse::init_group(args, ids >> 3).sync();
     };
     auto transfer_collect = [&]() {
         using namespace dsv41::gate;
-        auto dispatch = wse::init_group(args, ids >> 3);
         for (unsigned g = 0; g < 4; ++g) {
             if (!pe && (hdr.hidden_gather_mask & (1u << g))) {
                 const uint8_t *tbl = work_at(HiddenGatherTblBase + g * HiddenGatherTblStride);
@@ -262,7 +260,6 @@ extern "C" void kernel_entry(int64_t *args) {
                 }
             }
             pipe_sync();
-            dispatch.sync();
         }
         if (hdr.hidden_rep_slot) {
             if (!pe) {
@@ -290,7 +287,6 @@ extern "C" void kernel_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        dispatch.sync();
         if (!pe && hdr.sel_gather_n) {
             const uint8_t *tbl = work_at(SelGatherTblOff);
             if (hdr.sel_gather_n == 8u) {
@@ -302,7 +298,6 @@ extern "C" void kernel_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        dispatch.sync();
         if (!pe && hdr.sel_is_root) {
             const auto *perm = work_at(PermOff) + 32;
             for (unsigned i = 0; i < 8; ++i)
@@ -316,7 +311,6 @@ extern "C" void kernel_entry(int64_t *args) {
             wse::broadcast(args, sb.group, sb.buffers, SelFullBytes);
         }
         pipe_sync();
-        dispatch.sync();
     };
     auto transfer_dispatch = [&]() {
         using namespace dsv41::gate;
@@ -336,30 +330,25 @@ extern "C" void kernel_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        wse::init_group(args, ids >> 3).sync();
     };
     operator_linx::invoke(args, [&] {
-        auto dispatch = wse::init_group(args, ids >> 3);
-        pipe_sync();
-        dispatch.sync();
+        const auto block = wse::init_block_group(args);
         transfer_input();
         if (score < 80) {
-            auto barrier = wse::init_group(args, ids & 7);
-            pipe_sync();
-            barrier.sync();
+            if (controls[0]) block.sync();
             auto *scores = reinterpret_cast<float *>(work_at(l.scores));
             gate_math::gate_partial<384>(
                 score, pe, reinterpret_cast<__bf16 *>(x), reinterpret_cast<__bf16 *>(weight), scores
             );
             pipe_sync();
-            barrier.sync();
+            block.sync();
             if (!pe) {
                 const auto *group_tbl = reinterpret_cast<const wse::CollectiveGroup<80> *>(work_at(l.collective_table));
                 const auto *bufs = reinterpret_cast<const std::array<wse::CollectiveBuffer, 80> *>(group_tbl + 1);
                 wse::allreduce<float>(args, *group_tbl, *bufs, 12288, wse::ReduceOp::SUM);
             }
             pipe_sync();
-            barrier.sync();
+            block.sync();
             gate_select(
                 score, pe, reinterpret_cast<float *>(work_at(l.reduced)),
                 reinterpret_cast<float *>(score < 8 ? weight + 49152 : nullptr),
@@ -368,7 +357,6 @@ extern "C" void kernel_entry(int64_t *args) {
             );
         }
         pipe_sync();
-        dispatch.sync();
         auto *q = payload;
         auto *s = meta[0] ? q + cap * 5120 : q;
         auto *count = reinterpret_cast<uint64_t *>(meta[0] ? s + cap * 160 : q);
@@ -382,17 +370,18 @@ extern "C" void kernel_entry(int64_t *args) {
                     reinterpret_cast<Origin *>(requests), count
                 );
             pipe_sync();
-            wse::init_block_group(args).sync();
+            block.sync();
             peer::zero_bytes(map + *count, (cap - *count) * 8, pe);
             peer::zero_bytes(pair + *count * 8, (cap - *count) * 8, pe);
             pack_routed_input(pe, meta, count, map, q, s, external_q, external_s, full);
             peer::zero_bytes(q + *count * 5120, (cap - *count) * 5120, pe);
             peer::zero_bytes(s + *count * 160, (cap - *count) * 160, pe);
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        dispatch.sync();
         transfer_dispatch();
         if (meta[0] == 4) {
+            block.sync();
             pack_shared_input(pe, meta, count, map, full, q, s);
         }
     });

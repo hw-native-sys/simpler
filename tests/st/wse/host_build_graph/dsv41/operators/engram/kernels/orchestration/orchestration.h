@@ -10,7 +10,6 @@
  */
 #pragma once
 #include "layout.h"
-#include <functional>
 #include <algorithm>
 #include "orchestration_api.h"
 #include <array>
@@ -21,12 +20,9 @@ namespace dsv41::engram {
 
 // ── Business Types ────────────────────
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 struct Fields {
     std::array<Tensor, LayerOwners> x, y, models, workspace, mask;
     std::array<std::array<Tensor, 4>, 6> lookup;
-    unsigned group;
     unsigned observe = 0;
     std::array<unsigned, 80> cores = [] {
         std::array<unsigned, 80> c{};
@@ -49,7 +45,6 @@ inline void decode_fields(Fields &fields, const ChipTaskArgs &root, unsigned fir
 
 template <class Row>
 inline void bind_graph(Fields &f, const Row &row) {
-    f.group = 3;
     constexpr const char *names[] = {"Engram.windows", "Engram.multipliers", "Engram.buckets",
                                      "Engram.offsets", "Engram.count",       "Engram.table_ids"};
     for (unsigned r = 0; r < 80; ++r) {
@@ -89,28 +84,22 @@ constexpr unsigned field_alignment(unsigned rank, unsigned slot) {
 }
 
 // In a layer, K201 reads the y shards written by K104. K234 reads the same shards as the residual.
-inline void orchestrate(const Groups &graph, const Fields &fields) {
-    const unsigned group = fields.group;
-    if (group >= WSE_GROUP_COUNT) throw std::invalid_argument("Invalid Engram group");
+inline void orchestrate(const Fields &fields) {
     const unsigned observe = fields.observe;
     if (observe > 1 || (fields.x[0].dtype != DataType::BFLOAT16 && fields.x[0].dtype != DataType::UINT8))
         throw std::invalid_argument("invalid lookup variant");
     std::array<bool, 120> seen{};
-    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks(LayerOwners);
     std::vector<std::array<Tensor, 12>> views(LayerOwners);
     CollectiveTables tables;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
     for (unsigned rank = 0; rank < LayerOwners; ++rank) {
         // The rank interleaves four regions. Each region contributes its first 20 cores and all four PEs.
         const unsigned owner = 30 * (rank % 4) + rank / 4;
         const unsigned core = fields.cores[rank];
         if (core >= 120 || seen[core]) throw std::invalid_argument("invalid Engram core");
         seen[core] = true;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
 
         // Work and directory share the layer workspace. Only T1 uses BF16 element offsets.
         auto &v = views[rank];
@@ -175,13 +164,12 @@ inline void orchestrate(const Groups &graph, const Fields &fields) {
         block.add_inout(v[3]);
         for (unsigned i = 4; i < v.size(); ++i)
             block.add_input(v[i]);
-        block.add_scalar(group, rank, observe);
+        block.add_scalar(rank, observe);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
-    graph(group, members, true);
 
-    // The group covers all 320 PEs. Only fresh directories need notification initialization and publication.
+    // Only fresh directories need notification initialization and publication.
     if (tables.initialize) tables.publish(observe);
 
     CoreTaskArgs invocation;

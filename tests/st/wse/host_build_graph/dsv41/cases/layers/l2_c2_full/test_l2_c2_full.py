@@ -27,10 +27,10 @@ from simpler_setup.tools.wse.memory_capture import dispatch_files
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
     _bounds,
-    _members,
     _ordered,
     _paged_graph,
     check_index_publication,
+    check_local_barriers,
 )
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
     CORES,
@@ -193,57 +193,13 @@ def _roles(binding, inputs, placement, remap):
         orders[134] = (113, *orders[134][1:], 0)
         orders[26] = (*orders[26], 113)
         orders[238] = tuple(113 if c == 0 else 0 if c == 113 else c for c in orders[238])
-    groups = {}
-
-    def add(kernel, group, rounds, members=None):
-        groups[kernel, group] = (_members(binding.device_ids, orders[kernel] if members is None else members), rounds)
-
-    for k, g, n in (
-        (201, 3, 2),
-        (1, 3, 1),
-        (229, 4, 2),
-        (18, 7, 1),
-        (61, 3, 7),
-        (132, 0, 1),
-        (131, 3, 1),
-        (226, 3, 2),
-        (216, 4, 3),
-        (221, 4, 7),
-        (138, 24, 2),
-        (101, 6, 2),
-        (234, 5, 2),
-        (244, 4, 26),
-    ):
-        add(k, g, n)
-    # The pure sender participates in the task but stays outside the compute group.
-    add(134, 2, 1, orders[134][:80])
-    add(238, 4, 12, orders[238][:120])
-    add(238, 5, 3, dense)
-    if 104 in orders:
-        add(104, 3, 3)
-    long_context = inputs.options["index_start"] != 1
-    for t in range(8):
-        add(138, 8 + t, 4 if long_context or remap else 2, orders[138][15 * t : 15 * (t + 1)])
-        add(
-            134,
-            16 + t,
-            2,
-            [orders[134][t * 10 + 5 * h + lane] for h in range(2) for lane in range(1, 5 if long_context else 2)],
-        )
-    for h in range(16):
-        add(134, 32 + h, 19, orders[134][5 * h : 5 * (h + 1)])
-    if remap:
-        add(26, 0, 3, orders[26][:64])
-    else:
-        for r in range(4):
-            add(26, r, 1, orders[26][16 * r : 16 * (r + 1)])
-    return orders, groups
+    return orders
 
 
 def _check_dispatch(binding, inputs, path, placements=None):
     layer = inputs.options["layer"]
     placement, _, _ = program.plan_layout(vars(inputs), placements)
-    expected, groups = _roles(binding, inputs, placement, bool(placements))
+    expected = _roles(binding, inputs, placement, bool(placements))
     folders = [p.parent for p in dispatch_files(path, "dispatch_identity.json")]
     if not folders and (path / "calendar.json").is_file():
         folders = [path]
@@ -272,28 +228,9 @@ def _check_dispatch(binding, inputs, path, placements=None):
         key = SimpleNamespace(
             device_ids=binding.device_ids, cores=tuple(range(8)), outputs=cache, targets=cache["targets"]
         )
-        check_index_publication(kernels, rounds, tasks, key, expected[229], layer_barrier=True)
-    epochs = defaultdict(set)
-    for barrier in rounds:
-        assert barrier["complete"]
-        arrivals = barrier["arrivals"]
-        labels = {tasks[str(event["task_id"])][0] for event in arrivals.values()}
-        assert len(labels) == 1
-        if groups is not None and arrivals[0]["kind"] == "group":
-            sample = arrivals[0]
-            label = labels.pop(), sample["group_id"]
-            assert label in groups, label
-            assert {endpoint(event) for event in arrivals.values()} == groups[label][0], label
-            assert sample["epoch"] not in epochs[label]
-            epochs[label].add(sample["epoch"])
-            for rank, arrival in arrivals.items():
-                release = barrier["releases"][rank]
-                assert endpoint(arrival) == endpoint(release) and arrival["task_id"] == release["task_id"]
-    if groups is not None:
-        assert epochs.keys() == groups.keys(), (epochs.keys(), groups.keys())
-        for label, found in epochs.items():
-            assert len(found) == groups[label][1] == max(found) - min(found) + 1, (label, found)
-    _ordered([(task, _bounds(records[task])) for task in (138, 134, 26)])
+        check_index_publication(rounds, tasks, key)
+    check_local_barriers(rounds)
+    _ordered([(task, _bounds(records[task])) for task in (132, 138, 134, 26)])
     return _bounds(kernels.values())
 
 

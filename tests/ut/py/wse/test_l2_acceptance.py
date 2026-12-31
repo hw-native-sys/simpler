@@ -17,9 +17,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.resource_audi
     match_uploads,
     reconcile,
 )
-from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import deploy_full as deploy
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import plan_layout
-from tests.st.wse.host_build_graph.dsv41.operators.retrieval.program import check_scan_groups
 
 OPTIONS = {"index_ratio": 2, "index_start": 1}
 DEFAULT = tuple(physical_core_id(i) for i in range(120))
@@ -73,16 +71,11 @@ def cross_region_scan_placement():
     return owners
 
 
-def test_scan_rejects_ninth_cross_region_group_before_touching_worker(cross_region_scan_placement):
+def test_scan_preserves_cross_region_placement(cross_region_scan_placement):
     inputs = {"options": OPTIONS, "index": {"history": ((), ())}}
-    with pytest.raises(ValueError, match="K138 needs 9 cross-region Group slots, capacity 8"):
-        deploy(object(), inputs, built=None, build_dir=None, stage_placements={"scan": cross_region_scan_placement})
-
-
-def test_full_scan_checks_all_four_pe_groups_before_allocating(cross_region_scan_placement):
+    plan, _, _ = plan_layout(inputs, {"scan": cross_region_scan_placement})
     token_sites = tuple(tuple((0, cross_region_scan_placement[owner]) for owner in group) for group in LI_GROUPS)
-    with pytest.raises(ValueError, match="K138 needs 32 cross-region Group slots, capacity 8"):
-        check_scan_groups(token_sites, lanes=4)
+    assert plan.sites == plan.slots == token_sites
 
 
 def _transfer(offset, data, owner="fa"):

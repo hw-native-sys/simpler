@@ -120,9 +120,9 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
         ]
         # Check the resident fixture contract before worker initialization or any submission.
         assert {i: [core.sig(j) for j in range(core.sig_count)] for i, core in children} == {
-            26: [D.INOUT] * 2 + [D.IN] * 9 + [D.SCALAR] * 14,
-            101: [D.INOUT] + [D.IN] * 2 + [D.INOUT] * 5 + [D.SCALAR] * 8,
-            234: [D.IN, D.INOUT] + [D.IN] * 3 + [D.INOUT] * 3 + [D.SCALAR] * 9,
+            26: [D.INOUT] * 2 + [D.IN] * 9 + [D.SCALAR] * 13,
+            101: [D.INOUT] + [D.IN] * 2 + [D.INOUT] * 5 + [D.SCALAR] * 7,
+            234: [D.IN, D.INOUT] + [D.IN] * 3 + [D.INOUT] * 3 + [D.SCALAR] * 8,
         }
         worker.init()
         weights = wo_samples.make_inputs("native_grouped_projection")
@@ -158,7 +158,6 @@ def run_resident_chain(  # noqa: PLR0912 -- covers completed and pending produce
                     batch=batch,
                     device_ids=device_ids,
                     placement=placement(5),
-                    group_id=7,
                 )
                 attention_binding = wo_program.resident_outputs(second)["attention_out"]
                 third = hc_program.prepare_fields(
@@ -282,7 +281,7 @@ def _chain(worker, platform, work, children, batch, config, first, second, third
     args = TaskArgs()
     signature = []
     stages = (
-        (input_program.arguments(first, group_id=6), range(192)),
+        (input_program.arguments(first), range(192)),
         (second["root_args"][0], (*range(160), *range(162, 352, 3))),
         (third["root_args"][0], (i for i in range(640) if not (160 <= i < 400 and (i - 160) % 3 == 1))),
     )

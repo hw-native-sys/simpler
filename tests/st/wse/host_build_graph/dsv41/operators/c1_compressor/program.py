@@ -84,7 +84,7 @@ class Program:
         require_available(binding.worker)
         binding.validate()
         args = binding.arguments
-        return binding.worker.register(self.chip(args.scalar(2), cache=binding.cache is not None))
+        return binding.worker.register(self.chip(args.scalar(1), cache=binding.cache is not None))
 
 
 def children(platform="wsesim", *, build_dir, pto_isa_root=None):
@@ -93,7 +93,7 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     source = Path(__file__).parent / "kernels/incore/t60_c1_compress.cpp"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 7,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 6,
         binary=compiler.compile_incore(
             str(source),
             core_type="",
@@ -240,7 +240,7 @@ def prepare(worker, inputs, *, device_ids=None, placement=None, arena_offset=16 
 
 
 BLOCKS = 80
-SCALARS = 5 + 10
+SCALARS = 4 + 10
 
 
 def inputs_for_batches(inputs):
@@ -383,7 +383,7 @@ def _bind(plan, sources, weight, gamma, rotation, slots, targets):  # noqa: PLR0
     return operands, fixed
 
 
-def arguments(binding, workspaces, operands, targets, group):
+def arguments(binding, workspaces, operands, targets):
     args = TaskArgs()
     for rank, workspace in enumerate(workspaces):
         args.add_tensor(workspace, TensorArgType.INOUT)
@@ -402,7 +402,6 @@ def arguments(binding, workspaces, operands, targets, group):
     writers = sum(1 << rank for rank in prefixes)
     cores = tuple(core for _, core in binding.placement)
     for scalar in (
-        group,
         binding.mode,
         binding.batches,
         writers & ((1 << 64) - 1),
@@ -425,7 +424,6 @@ def prepare_in_graph(
     device_ids=None,
     placement=None,
     targets=(),
-    group_id=3,
     arena_offset=None,
     binding_type=Binding,
 ):
@@ -433,8 +431,8 @@ def prepare_in_graph(
     worker = batch.worker
     mode, sources = inputs_for_batches(inputs)
     count = len(sources)
-    if type(group_id) is not int or not 0 <= group_id < 8 or (mode == CACHE) != bool(targets):
-        raise ValueError("C1 cache writes require the actual local K prefixes and a valid Group")
+    if (mode == CACHE) != bool(targets):
+        raise ValueError("C1 cache writes require the actual local K prefixes")
     members = tuple(inputs.get("members", range(80)))
     devices, memories, sites = deployment_sites(worker, device_ids, placement, members)
     bindings = tuple(activation(src, worker, batch) for src in sources)
@@ -495,7 +493,7 @@ def prepare_in_graph(
     )
     operands, static = _bind(result, sources, weight, gamma, rotation, slots, targets)
     frames = tuple(frame.slice(0, layout.workspace).tensor() for frame, layout in zip(frames, layouts, strict=True))
-    result.arguments = arguments(result, frames, operands, targets, group_id)
+    result.arguments = arguments(result, frames, operands, targets)
     result.image = CacheGeneration(worker, static, batch=batch)
     batch.callback(result.image.close)
     result.original = result._signature()

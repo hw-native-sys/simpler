@@ -90,7 +90,7 @@ def build_fields(platform="wsesim", *, build_dir, pto_isa_root=None):
     compiler = FlashCompiler(platform)
     chip = ChipCallable.build(
         platform=platform,
-        signature=[D.IN] * 80 + [D.INOUT] * 80 + [D.IN] * 240 + [D.OUT] * 240 + [D.SCALAR] * 81,
+        signature=[D.IN] * 80 + [D.INOUT] * 80 + [D.IN] * 240 + [D.OUT] * 240 + [D.SCALAR] * 80,
         func_name="field_entry",
         config_name="aicpu_orchestration_config",
         binary=compiler.compile_orchestration("host_build_graph", str(_ORCHESTRATION), build_dir=build_dir),
@@ -104,7 +104,7 @@ def build_field_core(platform="wsesim", *, build_dir, pto_isa_root=None, flash_n
     root = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
     return CoreCallable.build(
-        signature=[D.IN, D.INOUT] + [D.IN] * 3 + [D.INOUT] * 3 + [D.SCALAR] * 9,
+        signature=[D.IN, D.INOUT] + [D.IN] * 3 + [D.INOUT] * 3 + [D.SCALAR] * 8,
         binary=compiler.compile_incore(
             str(root / "incore/t234_hc_ffn.cpp"),
             core_type="",
@@ -222,9 +222,7 @@ def bind_wo_hc_fields(batch, pack_cores, *, inputs=None):
     return result
 
 
-def prepare_fields(worker, inputs, *, device_ids=None, batch=None, placement=None, group_id=0):
-    if type(group_id) is not int or group_id not in range(8):
-        raise ValueError("HC FFN requires one group in 0..7")
+def prepare_fields(worker, inputs, *, device_ids=None, batch=None, placement=None):
     device = device_id(worker, device_ids)
     projection = inputs.get("projection")
     values = encode(inputs)
@@ -292,7 +290,6 @@ def prepare_fields(worker, inputs, *, device_ids=None, batch=None, placement=Non
                 tensor = addr.tensor((size,), DT.UINT8) if byte_records else addr.tensor(shape, dtype)
                 view = active.output(tensor, child=0, core=core, address=addr)
                 args.add_tensor(view.tensor, TensorArgType.OUTPUT_EXISTING)
-        args.add_scalar(group_id)
         for core, mask, view in zip(cores, masks, ws, strict=True):
             args.add_scalar(core | (mask << 8) | (view.offset << 32))
         return dict(

@@ -55,7 +55,7 @@ physical owners. Scan moves a partial block to the end of its
 stripe to mask invisible positions. Empty stripes report zero.
 The root writes up to 512 positions in ascending ID order and synchronizes
 its four PEs. Reindex produces no new candidate list.
-Inside Scan, all 15 stripes join the publication barriers while ranks 0 through 9
+Inside Scan, ranks 0 through 9
 receive their own 513-word selection header. [Attention](../../../operators/sparse_attn/program.py)
 (ID 134) follows Scan in the same graph. Each active pair reads the actual count.
 One primary delivers the selected records to both halves before local decode. The shared home GM pool and
@@ -64,7 +64,7 @@ the source-specific compressed and split index page tables remain distinct.
 Only stripes that can receive a candidate block reserve score inputs,
 K/S staging and ID/BF16 score intervals. At visible lengths 9 through
 16 only stripes 7 and 14 can score. Stripe 0 merges and retains its
-selection scratch. Idle stripes participate in the barrier and read their
+selection scratch. Idle stripes read their
 local control words. They receive no page slice or query operand.
 The merger derives their live widths from the same candidate header,
 including the position of a partial block. Only live entries move.
@@ -76,7 +76,7 @@ batch at each receiver. All attention readers retain a full 2052-byte header.
 
 A resident rescan requires the original [L20 publication](../../../operators/retrieval/program.py).
 K138 writes the ordered 8196 B root directly in its final slot and
-distributes it to the other 14 receivers in its selection barrier round. Hold all 120 destinations and the matching
+distributes it to the other 14 receivers with a broadcast. Hold all 120 destinations and the matching
 cache generation until the rescan has completed. Reject mixed generations
 even when the replacement header has the same length or count.
 

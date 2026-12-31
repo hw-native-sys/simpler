@@ -88,6 +88,11 @@ def test_hc_qa(case, tmp_path, st_platform, st_device_ids):
             batch.wait(batch.launch(handle, binding["args"], config), timeout=300)
             calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
             assert {job["task"] for row in calendar["cores"] for job in row} == {0, 1}
+            assert not calendar["groups"]
+            observed = _observe(worker, binding["locations"], inputs)
+            for check in (golden.check_precision, golden.check_mx_panels):
+                errors, checked = check(case, observed)
+                assert checked > 0 and not errors, "\n".join(errors)
             if case == "sharded":
                 # Gather stores seven arrivals followed by seven targets on rank zero.
                 root = binding["locations"]["frame"][0]
@@ -95,15 +100,15 @@ def test_hc_qa(case, tmp_path, st_platform, st_device_ids):
                 first = read(worker, counters, "<u4", (2, GATHER_CHILDREN))
                 np.testing.assert_array_equal(first[0], first[1])
                 assert first.max() == 41 * 32 * 1024
+                snapshot = {name: [row.tobytes() for row in ranks.values()] for name, ranks in observed.items()}
                 # Recreate 3196 completed launches without running thousands of iterations.
                 upload(worker, counters.address, (first * 3196).tobytes())
                 for _ in range(2):
                     batch.wait(batch.launch(handle, binding["args"], CallConfig()), timeout=300)
                     np.testing.assert_array_equal(read(worker, counters, "<u4", (2, GATHER_CHILDREN)), first)
-            observed = _observe(worker, binding["locations"], inputs)
-            for check in (golden.check_precision, golden.check_mx_panels):
-                errors, checked = check(case, observed)
-                assert checked > 0 and not errors, "\n".join(errors)
+                    replay = _observe(worker, binding["locations"], inputs)
+                    for name, ranks in replay.items():
+                        assert [row.tobytes() for row in ranks.values()] == snapshot[name], name
         finally:
             batch.close()
             worker.unregister(handle)

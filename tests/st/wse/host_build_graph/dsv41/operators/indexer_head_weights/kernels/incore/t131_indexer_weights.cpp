@@ -93,13 +93,10 @@ extern "C" void weights80_entry4threads(int64_t *args) {
     const bool owner = args[8] & 1;
     const bool projection = args[8] & 2;
     const unsigned pe = get_pe_id();
-    auto group = wse::init_group(args, args[9]);
     auto block = wse::init_block_group(args);
     const auto &input = *reinterpret_cast<const Tensor *>(args[1]);
     operator_linx::invoke(args, [&] {
         using namespace dsv41::indexer_head_weights;
-        pipe_sync();
-        group.sync();
         if (projection) {
             const auto &panel = *reinterpret_cast<const Tensor *>(args[2]);
             const auto &partial = *reinterpret_cast<const Tensor *>(args[3]);

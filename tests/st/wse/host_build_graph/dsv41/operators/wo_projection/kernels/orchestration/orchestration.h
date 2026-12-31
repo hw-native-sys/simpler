@@ -10,8 +10,6 @@
  */
 #pragma once
 #include "orchestration_api.h"
-#include <functional>
-#include <tuple>
 #include <wse/collective_group.h>
 #include <array>
 #include <cstddef>
@@ -28,8 +26,6 @@
 namespace dsv41::wo_projection {
 constexpr unsigned kernel_id(bool compensated) { return compensated ? 247 : 101; }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 #include "layout.h"
 namespace stage {
 inline constexpr unsigned Slots = 80, Projections = 64;
@@ -45,7 +41,7 @@ struct Inputs {
     std::array<unsigned, Slots> cores, projection;
     bool compensated_wo = false;
     std::array<std::array<Tensor, 6>, Projections> fields;
-    unsigned group, exchange;
+    unsigned exchange;
 };
 
 // ── Field Decoding ────────────────────
@@ -77,9 +73,8 @@ public:
         views(Slots),
         sender_views(120) {}
 
-    void submit(const Groups &graph) {
+    void submit() {
         launch.thread_num = 4;
-        launch.group_ids = {group};
 
         wse::CollectiveGroup<Slots> out_group{};
 
@@ -88,12 +83,11 @@ public:
         plan_transfers();
         validate_rows();
 
-        // Projection and reduction owners precede send-only cores. Each uses eight tensors and eight scalars.
+        // Projection and reduction owners precede send-only cores. Each uses eight tensors and seven scalars.
         bind_blocks(out_group);
         bind_senders();
 
         // HC waits on the complete reduction.
-        graph(group, members, true);
         CoreTaskArgs invocation;
         invocation.launch_spec.set_block_num(launch.placement.size());
         invocation.launch_spec.set_require_sync_start(true);
@@ -103,14 +97,13 @@ public:
 
 private:
     const Inputs &in;
-    const unsigned group = in.group, exchange = in.exchange;
+    const unsigned exchange = in.exchange;
 
     struct ScalarSend {
         uint32_t src_off, dst_off, notify_off, dst_core, bytes;
     };
     static constexpr unsigned MaxInSends = 2;
 
-    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks;
     unsigned next_block = Slots;
     std::vector<std::array<Tensor, 6>> views;
@@ -165,8 +158,6 @@ private:
         uint64_t shards = 0;
         for (unsigned slot = 0; slot < Slots; ++slot) {
             const unsigned core = cores[slot];
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({core, pe});
             arenas[slot] = in.arenas[slot];
 
             const auto base = arenas[slot].buffer.addr + arenas[slot].start_offset;
@@ -313,9 +304,7 @@ private:
             }
             block.add_output(attention[slot]);
             const unsigned send_count = static_cast<unsigned>(in_sends[core].size());
-            block.add_scalar(
-                slot, projection, group, uint64_t(exchange | (send_count << 8)) | (uint64_t(core & 0xffu) << 16)
-            );
+            block.add_scalar(slot, projection, uint64_t(exchange | (send_count << 8)) | (uint64_t(core & 0xffu) << 16));
             pack_in_sends(block, core);
             launch.placement.emplace_back(core);
             launch.block_args.push_back(&block);
@@ -331,7 +320,7 @@ private:
             wo_input::stage::split_sources(sender, sender_views[sc], sender_sources[sc]);
             const unsigned send_count = static_cast<unsigned>(in_sends[sc].size());
             sender.add_scalar(
-                Slots, Projections, group, uint64_t(exchange | (send_count << 8)) | (uint64_t(sc & 0xffu) << 16)
+                Slots, Projections, uint64_t(exchange | (send_count << 8)) | (uint64_t(sc & 0xffu) << 16)
             );
             pack_in_sends(sender, sc);
             launch.placement.emplace_back(sc);

@@ -196,40 +196,18 @@ Graph decode(const ChipTaskArgs &root) {
 // ── Business Orchestration ────────────
 
 void orchestrate(Graph &layers) {
-    using Members = std::vector<wse::GroupMember>;
-    std::map<uint32_t, Members> groups;
-    // Canonical membership is independent of the business rank order in each leaf table.
-    auto graph = [&](uint32_t id, const Members &requested, bool canonical) {
-        Members members = requested;
-        auto key = [](const auto &m) {
-            return std::make_tuple(m.core_id, m.pe_id);
-        };
-        if (canonical)
-            std::sort(members.begin(), members.end(), [&](auto &a, auto &b) {
-                return key(a) < key(b);
-            });
-        const auto it = groups.find(id);
-        if (it != groups.end() &&
-            std::equal(members.begin(), members.end(), it->second.begin(), it->second.end(), [&](auto &a, auto &b) {
-                return key(a) == key(b);
-            }))
-            return;
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("backbone group declaration failed");
-        groups[id] = std::move(members);
-    };
     for (auto &[n, ptr] : layers) {
         auto &layer = *ptr;
         try {
             std::visit(
                 [&](auto &f) {
                     using F = std::decay_t<decltype(f)>;
-                    if constexpr (std::is_same_v<F, l0_swa::Fields>) l0_swa::orchestrate(graph, f, layer.engram);
+                    if constexpr (std::is_same_v<F, l0_swa::Fields>) l0_swa::orchestrate(f, layer.engram);
                     else if constexpr (std::is_same_v<F, l2_c2_full::Fields>)
-                        l2_c2_full::orchestrate_full(graph, f, layer.engram);
-                    else if constexpr (std::is_same_v<F, c2_reuse::Fields>) c2_reuse::orchestrate_reuse(graph, f);
-                    else orchestrate(graph, f);
-                    ffn::orchestrate_combine(graph, f.tail.experts, layer.output);
+                        l2_c2_full::orchestrate_full(f, layer.engram);
+                    else if constexpr (std::is_same_v<F, c2_reuse::Fields>) c2_reuse::orchestrate_reuse(f);
+                    else orchestrate(f);
+                    ffn::orchestrate_combine(f.tail.experts, layer.output);
                 },
                 layer.fields
             );

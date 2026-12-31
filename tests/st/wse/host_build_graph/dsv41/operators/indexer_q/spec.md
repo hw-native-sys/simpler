@@ -14,7 +14,7 @@ in the Post directory. Guard bytes have no writer.
 
 The standalone mask selects the fixture, QR, RoPE, latent and weight
 exchanges with bits 1, 2, 4, 8 and 16 respectively. Each Exchange keeps
-its own group and private plan. Independent latent and weight sources
+a private transfer plan. Independent latent and weight sources
 carry no dependency on the projection or Post. The original Host completion
 still protects a QR source from another Run.
 

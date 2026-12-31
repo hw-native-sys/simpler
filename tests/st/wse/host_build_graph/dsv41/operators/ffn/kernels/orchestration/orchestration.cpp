@@ -23,31 +23,7 @@ constexpr unsigned Owners = 120;
 constexpr unsigned ExpertTensors = 450;
 constexpr unsigned PublishedTensors = 1253;
 constexpr unsigned PresetTensors = 440;
-constexpr unsigned PresetScalars = Owners / 8 + 2;
-
-auto entry_groups() {
-    return [groups = std::map<uint32_t, std::vector<wse::GroupMember>>{}](
-               uint32_t id, std::vector<wse::GroupMember> members, bool canonical
-           ) mutable {
-        auto key = [](const auto &e) {
-            return std::tie(e.core_id, e.pe_id);
-        };
-        if (canonical)
-            std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
-                return key(a) < key(b);
-            });
-        auto &previous = groups[id];
-        if (std::equal(
-                previous.begin(), previous.end(), members.begin(), members.end(), [&](const auto &a, const auto &b) {
-                    return key(a) == key(b);
-                }
-            ))
-            return;
-        rt_define_wse_group(id, members);
-        if (rt_is_fatal()) throw std::runtime_error("FFN group declaration failed");
-        previous = std::move(members);
-    };
-}
+constexpr unsigned PresetScalars = Owners / 8 + 1;
 
 struct DraftBindings {
     Cores cores{};
@@ -112,32 +88,26 @@ extern "C" void expert_fields_entry(const ChipTaskArgs &root) {
 
     ExpertInputs f{};
     f.keep = keep;
-    f.score_group = 5;
-    f.dispatch_group = 4;
     const unsigned first_activation = decode_experts(root, f);
 
     // The shared flow checks model and workspace slices before submitting the gate.
-    dsv41::ffn::Groups graph = entry_groups();
-    dsv41::ffn::orchestrate_experts(graph, f);
+    dsv41::ffn::orchestrate_experts(f);
     if (keep) {
         Activation a{};
-        a.group = 3;
         decode_combine(root, first_activation, a);
-        dsv41::ffn::orchestrate_combine(graph, f, a);
+        dsv41::ffn::orchestrate_combine(f, a);
     }
 }
 
 extern "C" OrchestrationConfig resident_experts_config(const ChipTaskArgs &) {
-    return {.expected_arg_count = 352 + 16};
+    return {.expected_arg_count = 352 + 15};
 }
 
 extern "C" void resident_experts_entry(const ChipTaskArgs &root) {
-    if (root.tensor_count() != 352 || root.scalar_count() != 16)
+    if (root.tensor_count() != 352 || root.scalar_count() != 15)
         throw std::invalid_argument("resident expert signature");
     ExpertInputs f{};
     f.resident = true;
-    f.dispatch_group = root.scalar<unsigned>(root.scalar_count() - 1);
-    if (f.dispatch_group >= 8) throw std::invalid_argument("FFN requires one group in 0..7");
     std::array<bool, 120> used{};
     for (unsigned r = 0; r < 120; ++r) {
         const unsigned core = (root.scalar<uint64_t>(r / 8) >> (8 * (r % 8))) & 255;
@@ -151,14 +121,14 @@ extern "C" void resident_experts_entry(const ChipTaskArgs &root) {
         f.dispatch[r] = root.tensor(240 + r).ref();
     for (unsigned r = 0; r < 4; ++r)
         f.output[r] = root.tensor(348 + r).ref();
-    dsv41::ffn::stage::submit_experts(entry_groups(), f);
+    dsv41::ffn::stage::submit_experts(f);
 }
 
 extern "C" OrchestrationConfig preset_experts_config(const ChipTaskArgs &) {
     return {.expected_arg_count = PresetTensors + PresetScalars};
 }
 
-// The caller supplies dispatch data and counts directly, so only K244 uses the placement and group.
+// The caller supplies dispatch data and counts directly, so only K244 uses the placement.
 extern "C" void preset_experts_entry(const ChipTaskArgs &root) {
     if (root.tensor_count() != PresetTensors || root.scalar_count() != PresetScalars)
         throw std::invalid_argument("preset expert fields");
@@ -166,17 +136,14 @@ extern "C" void preset_experts_entry(const ChipTaskArgs &root) {
     // Capacity counts rows. Each result row occupies 10240 bytes.
     ExpertInputs f{};
     f.standalone = true;
-    f.capacity = root.scalar<unsigned>(PresetScalars - 2);
+    f.capacity = root.scalar<unsigned>(PresetScalars - 1);
     if (!f.capacity || f.capacity % 8 || f.capacity > UINT32_MAX / 10240 - 8)
         throw std::invalid_argument("FFN capacity");
 
-    // Resolve distinct physical owners before the leaf checks their SRAM spans and defines the selected group.
-    f.dispatch_group = root.scalar<unsigned>(root.scalar_count() - 1);
-    if (f.dispatch_group >= 8) throw std::invalid_argument("FFN requires one group in 0..7");
+    // Resolve distinct physical owners before the leaf checks their SRAM spans.
     decode_preset(root, f);
 
-    dsv41::ffn::Groups graph = entry_groups();
-    dsv41::ffn::stage::submit_experts(graph, f);
+    dsv41::ffn::stage::submit_experts(f);
 }
 
 // ── Argument Decoding ─────────────────

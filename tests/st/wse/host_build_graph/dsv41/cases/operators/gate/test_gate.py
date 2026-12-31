@@ -74,7 +74,7 @@ def test_gate(worker, case, tmp_path):
         for placement in (None, (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)):
             with SramBinding(worker) as batch:
                 args, fields = gate.prepare_fields(batch, inputs, placement)
-                assert args.scalar_count() == 16 and args.scalar(15) == 8
+                assert args.scalar_count() == 15
             try:
                 previous = None
                 for _ in range(2 if placement is None else 1):

@@ -15,34 +15,32 @@
 #include "../../../indexer_q/kernels/orchestration/orchestration.h"
 #include "../../../indexer_head_weights/kernels/orchestration/orchestration.h"
 namespace dsv41::indexer_qw {
-using Groups = indexer_head_weights::Groups;
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate_with_query(const Groups &graph, mla_prolog::MlaInputs &front, IndexInputs &index) {
+inline void orchestrate_with_query(mla_prolog::MlaInputs &front, IndexInputs &index) {
     index.norm = front.norm;
-    indexer_head_weights::project(graph, index);
+    indexer_head_weights::project(index);
 
-    mla_prolog::orchestrate_projection(graph, front);
-    mla_prolog::orchestrate_qa(graph, front);
-    mla_prolog::orchestrate_qr(graph, front);
-    mla_prolog::orchestrate_q(graph, front);
+    mla_prolog::orchestrate_projection(front);
+    mla_prolog::orchestrate_qa(front);
+    mla_prolog::orchestrate_qr(front);
+    mla_prolog::orchestrate_q(front);
     indexer_q::project(index);
-    mla_prolog::gather_query(graph, front);
+    mla_prolog::gather_query(front);
     indexer_q::post(index);
 }
 
 inline void decode_host(IndexInputs &f, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned home);
 
-inline void
-orchestrate_host(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, IndexInputs &f) {
+inline void orchestrate_host(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, IndexInputs &f) {
     if (scalar >= root.scalar_count() || root.scalar<unsigned>(scalar++))
         throw std::invalid_argument("unexpected W transfer");
     auto w = indexer_head_weights::decode(root, tensor, scalar);
     if (!w.projection || w.home != 37 || w.kernel != 131) throw std::invalid_argument("invalid independent W");
     f.result = w.result;
     decode_host(f, root, tensor, scalar, w.cores[w.home]);
-    indexer_head_weights::reduce(graph, w);
+    indexer_head_weights::reduce(w);
     indexer_q::project(f);
     indexer_q::post(f);
 }

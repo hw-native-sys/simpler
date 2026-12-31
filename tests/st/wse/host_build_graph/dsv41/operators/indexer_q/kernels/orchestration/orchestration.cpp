@@ -27,7 +27,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         for (unsigned r = 0; r < f.count; ++r)
             packets.push_back(f.quantized(r));
     }
-    dsv41::indexer_q::orchestrate({}, root, tensor, scalar, packets);
+    dsv41::indexer_q::orchestrate(root, tensor, scalar, packets);
     if (tensor != root.tensor_count() || scalar != root.scalar_count())
         throw std::invalid_argument("unexpected Q arguments");
 }

@@ -62,7 +62,7 @@ def test_ffn(worker, case, tmp_path):
         for placement in (None, (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)):
             with SramBinding(worker) as batch:
                 args, fields, cap = ffn.prepare_preset(batch, inputs, placement)
-                assert args.scalar_count() == 17 and args.scalar(16) == 0
+                assert args.scalar_count() == 16
             try:
                 previous = None
                 for _ in range(2 if placement is None else 1):

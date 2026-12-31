@@ -4,15 +4,12 @@
 
 One synchronous Task handles scoring and dispatch. The standalone
 `gate_fields_entry` accepts 406 tensors and 15 packed placement words,
-followed by ten source words for resident inputs only. The final scalar
-encodes `score + 8 * dispatch`. Pass two distinct group IDs in 0 through 7
-via `prepare_fields(..., group_ids=(0, 1))`.
+followed by ten source words for resident inputs only.
 The roots are 120 workspaces, 80 model records, 80 Xffn shards, seven
 request columns, eight selections, three pair records and 108 dispatch
 buffers. For standalone inputs, ranks 0 through 79 score in rank order.
 In the default C2 tail the 80 score ranks follow the HC Xffn producers. Each
-reads its own 1024-byte shard. Both variants use distinct score and
-dispatch groups. Remapping a standalone rank moves its operands together.
+reads its own 1024-byte shard. Score and dispatch use independent rank maps. Remapping a standalone rank moves its operands together.
 
 Each model record is read-only and contains 49152 bytes of BF16 weights.
 The first eight score ranks also read 1536 bytes of FP32 bias. Xffn,
@@ -21,7 +18,7 @@ routed roots read two, two and one requests respectively. Encoded remote
 inputs have separate code and scale tensors on roots zero and one.
 A logical request occupies eight bytes in little-endian U32 order.
 
-Each Block has nine Tensor arguments and five Scalars. Publishing the
+Each Block has nine Tensor arguments and four Scalars. Publishing the
 three selection replicas for Combine adds one Tensor argument per Block.
 The fields vary by role. Ranks with fewer fields receive disjoint slices
 of the control words for input transfer, gathers and broadcast. Ranks
@@ -47,8 +44,7 @@ origins in that order. Unused routed rows are cleared using the actual
 count. The shared slot has a fixed permutation of eight local rows. Its
 members receive the permutation, count and padding through H2D and
 quantize the gathered activations locally. Only routed roots store pairs.
-Inactive distribution ranks participate in the barriers. A score owner
-without an Up slot still sends its X shard.
+A score owner without an Up slot still sends its X shard.
 
 For resident HC inputs, the standalone entry takes ten additional words
 with eight source Core IDs each. The caller holds the 80 original X
@@ -56,8 +52,8 @@ allocations through the Gate Run. Both this entry and the FFN tail assign
 local scores first, then place missing shards on free ranks in rank order.
 Each source outside the owner set adds a send-only Block in ascending
 Core order. Its 1024-byte transfer lands at the end of the score owner's
-workspace before the dispatch barrier. Only the 120 owners join that
-barrier. The eight selection rows follow the resulting score order.
+workspace. PE 0 waits for those bytes before releasing the local score
+readers. The eight selection rows follow the resulting score order.
 
 Standalone execution waits for K238 before reading any result. In
 `ffn::orchestrate_experts`, K244 reads the dispatch replicas written by
@@ -80,9 +76,8 @@ PYTHONPATH="$WSE_REPO:$PWD" python -m tests.st.wse.host_build_graph.dsv41.cases.
 ```
 
 The following device final-state views are for `fixed_batch`. Shapes include the capacity and padding actually observed by this case.
-The `placement` tuple maps 120 logical owners to distinct physical Cores on one Device. The 80 score owners synchronize on their own
-Group. The 120 dispatch owners synchronize before and after the roots gather
-through the X and selection tables, then again around the expert input exchange.
+The `placement` tuple maps 120 logical owners to distinct physical Cores on one Device. The 80 score owners use AllReduce in Block order.
+Collective byte counters track the X and selection gathers and the subsequent dispatch broadcasts.
 
 | Final-state tensor | Observed shape per owner | dtype | Logical owner |
 | ------------------ | ------------------------ | ----- | ------------- |

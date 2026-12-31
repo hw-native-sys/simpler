@@ -64,7 +64,7 @@ def mla_children(
             build_dir=str(folder),
             extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
         )
-        signature = ([D.IN] if number == 226 else []) + [D.INOUT, D.INOUT, D.SCALAR, D.SCALAR]
+        signature = ([D.IN] if number == 226 else []) + [D.INOUT, D.INOUT, D.SCALAR]
         if number == 216:
             signature.insert(2, D.IN)
         result.append((number, CoreCallable.build(signature=signature, binary=binary)))
@@ -112,6 +112,11 @@ def mla_plan(inputs, query_cores, kv_cores):
     # After the window workspace, QR and query share 100352 bytes. Hidden delivery has its own 4096.
     sizes = {core: size + 100352 + 4096 for core, size in sizes.items()}
     if inputs.get("graph_inputs"):
+        # K216 stages a managed broadcast separately on representatives that also receive it.
+        for region, row in enumerate(query_cores):
+            for col in (0, 7, 8, 15):
+                if row[col] % 3 != 2:
+                    sizes[30 * region + row[col]] += 32768
         for core in hc:
             sizes[core] += 256  # Per-rank QA packet, private through the QR gather.
     return records, sizes
@@ -232,9 +237,7 @@ def bind_mla_fields(batch, inputs, query_cores, kv_cores, *, placement=None):
     return dict(args=args, window=roots["Window"], pack_cores=pack, hc_work=roots["HCQA.work"], roots=roots)
 
 
-def deploy(
-    worker, inputs, *, qa_cores=None, kv_cores=None, group_ids=(2, 4, 7), rms_epsilon=1e-6, window_rms_epsilon=1e-20
-):
+def deploy(worker, inputs, *, qa_cores=None, kv_cores=None, rms_epsilon=1e-6, window_rms_epsilon=1e-20):
     qa = qa_cores or (tuple(range(20)),) * 4
     if len(qa) != 4 or any(sorted(row) != list(range(20)) for row in qa):
         raise ValueError("invalid MLA QA placement")
@@ -243,8 +246,6 @@ def deploy(
     q, k = window_qkv._sites(query, kv)
     placement = tuple(30 * r + c for r, row in enumerate(qa) for c in (*row, *range(20, 30)))
     hc = hc_qa.cores_for(80, placement)
-    if len(group_ids) != 3 or group_ids[1] != 4:
-        raise ValueError("invalid MLA groups")
     model, workspace = mla_plan(inputs, query, kv)
     original = dict(model)
     for rank, c in enumerate(hc):
@@ -271,8 +272,6 @@ def deploy(
             np.float32(window_rms_epsilon).view("<u4").item(),
             *physical_core_words(hc),
             *physical_core_words(k),
-            group_ids[0],
-            group_ids[2],
         ):
             args.add_scalar(v)
         signature = (
@@ -285,7 +284,7 @@ def deploy(
             + [D.OUT] * 136
             + [D.IN] * 376
             + [D.INOUT] * 120
-            + [D.SCALAR] * 20
+            + [D.SCALAR] * 18
         )
         return dict(fields, batch=batch, signature=signature, compensated=compensated, query=q, kv=k)
 

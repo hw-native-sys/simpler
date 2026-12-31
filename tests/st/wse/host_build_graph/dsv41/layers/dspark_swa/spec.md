@@ -17,13 +17,12 @@ All seven attend to 8 + n + 7 keys, including the last valid query. Logical
   Submission uses these two separate tables. Replay refreshes both
   tables and preserves the notification counters. Both K221 submissions use
   the same window view. Query replication waits for history replication
-  while K201 can start as soon as its activation is ready. K201 uses
-  group 1, independently of the shared group 4 of the two replications.
+  while K201 can start as soon as its activation is ready.
   The local Query and gathered Query use U8[8192] and U8[32768] records
   containing the original 8 and 32 rows of 512 BF16 values.
 - K201 reads X and pre_mix. K229 feeds the query stage, which writes seven temporary records outside that prefix.
-  K134 publishes on Group 2 and runs 19 reduction rounds on each of
-  Groups 32 through 47. The two PAD half-head groups still participate.
+  K134 reduces each five-Core team independently, including the two
+  PAD half-head teams. WO consumes the results after K134 completes.
   WO and HC FFN provide BF16 post_z[8,4,5120], BF16 xffn[8,5120] and
   FP32 coefficients[8,24]. K234 receives these three views directly.
   K238 consumes xffn. K136 consumes post_z and the coefficients. The

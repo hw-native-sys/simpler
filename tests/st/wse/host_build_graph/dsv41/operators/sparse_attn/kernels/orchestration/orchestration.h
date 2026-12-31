@@ -21,13 +21,11 @@
 #include <wse/collective_requirements.h>
 
 #include "orchestration_api.h"
-#include <functional>
 #include "layout.h"
 
 namespace dsv41::sparse_attn {
 constexpr unsigned kernel_id(bool reuse) { return reuse ? 251 : 134; }
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 using simpler::hbg::Tensor;
 
 // ── Business Types ────────────────────
@@ -60,10 +58,10 @@ struct FaInputs {
     std::array<Tensor, 80> length, swa_pos, request;
     bool external = false, remapped = false;
     std::array<unsigned, 8> source_cores{};
-    bool cpu = false, c1 = false, swa = false, draft = false, managed = false, direct = false, publish = true,
-         roots = false, paged = false;
+    bool cpu = false, c1 = false, swa = false, draft = false, managed = false, direct = false, roots = false,
+         paged = false;
     std::array<unsigned, 8> counts{};
-    unsigned lanes = 0, start = 0, publication = 2;
+    unsigned lanes = 0, start = 0;
     bool reuse_attention = false;
     std::array<unsigned, 120> cores = [] {
         std::array<unsigned, 120> ids{};
@@ -82,7 +80,7 @@ inline std::array<unsigned, 80> compact_cores(const FaInputs &f) {
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate(const Groups &graph, const FaInputs &f);
+inline void orchestrate(const FaInputs &f);
 
 // ── Field Decoding ────────────────────
 
@@ -237,11 +235,9 @@ void bind_graph(FaInputs &f, const Row &row) {
 inline uint64_t address(const Tensor &v);
 inline uint32_t local_offset(unsigned, const Tensor &, uint64_t, DataType, unsigned);
 inline void decode_direct(FaInputs &f, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
-    if (uint64_t(tensor) + 496 > unsigned(root.tensor_count()) || uint64_t(scalar) + 11 > unsigned(root.scalar_count()))
+    if (uint64_t(tensor) + 496 > unsigned(root.tensor_count()) || uint64_t(scalar) + 10 > unsigned(root.scalar_count()))
         throw std::invalid_argument("short direct FA fields");
     f.direct = f.swa = true;
-    f.publish = false;
-    f.publication = root.scalar<uint64_t>(scalar++);
     for (unsigned b = 0; b < 80; ++b) {
         const auto o = owner(b);
         f.cores[o] = (root.scalar<uint64_t>(scalar + b / 8) >> (8 * (b % 8))) & 255;
@@ -268,8 +264,6 @@ inline void decode_paged(
     f.paged = true;
     f.cpu = !scan;
     f.c1 = true;
-    f.publish = false;
-    f.publication = root.scalar<uint64_t>(scalar++);
     f.pool = root.tensor(tensor++).ref();
     for (unsigned t = 0; t < 8; ++t) {
         auto n = root.scalar<uint64_t>(scalar + 10 + t);
@@ -353,7 +347,7 @@ inline void bind_relay(
     for (auto &piece : pieces) {
         sender.add_input(piece);
     }
-    sender.add_scalar(0ull, 0ull, 34ull | (uint64_t(sends.size()) << 8));
+    sender.add_scalar(34ull | (uint64_t(sends.size()) << 8));
     for (unsigned i = 0; i < MAX_EXT_SENDS_PER_CORE; ++i) {
         if (i >= sends.size()) {
             sender.add_scalar(0ull, 0ull);
@@ -389,9 +383,8 @@ inline void bind_relay(
     }
 }
 
-inline void orchestrate(const Groups &graph, const FaInputs &f) {
+inline void orchestrate(const FaInputs &f) {
     using namespace sparse_attn_layout;
-    const unsigned publication = f.publication, pair_base = 16;
     const bool dynamic = f.c1 && !f.cpu;
     const bool separate = f.c1 || f.cpu;
     if (!f.swa &&
@@ -399,14 +392,10 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
         throw std::invalid_argument("invalid FA pool");
     std::vector<CoreTaskArgs> blocks(f.external ? 88 : f.remapped ? 81 : 80);
     std::vector<std::array<Tensor, 9>> views(blocks.size());
-    std::vector<wse::GroupMember> members;
-    std::array<std::vector<wse::GroupMember>, 16> heads;
-    std::array<std::vector<wse::GroupMember>, 8> pairs;
     std::array<StatsTable *, 80> tables{};
     std::array<uint32_t, 80> offsets{}, records{};
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    if (f.publish) launch.group_ids.push_back(publication);
     wse::CollectiveGroup<80> group{};
     for (unsigned b = 0; b < 80; ++b)
         group.members[b] = {f.cores[owner(b)]};
@@ -477,12 +466,6 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
         std::memcpy(plan, &group, sizeof(group));
         const wse::AllToAllVReceive receive{offsets[b] + uint32_t(DELIVERY), 0};
         std::memcpy(plan + sizeof(group) + 4, &receive, sizeof(receive));
-        for (unsigned pe = 0; pe < 4; ++pe) {
-            wse::GroupMember ep{core, pe};
-            members.push_back(ep);
-            heads[head].push_back(ep);
-            if (active) pairs[t].push_back(ep);
-        }
 
         // Slots 4–7 are U8 on every core. Non-readers load eight FP32 sink values per PE on this core.
         auto &v = views[b];
@@ -587,15 +570,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
         if (sender) block.add_input(v[8]);
         else if (separate && active) block.add_output(v[8]);
         else block.add_inout(v[8]);
-        block.add_scalar(
-            uint64_t(HEAD_GROUP_BASE + head),
-            uint64_t((f.publish ? publication : HEAD_GROUP_BASE + head) | ((pair_base + t) << 8)),
-            (relay ? 4ull : 1ull) |
-                (f.roots    ? 8ull :
-                 f.external ? 16ull :
-                              0ull) |
-                (uint64_t(core) << 16)
-        );
+        block.add_scalar((relay ? 4ull : 1ull) | (f.roots ? 8ull : f.external ? 16ull : 0ull) | (uint64_t(core) << 16));
         for (unsigned i = 0; i < 12; ++i)
             block.add_scalar(0ull);
         launch.placement.emplace_back(core);
@@ -629,7 +604,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
             for (auto &v : pieces)
                 block.add_input(v);
             const unsigned sends = (f.counts[t] + 127) / 128;
-            block.add_scalar(0ull, 0ull, 2ull | (uint64_t(sends) << 8) | (uint64_t(core) << 16));
+            block.add_scalar(2ull | (uint64_t(sends) << 8) | (uint64_t(core) << 16));
             for (unsigned i = 0; i < MAX_EXT_SENDS_PER_CORE; ++i) {
                 if (i >= sends) {
                     block.add_scalar(0ull, 0ull);
@@ -651,7 +626,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
             launch.block_args.push_back(&block);
         }
     }
-    // Across batches only the eight roots survive. Deliver each segment before the pair barrier.
+    // Across batches only the eight roots survive. Each primary receives its own segment.
     if (f.roots)
         for (unsigned t = 0; t < 8; ++t) {
             const unsigned a = 10 * t;
@@ -687,7 +662,7 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
         prepare_group(lanes, stats, 0);
     }
 
-    // PE0 sends 320 bytes per selected row to the matching second-half lane between pair barriers.
+    // PE0 sends 320 bytes per selected row to the matching second-half lane.
     for (unsigned t = 0; t < 8; ++t)
         for (unsigned l = 1; l <= f.lanes; ++l) {
             if (f.paged && 128 * (l - 1) >= f.counts[t]) continue;
@@ -702,20 +677,9 @@ inline void orchestrate(const Groups &graph, const FaInputs &f) {
             src.notify_offset = dst.notify_offset = notify;
         }
 
-    // Register publication, head and pair groups in order. All 80 blocks reach publication before K26.
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
-    if (f.publish) graph(publication, members, true);
-    for (unsigned h = 0; h < 16; ++h) {
-        launch.group_ids.push_back(HEAD_GROUP_BASE + h);
-        graph(HEAD_GROUP_BASE + h, heads[h], false);
-    }
-    for (unsigned t = 0; t < 8 && !f.swa; ++t) {
-        if (pairs[t].empty()) continue;
-        launch.group_ids.push_back(pair_base + t);
-        graph(pair_base + t, pairs[t], true);
-    }
     rt_submit_wse_task(kernel_id(f.reuse_attention), invocation, launch);
     if (rt_is_fatal()) throw std::runtime_error("K134 submission failed");
 }

@@ -21,10 +21,10 @@ tensor. These fixed-address Blocks retain their four descriptors with
 NO_DEP. The fixed-size gather reads the pre-zeroed 136 bytes at workspace
 offset 17088 on each inactive source. Only live rows update the window.
 
-K221 uses group 4 and four PEs on all 120 cores. The exchange tables address
+K221 uses four PEs on all 120 cores. The exchange tables address
 the original shard order within each region. Representatives gather,
 exchange four 1088-byte buffers and broadcast 4352 bytes per region.
-K221 binds four tensors and three scalars per Block. On each active
+K221 binds four tensors and two scalars per Block. On each active
 gather source, slot 3 reads the same shard as its local table entry.
 This creates four direct K20 data dependencies per live row. On other receivers, slot 3
 reads the broadcast table and slot 2 ends before it. The 80 receivers
@@ -40,13 +40,13 @@ required scratch and counters. Only relay cores need a writable slice.
 An inactive gather leaf reads its zero source in slot 3. On an inactive
 relay, slot 2 already covers the zero source between scratch and counters.
 Slot 3 then supplies the read-only table selected by the gather mask.
-All participants execute the four gather synchronizations and final barrier.
+The four local PEs wait for PE0 to complete the broadcast before they update the window.
 
 ## Independent updates
 
 The Entry takes 32 shard outputs, 80 windows, 120 communication frames,
 32 sums, 32 rotations, 32 gamma slices, 80 slot tables and 40 masks.
-Group, epsilon and valid rows precede 15 placement words. Gamma is a
+Epsilon and valid rows precede 15 placement words. Gamma is a
 read-only BF16 input. K20 runs on local columns 20 through 27 in each
 region. K221 waits only for K20 and uses the last matching token within
 the valid prefix for each repeated slot. Unselected rows retain their

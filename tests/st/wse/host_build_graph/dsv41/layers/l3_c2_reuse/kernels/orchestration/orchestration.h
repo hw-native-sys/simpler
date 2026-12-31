@@ -11,9 +11,7 @@
 #pragma once
 
 #include "layout.h"
-#include <functional>
 #include <vector>
-#include <algorithm>
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
 #include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
 #include "../../../../operators/ffn/kernels/orchestration/orchestration.h"
@@ -21,8 +19,6 @@
 namespace dsv41::c2_reuse {
 
 // ── Business Types ────────────────────
-
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     mla_prolog::MlaInputs front;
@@ -46,17 +42,17 @@ inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn:
 }
 
 // The pool is read-only. Resident headers and pages stay in the producer's batch through the reader wait.
-inline void orchestrate_reuse(const Groups &graph, Fields &fields) {
+inline void orchestrate_reuse(Fields &fields) {
     auto &[front, fa, tail] = fields;
     fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
 
     // K134 joins this layer's query and private window with the selection bound at entry.
-    mla_prolog::orchestrate(graph, front);
+    mla_prolog::orchestrate(front);
     fa.window = front.window;
-    sparse_attn::orchestrate(graph, fa);
+    sparse_attn::orchestrate(fa);
 
     // K26 waits on FA and reads its result with MLA rotation. HC still reads the residual and coefficients.
-    ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
+    ffn::orchestrate_tail(tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 
 }  // namespace dsv41::c2_reuse

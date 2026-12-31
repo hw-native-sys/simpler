@@ -13,21 +13,19 @@ workspace. A single
 external FA source needs 524288 more bytes on the first pack owner
 for the relay before row distribution.
 C2 reserves 65536 bytes per K26 owner in layer_workspace.
-Its twelve scalars encode the Group, root count, local packet flag,
-remote rotation mask and eight packed Core words. Standalone SWA
-uses one pack group. Paged attention uses four local groups only when
-all rotation records and sixteen FA outputs are resident on the pack
-owners. A sender outside that group binds disjoint byte slices of its
-own source. In remapped SWA, remapped L2 and the backbone, rotation is an input
+Its ten scalars encode the root count, remote rotation mask and eight
+packed Core words. A sender outside the pack owners binds disjoint byte
+slices of its own source. In remapped SWA, remapped L2 and the backbone, rotation is an input
 U8[2048] with the same FP32 encoding.
 
 Block i owns head 32 × ((i % 16) / 8) + 8 × (i / 16) + i % 8 using
 integer division. Each PE handles two of eight tokens. The input is
 either preloaded BF16[8,512] per head, BF16[16,32,512] or sixteen
 BF16[32,512] roots. Rotation uses FP32[8,32,2] forward coefficients.
-The local packet mode requires sixteen local roots and local rotation.
 A remote rotation or attention row follows the planned relay and
-notification sequence before consumption.
+notification sequence before consumption. An external 32768-byte FA
+root lands in the relay's code rows. The relay drains all outgoing reads
+before unpacking the gathered packets into those rows.
 
 Inverse rotation of the last 64 channels rounds to BF16 before MX32
 quantization. PE 0 AllGathers eight packets of 4224 bytes in head
@@ -36,10 +34,10 @@ order. All four PEs unpack the replicated results. The U8 frame holds
 Each owner publishes U8[8,4096] and U8[8,128] to WO projection.
 Keep both views live until the projection consumes them. Each workspace
 requires layout::REQUIRED aligned to 64 bytes including exchange state.
-The leaf takes 11 tensors and 14 scalars.
+The leaf takes 11 tensors and 13 scalars.
 
 The standalone fixed batch compares every code and scale byte including
 nonfinite sentinels. The external rotation case uses Core 29 and
 checks the extra sender. The sender reports eleven contiguous input
 slices of the original rotation record. It sends the original 2048
-bytes once. Only the main Blocks participate in the pack Group.
+bytes once.

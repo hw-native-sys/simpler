@@ -9,8 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include <functional>
 #include <algorithm>
+#include <tuple>
 #include "orchestration_api.h"
 #include "layout.h"
 #include <array>
@@ -29,8 +29,6 @@ struct Placement {
     auto key() const { return std::tie(core); }
 };
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
-
 namespace L = ::layout;
 // Layer entries supply the first tensor index of each contiguous column.
 struct Columns {
@@ -44,7 +42,6 @@ struct Fields : qa_norm::Fields,
     std::array<Tensor, 64> query_weight;
     std::array<Tensor, 40> kv_weight;
     std::array<Tensor, 32> gamma;
-    unsigned kv_group = 7;
     std::array<Tensor, 64> query;
     std::array<Tensor, 40> kv;
     std::array<Tensor, 96> rotation;
@@ -61,7 +58,7 @@ constexpr unsigned workspace_bytes(unsigned) { return window_cache::layout::Work
 // ── Business Orchestration ────────────
 
 // K14 packets feed QR delivery on the query branch.
-inline void normalize(const Groups &, const Fields &f, const std::array<Tensor, 80> &qa) {
+inline void normalize(const Fields &f, const std::array<Tensor, 80> &qa) {
     std::array<Tensor, 80> gamma;
     for (unsigned r = 0; r < 80; ++r) {
         if (f.separate) gamma[r] = f.qa_gamma[r];
@@ -76,14 +73,14 @@ inline void normalize(const Groups &, const Fields &f, const std::array<Tensor, 
 
 // K18 copies the reduced sum back into each KV record. The first 32 projection
 // ranks borrow that slice for K20 along with core-ordered rotation and local gamma.
-inline void compute(const Groups &graph, const Fields &f) {
+inline void compute(const Fields &f) {
     std::array<Tensor, 32> sums, rotations, gamma;
     for (unsigned rank = 0; rank < 32; ++rank) {
         sums[rank] = f.kv[f.deployment.kv_index(rank)].slice(0, L::SumOffset, L::CommOffset);
         rotations[rank] = f.rotation[24 * (rank % 4) + 16 + f.deployment.shard_index(rank) % 8];
         gamma[rank] = f.separate ? f.gamma[rank] : f.models[f.deployment.kv[rank]].slice(0, 67584, 67840);
     }
-    window_cache::update(graph, f, sums, rotations, gamma);
+    window_cache::update(f, sums, rotations, gamma);
 }
 
 // ── Field Decoding ────────────────────
@@ -110,7 +107,7 @@ inline void decode_fields(Fields &f, const ChipTaskArgs &root, const Columns &co
 // ── Leaf Tasks ────────────────────────
 
 // K137 consumes the delivered QR packets and publishes BF16 rows for query gather.
-inline void project_query(const Groups &, const Fields &f, const std::array<Tensor, 64> &delivered) {
+inline void project_query(const Fields &f, const std::array<Tensor, 64> &delivered) {
     std::vector<CoreTaskArgs> blocks(64);
     std::vector<std::array<Tensor, 4>> views(64);
     WseLaunchSpec launch;
@@ -139,23 +136,17 @@ inline void prepare_kv_reduce(const std::array<Placement, 40> &placements, const
 
 // K18 consumes hidden delivery on 40 cores. PE 0 reduces 16 KiB per rank,
 // then all four PEs copy their quarters back before K20 can read the sums.
-inline void project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &delivered) {
-    const auto group = f.kv_group;
+inline void project_kv(const Fields &f, const std::array<Tensor, 40> &delivered) {
     std::vector<CoreTaskArgs> blocks(40);
     std::vector<std::array<Tensor, 5>> views(40);
     constexpr unsigned kv_body = L::CommOffset;
     std::array<Placement, 40> placements{};
     std::array<uint8_t *, 40> frames{};
-    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {group};
-    // Register all four PEs in projection rank order. Each communication frame
-    // follows the FP32 sum in the same request-local KV record.
+    // Each communication frame follows the FP32 sum in the same request-local KV record.
     for (unsigned rank = 0; rank < 40; ++rank) {
         const auto core = f.deployment.cores[f.deployment.kv[rank]];
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         auto &v = views[rank];
         const auto &key = f.kv[f.deployment.kv_index(rank)];
         if (key.dtype != DataType::UINT8 || !key.is_contiguous || key.nbytes() != kv_body + L::KV_WORKSPACE_BYTES)
@@ -175,7 +166,7 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
         blocks[rank].add_input(v[1], v[2]);
         blocks[rank].add_output(v[3]);
         blocks[rank].add_inout(v[4]);
-        blocks[rank].add_scalar(rank, 0u, group);
+        blocks[rank].add_scalar(rank, 0u);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[rank]);
     }
@@ -183,7 +174,6 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
     args.launch_spec.set_block_num(blocks.size());
     args.launch_spec.set_require_sync_start(true);
     prepare_kv_reduce(placements, frames);
-    graph(group, members, true);
     rt_submit_wse_task(18, args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
 }

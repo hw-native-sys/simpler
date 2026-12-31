@@ -230,15 +230,15 @@ static uint8_t *bytes(int64_t arg) {
 
 template <bool Compensated>
 static void wo_entry(int64_t *args) {
-    const unsigned owner = args[8], projection = args[9], id = args[10], pe = get_pe_id();
-    const uint64_t word = static_cast<uint64_t>(args[11]);
+    const unsigned owner = args[8], projection = args[9], pe = get_pe_id();
+    const uint64_t word = static_cast<uint64_t>(args[10]);
     const bool has_exchange = (word & 1u) != 0;
     const unsigned in_send_count = static_cast<unsigned>((word >> 8) & 0xffu);
     const uint32_t local_core = static_cast<uint32_t>((word >> 16) & 0xffu);
     auto push_in_sends = [&]() {
         for (unsigned i = 0; i < in_send_count; ++i) {
-            const uint64_t w0 = static_cast<uint64_t>(args[12 + 2 * i]);
-            const uint64_t w1 = static_cast<uint64_t>(args[13 + 2 * i]);
+            const uint64_t w0 = static_cast<uint64_t>(args[11 + 2 * i]);
+            const uint64_t w1 = static_cast<uint64_t>(args[12 + 2 * i]);
             const uint32_t src_off = static_cast<uint32_t>(w0);
             const uint32_t dst_off = static_cast<uint32_t>(w0 >> 32);
             const uint32_t notify_off = static_cast<uint32_t>(w1);
@@ -256,12 +256,10 @@ static void wo_entry(int64_t *args) {
     auto *arena = bytes(args[0]);
     const auto size = projection < 64 ? reinterpret_cast<const Tensor *>(args[0])->nbytes() - layout::Workspace : 0;
     auto *ws = arena + size;
-    auto barrier = wse::init_group(args, id);
+    const auto block = wse::init_block_group(args);
     operator_linx::invoke(args, [&] {
         const bool transfer = size > layout::PartialBytes;
         if (has_exchange) {
-            pipe_sync();
-            barrier.sync();
             if (!pe) {
                 if (in_send_count) push_in_sends();
                 const auto *in_meta = reinterpret_cast<const uint32_t *>(ws + layout::InputPlan + 16);
@@ -274,7 +272,7 @@ static void wo_entry(int64_t *args) {
                 }
             }
             pipe_sync();
-            barrier.sync();
+            if (transfer) block.sync();
         }
         if (projection < 64) {
             project<Compensated>(
@@ -284,9 +282,9 @@ static void wo_entry(int64_t *args) {
                 reinterpret_cast<__fp8_e4m3 *>(bytes(args[5])), reinterpret_cast<__fp8_e8m0 *>(bytes(args[6])),
                 reinterpret_cast<float *>(arena)
             );
+            pipe_sync();
+            block.sync();
         }
-        pipe_sync();
-        barrier.sync();
         if (!pe) {
             struct OutHeader {
                 uint32_t send_count;
@@ -306,7 +304,7 @@ static void wo_entry(int64_t *args) {
             }
         }
         pipe_sync();
-        wse::init_block_group(args).sync();
+        block.sync();
         if ((pe >> 1) == (owner & 1)) {
             using Sum = pto::VecTileM32<float, 32, 32, 8, 32>;
             using Memory = pto::global_tensor<float, pto::RowMajor<8, 64>>;
@@ -348,6 +346,5 @@ static void wo_entry(int64_t *args) {
             pto::TSTORE(target, rounded);
         }
         pipe_sync();
-        barrier.sync();
     });
 }

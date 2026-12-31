@@ -38,6 +38,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         }
     }
     dspark_swa::decode_fields(*layer, row, {0, 1080, 2176, 1000, 2320}, Placement, ValidRows, weights);
-    dspark_swa::Groups groups;
-    dspark_swa::orchestrate(std::ref(groups), *layer);
+    dspark_swa::orchestrate(*layer);
 }

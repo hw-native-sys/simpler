@@ -35,7 +35,7 @@ extern "C" void external_attention_entry(const ChipTaskArgs &root) { submit_atte
 namespace {
 void submit_attention(const ChipTaskArgs &root, Request request) {
     const bool local = request == Request::Local, external = request == Request::ExternalRoots;
-    const unsigned controls = local ? 11 : external ? 20 : 19;
+    const unsigned controls = local ? 10 : external ? 19 : 18;
     if (unsigned(root.scalar_count()) != controls) throw std::invalid_argument("invalid standalone FA placement");
     FaInputs f{};
     unsigned tensor = 0, scalar = 0;
@@ -43,12 +43,6 @@ void submit_attention(const ChipTaskArgs &root, Request request) {
     else decode_paged(f, root, tensor, scalar, false, external);
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("unexpected FA fields");
-    orchestrate(
-        [](uint32_t group, const std::vector<wse::GroupMember> &members, bool) {
-            rt_define_wse_group(group, members);
-            if (rt_is_fatal()) throw std::runtime_error("failed to define FA head");
-        },
-        f
-    );
+    orchestrate(f);
 }
 }  // namespace

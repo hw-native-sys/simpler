@@ -10,8 +10,6 @@
  */
 #pragma once
 #include "orchestration_api.h"
-#include <functional>
-#include <tuple>
 #include <wse/collective_group.h>
 #include <array>
 #include "../../../wo_projection/kernels/orchestration/orchestration.h"
@@ -23,7 +21,6 @@
 // ── Business Types ────────────────────
 
 namespace dsv41::hc_ffn {
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 #include "layout.h"
 namespace stage {
@@ -37,11 +34,10 @@ struct Inputs {
     Shards weights, workspace;
     std::array<std::array<Tensor, 3>, Owners> activations;
     std::array<uint64_t, Owners> placement;
-    unsigned group;
     Results results;
 };
 
-inline void submit_hc(const Groups &graph, const Inputs &in);
+inline void submit_hc(const Inputs &in);
 }  // namespace stage
 
 struct WoHcInputs {
@@ -50,9 +46,7 @@ struct WoHcInputs {
     std::array<Tensor, 64> pack, local, rotation;
     std::array<Tensor, 16> reduce, fa;
     stage::Shards attention, post_z, xffn, ffn_coeff, residual, coeff;
-    unsigned pack_group = 0, projection_group = 6, hc_group = 5;
     bool compensated_wo = false;
-    bool local_packets = true;
     bool rotated_wo = false, remapped_swa = false, remapped_c1 = false;
     unsigned rotation_offset = 0;
     std::array<unsigned, 120> placement = [] {
@@ -121,16 +115,16 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f);
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate_wo_hc(const Groups &graph, const WoHcStages &stages) {
-    wo_input::stage::PackTask{stages.pack}.submit(graph);
-    wo_projection::stage::ProjectionTask{stages.projection}.submit(graph);
-    stage::submit_hc(graph, stages.hc);
+inline void orchestrate_wo_hc(const WoHcStages &stages) {
+    wo_input::stage::PackTask{stages.pack}.submit();
+    wo_projection::stage::ProjectionTask{stages.projection}.submit();
+    stage::submit_hc(stages.hc);
 }
 
-inline void orchestrate_wo_hc(const Groups &graph, const WoHcInputs &f) {
+inline void orchestrate_wo_hc(const WoHcInputs &f) {
     WoHcStages stages;
     bind_stages(stages, f);
-    orchestrate_wo_hc(graph, stages);
+    orchestrate_wo_hc(stages);
 }
 
 // ── Field Decoding ────────────────────
@@ -244,12 +238,8 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f) {
     pack.cores = f.pack_cores;
     pack.fa.assign(f.fa.begin(), f.fa.end());
     pack.rotation = f.rotation;
-    pack.group = f.pack_group;
     projection.compensated_wo = f.compensated_wo;
-    pack.local_packets = true;
-    projection.group = f.projection_group;
     projection.attention = f.attention;
-    hc.group = f.hc_group;
     hc.results = {f.post_z, f.xffn, f.ffn_coeff};
     std::array<int, 120> block;
     block.fill(-1);
@@ -280,12 +270,6 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f) {
     for (unsigned i = 0; i < 64; ++i) {
         if (!resident(f.rotation[i], f.pack_cores[i])) pack.remote_mask |= uint64_t{1} << i;
     }
-    pack.local_packets =
-        f.local_packets && !pack.remote_mask && std::all_of(f.fa.begin(), f.fa.end(), [&](const Tensor &t) {
-            return std::any_of(f.pack_cores.begin(), f.pack_cores.end(), [&](unsigned core) {
-                return resident(t, core);
-            });
-        });
     unsigned selected = 0;
     for (unsigned r = 0; r < 80; ++r) {
         const unsigned o = f.reduction_owner(r), core = f.core(o), index = column[core];
@@ -325,21 +309,18 @@ inline void bind_stages(WoHcStages &stages, const WoHcInputs &f) {
 namespace stage {
 
 struct HcTask {
-    HcTask(const Inputs &inputs, unsigned group) :
+    explicit HcTask(const Inputs &inputs) :
         in(inputs),
-        id(group),
         blocks(120),
         views(Owners),
         ext_views(120) {}
 
     const Inputs &in;
-    const unsigned id;
     struct ScalarSend {
         uint32_t src_off, dst_off, notify_off, dst_core, bytes;
     };
     static constexpr unsigned MaxSends = 3;
 
-    std::vector<wse::GroupMember> members;
     std::vector<CoreTaskArgs> blocks;
     unsigned next_block = Owners;
     std::vector<std::array<Tensor, 8>> views;
@@ -355,8 +336,6 @@ struct HcTask {
     std::array<unsigned, Owners> masks{};
     WseLaunchSpec launch;
 
-    bool any_remote = false;
-
     void bind_owners();
     void bind_blocks();
     void bind_senders();
@@ -366,24 +345,20 @@ private:
     void pack_sends(CoreTaskArgs &block, unsigned core);
 };
 
-inline void submit_hc(const Groups &graph, const Inputs &in) {
-    const auto id = in.group;
-    if (id >= WSE_GROUP_COUNT) throw std::invalid_argument("invalid HC FFN Group");
-    HcTask task{in, id};
+inline void submit_hc(const Inputs &in) {
+    HcTask task{in};
     task.core_to_block.fill(-1);
     auto &launch = task.launch;
     launch.thread_num = 4;
-    launch.group_ids = {id};
     // Each owner reserves three independent byte counters for residual, attention and coefficients.
     task.bind_owners();
     dsv41::wo_input::prepare_tables<layout::RANKS>(
         task.placement, task.frames, layout::TABLE, layout::READY, layout::REQUIRED, layout::buffer
     );
 
-    // Owners and external senders use eight tensors and nine scalars. Only owners join the group.
+    // Owners and external senders use eight tensors and eight scalars.
     task.bind_blocks();
     task.bind_senders();
-    graph(id, task.members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
@@ -403,9 +378,6 @@ inline void HcTask::bind_owners() {
             throw std::invalid_argument("invalid HC FFN workspace offset");
         owner_seen[core] = true;
         masks[rank] = mask;
-        if (mask) any_remote = true;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         auto &v = views[rank];
         v[0] = in.weights[rank];
         v[1] = in.workspace[rank];
@@ -482,10 +454,7 @@ inline void HcTask::bind_blocks() {
         for (unsigned i = 5; i < 8; ++i)
             block.add_output(v[i]);
         const unsigned send_count = static_cast<unsigned>(outgoing[core].size());
-        block.add_scalar(
-            rank, id,
-            uint64_t(masks[rank] | (any_remote ? 8u : 0u) | (send_count << 8)) | (uint64_t(core & 0xffu) << 16)
-        );
+        block.add_scalar(rank, uint64_t(masks[rank] | (send_count << 8)) | (uint64_t(core & 0xffu) << 16));
         pack_sends(block, core);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
@@ -501,9 +470,7 @@ inline void HcTask::bind_senders() {
             if (view.dtype != DataType::UINT8) throw std::invalid_argument("HC sender requires byte records");
         wo_input::stage::split_sources(sender, ext_views[core], sender_sources[core]);
         const unsigned send_count = static_cast<unsigned>(outgoing[core].size());
-        sender.add_scalar(
-            Owners, id, uint64_t((any_remote ? 8u : 0u) | (send_count << 8)) | (uint64_t(core & 0xffu) << 16)
-        );
+        sender.add_scalar(Owners, uint64_t(send_count << 8) | (uint64_t(core & 0xffu) << 16));
         pack_sends(sender, core);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&sender);

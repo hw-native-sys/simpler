@@ -58,7 +58,7 @@ def engram_children(*, build_dir):
     if build_dir is not None:
         Path(build_dir).mkdir(parents=True, exist_ok=True)
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN, D.INOUT] + [D.IN] * 8 + [D.SCALAR] * 3,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT] + [D.IN] * 8 + [D.SCALAR] * 2,
         binary=compiler.compile_incore(
             str(source),
             core_type="",
@@ -72,7 +72,7 @@ def engram_children(*, build_dir):
 def build(platform="wsesim", *, build_dir):
     return ChipCallable.build(
         platform=platform,
-        signature=[D.IN] * 80 + [D.INOUT] * 80 + [D.IN] * 80 + [D.INOUT] * 80 + [D.IN] * 104 + [D.SCALAR] * 12,
+        signature=[D.IN] * 80 + [D.INOUT] * 80 + [D.IN] * 80 + [D.INOUT] * 80 + [D.IN] * 104 + [D.SCALAR] * 11,
         func_name="aicpu_orchestration_entry",
         config_name="aicpu_orchestration_config",
         binary=KernelCompiler(platform).compile_orchestration(
@@ -144,7 +144,7 @@ def bind_engram_fields(batch, inputs):
     return {"args": args}
 
 
-def deploy(worker, inputs, *, owners=None, placement=None, lookup_outputs=False, group_id=0, device_ids=None):  # noqa: PLR0912
+def deploy(worker, inputs, *, owners=None, placement=None, lookup_outputs=False, device_ids=None):  # noqa: PLR0912
     device_id(worker, device_ids)
     mapping = placement_override(placement)
     owners = tuple(range(120)) if owners is None else tuple(owners)
@@ -204,7 +204,7 @@ def deploy(worker, inputs, *, owners=None, placement=None, lookup_outputs=False,
             bind_column(
                 batch, args, cores[: len(data)], len(data[0]), TensorArgType.INPUT, lambda r, payload=data: payload[r]
             )
-        for scalar in (group_id, int(lookup_outputs), *physical_core_words(cores)):
+        for scalar in (int(lookup_outputs), *physical_core_words(cores)):
             args.add_scalar(scalar)
         outputs = {"y": y}
         if lookup_outputs:

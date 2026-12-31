@@ -35,10 +35,7 @@ uint8_t *field(int64_t arg) {
 
 extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {
-        const auto group = wse::init_group(args, 4);
         const auto pe = get_pe_id();
-        pipe_sync();
-        group.sync();
         const unsigned rows = args[Fields], parts = args[Fields + 1];
         WritebackHeader hdr{};
         for (unsigned i = 0; i < parts; ++i) {
@@ -58,6 +55,5 @@ extern "C" void kernel_entry(int64_t *args) {
             dsv41::indexer_k::write_records(field(args[Fields - 9]), args + Fields - 8, rows, pe);
         }
         pipe_sync();
-        group.sync();
     });
 }

@@ -13,7 +13,6 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <numeric>
 #include <stdexcept>
 #include <vector>
@@ -29,7 +28,6 @@ constexpr unsigned kernel_id(bool c2) { return c2 ? 238 : 252; }
 
 // Standalone supplies local X and explicit placement. FFN borrows HC shards and retains selected rows for Combine
 // only when keep is set. Each dispatch view stays with its owner through the last expert reader.
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 struct Fields {
     std::array<Tensor, 120> models, workspace;
     std::array<Tensor, 80> xffn;
@@ -37,7 +35,6 @@ struct Fields {
     std::array<Tensor, 3> pair, selected;
     std::array<Tensor, 108> dispatch;
     std::array<Tensor, 7> requests;
-    unsigned score_group, dispatch_group;
     bool c2_gate = true;
     bool keep = false, standalone = false, remapped = false, borrowed = false;
     std::array<unsigned, 120> placement{};
@@ -104,10 +101,9 @@ inline void check_row(const Tensor &v, unsigned core, uint32_t bytes) {
 struct GateTables {
     static constexpr unsigned Blocks = 120, capacity = 16;
     const Fields &f;
-    std::vector<wse::GroupMember> members, scoring;
-    std::array<int, 120> core_to_rank;
     std::array<unsigned, 5> roots{};
     std::array<unsigned, 80> shards{};
+    std::vector<unsigned> scoring;
     std::array<std::vector<unsigned>, 5> slot_members;
     std::array<uint64_t, Blocks> bases{};
     std::array<uint8_t *, Blocks> ws_ptrs{};
@@ -129,20 +125,15 @@ struct GateTables {
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate(const Groups &graph, const Fields &f) {
+inline void orchestrate(const Fields &f) {
     static_assert(GateTables::capacity && GateTables::capacity % 8 == 0);
-    const auto score_group = f.score_group, dispatch_group = f.dispatch_group;
-    if (score_group >= WSE_GROUP_COUNT || dispatch_group >= WSE_GROUP_COUNT || score_group == dispatch_group)
-        throw std::invalid_argument("invalid gate Group or capacity");
 
     // One four-PE block per owner. Score ranks without an Up slot still send X to their gather root.
-    // Ranks with neither role participate in dispatch barriers.
     GateTables tables(f);
     std::vector<CoreTaskArgs> blocks(120);
     std::vector<std::array<Tensor, 10>> views(120);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {score_group, dispatch_group};
 
     // Bind each owner's fields and reset its private counters in the same traversal.
     tables.bind_owners();
@@ -152,8 +143,6 @@ inline void orchestrate(const Groups &graph, const Fields &f) {
     tables.score_reduction();
 
     tables.bind_blocks(launch, blocks, views);
-    graph(score_group, tables.scoring, true);
-    graph(dispatch_group, tables.members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
@@ -171,7 +160,6 @@ inline uint64_t role(const Fields &f, unsigned b) {
 
 inline void GateTables::bind_owners() {
     std::array<bool, 120> seen{};
-    core_to_rank.fill(-1);
     for (unsigned rank = 0; rank < Blocks; ++rank) {
         if (f.core(rank) >= 120) throw std::invalid_argument("invalid Gate core");
         const uint64_t word = role(f, rank);
@@ -181,13 +169,8 @@ inline void GateTables::bind_owners() {
         const unsigned core = static_cast<unsigned>(word & 255u);
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid gate owner");
         seen[core] = true;
-        core_to_rank[core] = static_cast<int>(rank);
         cores[rank] = core;
         comm_hdrs[rank].local_core = core;
-        for (unsigned pe = 0; pe < 4; ++pe) {
-            members.push_back({core, pe});
-            if (((word >> 8) & 127) < 80) scoring.push_back(members.back());
-        }
 
         const auto &v = f.workspace[rank];
         const auto arena = bases[rank] = address(v);
@@ -207,6 +190,7 @@ inline void GateTables::bind_owners() {
         }
         const unsigned score = (word >> 8) & 127;
         if (score < 80) {
+            scoring.push_back(rank);
             shards[score] = rank;
 
             check(f.models[rank], core, model_size(score));
@@ -232,7 +216,7 @@ inline void GateTables::bind_owners() {
             }
         }
     }
-    if (scoring.size() != 80 * 4) throw std::invalid_argument("invalid Gate scoring members");
+    if (scoring.size() != 80) throw std::invalid_argument("invalid Gate scoring members");
 }
 
 template <size_t N>
@@ -431,7 +415,7 @@ inline void GateTables::selection_exchange() {
 }
 
 // Each routed group broadcasts its full 84616-byte record. The 36 shared lanes receive 81920 bytes
-// of BF16 X instead and pack locally after the dispatch barrier using the preset count and row map.
+// of BF16 X instead and pack locally after the broadcast using the preset count and row map.
 inline void GateTables::slot_broadcasts() {
     auto write_slot = [&](unsigned slot, auto tag) {
         constexpr size_t N = decltype(tag)::value;
@@ -505,9 +489,7 @@ inline void GateTables::score_reduction() {
     static_assert(scratch + wse::collective_counter_bytes(counters) <= 24576);
     static_assert(sizeof(wse::CollectiveGroup<80>) + 80 * sizeof(wse::CollectiveBuffer) <= 3264);
     for (unsigned r = 0; r < 80; ++r) {
-        const unsigned core = scoring[r * 4].core_id;
-        const int owner = core_to_rank[core];
-        if (owner < 0) throw std::invalid_argument("invalid Gate score owner");
+        const unsigned owner = scoring[r], core = cores[owner];
         const auto win = rt_wse_local_sram(core);
 
         const auto off = ws_offs[owner];
@@ -532,7 +514,6 @@ inline void GateTables::bind_blocks(
     WseLaunchSpec &launch, std::vector<CoreTaskArgs> &blocks, std::vector<std::array<Tensor, 10>> &views
 ) const {
     constexpr unsigned extra = 2;
-    const auto groups = f.score_group + 8 * f.dispatch_group;
     for (unsigned rank = 0; rank < Blocks; ++rank) {
         const auto word = role(f, rank);
         const auto score = f.score(rank), slot = up_slot(rank), lane = up_lane(rank);
@@ -575,7 +556,7 @@ inline void GateTables::bind_blocks(
                 }
             }
         }
-        // Control slices precede the writable workspace tail. A barrier-only rank reads just these words.
+        // Control slices precede the writable workspace tail. A rank without data reads just these words.
         for (unsigned i = 0; i < cuts && i < 7; ++i) {
             const unsigned pos = 4 * i;
             if (split_control(n, cuts, i)) {
@@ -583,7 +564,7 @@ inline void GateTables::bind_blocks(
                 input(ws.slice(0, pos + 2, pos + 4));
             } else input(ws.slice(0, pos, pos + 4));
         }
-        block.add_scalar(capacity, extra, 0u, word, groups);
+        block.add_scalar(capacity, extra, 0u, word);
         launch.placement.emplace_back(cores[rank]);
         launch.block_args.push_back(&block);
     }

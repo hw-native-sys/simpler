@@ -24,7 +24,6 @@ using StatsTable = sparse_attn_layout::StatsTable;
 struct ThreadGroups {
     int64_t *args;
     wse::BlockGroup block;
-    wse::Group group;
     const StatsTable &table;
     uint8_t *workspace;
     unsigned rank;
@@ -248,19 +247,15 @@ void sparse_attn_partial_matmul(
     using tileReduce = pto::VecTileM16<float, kHeads, kKeysPerBlock, kHeads, 1>;
     using HeadStats = pto::VecTileM32<float, 32, 1, 8, 1>;
 
-    using gmQ = pto::global_tensor<dtype, pto::RowMajor<4 * kHeads, HeadDim>>;
+    using gmQ = pto::global_tensor<dtype, pto::RowMajor<4 * kHeads, kDimsPerBlock, HeadDim>>;
     using gmScore = pto::global_tensor<float, pto::RowMajor<kHeads, kKeysPerBlock>>;
     using gmRow = pto::global_tensor<float, pto::RowMajor<kHeads, 1>>;
     using gmHeadStats = pto::global_tensor<float, pto::RowMajor<8, 1>>;
-    using itQ = pto::global_iterator<gmQ, tileQ>;
-    using gmNum = pto::global_tensor<float, pto::RowMajor<kHeads, HeadDim>>;
-    using itNum = pto::global_iterator<gmNum, tileO>;
-    itNum num_iter(out_num);
+    using gmNum = pto::global_tensor<float, pto::RowMajor<kHeads, kDimsPerBlock, HeadDim>>;
 
     alignas(128) float mask[kKeysPerBlock];
     alignas(128) float reduce_stage[kHeads * kKeysPerBlock] = {};
     gmScore gReduce(reduce_stage);
-    itQ gIterQ(q);
 
     const unsigned pe = get_pe_id();
     if (count < 0 || count > kKeysPerBlock) __builtin_trap();
@@ -294,7 +289,7 @@ void sparse_attn_partial_matmul(
         tileQShared tq;
 #pragma clang loop unroll(full)
         for (int dim_block = 0; dim_block < kDimBlocks; ++dim_block) {
-            auto gq = gIterQ(0, dim_block);
+            gmQ gq(q + dim_block * kDimsPerBlock);
             pto::TLOAD<1>(tq, gq);
             // Accumulate panels separately to keep each K16 rounding boundary.
             Scores panel;
@@ -318,7 +313,7 @@ void sparse_attn_partial_matmul(
     auto gather_stats = [&](bool maximum) {
         const auto &tg = groups[pe];
         pipe_sync();
-        tg.group.sync();
+        tg.block.sync();
         if (pe == 0) {
             const auto &table = tg.table;
             if (maximum) {
@@ -329,7 +324,7 @@ void sparse_attn_partial_matmul(
             }
         }
         pipe_sync();
-        tg.group.sync();
+        tg.block.sync();
     };
     auto load_rank_stats = [&](HeadStats &values, unsigned rank) {
         gmHeadStats source(all_stats + 32 * rank + 8 * pe);
@@ -406,7 +401,7 @@ void sparse_attn_partial_matmul(
     pto::TCVT(probability, scores);
 #pragma clang loop unroll(full)
     for (int dim_block = 0; dim_block < kDimBlocks; ++dim_block) {
-        auto view = num_iter(0, dim_block);
+        gmNum view(out_num + dim_block * kDimsPerBlock);
         tileO pv;
         pto::TMATMUL<pto::FixpAttr{}.transpose_b()>(pv, probability, kv[dim_block]);
         pto::TSTORE(view, pv);
@@ -437,9 +432,9 @@ static void merge_sparse_attn(
         const unsigned first = 4 * rd;
         if (pe == 0)
             wse::gather(tg.args, table.output[rd].group, table.output[rd].buffers, sparse_attn_layout::ROUND_BYTES);
-        pipe_sync();
-        tg.group.sync();
         if (tg.rank == root) {
+            pipe_sync();
+            tg.block.sync();
             Vec denominator;
             pto::TEXPANDS(denominator, all_stats[first + pe]);
             for (unsigned k = 0; k < 512; k += 32) {
@@ -462,8 +457,10 @@ static void merge_sparse_attn(
             }
         }
         if (rd + 1 < 8) {
-            pipe_sync();
-            tg.group.sync();
+            if (tg.rank == root) {
+                pipe_sync();
+                tg.block.sync();
+            }
             if (pe == 0) {
                 // Reuse the gather landing only after all four root PEs have consumed it.
                 wse::broadcast(tg.args, table.release.group, table.release.buffers, 4u);
@@ -527,9 +524,6 @@ unsigned deliver_cache(
     const bool primary = meta[6] & 4;
     const bool dynamic = meta[7] == 2;
     if (!length) return 0;
-    auto pair = wse::init_group(args, static_cast<unsigned>(args[PAIR_IDS]) >> 8);
-    pipe_sync();
-    pair.sync();
     if (dynamic) {
         const auto total = *sparse_tensor<uint32_t>(args[ROW_IDS]);
         if (total > visible) __builtin_trap();
@@ -574,7 +568,7 @@ unsigned deliver_cache(
         }
     }
     pipe_sync();
-    pair.sync();
+    block.sync();
 
     return dynamic ? *sparse_tensor<uint32_t>(args[3]) : length;
 }
@@ -628,14 +622,12 @@ static void execute_sparse_attn_native(int64_t *args) {
         query_src = nullptr;
     }
     auto block = wse::init_block_group(args);
-    auto barrier = wse::init_group(args, args[REDUCTION_ID]);
-    auto publication = wse::init_group(args, args[PAIR_IDS] & 255);
     const auto &tables = *reinterpret_cast<const StatsTable *>(workspace + STATS_TABLE);
     sparse_attn_op::ThreadGroups groups[4] = {
-        {args, block, barrier, tables, workspace, rank},
-        {args, block, barrier, tables, workspace, rank},
-        {args, block, barrier, tables, workspace, rank},
-        {args, block, barrier, tables, workspace, rank}
+        {args, block, tables, workspace, rank},
+        {args, block, tables, workspace, rank},
+        {args, block, tables, workspace, rank},
+        {args, block, tables, workspace, rank}
     };
     if (!pe) {
         const auto &ext = *reinterpret_cast<const ExtRecvTable *>(workspace + DELIVERY_EXT_INFO);
@@ -707,7 +699,6 @@ static void execute_sparse_attn_native(int64_t *args) {
                  nullptr,
         cache, 0, dynamic ? nullptr : sparse_tensor<float>(args[3]), swa && !meta[4], groups
     );
-    publication.sync();
 }
 
 extern "C" void execute_sparse_attn(int64_t *args) {

@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Validate output group IDs when building the Chip arguments."""
+"""Validate layer rebinding and direct submission lifetimes."""
 
 from dataclasses import replace
 from unittest.mock import Mock, patch
@@ -18,31 +18,6 @@ from simpler.task_interface import TaskArgs
 
 from tests.st.wse.host_build_graph.dsv41.cases.operators.wo_projection.test_wo_projection import run_projection
 from tests.st.wse.host_build_graph.dsv41.layers.l0_swa import program as swa
-from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
-from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
-from tests.st.wse.host_build_graph.dsv41.operators.hc_ffn import program as hc_ffn
-from tests.st.wse.host_build_graph.dsv41.operators.wo_input import program as wo_input
-from tests.st.wse.host_build_graph.dsv41.operators.wo_projection import program as wo_projection
-
-
-@pytest.mark.parametrize(
-    "operator, options, reason",
-    [
-        (wo_input, {"group_id": 8}, "WO input"),
-        (wo_projection, {"group_id": -1}, "WO projection"),
-        (hc_ffn, {"group_id": 8}, "HC FFN"),
-        (gate, {"group_ids": (1, 1)}, "two distinct groups"),
-        (ffn, {"group_ids": (8,)}, "one group"),
-    ],
-)
-def test_invalid_group_rejected_during_argument_binding(operator, options, reason):
-    with pytest.raises(ValueError, match=reason):
-        if operator is wo_input:
-            operator.arguments({}, **options)
-        elif operator is ffn:
-            operator.prepare_preset(None, {}, **options)
-        else:
-            operator.prepare_fields(None, {}, **options)
 
 
 def test_layer_checks_layout_and_build_options_for_rebind():

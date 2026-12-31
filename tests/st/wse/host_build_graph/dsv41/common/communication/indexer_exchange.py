@@ -60,7 +60,6 @@ def operand(batch, endpoint, dtype=DataType.UINT8):
 class Exchange:
     rows: tuple
     kernel: int
-    group: int
     transfers: tuple
     targets: tuple
     arguments: tuple
@@ -73,9 +72,7 @@ class Exchange:
 # ── Request Preparation ───────────────
 
 
-def prepare(
-    batch, moves, *, device_ids, kernel, group, members=None, sources=None, destinations=None, dtype=DataType.UINT8
-):
+def prepare(batch, moves, *, device_ids, kernel, members=None, sources=None, destinations=None, dtype=DataType.UINT8):
     """Bind exact moves. Supplied root columns belong to the caller and keep their original order."""
     devices = tuple(device_ids)
     if len(devices) != 1:
@@ -83,8 +80,8 @@ def prepare(
     transfers = tuple(tuple(record) for record in moves)
     if not transfers:
         return None
-    if type(kernel) is not int or not 0 <= kernel <= 0x7FFFFFFF or type(group) is not int or not 0 <= group < 8:
-        raise ValueError("invalid Indexer exchange kernel or Group")
+    if type(kernel) is not int or not 0 <= kernel <= 0x7FFFFFFF:
+        raise ValueError("invalid Indexer exchange kernel")
     cores, receivers, targets = _layout(transfers, devices[0], members)
     _check_destinations(targets)
     fields = len(transfers[0])
@@ -128,12 +125,12 @@ def prepare(
         batch.input(indices, address=addr, child=0, core=core, data=bytes(data))
         task.add_tensor(indices, TensorArgType.INPUT)
 
-    for word in (kernel, group, fields, len(cores), len(inputs), len(outputs), len(active)):
+    for word in (kernel, fields, len(cores), len(inputs), len(outputs), len(active)):
         task.add_scalar(word)
     placement = bytes((*cores, *(e.core for e in inputs), *(e.core for e in outputs), *active))
     for offset in range(0, len(placement), 8):
         task.add_scalar(int.from_bytes(placement[offset : offset + 8], "little"))
-    return Exchange((cores,), kernel, group, transfers, targets, (task,))
+    return Exchange((cores,), kernel, transfers, targets, (task,))
 
 
 # ── Private Implementation ────────────
@@ -210,11 +207,11 @@ def _layout(transfers, device, members):
     reject_source_destination_overlaps(((e, 0, e.nbytes) for e in sources), ((e, 0, e.nbytes) for e in targets))
     active = locations if members is None else set(members)
     if members is not None and len(active) != len(members):
-        raise ValueError("duplicate Indexer synchronization participant")
+        raise ValueError("duplicate Indexer exchange participant")
     if not locations <= active:
-        raise ValueError("Indexer synchronization is missing a source or target")
+        raise ValueError("Indexer exchange is missing a source or target")
     if any(child != 0 for child, _ in active):
-        raise ValueError("Indexer synchronization must use the selected Device")
+        raise ValueError("Indexer exchange must use the selected Device")
     cores = tuple(sorted(core for _, core in active))
     if any(type(core) is not int or not 0 <= core < DEVICE_CORES for core in cores):
         raise ValueError("Indexer exchange requires physical Core IDs within the Device")

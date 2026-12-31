@@ -91,7 +91,7 @@ def _usage(ranges, capacity, reserve):
 
 
 def audit_reuse(values, calendar):
-    """Prove each overlapping reuse follows every prior user in the completion DAG."""
+    """Prove reuse by task completion or the serial Block order on the owning Core."""
     ancestors = []
     for task, waits in enumerate(calendar["waits"]):
         parents = set(waits)
@@ -101,11 +101,19 @@ def audit_reuse(values, calendar):
         ancestors.append(parents)
 
     # Both QR slices retain the root base, including the scale view at byte 10240.
-    accesses = {v["address"]: set() for v in values}
+    local_order = []
+    for rows in calendar["cores"]:
+        order = {row["task"]: i for i, row in enumerate(rows)}
+        assert len(order) == len(rows), "expected one Block per task on each Core"
+        local_order.append(order)
+
+    owners = {v["address"]: v["core"] for v in values}
+    accesses = {address: set() for address in owners}
     for task in calendar["bindings"]:
         for block in task["blocks"]:
             for view in block["views"]:
                 if view["base"] in accesses:
+                    assert block["core"] == owners[view["base"]]
                     accesses[view["base"]].add(task["task"])
 
     slots = {}
@@ -118,7 +126,8 @@ def audit_reuse(values, calendar):
         prior = slots.setdefault(v["core"], [])
         for other, readers in prior:
             if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
-                missing = readers - ancestors[first]
+                order = local_order[v["core"]]
+                missing = {r for r in readers - ancestors[first] if order[r] >= order[first]}
                 assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
         prior.append((v, users))
     assert not any(accesses.values()), "receiver access outside its recorded lifetime"

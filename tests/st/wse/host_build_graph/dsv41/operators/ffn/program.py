@@ -56,7 +56,7 @@ def build_preset(*, build_dir):
     )
     return ChipCallable.build(
         platform="wsesim",
-        signature=[D.IN] * 120 + [D.INOUT] * 120 + [D.IN] * 196 + [D.INOUT] * 4 + [D.SCALAR] * 17,
+        signature=[D.IN] * 120 + [D.INOUT] * 120 + [D.IN] * 196 + [D.INOUT] * 4 + [D.SCALAR] * 16,
         children=children,
         func_name="preset_experts_entry",
         config_name="preset_experts_config",
@@ -72,7 +72,7 @@ def build_resident(*, build_dir):
     )
     return ChipCallable.build(
         platform="wsesim",
-        signature=[D.IN] * 120 + [D.INOUT] * 120 + [D.IN] * 108 + [D.INOUT] * 4 + [D.SCALAR] * 16,
+        signature=[D.IN] * 120 + [D.INOUT] * 120 + [D.IN] * 108 + [D.INOUT] * 4 + [D.SCALAR] * 15,
         children=children,
         func_name="resident_experts_entry",
         config_name="resident_experts_config",
@@ -140,7 +140,7 @@ def expert_children(*, build_dir, compensated_projection=False, keep=False, prel
     """Select standalone or nested kernels. Both projection variants occupy slot 244."""
     root = Path(__file__).parent
     gate_signature = (
-        [D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT, D.INOUT] + [D.INOUT] * int(keep) + [D.IN] * 3 + [D.SCALAR] * 5
+        [D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT, D.INOUT] + [D.INOUT] * int(keep) + [D.IN] * 3 + [D.SCALAR] * 4
     )
     leaves = []
     if not preloaded:
@@ -148,7 +148,7 @@ def expert_children(*, build_dir, compensated_projection=False, keep=False, prel
     projection = "t245_ffn_compensated.cpp" if compensated_projection else "t244_ffn.cpp"
     leaves.append((244, root / "kernels/incore" / projection, [D.INOUT, D.IN] + [D.INOUT] * 4 + [D.SCALAR] * 14))
     if keep:
-        leaves.append((136, root / "kernels/incore/t136_combine.cpp", [D.INOUT] * 4 + [D.IN] * 8 + [D.SCALAR] * 16))
+        leaves.append((136, root / "kernels/incore/t136_combine.cpp", [D.INOUT] * 4 + [D.IN] * 8 + [D.SCALAR] * 15))
     children = _compile_experts(build_dir, leaves)
     if compiled is not None:
         compiled[244, compensated_projection] = dict(children)[244]
@@ -361,15 +361,8 @@ def down_partition(revised):
 # ── Request Preparation ───────────────
 
 
-def prepare_preset(batch, inputs, placement=None, *, group_ids=(0,)):
+def prepare_preset(batch, inputs, placement=None):
     """Bind one placement for replay. The returned hidden views borrow the batch workspace."""
-    if (
-        not isinstance(group_ids, (tuple, list))
-        or len(group_ids) != 1
-        or type(group_ids[0]) is not int
-        or group_ids[0] not in range(8)
-    ):
-        raise ValueError("FFN requires one group in 0..7")
     from ..gate.program import bind_field_group  # noqa: PLC0415
 
     shards = inputs["shards"]
@@ -428,19 +421,11 @@ def prepare_preset(batch, inputs, placement=None, *, group_ids=(0,)):
     for word in physical_core_words(owners):
         args.add_scalar(word)
     args.add_scalar(cap)
-    args.add_scalar(group_ids[0])
     return args, fields, cap
 
 
-def prepare_resident(batch, inputs, gate_fields, placement=None, *, group_ids=(0,)):
+def prepare_resident(batch, inputs, gate_fields, placement=None):
     """Borrow the 108 dispatch records until this batch completes, including external origins."""
-    if (
-        not isinstance(group_ids, (tuple, list))
-        or len(group_ids) != 1
-        or type(group_ids[0]) is not int
-        or group_ids[0] not in range(8)
-    ):
-        raise ValueError("FFN requires one group in 0..7")
     from ..gate.program import bind_field_group  # noqa: PLC0415
 
     owners = expert_owners(placement=placement)
@@ -476,7 +461,6 @@ def prepare_resident(batch, inputs, gate_fields, placement=None, *, group_ids=(0
         fields[f"slot{slot}_result"] = (add(owners[30 * slot], cap * 10240, TensorArgType.INOUT, 0),)
     for word in physical_core_words(owners):
         args.add_scalar(word)
-    args.add_scalar(group_ids[0])
     return args, fields, cap
 
 
@@ -673,11 +657,27 @@ def _compile_experts(build_dir, leaves):
     return children
 
 
+def _relay_stride(rank):
+    """Reserve a disjoint subtree per Down gather, matching wse::gather_requirements."""
+    columns, roots = (80, (0, 30, 60)) if rank < 80 else (40, (90,))
+    total = 0
+    for root in roots:
+        if columns == 80:
+            member = 0 if rank == root else root if rank == 0 else rank
+            position = 2 * (member % 40) + member // 40
+        else:
+            position = (rank - root) % columns
+        if position and position % 2 == 0:
+            total += min(position & -position, columns - position) * (10240 // columns)
+    return total
+
+
 def _pack_experts(payload, owners, model, sizes, capacity, *, keep, preloaded, dispatch_owners=None):
     matrices = weight_matrices(encode_weights(payload))
     for rank, core in enumerate(owners):
         pieces = [model.get(core, b"")]
-        size = 21504 + capacity * (10240 if rank % 30 == 0 else 5120)
+        # Relay windows stay disjoint from Up. Two routed receives include 24 bytes of padding per row.
+        size = 21504 + capacity * ((10240 if rank % 30 == 0 else 5120) + _relay_stride(rank) + (48 if rank < 80 else 0))
         for slot, members in enumerate(EXPERT_UP):
             if rank not in members:
                 continue

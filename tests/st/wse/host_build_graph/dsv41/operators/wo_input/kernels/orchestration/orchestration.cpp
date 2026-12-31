@@ -25,43 +25,23 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ro
     return {.expected_arg_count = root.tensor_count() + root.scalar_count()};
 }
 
-extern "C" void field_entry(const ChipTaskArgs &root) {
-    const auto graph = [](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
-        if (canonical)
-            std::sort(members.begin(), members.end(), [](const auto &a, const auto &b) {
-                return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
-            });
-        rt_define_wse_group(id, std::move(members));
-        if (rt_is_fatal()) throw std::runtime_error("Group declaration failed");
-    };
-    PackTask{decode(root)}.submit(graph);
-}
+extern "C" void field_entry(const ChipTaskArgs &root) { PackTask{decode(root)}.submit(); }
 
 // ── Argument Decoding ─────────────────
 
 namespace {
 Inputs decode(const ChipTaskArgs &root) {
-    if (unsigned(root.tensor_count()) < 192 || root.scalar_count() != 12)
+    if (unsigned(root.tensor_count()) < 192 || root.scalar_count() != 10)
         throw std::invalid_argument("invalid WO input root arguments");
-    const unsigned group = root.scalar<unsigned>(0);
-    const unsigned attention = root.scalar<unsigned>(1);
-    const unsigned local_flag = root.scalar<unsigned>(2);
-    const uint64_t remote_mask = root.scalar<uint64_t>(3);
-    if (unsigned(root.tensor_count()) != 192 + attention || (attention != 0 && attention != 1 && attention != 16) ||
-        group >= WSE_GROUP_COUNT || local_flag > 1)
+    const unsigned attention = root.scalar<unsigned>(0);
+    const uint64_t remote_mask = root.scalar<uint64_t>(1);
+    if (unsigned(root.tensor_count()) != 192 + attention || (attention != 0 && attention != 1 && attention != 16))
         throw std::invalid_argument("invalid WO input attention or flag arguments");
 
-    const bool local_packets = local_flag != 0;
-
-    if (local_packets && (attention != 16 || remote_mask != 0))
-        throw std::invalid_argument("local WO packet groups require 16 attention roots and local rotation");
-
     Inputs in{};
-    in.group = group;
-    in.local_packets = local_packets;
     in.remote_mask = remote_mask;
     for (unsigned i = 0; i < 64; ++i) {
-        in.cores[i] = (root.scalar<uint64_t>(4 + i / 8) >> (8 * (i % 8))) & 255;
+        in.cores[i] = (root.scalar<uint64_t>(2 + i / 8) >> (8 * (i % 8))) & 255;
         in.io[i] = root.tensor(i).ref();
         in.workspace[i] = root.tensor(64 + i).ref();
         in.rotation[i] = root.tensor(128 + i).ref();

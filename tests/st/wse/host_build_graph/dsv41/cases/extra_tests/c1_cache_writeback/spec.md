@@ -1,10 +1,9 @@
 # c1_cache_writeback
 
 One single-Device invocation composes K60 compression, K132 projection and K62 writeback.
-The 80 compression Cores use Group 3. Each of eight row owners supplies one complete normalized
+Eight of the 80 compression Cores each supply one complete normalized
 row. Eight K receivers on the Device own the final 8-row prefixes and 120 zero tail rows.
-Logical K owner 3 uses physical Core 11, shared with replica 44. Group 4 covers the full
-120-Core cache publication. Successive batches write distinct logical rows.
+Logical K owner 3 uses physical Core 11, shared with replica 44. K62 publishes the cache on all 120 Cores. Successive batches write distinct logical rows.
 Both sets of K inputs, source rows and records remain live through
 the final Host check. The case compares the unrotated BF16 rows, all eight gathered K operands including 120 zero rows each, and every published record against the independent CPU reference.
 
@@ -26,10 +25,10 @@ bytes on all replicas.
 
 ## Distributed publication
 
-K62 uses 120 Blocks and Group 4. The record owner broadcasts to the
+K62 uses 120 Blocks. The record owner broadcasts to the
 eight replica owners in physical order. The source may also own a replica.
 Each writer stores two runs of split codes, split scales and packed
-codes and scales. The final group synchronization completes those stores.
+codes and scales. TensorMap orders the consumers after those stores.
 
 Each Block binds 12 U8 views and two scalar controls. All ranks consume
 the 12-byte role header in disjoint pieces. Active ranks read the

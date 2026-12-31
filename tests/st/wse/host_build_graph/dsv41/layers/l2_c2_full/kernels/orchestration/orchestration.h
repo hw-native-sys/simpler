@@ -11,9 +11,7 @@
 
 #pragma once
 #include "layout.h"
-#include <functional>
 #include <vector>
-#include <algorithm>
 #include "../../../../operators/mla_prolog/kernels/orchestration/orchestration.h"
 #include "../../../../operators/sparse_attn/kernels/orchestration/orchestration.h"
 #include "../../../../operators/c2_compressor/kernels/orchestration/orchestration.h"
@@ -25,8 +23,6 @@
 namespace dsv41::l2_c2_full {
 
 // ── Business Types ────────────────────
-
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     mla_prolog::MlaInputs front;
@@ -59,21 +55,21 @@ inline void bind_graph(Fields &f, const Row &row, const Residual *previous, ffn:
     ffn::bind_graph(f.tail, row, output);
 }
 
-inline void orchestrate_full(const Groups &graph, Fields &fields, bool use_engram) {
-    if (use_engram) engram::orchestrate(graph, fields.lookup);
+inline void orchestrate_full(Fields &fields, bool use_engram) {
+    if (use_engram) engram::orchestrate(fields.lookup);
     auto &[front, cache, index, scan, fa, tail, lookup] = fields;
     index.qr = mla_prolog::bind_qr(front, index.query_cores);
     fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
 
     // The private window and the cache and index branches share MLA normalization.
-    mla_prolog::orchestrate_norm(graph, front);
-    mla_prolog::orchestrate_hidden(graph, front);
-    mla_prolog::orchestrate_kv(graph, front);
-    mla_prolog::orchestrate_update(graph, front);
+    mla_prolog::orchestrate_norm(front);
+    mla_prolog::orchestrate_hidden(front);
+    mla_prolog::orchestrate_kv(front);
+    mla_prolog::orchestrate_update(front);
 
     cache.norm = front.norm;
-    c2_compressor::orchestrate(graph, cache);
-    indexer_qw::orchestrate_with_query(graph, front, index);
+    c2_compressor::orchestrate(cache);
+    indexer_qw::orchestrate_with_query(front, index);
 
     // K138 reads the split key pages and the local query and weights from Post.
     scan.split_k = cache.split_k;
@@ -81,16 +77,16 @@ inline void orchestrate_full(const Groups &graph, Fields &fields, bool use_engra
     scan.split_pages = cache.split_pages;
     scan.scan_q = index.scan_q;
     scan.scan_w = index.scan_w;
-    retrieval::orchestrate(graph, scan);
+    retrieval::orchestrate(scan);
 
     // K134 reads the updated pool and Scan headers after selection, query gather and window replication.
     fa.window = front.window;
     fa.pool = cache.pool;
     fa.headers = scan.headers;
-    sparse_attn::orchestrate(graph, fa);
+    sparse_attn::orchestrate(fa);
 
     // K26 waits on FA and reads its result with MLA rotation. HC still reads the residual and coefficients.
-    ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);
+    ffn::orchestrate_tail(tail, front.rotation, front.residual, front.coeff, fa.result);
 }
 
 }  // namespace dsv41::l2_c2_full

@@ -10,7 +10,6 @@
  */
 #pragma once
 #include "orchestration_api.h"
-#include <functional>
 #include <tuple>
 #include <wse/collective_group.h>
 #include <algorithm>
@@ -44,8 +43,6 @@ constexpr Projection graph_projection(bool compensated) {
 constexpr unsigned kernel_id(Projection mode) {
     return mode == Projection::Local ? 244 : mode == Projection::Compensated ? 245 : 248;
 }
-
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct ExpertInputs : gate::stage::Fields {
     std::array<Tensor, 4> output;
@@ -103,7 +100,6 @@ struct TailInputs {
 
 struct Activation : Residual {
     std::array<Tensor, 80> post, coeff, remote, landing, ws;
-    unsigned group;
 };
 
 inline unsigned weight_bytes(const ExpertInputs &f, unsigned b) {
@@ -149,13 +145,13 @@ inline void remap_swa(TailInputs &tail) {
 }
 
 namespace stage {
-inline void submit_experts(const Groups &graph, const ExpertInputs &f);
-inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Activation &a);
+inline void submit_experts(const ExpertInputs &f);
+inline void submit_combine(const ExpertInputs &f, const Activation &a);
 }  // namespace stage
 
 // ── Business Orchestration ────────────
 
-inline void orchestrate_experts(const Groups &graph, const ExpertInputs &f) {
+inline void orchestrate_experts(const ExpertInputs &f) {
     gate::stage::Fields route = f;
     // Gate and expert owners can differ. The two stages occupy disjoint slices on each physical core.
     for (unsigned b = 0; b < 120; ++b) {
@@ -165,28 +161,26 @@ inline void orchestrate_experts(const Groups &graph, const ExpertInputs &f) {
         route.workspace[b] = f.workspace_at(c).slice(0, 0, f.workspace_size(b));
     }
 
-    gate::stage::orchestrate(graph, route);
-    stage::submit_experts(graph, f);
+    gate::stage::orchestrate(route);
+    stage::submit_experts(f);
 }
 
 inline void orchestrate_tail(
-    const Groups &graph, TailInputs &tail, const std::array<Tensor, 64> &rotation,
-    const hc_ffn::stage::Shards &residual, const hc_ffn::stage::Shards &coeff, const std::array<Tensor, 16> &attention
+    TailInputs &tail, const std::array<Tensor, 64> &rotation, const hc_ffn::stage::Shards &residual,
+    const hc_ffn::stage::Shards &coeff, const std::array<Tensor, 16> &attention
 ) {
     auto &[wo, experts] = tail;
     wo.rotation = rotation;
     wo.residual = residual;
     wo.coeff = coeff;
     wo.fa = attention;
-    hc_ffn::orchestrate_wo_hc(graph, wo);
+    hc_ffn::orchestrate_wo_hc(wo);
     experts.xffn = wo.xffn;
-    orchestrate_experts(graph, experts);
+    orchestrate_experts(experts);
 }
 
 // With keep enabled, K136 is the final reader of Gate selection and packed expert rows.
-inline void orchestrate_combine(const Groups &graph, const ExpertInputs &f, const Activation &a) {
-    stage::submit_combine(graph, f, a);
-}
+inline void orchestrate_combine(const ExpertInputs &f, const Activation &a) { stage::submit_combine(f, a); }
 
 // ── Field Decoding ────────────────────
 
@@ -198,8 +192,6 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
     f.projection = graph_projection(row.variant.compensated_ffn);
     f.keep = true;
     if constexpr (!Row::rotated_wo) {
-        tail.wo.projection_group = row.projection_group;
-        tail.wo.hc_group = row.hc_group;
         if (row.remapped) {
             f.remapped = true;
             for (unsigned b = 0; b < 120; ++b) {
@@ -214,9 +206,6 @@ inline void bind_graph(TailInputs &tail, const Row &row, Activation &output) {
             f.place_scores(hc);
         }
     }
-    f.score_group = tail.wo.hc_group;
-    f.dispatch_group = 4;
-    output.group = 3;
     output.post = tail.wo.post_z;
     output.coeff = tail.wo.ffn_coeff;
     for (unsigned r = 0; r < output.x.size(); ++r) {
@@ -313,7 +302,6 @@ inline unsigned decode_fields(ExpertInputs &f, const ChipTaskArgs &root, unsigne
 }
 inline void decode_tail(TailInputs &tail, const ChipTaskArgs &root, unsigned output_chain, unsigned experts) {
     hc_ffn::decode_fields(tail.wo, root, output_chain);
-    tail.experts.score_group = tail.wo.hc_group;
     decode_fields(tail.experts, root, experts);
 }
 
@@ -352,19 +340,21 @@ struct ExpertTables {
     std::array<CommHeader, Owners> comm_hdrs{};
     std::array<uint8_t *, Owners> in_dests{};
     std::array<uint32_t, Owners> in_notifies{}, in_caps{};
-    const uint32_t pack_off = DynBaseOff;
-    const uint32_t ag_dst_off = pack_off + PackCapStride * capacity;
-    const uint32_t bc_dst_off = ag_dst_off + AgDstCapStride * capacity;
-    const uint32_t g_scratch_off = DynBaseOff;
+    const uint32_t ag_dst_off = PackCapStride * capacity;
+    std::array<uint32_t, Owners> relay_bytes{};
     const uint32_t g_dst_off = DynBaseOff;
     const uint32_t ag_dst_cap = AgDstCapStride * capacity;
-    const uint32_t bc_dst_cap = BcDstCapStride * capacity;
-    const uint32_t g_scratch_cap = GScratchCapStride * capacity;
 
     unsigned core_of(unsigned r) const { return f.standalone ? f.placement[r] : f.expert_sites[r]; }
     uint32_t sram_off(unsigned r, uint64_t addr, uint32_t bytes) const {
         const auto win = rt_wse_local_sram(core_of(r));
         return dsv41::wo_input::frame_offset(win.base, win.bytes, addr, bytes, bytes, 1);
+    }
+
+    // The gather can arrive before Up finishes. Its root stages Up in the unfilled output.
+    uint32_t up_base(unsigned r) const {
+        return r % 30 ? ws_offs[r] + DynBaseOff :
+                        sram_off(r, gate::stage::address(f.output[r / 30]), GDstCapStride * capacity);
     }
 
     void prepare_dispatch(
@@ -383,7 +373,7 @@ inline void write_group_alltoallv(
     const std::array<uint32_t, N> &notifies, const std::vector<TransferEdge> &edges, const std::array<uint32_t, N> &caps
 );
 
-inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
+inline void submit_experts(const ExpertInputs &f) {
     using gate::stage::check;
 
     // Each owner runs one four-PE block. Preset entries supply placement and counts instead of Gate.
@@ -393,10 +383,8 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     ExpertTables tables{f};
     std::vector<CoreTaskArgs> blocks(120);
     std::vector<std::array<Tensor, 6>> views(120);
-    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {f.dispatch_group};
     std::array<dsv41::wo_input::Placement, Owners> places{};
     std::vector<TransferEdge> in_edges;
 
@@ -421,8 +409,6 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
 
         tables.prepare_dispatch(r, gw, layout, in_edges);
 
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({c, pe});
         launch.placement.emplace_back(c);
         auto &task = blocks[r];
         auto &v = views[r];
@@ -462,15 +448,14 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
             else task.add_input(part);
         }
         task.add_scalar(
-            capacity, unsigned(keep), c | (slot << 8), f.dispatch_group, r, unsigned(f.standalone), local_slot,
-            layout.activation
+            capacity, unsigned(keep), c | (slot << 8), r, unsigned(f.standalone), local_slot, layout.activation
         );
-        for (unsigned i = 0; i < 6; ++i)
+        for (unsigned i = 0; i < 7; ++i)
             task.add_scalar(0ull);
         launch.block_args.push_back(&task);
     }
 
-    // PE 0 exchanges counts before any Up projection. Every member waits at the dispatch group barrier.
+    // PE 0 exchanges counts before any Up projection.
     write_group_alltoallv<Owners>(places, tables.in_dests, tables.in_notifies, in_edges, tables.in_caps);
 
     // Slots 0..2 are routed and slot 3 is shared. All three protocols have separate counters per slot.
@@ -485,9 +470,6 @@ inline void submit_experts(const Groups &graph, const ExpertInputs &f) {
     for (unsigned r = 0; r < Owners; ++r)
         std::memcpy(tables.ws_ptrs[r] + CommHeaderOff, &tables.comm_hdrs[r], sizeof(CommHeader));
 
-    // Each slot barrier protects
-    // the last unpack or root copy before scratch reuse. Caller-owned views stay live through execution.
-    graph(f.dispatch_group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
@@ -618,9 +600,9 @@ inline void ExpertTables::up_allgather(const ExpertSlot &roles) {
         const auto req =
             wse::allgather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), capacity * pack_stride);
         bufs[i] = {
-            ws_offs[r] + pack_off,
+            up_base(r),
             capacity * pack_stride,
-            ws_offs[r] + ag_dst_off,
+            up_base(r) + ag_dst_off,
             ag_dst_cap,
             0u,
             0u,
@@ -663,10 +645,11 @@ inline void ExpertTables::intersection_broadcasts(const ExpertSlot &roles) {
                     static_cast<uint32_t>(N), static_cast<uint32_t>(i), roles.up_count * capacity * roles.pack_stride
                 );
                 bufs[i] = {
-                    i ? 0u : ws_offs[r] + ag_dst_off,
+                    i ? 0u : up_base(r) + ag_dst_off,
                     i ? 0u : ag_dst_cap,
-                    ws_offs[r] + bc_dst_off,
-                    bc_dst_cap,
+                    slot < 2 ? ws_offs[r] + f.work_for(r).broadcast_offset(slot, capacity) :
+                               up_base(r) + ag_dst_off + ag_dst_cap,
+                    slot < 2 ? RoutedReceiveStride * capacity : BcDstCapStride * capacity,
                     0u,
                     0u,
                     req.counter_count ? ws_offs[r] + NotifyOff + slot * 192u + AgNotifyStride : 0u,
@@ -699,10 +682,9 @@ inline void ExpertTables::down_gather(const ExpertSlot &roles) {
     const auto columns = roles.columns;
     const auto keep = f.keep;
     const unsigned out_bytes = 2 * (5120 / columns);
-    std::vector<unsigned> g_order;
-    g_order.push_back(root);
-    for (unsigned d = first; d < first + columns; ++d)
-        if (d != root) g_order.push_back(d);
+    std::array<unsigned, N> g_order{};
+    for (unsigned r = first; r < first + columns; ++r)
+        g_order[gather_position(r, slot)] = r;
     std::vector<uint8_t> perm(columns);
     for (size_t pos = 0; pos < columns; ++pos) {
         const unsigned dst = g_order[pos];
@@ -719,7 +701,8 @@ inline void ExpertTables::down_gather(const ExpertSlot &roles) {
         const ExpertWork part(r, keep, capacity, f.standalone);
         const auto req =
             wse::gather_requirements(static_cast<uint32_t>(N), static_cast<uint32_t>(i), capacity * out_bytes);
-        if (req.scratch_bytes > g_scratch_cap) throw std::invalid_argument("FFN Down gather scratch exceeds budget");
+        if (relay_bytes[r] + req.scratch_bytes > relay_stride(r) * capacity)
+            throw std::invalid_argument("FFN Down gather scratch exceeds budget");
         grp.members[i] = {core_of(r)};
         bufs[i] = {
             sram_off(
@@ -731,13 +714,14 @@ inline void ExpertTables::down_gather(const ExpertSlot &roles) {
             capacity * out_bytes,
             i ? 0u : ws_offs[r] + g_dst_off,
             i ? 0u : static_cast<uint32_t>(N) * capacity * out_bytes,
-            req.scratch_bytes ? ws_offs[r] + g_scratch_off : 0u,
+            req.scratch_bytes ? ws_offs[r] + part.gather_scratch + relay_bytes[r] : 0u,
             req.scratch_bytes,
             req.counter_count ? ws_offs[r] + NotifyOff + slot * 192u + AgNotifyStride + BcNotifyStride : 0u,
             req.counter_count
         };
         if (!wse::detail::valid_buffers(bufs[i], rt_wse_local_sram(core_of(r)).bytes, false))
             throw std::invalid_argument("invalid FFN Down gather buffer");
+        relay_bytes[r] += req.scratch_bytes;
     }
     for (size_t i = 0; i < N; ++i) {
         const unsigned r = g_order[i];
@@ -751,7 +735,6 @@ inline void ExpertTables::down_gather(const ExpertSlot &roles) {
 
 struct CombinePlan {
     static constexpr unsigned Blocks = 80;
-    const unsigned group;
     std::vector<std::array<Tensor, 12>> reads;
     std::array<dsv41::wo_input::Placement, Blocks> receivers{};
     std::array<uint8_t *, Blocks> arena_ptrs{}, plan_dests{};
@@ -767,11 +750,10 @@ struct CombinePlan {
     };
     std::map<unsigned, std::vector<Send>> external;
 
-    explicit CombinePlan(unsigned id) :
-        group(id),
+    CombinePlan() :
         reads(120) {}
 
-    void prepare_receivers(const Activation &a, std::vector<wse::GroupMember> &members);
+    void prepare_receivers(const Activation &a);
     void route_packed(const ExpertInputs &f, const Activation &a);
     void gather_selection(const ExpertInputs &f);
     void bind_receiver(unsigned r, const Activation &a, CoreTaskArgs &block);
@@ -786,17 +768,14 @@ struct CombinePlan {
     }
 };
 
-inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Activation &a) {
+inline void submit_combine(const ExpertInputs &f, const Activation &a) {
     using gate::stage::address;
 
-    // Only the 80 receiver cores participate in the four-PE group. External senders signal by byte count.
     std::vector<CoreTaskArgs> tasks(120);
-    CombinePlan plan(a.group);
-    std::vector<wse::GroupMember> members;
+    CombinePlan plan;
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    launch.group_ids = {a.group};
-    plan.prepare_receivers(a, members);
+    plan.prepare_receivers(a);
 
     // Packed rows and Gate selection share the internal exchange. Rank 0 gathers the broadcast source.
     plan.route_packed(f, a);
@@ -823,7 +802,6 @@ inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Act
     plan.write_exchange_tables();
     plan.write_selection_broadcast(root, selection);
 
-    graph(a.group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(launch.placement.size());
     invocation.launch_spec.set_require_sync_start(true);
@@ -831,7 +809,7 @@ inline void submit_combine(const Groups &graph, const ExpertInputs &f, const Act
     if (rt_is_fatal()) throw std::runtime_error("tail submission failed");
 }
 
-inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse::GroupMember> &members) {
+inline void CombinePlan::prepare_receivers(const Activation &a) {
     using gate::stage::address;
     using gate::stage::check;
     ranks.fill(-1);
@@ -853,8 +831,6 @@ inline void CombinePlan::prepare_receivers(const Activation &a, std::vector<wse:
         plan_dests[r] = base + PlanOffset + 64;
         plan_notifies[r] = receivers[r].offset + PlanOffset;
         plan_caps[r] = ExtInfoOffset - PlanOffset - 64;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({c, pe});
     }
 }
 
@@ -946,7 +922,7 @@ inline void CombinePlan::bind_receiver(unsigned r, const Activation &a, CoreTask
     block.add_output(a.landing[r], a.x[r], a.mix[r]);
     for (unsigned i = 0; i < 8; ++i)
         block.add_input(v[i]);
-    block.add_scalar(r, uint64_t(receivers[r].core), group);
+    block.add_scalar(r, uint64_t(receivers[r].core));
     block.add_scalar(routed[r][0], routed[r][1], routed[r][2], post, post + 1, first_ep);
     for (unsigned pad = 0; pad < 7; ++pad)
         block.add_scalar(0ull);
@@ -991,7 +967,7 @@ CombinePlan::encode_sender(unsigned index, unsigned core, const std::vector<Send
         words[2 * i + 1] = SenderWord::pack(notify, receivers[dst].core, bytes);
     }
     if (n != 12) throw std::invalid_argument("Combine input coverage");
-    block.add_scalar(Blocks, uint64_t(core), group, unsigned(sends.size()));
+    block.add_scalar(Blocks, uint64_t(core), unsigned(sends.size()));
     for (auto w : words)
         block.add_scalar(w);
 }
@@ -1004,7 +980,6 @@ inline void CombinePlan::write_exchange_tables() const {
 
 inline void CombinePlan::write_selection_broadcast(unsigned root, uint64_t selection) const {
     // After external receives and the internal exchange, all 80 receivers consume rank 0's selection.
-    // The receiver barrier excludes the external senders, whose sends are covered by byte counters.
     std::array<dsv41::wo_input::Placement, Blocks> bcast_places = receivers;
     std::array<uint8_t *, Blocks> bcast_ptrs{};
     for (unsigned rank = 0; rank < Blocks; ++rank)

@@ -97,7 +97,7 @@ __attribute__((noinline)) static void quantize_kv(unsigned pe, const KvProjectio
 
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = bytes(args[0]);
-    const unsigned group_id = args[7], pe = get_pe_id();
+    const unsigned pe = get_pe_id();
     auto *table_base = bytes(args[4]);
     KvProjectionArgs a{
         reinterpret_cast<BF *>(bytes(args[1])),
@@ -106,9 +106,6 @@ extern "C" void kernel_entry(int64_t *args) {
         reinterpret_cast<float *>(bytes(args[3]))
     };
 
-    const auto group = wse::init_group(args, group_id);
-    pipe_sync();
-    group.sync();
     quantize_kv(pe, a);
     pipe_sync();
     auto block = wse::init_block_group(args);

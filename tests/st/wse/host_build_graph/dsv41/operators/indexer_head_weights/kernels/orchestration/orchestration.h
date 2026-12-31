@@ -10,7 +10,6 @@
  */
 #pragma once
 
-#include <functional>
 #include "layout.h"
 #include <array>
 #include <cstring>
@@ -22,23 +21,21 @@ namespace dsv41::indexer_head_weights {
 
 // ── Business Types ────────────────────
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 struct Fields {
     std::array<Tensor, Ranks> models, workspace, norm;
     std::array<unsigned, Ranks> cores;
-    unsigned home, group, kernel;
+    unsigned home, kernel;
     bool projection;
     Tensor result;
 };
-inline void reduce(const Groups &graph, const Fields &f);
+inline void reduce(const Fields &f);
 inline Fields decode(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar);
 
 // ── Business Orchestration ────────────
 template <class Index>
-inline void project(const Groups &graph, const Index &index) {
+inline void project(const Index &index) {
     Fields f{};
     f.projection = true;
-    f.group = 3;
     f.kernel = 131;
     f.result = index.result;
     for (unsigned r = 0; r < Ranks; ++r) {
@@ -49,27 +46,26 @@ inline void project(const Groups &graph, const Index &index) {
         f.workspace[r] = index.workspace[o].slice(0, 0, WorkspaceBytes + Payload * (1 + (o == index.w_owner)));
         f.norm[r] = index.norm[r];
     }
-    reduce(graph, f);
+    reduce(f);
 }
 
-inline void orchestrate(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
+inline void orchestrate(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
     if (scalar >= root.scalar_count()) throw std::invalid_argument("missing W exchange flag");
     const bool transfer = root.scalar<unsigned>(scalar++) != 0;
     auto f = decode(root, tensor, scalar);
     if (transfer)
         indexer_exchange::submit(root, tensor, scalar, {}, std::vector<Tensor>(f.norm.begin(), f.norm.end()), 5);
-    reduce(graph, f);
+    reduce(f);
 }
 
 // ── Field Decoding ────────────────────
 inline Fields decode(const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar) {
-    if (scalar + 14 > root.scalar_count()) throw std::invalid_argument("short W placement");
+    if (scalar + 13 > root.scalar_count()) throw std::invalid_argument("short W placement");
     Fields f{};
     f.kernel = root.scalar<unsigned>(scalar++);
-    f.group = root.scalar<unsigned>(scalar++);
     f.home = root.scalar<unsigned>(scalar++);
     f.projection = root.scalar<unsigned>(scalar++) != 0;
-    if (f.home >= Ranks || f.group >= 8 || tensor + (2 + f.projection) * Ranks + 1 > root.tensor_count())
+    if (f.home >= Ranks || tensor + (2 + f.projection) * Ranks + 1 > root.tensor_count())
         throw std::invalid_argument("invalid W arguments");
     std::array<bool, 120> seen{};
     for (unsigned r = 0; r < Ranks; ++r) {
@@ -115,21 +111,17 @@ struct ReductionPlan {
     void prepare(unsigned owner);
 };
 
-inline void reduce(const Groups &graph, const Fields &f) {
-    const unsigned group = f.group, owner = f.home;
-    std::vector<wse::GroupMember> members;
+inline void reduce(const Fields &f) {
+    const unsigned owner = f.home;
     indexer_exchange::Launch plan(f.kernel, Ranks);
     ReductionPlan reduction;
     auto &launch = plan.launch;
-    launch.group_ids = {group};
 
-    // Reduction ranks interleave regions. Group 3 sorts the four PEs per core by core and PE.
+    // Reduction ranks interleave regions.
     // The collective numbers the owner first and keeps the other ranks in their original order.
     for (unsigned rank = 0; rank < Ranks; ++rank) {
         const auto core = f.cores[rank];
         const bool home = rank == owner;
-        for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({core, pe});
         const auto &ws = f.workspace[rank];
         const unsigned local = home ? 0 : rank + (rank < owner);
         const auto req = wse::reduce_requirements<float>(Ranks, local, Payload);
@@ -172,14 +164,13 @@ inline void reduce(const Groups &graph, const Fields &f) {
         const auto fragments = op.partition(8);
         auto &task = plan.blocks[rank];
         op.bind(task);
-        task.add_scalar(unsigned(home) + 2u * f.projection + (uint64_t(fragments) << 32), group);
+        task.add_scalar(unsigned(home) + 2u * f.projection + (uint64_t(fragments) << 32));
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&task);
     }
 
     // Install the reduction tables before synchronized launch. PE zero reduces after the block barrier.
     reduction.prepare(owner);
-    graph(group, members, true);
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(Ranks);
     invocation.launch_spec.set_require_sync_start(true);
