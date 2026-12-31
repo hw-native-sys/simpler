@@ -25,12 +25,12 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import enc
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support import context as layer_context
 from tests.st.wse.host_build_graph.dsv41.cases.layers.l2_c2_full import inputs as l2_application
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as k
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q import program as q_layout
 from tests.st.wse.host_build_graph.dsv41.operators.indexer_qw.program import (
     index_cache_basis,
     require_index_cache_basis,
 )
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as q_layout
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 
 
@@ -231,8 +231,9 @@ def test_k_orchestration_signatures():
     ):
         k.build(build_dir="build")
     post, pipeline = kernel.call_args_list
-    assert post.args[2] == [k.D.IN] * 5 + [k.D.INOUT] * 5 + [k.D.SCALAR]
-    assert pipeline.args[2] == [k.D.INOUT, k.D.IN, k.D.IN] + [k.D.SCALAR] * 11
+    assert post.args[2] == [k.D.IN] * 5 + [k.D.OUT] * 5 + [k.D.SCALAR]
+    assert pipeline.args[2] == [k.D.INOUT, k.D.IN, k.D.IN, k.D.INOUT] + [k.D.SCALAR] * 6
+    assert pipeline.kwargs["alternate"] == [k.D.INOUT, k.D.IN, k.D.IN] + [k.D.OUT] * 9 + [k.D.SCALAR] * 6
 
 
 def test_a5_pre_mix_rounds_between_k16_fragments():

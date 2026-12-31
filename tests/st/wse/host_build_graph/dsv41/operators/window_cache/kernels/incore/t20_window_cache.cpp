@@ -145,15 +145,11 @@ void rotate_cache_tail(CacheColumn<Bf16> &output, CacheColumn<Bf16> &input, cons
 
 namespace dsv41 {
 void prepare_cache_shard(
-    unsigned owner, unsigned pe, const float *partial, const float *rotation, const Bf16 *gamma_ptr, uint8_t *shard,
+    unsigned rank, unsigned pe, const float *raw, const float *rotation, const Bf16 *gamma_ptr, uint8_t *shard,
     float rms_epsilon
 ) {
-    if (owner < 80 || owner >= 112) return;
-    const unsigned rank = owner - 80;
-    const unsigned row = rank / 4;
     const unsigned offset = kChunk * pe;
     const unsigned channel = 128 * (rank % 4) + offset;
-    auto *raw = partial + kWidth * row;
 
     RmsScalar inverse;
     CacheColumn<float> input, values, gamma, unit, scaled;
@@ -174,7 +170,7 @@ void prepare_cache_shard(
     auto *scale = reinterpret_cast<Bf16 *>(shard + 128) + pe;
     if (channel >= kTailStart) {
         CacheColumn<Bf16> rotated;
-        rotate_cache_tail(rotated, normalized, rotation + 64 * row + channel - kTailStart);
+        rotate_cache_tail(rotated, normalized, rotation + (channel - kTailStart));
         quant_group(rotated, codes, scale);
     } else {
         quant_group(normalized, codes, scale);
@@ -192,13 +188,24 @@ extern "C" void kernel_entry(int64_t *args) {
     };
     const unsigned rank = args[4], pe = get_pe_id();
     const auto rms_epsilon = __builtin_bit_cast(float, static_cast<uint32_t>(args[5]));
-    auto *frame = bytes(3);
-    auto *kv = bytes(0), *rotation = bytes(1);
     operator_linx::invoke(args, [&] {
         if (rank / 4 >= static_cast<unsigned>(args[6])) return;
+        const auto &sum = tensor(0);
+        constexpr unsigned row_bytes = dsv41_cache::kWidth * sizeof(float);
+        const bool tail = rank % 4 == 3;
+        if (sum.nbytes() != row_bytes) {
+            // The two same-root views jointly authorize the complete contiguous RMS input.
+            const auto &second = tensor(1);
+            if (tail || sum.dtype != second.dtype || sum.buffer.addr != second.buffer.addr ||
+                sum.buffer.size != second.buffer.size || !sum.is_contiguous || !second.is_contiguous ||
+                sum.nbytes() != row_bytes / 2 || second.nbytes() != row_bytes / 2 ||
+                bytes(0) + row_bytes / 2 != bytes(1))
+                __builtin_trap();
+        }
         dsv41::prepare_cache_shard(
-            80 + rank, pe, reinterpret_cast<const float *>(kv), reinterpret_cast<const float *>(rotation),
-            reinterpret_cast<const Bf16 *>(bytes(2)), frame, rms_epsilon
+            rank, pe, reinterpret_cast<const float *>(bytes(0)),
+            tail ? reinterpret_cast<const float *>(bytes(1)) : nullptr, reinterpret_cast<const Bf16 *>(bytes(2)),
+            bytes(3), rms_epsilon
         );
     });
     pipe_sync();

@@ -34,6 +34,10 @@ from tests.st.wse.host_build_graph.dsv41.cases.layers.dspark_swa.golden import d
 from tests.st.wse.host_build_graph.dsv41.cases.layers.dspark_swa.inputs import make_params
 from tests.st.wse.host_build_graph.dsv41.cases.operators.ffn.golden import measure
 from tests.st.wse.host_build_graph.dsv41.cases.operators.gate.golden import select_from_logits
+from tests.st.wse.host_build_graph.dsv41.cases.operators.window_cache.test_window_cache import (
+    check_window_shards,
+    check_window_sums,
+)
 from tests.st.wse.host_build_graph.dsv41.layers.dspark_swa import program as swa
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
 from tests.st.wse.host_build_graph.dsv41.operators.lm_head.program import encode_bf16, read_bytes
@@ -150,7 +154,7 @@ def test_draft_attention(tmp_path, st_platform, st_device_ids, monkeypatch):
                 )
                 stamps, rounds = associate(events, issues)
                 assert not issues and len(headers) == 1, issues
-                check_attention_tasks(graph, stamps, rounds, st_device_ids[0], placement=cores)
+                check_attention_tasks(graph, stamps, rounds, st_device_ids[0], valid_rows=n, placement=cores)
                 if layer == 0:
                     changed = x.copy()
                     changed[7] *= -4
@@ -170,7 +174,7 @@ def test_draft_attention(tmp_path, st_platform, st_device_ids, monkeypatch):
             registration.finish(batch)
 
 
-def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_CORE_IDS):
+def check_attention_tasks(graph, kernels, rounds, device, *, valid_rows, placement=DEFAULT_CORE_IDS):
     """Use task instances to distinguish history/query KV and repeated layers in one Run."""
     order = (231, 18, 20, 221, 201, 229, 1, 14, 18, 20, 221, 226, 17, 216, 134, 26, 101, 234)
     tasks = graph["tasks"]
@@ -211,6 +215,12 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
         stage = ids[start : start + len(order)]
         for chain in ((0, 1, 2, 3, 10, 14), (4, 5, 8, 9, 10), (4, 6, 7, 11, 12, 13, 14), (14, 15, 16, 17)):
             ordered(*(stage[i] for i in chain))
+        check_window_sums(graph, stage[1], stage[2], valid_rows)
+        check_window_sums(graph, stage[8], stage[9], 7)
+        check_window_shards(graph, stage[2], stage[3], valid_rows)
+        check_window_shards(graph, stage[9], stage[10], 7)
+        assert (stage[3], stage[4]) not in edges
+        assert (stage[10], stage[13]) not in edges and (stage[13], stage[10]) not in edges
         if len(starts) == 3:
             ordered(ids[roles.index(236)], stage[0])
             ordered(ids[start - 1], stage[4])

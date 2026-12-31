@@ -75,7 +75,8 @@ the FP32 rotation tensor.
 
 With this placement K216 and K221 still publish on Core 0. K134 appends
 Core 0 as a sender to the 80 FA blocks. The first receiver runs on Core
-113. The three shared slot types below apply only to this short remap.
+113. Every placement uses byte-addressed compact and local Query
+records. The metadata and mask byte encodings apply to the short remap.
 
 | Entry slots | Field | Remapped storage | Encoding and alignment |
 | ----------- | ----- | ---------------- | ---------------------- |
@@ -124,12 +125,12 @@ In the standalone LocalExperts configurations the graph has 22 Tasks.
 Short uses 1776 Blocks and 128K uses 1832. The second K130 Task
 uses 64 or 120 Blocks respectively. K201 feeds Hidden, K61, K131 and
 the HC projection independently. K226 supplies Query and QB. K216
-joins local Query, QB and weights. Window replication depends on
+gathers local Query. Post consumes QB and weights. Window replication depends on
 the private Window update. K132 consumes K61, independently of Post.
 
 K61 reads each of the 80 local
 normalized X shards and writes the four compressed pool rows, the eight
-state outputs and eight BF16 [4,64] K input prefixes. K132 reads each
+state outputs and eight BF16 [4,64] K input prefixes in U8[16384] records. K132 reads each
 prefix with its own static zero tail, starting at logical cache position
 `index_start // 2`. It updates 4352 B in 128 ordered targets across
 eight split and combined replicas. K132 uses the fused K quantization

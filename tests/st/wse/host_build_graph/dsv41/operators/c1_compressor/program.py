@@ -34,7 +34,7 @@ from ..hc_qa.program import (
     placement_override,
     preparation,
 )
-from ..k.program import (
+from ..indexer_k.program import (
     CacheGeneration,
     argument_signature,
     bind_cache_fields,
@@ -47,6 +47,7 @@ from ..k.program import (
     region,
     require_available,
     require_disjoint,
+    resident_compression_bytes,
 )
 
 __all__ = ["Program", "build", "children", "prepare"]
@@ -92,7 +93,7 @@ def children(platform="wsesim", *, build_dir, pto_isa_root=None):
     compiler = KernelCompiler(platform)
     source = Path(__file__).parent / "kernels/incore/t60_c1_compress.cpp"
     core = CoreCallable.build(
-        signature=[D.INOUT, D.IN, D.IN] + [D.SCALAR] * 8,
+        signature=[D.INOUT, D.IN, D.IN, D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT] + [D.SCALAR] * 7,
         binary=compiler.compile_incore(
             str(source),
             core_type="",
@@ -322,8 +323,10 @@ def _bind(plan, sources, weight, gamma, rotation, slots, targets):  # noqa: PLR0
     fields, batch = plan.fields, plan.batch
     operands, writes, fixed = {}, [], []
 
+    byte_inputs = resident_compression_bytes(sources, targets)
+
     def view(e, *, activation=False):
-        t = e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16) if activation else e.tensor()
+        t = e.tensor(shapes=(8, 64), dtype=DataType.BFLOAT16) if activation and not byte_inputs else e.tensor()
         return batch.view(t, child=e.child, core=e.core, address=e.address)
 
     def static(e, data):

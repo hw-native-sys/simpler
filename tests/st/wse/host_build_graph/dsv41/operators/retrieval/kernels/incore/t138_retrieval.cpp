@@ -51,18 +51,14 @@ inline void run(int64_t *args) {
     group.sync();
     if (!pe) {
         if (!active) {
-            if (!replica && *field<uint32_t>(args, 7) != (groups & 255) - 8) __builtin_trap();
-            const auto *recv = field<uint32_t>(args, 5);
-            const auto *self = field<uint32_t>(args, 6);
-            if (*self || *field<uint32_t>(args, 4)) __builtin_trap();
-            if (recv[0]) {
-                const auto *pair = field<wse::CollectiveGroup<2>>(args, 6);
-                pair = reinterpret_cast<const wse::CollectiveGroup<2> *>(
-                    reinterpret_cast<const uint8_t *>(pair) + offsetof(C2FaArena, recv_pair) -
-                    offsetof(C2FaArena, self_bytes)
-                );
-                wse::alltoallv(args, *pair, nullptr, 0, {recv[1], recv[0]});
-            }
+            if (replica) {
+                const auto *control = field<uint32_t>(args, 5);
+                const auto &pair = *field<wse::CollectiveGroup<2>>(args, 6);
+                if (control[0] || !control[1] || control[3]) __builtin_trap();
+                wse::alltoallv(args, pair, nullptr, 0, {control[2], control[1]});
+            } else if (*field<uint32_t>(args, 4) || *field<uint32_t>(args, 5) || *field<uint32_t>(args, 6) ||
+                       *field<uint32_t>(args, 7) != (groups & 255) - 8)
+                __builtin_trap();
         } else if (!local && !root && !replica) {
             if (*field<uint32_t>(args, 6) || *field<uint32_t>(args, 7) || field<uint32_t>(args, 7)[2]) __builtin_trap();
         } else {
@@ -106,18 +102,19 @@ inline void run(int64_t *args) {
             }
     } else p = *reinterpret_cast<Plan *>(frame);
     const auto roles = p.member.roles;
-    const auto *candidates = roles & Rescan ? field<uint32_t>(args, 6) : nullptr;
+    const auto *candidates = (roles & Rescan) && !(mask & (1u << 6)) ? field<uint32_t>(args, 6) : nullptr;
     index_scan_tile::announce_remote_panels(args, comm, &p, candidates, pe);
     index_scan_tile::serve_cache_readers(
         args, reinterpret_cast<ServerArena *>(comm->config.server_arena_addr), pe, block
     );
     if (p.capacity) {
+        const bool local_rows = p.rows && (roles & LocalCache);
         auto select = [&](auto size) {
             index_scan_tile::run<decltype(size)::value>(
                 args, comm, p, frame, p.rows ? field<uint8_t>(args, 1) : nullptr,
                 p.rows ? field<__bf16>(args, 2) : nullptr, p.rows ? field<uint32_t>(args, 3) : nullptr, candidates, pe,
-                block, group, roles & LocalCache ? field<uint8_t>(args, 4) : nullptr,
-                roles & LocalCache ? field<uint8_t>(args, 5) : nullptr,
+                block, group, local_rows ? field<uint8_t>(args, 4) : nullptr,
+                local_rows ? field<uint8_t>(args, 5) : nullptr,
                 roles & Merge ? (roles & Return ? reinterpret_cast<int32_t *>(frame + p.header) :
                                                   field<int32_t>(args, roles & C1 ? 7 : 6)) :
                                 nullptr,

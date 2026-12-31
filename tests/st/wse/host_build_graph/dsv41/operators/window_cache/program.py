@@ -29,7 +29,7 @@ from ..hc_qa.program import (
     physical_core_words,
     placement_override,
     preparation,
-    resident_dependencies,
+    wait_for_resident_inputs,
 )
 
 SPECS = {
@@ -67,7 +67,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     result = []
     for kernel_id, source, signature in (
         (20, "incore/t20_window_cache.cpp", CACHE_TENSORS + [D.SCALAR] * 3),
-        (221, "incore/t221_window_replicas.cpp", [D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3),
+        (221, "incore/t221_window_replicas.cpp", [D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 3),
     ):
         result.append(
             (
@@ -159,7 +159,7 @@ def prepare(
         paths = inputs["paths"]
         inputs.update(cache_inputs(paths), gamma=cache_gamma(paths), kv_sum=inputs.get("kv_sum", inputs.get("kv")))
     inputs.update(resident or {})
-    deps = resident_dependencies(
+    wait_for_resident_inputs(
         {
             name: value
             for name, value in inputs.items()
@@ -214,8 +214,6 @@ def prepare(
         bind_column(active, args, owners[2::3], 4, mutable, 0, (1,), DataType.UINT32)
         for word in (group_id, np.float32(rms_epsilon).view("<u4").item(), valid_rows, *physical_core_words(owners)):
             args.add_scalar(word)
-        if deps:
-            args.add_dep(*deps)
         return Binding(
             batch=active,
             root_args=(args,),

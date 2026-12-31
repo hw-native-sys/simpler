@@ -59,7 +59,7 @@ struct Plan {
     uint32_t first, end, rows, take, count;
     uint32_t first_page, page_count, cache_rows, query_stride;
     uint32_t cache, scores, ids, values, codes, scales;
-    uint32_t reserved0, reserved1, returned;
+    uint32_t first_cache_row, reserved1, returned;
     uint32_t compact_ids, compact_scores, scratch, capacity;
     uint32_t header, total, merge_stripe, root_stripe, block_output, local_blocks;
 };

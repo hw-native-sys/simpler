@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
 from ..hc_qa.program import allocate_frames, bf16_bytes, device_id, physical_core_id, placement_override
-from ..k.program import cache_uploads, check_retained_write, region
+from ..indexer_k.program import cache_uploads, check_retained_write, region
 
 CORES = 120
 RETICLES = 4

@@ -19,8 +19,6 @@
 
 namespace {
 using dsv41::indexer_exchange::CopySpan;
-using dsv41::indexer_exchange::ModeBroadcast;
-using dsv41::indexer_exchange::ModePairs;
 using dsv41::indexer_exchange::PairRecv;
 using dsv41::indexer_exchange::PairSend;
 using dsv41::indexer_exchange::PlanHeader;
@@ -32,8 +30,8 @@ void run_broadcast(int64_t *args, const uint8_t *plan, uint32_t bytes, uint32_t 
     const auto &bufs = *reinterpret_cast<const std::array<wse::CollectiveBuffer, N> *>(plan + BufOff);
     wse::broadcast(args, grp, bufs, bytes);
     if (extra_copy_count) {
-        const size_t copy_base = (BufOff + sizeof(bufs) + 63u) & ~63u;
-        const auto *copies = reinterpret_cast<const CopySpan *>(plan + copy_base);
+        const auto &table = *reinterpret_cast<const Tensor *>(args[3]);
+        const auto *copies = reinterpret_cast<const CopySpan *>(table.buffer.addr + table.start_offset);
         for (uint32_t i = 0; i < extra_copy_count; ++i)
             wse::detail::tile_copy(
                 local_base + copies[i].dst_offset, local_base + copies[i].src_offset, copies[i].bytes
@@ -59,85 +57,102 @@ void run_pairs(int64_t *args, const PlanHeader &hdr, const uint8_t *plan, uint64
 }  // namespace
 
 extern "C" void kernel_entry(int64_t *args) {
-    auto group = wse::init_group(args, args[1]);
+    auto address = [&](unsigned i) {
+        const auto &view = *reinterpret_cast<const Tensor *>(args[i]);
+        return reinterpret_cast<const uint8_t *>(view.buffer.addr + view.start_offset);
+    };
+    const auto &header = *reinterpret_cast<const Tensor *>(args[0]);
+    if (header.nbytes() < sizeof(uint32_t)) __builtin_trap();
+    const auto *base = address(0);
+    const auto fragments = *reinterpret_cast<const uint32_t *>(base);
+    const bool broadcast = fragments & dsv41::indexer_exchange::BroadcastFlag;
+    const auto *joined = dsv41::indexer_exchange::joined_input(args, broadcast ? 2 : 0, fragments);
+    if (!broadcast && (fragments >> 16) < offsetof(PlanHeader, header_offset)) __builtin_trap();
+    const auto &hdr = *reinterpret_cast<const PlanHeader *>(broadcast ? base : joined);
+    if (broadcast != bool(hdr.n_ranks)) __builtin_trap();
+    auto group = wse::init_group(args, hdr.group);
     pipe_sync();
     group.sync();
-    const auto &frame = *reinterpret_cast<const Tensor *>(args[0]);
     if (get_pe_id() == 0) {
-        const uint64_t packed = static_cast<uint64_t>(args[2]);
-        const uint64_t notify_area = packed & 0xffffffffull;
-        const uint64_t ws_offset = packed >> 32;
-        const auto *base = reinterpret_cast<const uint8_t *>(frame.buffer.addr + frame.start_offset);
-        const uint64_t local_base = reinterpret_cast<uint64_t>(base) - ws_offset;
-        const auto &hdr = *reinterpret_cast<const PlanHeader *>(base + notify_area);
-        const auto *plan = base + notify_area + 64u;
-        if (hdr.mode == ModeBroadcast) {
+        if (hdr.n_ranks) {
+            const auto *plan = joined;
+            const auto &metadata = *reinterpret_cast<const Tensor *>(args[1]);
+            const auto *end = address(1) + metadata.nbytes();
+            const auto &info = *reinterpret_cast<const PlanHeader::Broadcast *>(end - sizeof(PlanHeader::Broadcast));
+            const uint64_t local_base = info.extra_copy_count ? reinterpret_cast<uint64_t>(base) -
+                                                                    *reinterpret_cast<const uint32_t *>(address(1)) :
+                                                                0;
             switch (hdr.n_ranks) {
             case 2:
-                run_broadcast<2>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<2>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 3:
-                run_broadcast<3>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<3>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 4:
-                run_broadcast<4>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<4>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 5:
-                run_broadcast<5>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<5>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 6:
-                run_broadcast<6>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<6>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 7:
-                run_broadcast<7>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<7>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 8:
-                run_broadcast<8>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<8>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 9:
-                run_broadcast<9>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<9>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 10:
-                run_broadcast<10>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<10>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 11:
-                run_broadcast<11>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<11>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 15:
-                run_broadcast<15>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<15>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 16:
-                run_broadcast<16>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<16>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 20:
-                run_broadcast<20>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<20>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 24:
-                run_broadcast<24>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<24>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 32:
-                run_broadcast<32>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<32>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 36:
-                run_broadcast<36>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<36>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 40:
-                run_broadcast<40>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<40>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 64:
-                run_broadcast<64>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<64>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 80:
-                run_broadcast<80>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<80>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             case 120:
-                run_broadcast<120>(args, plan, hdr.bytes, hdr.extra_copy_count, local_base);
+                run_broadcast<120>(args, plan, info.bytes, info.extra_copy_count, local_base);
                 break;
             default:
                 __builtin_trap();
             }
-        } else if (hdr.mode == ModePairs) {
-            run_pairs(args, hdr, plan, local_base);
+        } else {
+            const auto &counts = *reinterpret_cast<const PlanHeader *>(joined);
+            if (counts.send_pair_count || counts.recv_pair_count || counts.self_copy_count) {
+                const uint64_t local_base =
+                    counts.self_copy_count ? reinterpret_cast<uint64_t>(joined) - counts.header_offset : 0;
+                run_pairs(args, counts, address(1), local_base);
+            }
         }
     }
     pipe_sync();

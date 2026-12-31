@@ -17,7 +17,7 @@ from simpler.task_interface import DataType
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import interleaved_owner, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import allocate_frames
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
-from tests.st.wse.host_build_graph.dsv41.operators.q.program import pending_source
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q.program import pending_source
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
 
 

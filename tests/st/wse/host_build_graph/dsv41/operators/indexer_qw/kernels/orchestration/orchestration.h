@@ -11,17 +11,25 @@
 #pragma once
 #include <cstdint>
 #include "layout.h"
-#include "../../../q/kernels/orchestration/orchestration.h"
-#include "../../../weights/kernels/orchestration/orchestration.h"
+#include "../../../mla_prolog/kernels/orchestration/orchestration.h"
+#include "../../../indexer_q/kernels/orchestration/orchestration.h"
+#include "../../../indexer_head_weights/kernels/orchestration/orchestration.h"
 namespace dsv41::indexer_qw {
-using Groups = weights::Groups;
+using Groups = indexer_head_weights::Groups;
 
 // ── Business Orchestration ────────────
 
-inline TaskId orchestrate_weights(const Groups &graph, const IndexInputs &f) { return weights::project(graph, f); }
-inline TaskId orchestrate_qb(const Groups &, const IndexInputs &f) { return q::project(f); }
-inline void orchestrate_post(const Groups &, const IndexInputs &f, TaskId query_publication) {
-    q::post(f, query_publication);
+inline void orchestrate_with_query(const Groups &graph, mla_prolog::MlaInputs &front, IndexInputs &index) {
+    index.norm = front.norm;
+    indexer_head_weights::project(graph, index);
+
+    mla_prolog::orchestrate_projection(graph, front);
+    mla_prolog::orchestrate_qa(graph, front);
+    mla_prolog::orchestrate_qr(graph, front);
+    mla_prolog::orchestrate_q(graph, front);
+    indexer_q::project(index);
+    mla_prolog::gather_query(graph, front);
+    indexer_q::post(index);
 }
 
 inline void decode_host(IndexInputs &f, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, unsigned home);
@@ -30,13 +38,13 @@ inline void
 orchestrate_host(const Groups &graph, const ChipTaskArgs &root, unsigned &tensor, unsigned &scalar, IndexInputs &f) {
     if (scalar >= root.scalar_count() || root.scalar<unsigned>(scalar++))
         throw std::invalid_argument("unexpected W transfer");
-    auto w = weights::decode(root, tensor, scalar);
+    auto w = indexer_head_weights::decode(root, tensor, scalar);
     if (!w.projection || w.home != 37 || w.kernel != 131) throw std::invalid_argument("invalid independent W");
     f.result = w.result;
     decode_host(f, root, tensor, scalar, w.cores[w.home]);
-    weights::reduce(graph, w);
-    q::project(f);
-    q::post(f);
+    indexer_head_weights::reduce(graph, w);
+    indexer_q::project(f);
+    indexer_q::post(f);
 }
 
 // ── Field Decoding ────────────────────
@@ -116,7 +124,7 @@ inline Tensor field(Tensor v, unsigned k, unsigned bytes) {
     if (v.nbytes() != bytes || !v.is_contiguous || v.dtype != DataType::UINT8)
         throw std::invalid_argument("invalid Indexer field");
     auto win = rt_wse_local_sram(k);
-    weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset, bytes, bytes, 4);
+    indexer_head_weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset, bytes, bytes, 4);
     return v;
 }
 
@@ -153,7 +161,7 @@ inline Tensor transform_input(Tensor v, unsigned physical_core, bool encoded = f
     if (v.dtype != DataType::BFLOAT16 || !v.is_contiguous || v.nbytes() != 32768)
         throw std::invalid_argument("Expected contiguous Hadamard transpose");
     auto win = rt_wse_local_sram(physical_core);
-    weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset * 2, 32768, 32768, 64);
+    indexer_head_weights::field_offset(win.base, win.bytes, v.buffer.addr + v.start_offset * 2, 32768, 32768, 64);
     return v;
 }
 

@@ -54,7 +54,6 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         groups[id] = std::move(members);
     };
 
-    std::optional<TaskId> publication;
     if (compressed) {
         // K.X is the only writable prefix. Row owners follow physical placement, not logical K rank.
         std::vector<simpler::hbg::Tensor> prefixes;
@@ -76,16 +75,26 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                 const auto &x = root.tensor(first + 3 * i + 1).ref();
                 prefixes.push_back(x.slice(0, 0, rows));
             }
-            first += 145;
-            controls += 10 + 7 + (root.scalar<unsigned>(controls + 6) ? 0 : 8);
+            const bool direct = root.scalar<unsigned>(controls + 6);
+            first += 24 + (direct ? 0 : compressor_writeback::Writeback::Count);
+            controls += 10 + (direct ? 0 : compressor_writeback::Writeback::PageWords);
         }
-        if (rows == 8) publication = c1_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
-        else publication = c2_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
+        if (rows == 8) c1_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
+        else c2_compressor::submit_direct(graph, root, tensor, scalar, prefixes);
     }
     for (unsigned b = 0; b < batches; ++b) {
-        unsigned frame = tensor + 3 * root.scalar<unsigned>(scalar + 3);
-        const auto key = k::submit_pipeline(graph, root, tensor, scalar, publication, true);
-        publication = compressor_writeback::submit_probe(graph, root, tensor, scalar, key, frame, replicas, rows);
+        indexer_k::CacheBatch batch{rows};
+        indexer_k::submit_pipeline(graph, root, tensor, scalar, &batch);
+        if (batch.in_place) continue;
+        compressor_writeback::Writeback writeback;
+        compressor_writeback::prepare_writeback(
+            writeback, graph, root, tensor, scalar, batch.records, replicas, rows, batch.first_row, batch.record_core
+        );
+        CoreTaskArgs publish;
+        publish.launch_spec.set_block_num(writeback.launch.block_args.size());
+        publish.launch_spec.set_require_sync_start(true);
+        rt_submit_wse_task(compressor_writeback::Kernel, publish, writeback.launch);
+        if (rt_is_fatal()) throw std::runtime_error("cache writeback submission failed");
     }
     // Projection can run independently. Scan joins publication and Post.
     if (scan) {
@@ -110,7 +119,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
             search.scan_q[o] = index.scan_q[producer];
             search.scan_w[o] = index.scan_w[producer];
         }
-        retrieval::orchestrate(graph, search, publication);
+        retrieval::orchestrate(graph, search);
     }
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("extra cache fields");

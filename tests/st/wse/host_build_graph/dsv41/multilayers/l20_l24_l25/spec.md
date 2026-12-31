@@ -26,12 +26,12 @@ deployment. The default layout has 3,191 tensors. WO/HC allocates its packed res
 and attention views within its per-Core workspace. Physical remapping
 changes column participation and can change the count. The direct path has no scalars or injected SRAM pool arguments.
 
-| Layer | Tasks | Blocks | Producer and consumer |
-| ----- | ----: | -----: | --------------------- |
-| L20 | 23 | 1728 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 21 | 1640 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 17 | 1360 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 61 | 4728 | One Host submission, one Device dispatch and one final wait |
+| Layer | Tasks | Default blocks | Remapped blocks | Producer and consumer |
+| ----- | ----: | -------------: | --------------: | --------------------- |
+| L20 | 23 | 1952 | 2012 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1864 | 1916 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1480 | 1528 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 5296 | 5456 | One Host submission, one Device dispatch and one final wait |
 
 | Producer and data | Producer device layout | Consumer and access method |
 | ----------------- | ---------------------- | -------------------------- |
@@ -56,7 +56,7 @@ x and pre-mix only after the preceding Combine barrier.
 The single L20 activation case uses the same call sequence through its
 first Combine, with 8 history positions and 2,927 tensors. The three-layer
 remap test swaps Core 0 and Core 119 in the WO projection and Gate mapping.
-It has 3,609 tensors. WO attention uses 1,024 bytes per layer and rank
+It has 3,281 tensors. WO attention uses 1,024 bytes per layer and rank
 on that path. The default placement keeps BF16[8,64].
 
 ## Optional index transform

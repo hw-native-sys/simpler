@@ -16,7 +16,7 @@ __all__ = ["check_operands", "reference", "reference_head"]
 
 def check_operands(binding):
     args = binding.root_args
-    roles = [TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.INPUT] * 120
+    roles = [TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INPUT] * 120
     assert (args.tensor_count(), args.scalar_count()) == (len(roles), 15)
     for index, expected in enumerate(roles):
         assert args.tag(index) == expected and args.transfer(index) == TensorTransfer.NONE

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
+from simpler.wse import SramBinding
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
@@ -20,6 +21,7 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import
     interleaved_owner,
     physical_core_id,
 )
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.cases.operators.c1_compressor import test_c1_compressor as c1_runner
 from tests.st.wse.host_build_graph.dsv41.cases.operators.c2_compressor import inputs as c2_case
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
@@ -103,3 +105,41 @@ def test_whole_operator(case, tmp_path, st_platform, st_device_ids, monkeypatch)
                 worker.unregister(entry)
 
         c2_case.example("fixed_batch" if remapped else case, run, c1_runner.compare_values)
+
+
+def test_fixed_sender(tmp_path, st_platform, st_device_ids):
+    compiled = c2.build(build_dir=tmp_path / "build")
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+
+        def run(inputs):
+            with SramBinding(worker) as batch:
+                shards = {
+                    "x": c1_runner.fixed_sender_inputs(batch, inputs["x"]),
+                    "following": c1_runner.fixed_sender_inputs(batch, inputs["following"], following=True),
+                }
+                binding = c2.prepare_in_graph(batch, dict(inputs, **shards), arena_offset=16 << 20)
+            entry = None
+            try:
+                assert binding.placement[:4] == ((0, 0), (0, 30), (0, 60), (0, 90))
+                assert (0, 119) not in binding.placement
+                assert [ep.core for ep, _ in binding.source_bindings[0][:4]] == [119, 60, 30, 90]
+                assert [ep.core for ep, _ in binding.source_bindings[1][:4]] == [0, 119, 90, 60]
+                assert all(binding.fields[r, "scratch"].nbytes == 2048 for r in range(4))
+                entry = compiled.register_device(binding)
+                batch.wait(batch.launch(entry, binding.arguments), timeout=300)
+                return {
+                    name: np.stack(
+                        [read(worker, binding.fields[rank, field].slice(0, 512), dtype, shape) for rank in range(8)]
+                    )
+                    for name, field, dtype, shape in (
+                        ("c2_state", "state", "<f4", (2, 64)),
+                        ("latent_k64", "latent", "bf16", (4, 64)),
+                    )
+                }
+            finally:
+                batch.close()
+                if entry is not None:
+                    worker.unregister(entry)
+
+        c2_case.example("two_batches", run, c1_runner.compare_values)

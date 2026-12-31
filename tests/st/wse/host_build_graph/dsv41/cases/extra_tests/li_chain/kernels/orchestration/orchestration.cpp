@@ -12,10 +12,10 @@
 #include <map>
 #include <tuple>
 #include "../../../../../common/communication/indexer_exchange.h"
-#include "../../../../../operators/k/kernels/orchestration/orchestration.h"
-#include "../../../../../operators/q/kernels/orchestration/orchestration.h"
+#include "../../../../../operators/indexer_k/kernels/orchestration/orchestration.h"
+#include "../../../../../operators/indexer_q/kernels/orchestration/orchestration.h"
 #include "../../../../../operators/qa_norm/kernels/orchestration/orchestration.h"
-#include "../../../../../operators/weights/kernels/orchestration/orchestration.h"
+#include "../../../../../operators/indexer_head_weights/kernels/orchestration/orchestration.h"
 
 // ── Entry Contracts ───────────────────
 namespace {
@@ -55,21 +55,20 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     };
 
     // Only Q consumes the optional K14 packets. Projection weights use the independent norm operands.
-    std::optional<TaskId> packet_source;
     std::vector<Tensor> packets;
     if (root.scalar<uint64_t>(0)) {
         qa_norm::Fields fields;
         qa_norm::Inputs qa, gamma;
         qa_norm::decode_fields(root, fields, qa, gamma, tensor, scalar);
         if (fields.count != 80 || fields.publish) throw std::invalid_argument("LI requires 80 QR packets");
-        packet_source = qa_norm::normalize(fields, qa, gamma);
+        qa_norm::normalize(fields, qa, gamma);
         packets.assign(fields.packet.begin(), fields.packet.end());
     }
-    q::orchestrate(graph, root, tensor, scalar, packets, packet_source);
-    weights::orchestrate(graph, root, tensor, scalar);
+    indexer_q::orchestrate(graph, root, tensor, scalar, packets);
+    indexer_head_weights::orchestrate(graph, root, tensor, scalar);
 
     // A local latent view needs no delivery task.
-    k::orchestrate(graph, root, tensor, scalar, true, root.scalar<uint64_t>(1) != 0);
+    indexer_k::orchestrate(graph, root, tensor, scalar, true, root.scalar<uint64_t>(1) != 0);
     if (tensor != unsigned(root.tensor_count()) || scalar != unsigned(root.scalar_count()))
         throw std::invalid_argument("unconsumed LI fields");
 }

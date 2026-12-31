@@ -43,8 +43,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto f = std::make_unique<Update>();
     decode(args, *f);
-    const auto ready = compute(f->fields, f->sums, f->rotations, f->gamma);
-    replicate(groups, f->fields, ready);
+    update(groups, f->fields, f->sums, f->rotations, f->gamma);
 }
 
 // ── Argument Decoding ─────────────────

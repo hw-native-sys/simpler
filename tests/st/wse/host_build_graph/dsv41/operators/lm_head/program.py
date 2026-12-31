@@ -37,8 +37,7 @@ KERNELS = Path(__file__).parent / "kernels"
 
 
 def build(platform="wsesim", *, build_dir, pto_isa_root=None):
-    # Only the standalone chip declares partial as INOUT. K2 overwrites its full range.
-    fields = [D.IN, D.INOUT, D.IN]
+    fields = [D.IN, D.OUT, D.IN]
     binary = _compile_projection(platform, build_dir, pto_isa_root, "-ffp-contract=off")
     kernel = CoreCallable.build(signature=[*fields, D.SCALAR], binary=binary)
     entry = KernelCompiler(platform).compile_orchestration(
@@ -175,7 +174,7 @@ def prepare(worker, inputs, *, device_ids=None, placement=None):
                 batch.input(src.tensor(), child=0, core=src.core, address=address, data=x)
                 batch.output(out.tensor(), child=0, core=out.core, address=out.address)
                 args.add_tensor(src.tensor(), TensorArgType.INPUT)
-                args.add_tensor(out.tensor(), TensorArgType.INOUT)
+                args.add_tensor(out.tensor(), TensorArgType.OUTPUT_EXISTING)
                 args.add_tensor(weight.tensor(), TensorArgType.INPUT)
             for word in physical_core_words(core for _, core, _ in sites):
                 args.add_scalar(word)
@@ -339,7 +338,7 @@ def _check_arguments(binding):
     for rank in range(CORES):
         for slot, name in enumerate(("source", "partial", "w")):
             index = 3 * rank + slot
-            tag = TensorArgType.INOUT if slot == 1 else TensorArgType.INPUT
+            tag = TensorArgType.OUTPUT_EXISTING if slot == 1 else TensorArgType.INPUT
             if (
                 args.tag(index) != tag
                 or args.transfer(index) != TensorTransfer.NONE

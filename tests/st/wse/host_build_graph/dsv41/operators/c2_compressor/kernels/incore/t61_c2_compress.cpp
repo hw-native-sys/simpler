@@ -131,6 +131,7 @@ normalize_and_store(Shard<BF> &left_pool, Shard<BF> &right_pool, float *gamma, B
 
 #include <wse/collective.h>
 #include "../orchestration/layout.h"
+#include "../../../indexer_k/kernels/orchestration/layout.h"
 
 namespace {
 using c2::BF;
@@ -154,9 +155,9 @@ uint8_t *data(const Tensor &tensor) {
 
 __attribute__((noinline)) void write_main_row(
     uint8_t *base, const Layout &layout, unsigned pe, uint64_t home, const uint16_t *values, const uint16_t *tail,
-    const float *rotation, unsigned batch
+    const float *rotation
 ) {
-    auto *record = reinterpret_cast<uint8_t *>(home + 320ull * layout.slots[batch]);
+    auto *record = reinterpret_cast<uint8_t *>(home);
     auto *scales = reinterpret_cast<uint16_t *>(record + 256);
     constexpr unsigned GroupWidth = 16;
     const unsigned begin = pe * ColsPerPe / GroupWidth;
@@ -179,7 +180,7 @@ __attribute__((noinline)) void write_main_row(
 
 void pool_and_normalize(
     uint8_t *base, const Layout &layout, unsigned pe, bool odd, float *carry, uint64_t home, uint8_t *prefix,
-    const float *rotation, float *gamma, unsigned batch
+    const float *rotation, float *gamma
 ) {
     const unsigned col = pe * ColsPerPe;
     const unsigned right_token = 2 * layout.pool + 1 - unsigned(odd);
@@ -204,12 +205,16 @@ void pool_and_normalize(
         pipe_sync();
         write_main_row(
             base, layout, pe, home, reinterpret_cast<const uint16_t *>(a), reinterpret_cast<const uint16_t *>(b),
-            rotation, batch
+            rotation
         );
     }
 }
 
 void compress(int64_t *args) {
+    const auto *params = args + 8;
+    auto field = [&](unsigned slot) {
+        return data(*reinterpret_cast<const Tensor *>(args[slot]));
+    };
     auto *base = data(*reinterpret_cast<const Tensor *>(args[0]));
 
     struct StridedSend {
@@ -227,19 +232,26 @@ void compress(int64_t *args) {
         wse::CollectiveGroup<2> pair{0u, {{{local_core}, {s.dst_core}}}};
         wse::alltoallv(args, pair, entries, s.count, {});
     };
-    if (args[3] == 80) {
+    if (params[0] == 80) {
         if (!get_pe_id()) {
-            const uint64_t dev_core = static_cast<uint64_t>(args[4]);
+            const uint64_t dev_core = static_cast<uint64_t>(params[1]);
             const uint32_t local_core = static_cast<uint32_t>(dev_core >> 32);
-            const unsigned count = static_cast<unsigned>(args[5]);
-            // The receive notification immediately precedes the input plan by InputPlanOff bytes.
-            const auto *plan = data(*reinterpret_cast<const Tensor *>(args[2]));
-            const uint32_t first_notify = static_cast<uint32_t>(args[6] >> 32) + reinterpret_cast<uintptr_t>(plan) -
-                                          reinterpret_cast<uintptr_t>(base) - InputPlanOff;
+            const unsigned count = static_cast<unsigned>(params[2]);
+            uint32_t first_notify = static_cast<uint32_t>(params[4]);
+            if (!dsv41::indexer_k::byte_sender<Tensor>(args, count)) {
+                base = dsv41::indexer_k::compressor_span<Tensor>(args, 0, (1u << 3) | (count == 1 ? 1u << 4 : 0), 1024);
+                dsv41::indexer_k::compressor_span<Tensor>(
+                    args, 1, (count == 1 ? 1u << 5 : 0) | (1u << 6) | (1u << 7), 1024
+                );
+                // The receive notification immediately precedes the input plan by InputPlanOff bytes.
+                const auto *plan = data(*reinterpret_cast<const Tensor *>(args[2]));
+                first_notify = static_cast<uint32_t>(params[3] >> 32) + reinterpret_cast<uintptr_t>(plan) -
+                               reinterpret_cast<uintptr_t>(base) - InputPlanOff;
+            }
             for (unsigned i = 0; i < count; ++i) {
-                const uint64_t w0 = static_cast<uint64_t>(args[6 + 3 * i]);
-                const uint64_t w1 = static_cast<uint64_t>(args[7 + 3 * i]);
-                const uint64_t w2 = static_cast<uint64_t>(args[8 + 3 * i]);
+                const uint64_t w0 = static_cast<uint64_t>(params[3 + 3 * i]);
+                const uint64_t w1 = static_cast<uint64_t>(params[4 + 3 * i]);
+                const uint64_t w2 = static_cast<uint64_t>(params[5 + 3 * i]);
                 StridedSend s{
                     static_cast<uint32_t>((w1 >> 32) & 0xffu), static_cast<uint32_t>(w0),
                     static_cast<uint32_t>(w0 >> 32),           i ? static_cast<uint32_t>(w1) : first_notify,
@@ -251,24 +263,31 @@ void compress(int64_t *args) {
         }
         return;
     }
-    auto *weights = data(*reinterpret_cast<const Tensor *>(args[2]));
     const auto &layout = *reinterpret_cast<const Layout *>(base);
     auto *ws = base + layout.exchange;
     const auto &hdr = *reinterpret_cast<const CommHeader *>(ws + HeaderOff);
-    const unsigned pe = get_pe_id(), rank = args[3];
-    const bool odd = args[5];
-    auto barrier = wse::init_group(args, args[4]);
+    const unsigned pe = get_pe_id(), rank = params[0];
+    const bool odd = params[2];
+    auto barrier = wse::init_group(args, params[1]);
     auto block = wse::init_block_group(args);
-    auto *prefix = reinterpret_cast<uint8_t *>(args[6]);
-    const unsigned batches = args[11] ? args[11] : 1;
-    const bool local = args[11] != 0;
-    auto *k = !local && rank < 8 ? reinterpret_cast<float *>(args[8]) : reinterpret_cast<float *>(base + 64);
+    auto *prefix = params[3] ? field(6) : nullptr;
+    const unsigned batches = params[8] ? params[8] : 1;
+    const bool local = params[8] != 0;
+    const auto gm_rows = params[4] ? batches : 0;
+    auto *weights = dsv41::indexer_k::compressor_span<Tensor>(
+        args, 2, (gm_rows ? 0 : 1u << 3) | (gm_rows == 2 ? 0 : 1u << 4), 131072 + (layout.pool != Missing ? 2048 : 0)
+    );
+    auto *activation = dsv41::indexer_k::compressor_span<Tensor>(
+        args, 1, (batches == 1 ? 1u << 5 : 0) | (params[3] ? 0 : 1u << 6) | (params[3] && batches == 2 ? 0 : 1u << 7),
+        1024
+    );
+    auto *k = !local && rank < 8 ? reinterpret_cast<float *>(params[5]) : reinterpret_cast<float *>(base + 64);
     auto *g = k + Rows * Channels;
     if (local && !prefix) prefix = base + (((layout.flags >> 16) & 0x7fff) * 64);
     for (unsigned batch = 0; batch < batches; ++batch) {
         const bool final = batch + 1 == batches;
-        if (batch && args[9]) prefix = reinterpret_cast<uint8_t *>(args[9]);
-        auto *x = batch ? reinterpret_cast<uint8_t *>(args[8]) : data(*reinterpret_cast<const Tensor *>(args[1]));
+        if (batch && params[3]) prefix = field(7);
+        auto *x = batch ? field(5) : activation;
         if (!pe) {
             const auto *plan = ws + batch * InputBatchStride + InputPlanOff;
             const auto &in = *reinterpret_cast<const InputPhase *>(plan);
@@ -299,12 +318,12 @@ void compress(int64_t *args) {
         if (layout.pool != Missing) {
             pipe_sync();
             auto *carry = local ? reinterpret_cast<float *>(base + (batch ? layout.next_carry : layout.carry)) :
-                                  reinterpret_cast<float *>(args[10]);
+                                  reinterpret_cast<float *>(params[7]);
             auto *rotation = local ? reinterpret_cast<const float *>(base + layout.rotation) + 64 * batch :
-                                     reinterpret_cast<const float *>(args[9]);
+                                     reinterpret_cast<const float *>(params[6]);
             pool_and_normalize(
-                base, layout, pe, odd, carry, args[7], prefix, rotation, reinterpret_cast<float *>(weights + 131072),
-                batch
+                base, layout, pe, odd, carry, params[4] ? reinterpret_cast<uint64_t>(field(3 + batch)) : 0, prefix,
+                rotation, reinterpret_cast<float *>(weights + 131072)
             );
             if (!final && odd && layout.pool == 0) {
                 const uint8_t *ar_dst = ws + ArDstOff;

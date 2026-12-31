@@ -17,7 +17,7 @@ import pytest
 from simpler import Worker, WorkerSpec
 
 from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.cache_writeback import program as writeback
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
 from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as retrieval
 
 
@@ -49,7 +49,6 @@ def test_borrowed_pool_rejects_operator_before_publication(path):
                         rows=8,
                         scope=range(120),
                         replicas=range(8),
-                        probe=0,
                         k_members=range(8),
                         k_owner=0,
                     )

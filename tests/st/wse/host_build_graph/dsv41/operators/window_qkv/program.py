@@ -73,9 +73,9 @@ def window_children(*, build_dir, flash_norm=True, qa_kernel=14, compensated=Tru
         (14, "qa_norm", "t14_qa_norm", [D.IN, D.OUT, D.IN] + [D.SCALAR] * 2),
         (17, "window_qkv", "t17_window_query", [D.OUT] + [D.IN] * 3),
         (137, "window_qkv", "t137_window_query_compensated", [D.OUT] + [D.IN] * 3),
-        (18, "window_qkv", "t18_window_kv", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 3),
+        (18, "window_qkv", "t18_window_kv", [D.OUT, D.IN, D.IN, D.OUT, D.INOUT] + [D.SCALAR] * 3),
         (20, "window_cache", "t20_window_cache", [D.IN] * 3 + [D.OUT] + [D.SCALAR] * 3),
-        (221, "window_cache", "t221_window_replicas", [D.INOUT, D.IN, D.INOUT] + [D.SCALAR] * 3),
+        (221, "window_cache", "t221_window_replicas", [D.INOUT, D.IN, D.INOUT, D.IN] + [D.SCALAR] * 3),
     ):
         if not managed and kernel == (17 if compensated else 137):
             continue
@@ -105,7 +105,7 @@ def children(platform="wsesim", *, build_dir=None, pto_isa_root=None):
     for kernel_id, source, signature in (
         (17, "incore/t17_window_query.cpp", [D.OUT] + [D.IN] * 3),
         (137, "incore/t137_window_query_compensated.cpp", [D.OUT] + [D.IN] * 3),
-        (18, "incore/t18_window_kv.cpp", [D.INOUT, D.IN, D.IN] + [D.SCALAR] * 3),
+        (18, "incore/t18_window_kv.cpp", [D.OUT, D.IN, D.IN, D.OUT, D.INOUT] + [D.SCALAR] * 3),
     ):
         result.append(
             (
@@ -197,7 +197,7 @@ def bind_window_fields(batch, inputs, query_cores, kv_cores):
         "slot_storage": column(receivers, 32, batch.input, slots, (8,), DataType.UINT32),
         "K221.gather_mask": column(others, 4, batch.workspace, 0, (1,), DataType.UINT32),
         "QANorm.packet": column(tuple(30 * (i % 4) + i // 4 for i in range(80)), 132, batch.output),
-        "QKV.query": column(sorted(query), 8192, batch.output, shape=(8, 512), dtype=DataType.BFLOAT16),
+        "QKV.query": column(sorted(query), 8192, batch.output),
         "QKV.kv": column(tuple(30 * (i % 4) + 20 + i // 4 for i in range(40)), 70720, batch.workspace, 0),
         "Window.shard": column(sorted(kv[:32]), 136, batch.output),
         "rotation": column(sorted(query + kv[:32]), 2048, batch.input, rotation_bytes)

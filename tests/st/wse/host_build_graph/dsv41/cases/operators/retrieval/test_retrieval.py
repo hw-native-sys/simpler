@@ -18,6 +18,7 @@ from simpler.wse import SramBinding
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
     CORES,
+    DEFAULT_CORE_IDS,
     LI_GROUPS,
     LOGICAL_OWNERS_PER_REGION,
     REGION_CORES,
@@ -148,9 +149,29 @@ def test_c1_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
                     worker.unregister(handle)
 
 
+def _check_idle_cache(scan):
+    # Only stripe 14 scores. Moving token 0 to Core 1 leaves Core 0 with no local or remote requests.
+    assert set(scan.cache_sources) == {(t, 14) for t in range(8)}
+    ranks = (1, 3, 6, 1, 4, 7, 2, 5)
+    assert tuple(scan.inputs["history"][0]) == (0,)
+    for token, rank in enumerate(ranks):
+        frame = scan.frames[token, 14]
+        assert (frame.fragment.first, frame.fragment.rows) == (0, token // 2 + 1)
+        assert frame.site == frame.root
+        for source, name in zip(scan.cache_sources[token, 14], ("split_k", "split_s"), strict=True):
+            replica = scan.outputs[name]["endpoints"][rank]
+            assert replica.core == rank
+            assert (source.identity, source.base) == (replica.address.identity, replica.address.base)
+
+
 @pytest.mark.parametrize(
     "case, variant",
-    [*((case, "default") for case in samples.C2_CASES), ("fixed_batch", "remapped"), ("fixed_batch", "bound-cache")],
+    [
+        *((case, "default") for case in samples.C2_CASES),
+        ("fixed_batch", "remapped"),
+        ("fixed_batch", "bound-cache"),
+        ("fixed_batch", "idle-cache"),
+    ],
 )
 def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
@@ -159,12 +180,16 @@ def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
         inputs["core_ids"] = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
-        if variant == "bound-cache":
+        if variant in ("bound-cache", "idle-cache"):
             inputs = bound_scan_inputs(worker, inputs, st_device_ids)
             with pytest.raises(ValueError, match="page table"):
                 program.prepare(worker, dict(inputs, start=131064), mode=RetrievalMode.C2)
+        if variant == "idle-cache":
+            inputs["core_ids"] = (1, 0, *DEFAULT_CORE_IDS[2:])
         scan = program.prepare(worker, inputs, mode=RetrievalMode.C2)
         try:
+            if variant == "idle-cache":
+                _check_idle_cache(scan)
             assert len(scan.outputs["selection_fa"]) == 80
             expected_cores = tuple(physical_core_id(owner, inputs.get("core_ids")) for owner in range(CORES))
             for (token, half, lane), endpoint in scan.outputs["selection_fa"].items():
@@ -187,7 +212,7 @@ def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
                             for owner, row in rows.items():
                                 np.testing.assert_array_equal(row, previous[name][owner])
                     previous = views
-            if variant == "bound-cache":
+            if variant in ("bound-cache", "idle-cache"):
                 assert scan.outputs["compressed_pool"] is inputs["main_cache"]["pool"]
                 assert scan.outputs["split_k"] is inputs["index_cache"]["split_k"]
         finally:

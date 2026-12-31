@@ -51,9 +51,9 @@ inline void orchestrate_reuse(const Groups &graph, Fields &fields) {
     fa.compact = mla_prolog::bind_compact(front, sparse_attn::compact_cores(fa));
 
     // K134 joins this layer's query and private window with the selection bound at entry.
-    const auto visible = mla_prolog::orchestrate(graph, front);
+    mla_prolog::orchestrate(graph, front);
     fa.window = front.window;
-    sparse_attn::orchestrate(graph, fa, visible);
+    sparse_attn::orchestrate(graph, fa);
 
     // K26 waits on FA and reads its result with MLA rotation. HC still reads the residual and coefficients.
     ffn::orchestrate_tail(graph, tail, front.rotation, front.residual, front.coeff, fa.result);

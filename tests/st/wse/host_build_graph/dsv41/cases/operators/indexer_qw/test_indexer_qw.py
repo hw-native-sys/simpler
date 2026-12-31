@@ -8,10 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Check Indexer Q/W and its local Scan inputs on one Device."""
 
+import json
+
 import numpy as np
 import pytest
 from simpler import Worker, WorkerSpec
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import check_indexer_graph
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import CORES, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read, run_indexer_binding
 from tests.st.wse.host_build_graph.dsv41.cases.operators.indexer_qw import golden
@@ -50,6 +53,7 @@ def test_indexer_qw(case, remap, tmp_path, st_platform, st_device_ids):
             binding = indexer_qw.prepare(worker, inputs, q_placement=placement)
             try:
                 calendar = run_indexer_binding(worker, indexer_qw, binding, tmp_path)
+                check_indexer_graph(json.loads((tmp_path / "capture/deps.json").read_text()), calendar)
                 if remap:
                     assert calendar["cores"][119]
                 return _outputs(worker, binding, inputs)

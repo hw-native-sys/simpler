@@ -31,8 +31,7 @@ inline void project(const Shards &source, const Shards &weight, const Shards &lo
     for (unsigned rank = 0; rank < vocab::Ranks; ++rank) {
         auto &block = blocks[rank];
         block.add_input(source[rank]);
-        if constexpr (Standalone) block.add_inout(logits[rank]);
-        else block.add_output(logits[rank]);
+        block.add_output(logits[rank]);
         block.add_input(weight[rank]);
         block.add_scalar(rank);
         launch.placement.emplace_back(cores[rank]);

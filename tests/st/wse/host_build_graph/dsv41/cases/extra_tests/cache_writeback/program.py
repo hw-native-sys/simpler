@@ -7,7 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""One native root for the paired cache writers, immediate observers and optional Scan."""
+"""One native root for the cache writers and optional Scan."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -26,8 +26,8 @@ from ....common.communication.tensor_transfer import Endpoint
 from ....operators.c1_compressor import program as c1
 from ....operators.c2_compressor import program as c2
 from ....operators.hc_qa.program import allocate_frames, device_id, physical_core_id, physical_core_words
+from ....operators.indexer_k import program as key
 from ....operators.indexer_qw import program as indexer_qw
-from ....operators.k import program as key
 from ....operators.retrieval import program as retrieval
 from ...common.test_support.inputs import CORES, LI_GROUPS
 
@@ -48,26 +48,29 @@ def build(platform="wsesim", *, build_dir, pto_isa_root=None, k_postprocess="sin
 
 
 def _children(built, plan):
-    compiler = KernelCompiler(built.platform)
     root = built.directory
-    probe = root / "probe"
-    probe.mkdir(parents=True, exist_ok=True)
-    exchange = CoreCallable.build(
-        signature=[D.INOUT] + [D.SCALAR] * 8,
-        binary=compiler.compile_incore(
-            str(HERE / "incore/t62_cache_probe.cpp"),
-            core_type="",
-            build_dir=probe,
-            pto_isa_root=built.pin,
-            extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
-        ),
-    )
     options = dict(platform=built.platform, pto_isa_root=built.pin)
     fused = plan.keys[0].rows == 4
     children = [
-        (62, exchange),
-        *key.children(build_dir=root / "key", k_postprocess=built.post, fused_k=fused, **options),
+        *key.children(
+            build_dir=root / "key", k_postprocess=built.post, fused_k=fused, cache=bool(plan.keys[0].targets), **options
+        ),
     ]
+    if not plan.keys[0].targets:
+        compiler = KernelCompiler(built.platform)
+        directory = root / "writeback"
+        directory.mkdir(parents=True, exist_ok=True)
+        exchange = CoreCallable.build(
+            signature=[D.IN, D.IN] + [D.INOUT] * 10 + [D.SCALAR] * 2,
+            binary=compiler.compile_incore(
+                str(HERE / "incore/t62_cache_writeback.cpp"),
+                core_type="",
+                build_dir=directory,
+                pto_isa_root=built.pin,
+                extra_include_dirs=compiler.get_orchestration_include_dirs("host_build_graph"),
+            ),
+        )
+        children.append((62, exchange))
     if plan.compressor is not None:
         module = c1 if plan.keys[0].rows == 8 else c2
         children.extend(module.children(build_dir=root / "compressor", **options))
@@ -139,12 +142,12 @@ class Cache:
             for image in self.images:
                 image.close()
 
-    def declare(self, compressor, probes):
+    def declare(self, compressor, writes):
         if self.phase != "planning":
             raise ValueError("cache is no longer in its planning batch")
         self.pool_updates = () if compressor is None else compressor.pool_updates
-        self.probes = tuple(probes)
-        rows = tuple(row for probe in probes for row in probe.targets)
+        self.writes = tuple(writes)
+        rows = tuple(row for write in writes for row in write.targets)
         self.targets = tuple(key.region("K row", e.address, e.nbytes) for row in rows for e in row)
         main = tuple(key.initial_segments(self.main_plan))
         index = tuple(key.initial_segments(self.index_plan, rows))
@@ -165,7 +168,7 @@ class Cache:
             self.images,
             self.pool_updates,
             self.targets,
-            tuple((p.start, p.rows, p.targets) for p in self.probes),
+            tuple((p.start, p.rows, p.targets) for p in self.writes),
             tuple(self.main["pool"]["home_tensors"]),
             tuple(
                 (name, tuple(cache[name]["pending"].items()))
@@ -187,8 +190,8 @@ class Cache:
         if self.images:
             for image, revision in zip(self.images, self.revisions, strict=True):
                 image.require(worker, revision)
-        for probe in self.probes:
-            if probe.targets != key.index_target_spans(worker, self.index, probe.start, probe.rows):
+        for write in self.writes:
+            if write.targets != key.index_target_spans(worker, self.index, write.start, write.rows):
                 raise ValueError("cache target positions or replica order changed")
 
     def publish_static(self):
@@ -239,7 +242,7 @@ class Cache:
 # ── Request Preparation ───────────────
 
 
-def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, probe, k_members, k_owner):
+def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, k_members, k_owner):
     key.require_available(worker)
     device_ids = (device_id(worker, device_ids),)
     pool_offset = 0x100000 if rows == 8 else 0
@@ -254,7 +257,6 @@ def prepare(worker, inputs, built, *, device_ids, rows, scope, replicas, probe, 
             rows=rows,
             scope=scope,
             replicas=replicas,
-            probe=probe,
             k_members=k_members,
             k_owner=k_owner,
         )
@@ -328,21 +330,11 @@ def launch(plan, *, config=None):
 
 # ── Private Implementation ────────────
 @dataclass(frozen=True)
-class Probe:
+class Writeback:
     start: int
     rows: int
     targets: tuple
-    writers: dict
-    result: Endpoint
-    arguments: tuple
-
-
-def _address(batch, memories, devices, site, size):
-    child, core = site
-    if child != 0 or len(memories) != 1 or len(devices) != 1:
-        raise ValueError("single-device writeback address requires the selected Device")
-    allocations, _ = allocate_frames(batch, (core,), size)
-    return Endpoint(allocations[0], size, 0, core, devices[0])
+    arguments: TaskArgs | None
 
 
 def _view(batch, endpoint):
@@ -353,51 +345,28 @@ def _pages(table, start, rows):
     return int(table[start // 128]) | int(table[(start + rows - 1) // 128]) << 32
 
 
-def _probe(batch, memories, cache, producer, start, site):
-    index, devices = cache.index, cache.devices
-    rows = producer.rows
+def _writeback(batch, cache, producer):
+    index = cache.index
+    start, rows = producer.arguments.scalar(7), producer.rows
     spans = key.index_target_spans(batch.worker, index, start, rows)
     if len(spans) != rows or any(len(part) != 32 for part in spans):
-        raise ValueError("one cache probe must read the eight full split and combined replicas")
-    if producer.targets and producer.targets != spans:
-        raise ValueError("K and the cache reader disagree on the physical slots")
-    records = producer.outputs["records"]
-    result = _address(batch, memories, devices, site, 16 * 68)
-    batch.output(_view(batch, result))
-    by_site = {x: owner for owner, x in index["split_k"]["owner_placement"].items()}
-    if len(by_site) != 8:
-        raise ValueError("K records require eight distinct cache owners")
-    writers = {}
+        raise ValueError("cache writeback requires eight full split and combined replicas")
+    if producer.targets:
+        if producer.targets != spans:
+            raise ValueError("K and the cache disagree on the physical slots")
+        return Writeback(start, rows, spans, None)
 
     task = TaskArgs()
-    entries = []
-    if not producer.targets:
-        # The observer consumes its fields after all writers.
-        for here in sorted(by_site, key=lambda candidate: (candidate == site, candidate)):
-            local = here == (records.child, records.core)
-            writers[here] = records
-
-            entries.append(here[1] | (int(local) << 8))
-
-    task.add_tensor(result.tensor(), TensorArgType.INOUT)
     cores = tuple(physical_core_id(i) for i in range(CORES))
-    frames, _ = allocate_frames(batch, cores, 5120)
+    frame_bytes = 1152
+    frames, _ = allocate_frames(batch, cores, frame_bytes)
     for core, addr in zip(cores, frames, strict=True):
-        ep = Endpoint(addr, 5120, 0, core, devices[0])
+        ep = Endpoint(addr, frame_bytes, 0, core, cache.devices[0])
         batch.workspace(_view(batch, ep), data=0)
         task.add_tensor(ep.tensor(), TensorArgType.INOUT)
-    for value in (
-        0 if producer.targets else rows,
-        start % 128,
-        _pages(index["split_table"], start, rows),
-        _pages(index["combined_table"], start, rows),
-        site[1],
-        records.core,
-        *physical_core_words(tuple(ep.core for ep in spans[-1][::4])),
-        *entries,
-    ):
-        task.add_scalar(value)
-    return Probe(start, rows, spans, writers, result, (task,))
+    for table in ("split_table", "combined_table"):
+        task.add_scalar(_pages(index[table], start, rows))
+    return Writeback(start, rows, spans, task)
 
 
 def _prepare_scan(batch, inputs, scope, cache):
@@ -441,7 +410,7 @@ def _prepare_scan(batch, inputs, scope, cache):
 
 def _keys(batch, inputs, cache, rows, members, owner, cores):
     stages = []
-    # K132 writes all eight replicas in place or K62 publishes the complete set before probing.
+    # K132 writes all eight replicas in place or K62 publishes the complete set.
     replicas = set(cache.index["split_k"]["owner_placement"].values())
     in_place = rows == 4 and replicas == {(0, core) for core in cores}
     for data in inputs["batches"]:
@@ -516,14 +485,16 @@ def _check_compression(compressor, keys, memories, devices):
             check_disjoint(memories, devices, normalized, (*stage.frames, *stage.outputs["input_k64"]))
 
 
-def _seal(batch, cache, compressor, keys, probes, qw, scan):
+def _seal(batch, cache, compressor, keys, writes, qw, scan):
     root = TaskArgs()
     stages = [compressor.arguments] if compressor else []
-    for stage, probe in zip(keys, probes, strict=True):
-        stages.extend((stage.arguments, probe.arguments[0]))
+    for stage, write in zip(keys, writes, strict=True):
+        stages.append(stage.arguments)
+        if write.arguments is not None:
+            stages.append(write.arguments)
     if scan is not None:
         stages.extend((qw.args, scan.task_args))
-    # A single set of cache roots covers both batches, their probes and optional Scan.
+    # A single set of cache roots covers both batches and optional Scan.
     order = tuple(cache.index["split_k"]["owners"])
     if keys[0].targets:
         sites = cache.index["split_k"]["owner_placement"]
@@ -550,7 +521,7 @@ class Binding:
     cache: Cache
     compressor: object
     keys: tuple
-    probes: tuple
+    writes: tuple
     projection: object
     scan: object
     signature: tuple
@@ -582,7 +553,7 @@ class Binding:
             stage.validate()
 
 
-def _prepare(batch, inputs, *, pool_offset, device_ids, rows, scope, replicas, probe, k_members, k_owner):
+def _prepare(batch, inputs, *, pool_offset, device_ids, rows, scope, replicas, k_members, k_owner):
     devices = tuple(device_ids)
     memories = (batch.worker.device_memory(),)
     if (
@@ -620,13 +591,10 @@ def _prepare(batch, inputs, *, pool_offset, device_ids, rows, scope, replicas, p
     keys = _keys(batch, inputs, cache, rows, k_members, k_owner, tuple(cores))
     compressor = _compress(batch, inputs, cache, rows, scope, keys)
     _check_compression(compressor, keys, memories, devices)
-    probes = tuple(
-        _probe(batch, memories, cache, stage, data["start"] // (8 // rows), (0, physical_core_id(scope[probe])))
-        for stage, data in zip(keys, inputs["batches"], strict=True)
-    )
-    cache.declare(compressor, probes)
+    writes = tuple(_writeback(batch, cache, stage) for stage in keys)
+    cache.declare(compressor, writes)
     projection, scan = _prepare_scan(batch, inputs, scope, cache) if "query" in inputs else (None, None)
-    native, tasks = _seal(batch, cache, compressor, keys, probes, projection, scan)
-    result = Binding(batch, cache, compressor, keys, probes, projection, scan, native, tasks)
+    native, tasks = _seal(batch, cache, compressor, keys, writes, projection, scan)
+    result = Binding(batch, cache, compressor, keys, writes, projection, scan, native, tasks)
     result.validate()
     return result

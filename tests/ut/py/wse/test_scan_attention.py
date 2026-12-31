@@ -30,8 +30,8 @@ from tests.st.wse.host_build_graph.dsv41.cases.extra_tests.scan_attention.scan_a
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full.program import plan_layout
 from tests.st.wse.host_build_graph.dsv41.operators.c2_compressor import program as c2
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as key
-from tests.st.wse.host_build_graph.dsv41.operators.k.program import (
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as key
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k.program import (
     CacheGeneration,
     CacheUpdates,
     Region,

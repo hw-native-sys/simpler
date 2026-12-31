@@ -116,8 +116,8 @@ def _run(inputs, tmp_path, st_platform, st_device_ids, chip_level, *, case=None)
             (graph,) = (tmp_path / "capture-layer").rglob("deps.json")
             graph_evidence = assert_front_branch_independence(graph)
             tasks = json.loads(graph.read_bytes())["tasks"]
-            kernels = [201, 229, 1, 14, 18, 20, 226, 137, 216, 221, 134, 26, 101, 234, 238, 244]
-            blocks = [80, 120, 80, 80, 40, 32, 80, 64, 120, 120, 80, 64, 80, 80, 120, 120]
+            kernels = [201, 229, 1, 14, 18, 20, 221, 226, 137, 216, 134, 26, 101, 234, 238, 244]
+            blocks = [80, 120, 80, 80, 40, 32, 120, 80, 64, 120, 80, 64, 80, 80, 120, 120]
             assert [task["kernel_ids"] for task in tasks] == [[kernel, -1, -1] for kernel in kernels]
             assert [task["block_num"] for task in tasks] == blocks
             checks = l3_golden.check(actual, expected)

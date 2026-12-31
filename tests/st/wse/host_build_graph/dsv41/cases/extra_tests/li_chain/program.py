@@ -25,10 +25,10 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_valida
     unregister,
 )
 from tests.st.wse.host_build_graph.dsv41.common.communication import indexer_exchange
-from tests.st.wse.host_build_graph.dsv41.operators.k import program as k
-from tests.st.wse.host_build_graph.dsv41.operators.q import program as q
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_head_weights import program as weights
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_k import program as k
+from tests.st.wse.host_build_graph.dsv41.operators.indexer_q import program as q
 from tests.st.wse.host_build_graph.dsv41.operators.qa_norm import program as qa_norm
-from tests.st.wse.host_build_graph.dsv41.operators.weights import program as weights
 
 # ── Program Build ─────────────────────
 

@@ -44,10 +44,22 @@ def run_case(case, tmp_path, st_platform, st_device_ids, *, placement=None, repe
         for _ in range(repetitions):
             with program.prepare(worker, sample, placement=placement) as binding:
                 check_operands(binding, placement)
+                sentinel = 0xA5 if placement is None else 0x5A
+                for rank in range(120):
+                    output = binding.fields[rank, "partial"]
+                    worker.copy_to(output.address, bytearray([sentinel]) * output.nbytes)
+                binding.root_args.set_tag(1, TensorArgType.INOUT)
+                with pytest.raises(ValueError, match="LM operands changed"):
+                    program.run(binding, chip, CallConfig())
+                binding.root_args.set_tag(1, TensorArgType.OUTPUT_EXISTING)
                 config = CallConfig()
                 config.enable_dep_gen = True
                 config.output_prefix = str(tmp_path / "capture")
                 result = program.run(binding, chip, config)
+                encoded = program.encode_bf16(sample["x"])
+                for rank in range(120):
+                    source = binding.fields[rank, "source"]
+                    assert program.read_bytes(worker, source.address, source.nbytes) == encoded
                 calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
                 assert {job["task"] for row in calendar["cores"] for job in row} == {0}
                 assert [i for i, row in enumerate(calendar["cores"]) if row] == sorted(
@@ -59,7 +71,7 @@ def run_case(case, tmp_path, st_platform, st_device_ids, *, placement=None, repe
 
 def check_operands(binding, placement):
     args = binding.root_args
-    roles = [TensorArgType.INPUT, TensorArgType.INOUT, TensorArgType.INPUT] * 120
+    roles = [TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING, TensorArgType.INPUT] * 120
     assert (args.tensor_count(), args.scalar_count()) == (len(roles), 15)
     for index, expected in enumerate(roles):
         assert args.tag(index) == expected and args.transfer(index) == TensorTransfer.NONE

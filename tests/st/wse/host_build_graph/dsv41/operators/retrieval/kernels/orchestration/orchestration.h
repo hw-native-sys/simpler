@@ -19,7 +19,6 @@
 
 #include "orchestration_api.h"
 #include <functional>
-#include <optional>
 #include "layout.h"
 
 // ── Business Types ────────────────────
@@ -39,6 +38,7 @@ struct ScanInputs {
     std::array<unsigned, 80> receivers{};
     std::array<Tensor, 80> reception;
     std::array<unsigned, 8> merge{}, servers{};
+    std::array<bool, 8> used_cache{};
     std::array<Tensor, 8> arena;
 
     std::array<Tensor, 120> workspace, scan_q, scan_w, pages;
@@ -46,17 +46,8 @@ struct ScanInputs {
     std::array<Tensor, 80> headers;
 };
 
-namespace c2 {
-inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<TaskId> probe);
-}  // namespace c2
-
 // ── Business Orchestration ────────────
-
-// A standalone writeback probe publishes replicas through its private DMA table.
-// Layer scans read the split cache and Post outputs directly through their Views.
-inline void orchestrate(const Groups &graph, const ScanInputs &in, std::optional<TaskId> probe = std::nullopt) {
-    c2::dispatch(graph, in, probe);
-}
+inline void orchestrate(const Groups &graph, const ScanInputs &in);
 
 // ── Field Decoding ────────────────────
 
@@ -207,6 +198,7 @@ inline void decode_direct(ScanInputs &in, const ChipTaskArgs &root, unsigned &te
                     in.scan_w[o] = next();
                 }
                 in.pages[o] = next();
+                in.used_cache[rank] = true;
             }
             if (in.rescan || (in.ratio == 1 && in.c1)) in.candidate[o] = next();
             if (!slot && !in.c1) in.roots[t] = next();
@@ -237,18 +229,29 @@ struct Block {
     std::array<Tensor, ScanFields> views;
     CommArena *comm;
     unsigned core, frame_off, comm_off, slot = 0, rank = 0;
-    Plan plan;
+    Plan plan{};
+    Plan *stored = nullptr;
     CoreTaskArgs args;
 };
 
 inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s);
 inline void prepare_c1(Block &, const ScanInputs &, unsigned, unsigned);
+struct CacheRows {
+    unsigned first = UINT32_MAX, end = 0;
+    void include(const Block &reader);
+    Tensor span(const Tensor &root, unsigned width) const;
+};
 inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks);
 inline void connect_token(Block *blocks);
 
-inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<TaskId> probe) {
-    std::vector<Block> blocks(120);
+struct Scan {
+    std::vector<Block> blocks;
     WseLaunchSpec launch;
+};
+
+inline void prepare_scan(Scan &scan, const Groups &graph, const ScanInputs &in) {
+    auto &[blocks, launch] = scan;
+    blocks = std::vector<Block>(120);
     launch.thread_num = 4;
     std::vector<wse::GroupMember> layer;
     // Each token group includes all 15 stripes and four PEs per stripe, including idle receivers.
@@ -276,13 +279,6 @@ inline void dispatch(const Groups &graph, const ScanInputs &in, std::optional<Ta
         launch.group_ids.push_back(DirectLayerGroup);
         graph(DirectLayerGroup, layer, true);
     }
-    // All 120 blocks start together. K138 closes the token and layer barriers after FA delivery.
-    CoreTaskArgs invocation;
-    invocation.launch_spec.set_block_num(launch.block_args.size());
-    invocation.launch_spec.set_require_sync_start(true);
-    if (probe) invocation.set_dependencies(&*probe, 1);
-    rt_submit_wse_task(138, invocation, launch);
-    if (rt_is_fatal()) throw std::runtime_error("K138 submission failed");
 }
 
 inline uint64_t address(const Tensor &v) { return v.buffer.addr + v.start_offset * get_element_size(v.dtype); }
@@ -456,11 +452,12 @@ inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
         offset(v[4], b.core, p.cache_rows * 64, 4);
         offset(v[5], b.core, p.cache_rows * 4, 4);
     }
-    if (in.c1) {
+    const bool candidate_access = in.c1 && (!in.rescan || p.capacity);
+    if (candidate_access) {
         const auto &candidate = in.candidate[o];
         offset(candidate, b.core, 8196, 4);
         v[6] = candidate.slice(0, 0, 4 * (1 + std::min(2048u, (p.member.visible + 7) / 8)));
-    } else if (!slot) {
+    } else if (!in.c1 && !slot) {
         offset(in.roots[t], b.core, 2052, 4);
         v[6] = in.roots[t].slice(0, 0, 4 * (1 + p.count));
     }
@@ -475,8 +472,9 @@ inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     // from their declared slots and addresses the remaining frame relative to the first data byte.
     unsigned mask = 0;
     if (!p.rows) mask |= 14;
-    if (!local) mask |= 48;
-    if (!in.c1 && slot) mask |= 64;
+    // A local replica can have neither scoring rows nor any remote requests.
+    if (!local || (in.direct && !in.used_cache[rank])) mask |= 48;
+    if (in.c1 ? !candidate_access : slot != 0) mask |= 64;
     if (!has_head) mask |= 128;
     unsigned prefix = 0;
     if (mask) {
@@ -491,7 +489,8 @@ inline void prepare_c1(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
               &p.header, &p.block_output})
             if (*field >= 128 && *field != Absent) *field -= 128;
     }
-    std::memcpy(reinterpret_cast<void *>(address(ws)), &p, sizeof(Plan));
+    b.stored = reinterpret_cast<Plan *>(address(ws));
+    std::memcpy(b.stored, &p, sizeof(Plan));
     v[0] = ws.slice(0, prefix, size);
     b.frame_off += prefix;
     for (unsigned i = 0; i < 8; ++i) {
@@ -573,7 +572,8 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     auto &p = b.plan;
     // The root and its ten destinations expose only the count and valid IDs to K138.
     const auto live = 4 * (1 + p.count);
-    std::memcpy(reinterpret_cast<void *>(address(ws)), &p, active || slot < 10 ? sizeof(Plan) : sizeof(Participant));
+    b.stored = reinterpret_cast<Plan *>(address(ws));
+    std::memcpy(b.stored, &p, active || slot < 10 ? sizeof(Plan) : sizeof(Participant));
     auto column = [&](const Tensor &target) {
         offset(target, b.core, 2052, 4);
         return target.slice(0, 0, live);
@@ -596,10 +596,18 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
             v[1] = in.split_k[o];
             v[3] = in.split_s[o];
         }
-        v[4] = word(fa);
-        v[5] = ws.slice(0, fa + 4, fa + 12);
-        v[6] = ws.slice(0, fa + 12, fa + sizeof(C2FaArena));
-        if (slot >= 10) v[7] = word(offsetof(Participant, token));
+        if (slot < 10) {
+            const auto notify = comm + offsetof(CommArena, fa_notify);
+            const auto pair = fa + offsetof(C2FaArena, recv_pair);
+            v[4] = ws.slice(0, notify, notify + 8);
+            v[5] = ws.slice(0, fa, fa + offsetof(C2FaArena, self_src_addr));
+            v[6] = ws.slice(0, pair, pair + sizeof(wse::CollectiveGroup<2>));
+        } else {
+            v[4] = word(fa + offsetof(C2FaArena, send_count));
+            v[5] = word(fa + offsetof(C2FaArena, recv_bytes));
+            v[6] = word(fa + offsetof(C2FaArena, self_bytes));
+            v[7] = word(offsetof(Participant, token));
+        }
     } else if (o < 8) {
         v[0] = ws.slice(0, 0, slot ? comm : size);
         v[4] = in.split_k[o];
@@ -615,9 +623,10 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     }
     auto &args = b.args;
     for (unsigned i = 0; i < ScanFields; ++i) {
-        if (i == 7 && slot < 10) args.add_output(v[i]);
-        else if ((active && !i) || (!active && o < 8 && i == 2) || (active && o >= 8 && (i == 4 || i == 5)) ||
-                 (active && i == 6 && (!slot || o < 8)) || (active && o < 8 && i == 7 && slot >= 10))
+        if ((i == 7 && slot < 10) || (i == 6 && !slot)) args.add_output(v[i]);
+        else if ((active && !i) || (!active && slot < 10 && i == 4) || (!active && o < 8 && i == 2) ||
+                 (active && o >= 8 && (i == 4 || i == 5)) || (active && i == 6 && o < 8) ||
+                 (active && o < 8 && i == 7 && slot >= 10))
             args.add_inout(v[i]);
         else args.add_input(v[i]);
     }
@@ -625,7 +634,36 @@ inline void prepare(Block &b, const ScanInputs &in, unsigned t, unsigned s) {
     args.add_scalar(uint64_t(comm) | (uint64_t(active) << 32));
 }
 
+// Rescan IDs arrive at execution. Any visible block may be selected.
+// Observed scores include all eight lanes of the last block.
+inline void CacheRows::include(const Block &reader) {
+    const auto &p = reader.plan;
+    const bool rescan = p.member.roles & Rescan;
+    const auto *pages = reinterpret_cast<const uint32_t *>(address(reader.views[3]));
+    unsigned pos = rescan ? 0 : 8 * p.first;
+    unsigned limit = rescan ? p.member.visible : pos + p.rows;
+    if (p.member.roles & Observe) limit = (limit + 7) & ~7u;
+    while (pos < limit) {
+        const unsigned page = pos / 128 - p.first_page;
+        const unsigned n = std::min(limit - pos, 128 - pos % 128);
+        if (page >= p.page_count || pages[page] >= p.cache_rows / 128)
+            throw std::invalid_argument("Scan cache request outside mapped pages");
+        const unsigned row = 128 * pages[page] + pos % 128;
+        first = std::min(first, row);
+        end = std::max(end, row + n);
+        pos += n;
+    }
+}
+
+inline Tensor CacheRows::span(const Tensor &root, unsigned width) const {
+    if (!root.is_contiguous || root.dtype != DataType::UINT8 || first >= end || end * width > root.nbytes())
+        throw std::invalid_argument("invalid Scan cache span");
+    const uint32_t n = root.nbytes();
+    return root.reshape(&n, 1).slice(0, first * width, end * width);
+}
+
 inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks) {
+    std::array<CacheRows, 8> ranges;
     std::vector<unsigned> idle;
     if (in.rescan && !in.direct)
         for (unsigned o = 0; o < 8; ++o)
@@ -633,9 +671,14 @@ inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks) {
     unsigned index = 0;
     std::array<bool, 8> initialized{};
     for (auto &b : blocks) {
-        if (!b.plan.rows || (b.plan.member.roles & LocalCache)) continue;
+        if (!b.plan.rows) continue;
+        if (b.plan.member.roles & LocalCache) {
+            ranges.at(in.direct ? b.rank : b.core).include(b);
+            continue;
+        }
         const unsigned o = b.core;
         const unsigned rank = in.direct ? b.rank : index < idle.size() ? idle[index++] : o % 8;
+        ranges.at(rank).include(b);
         const auto server = in.direct ? in.servers[rank] : rank;
         const unsigned start = in.direct ? 0 :
                                in.c1     ? c1::workspace_bytes(server, in.start, in.rescan) - ServerArenaBytes :
@@ -678,6 +721,16 @@ inline void connect_cache(const ScanInputs &in, std::vector<Block> &blocks) {
         cfg.self_count_offset = b.comm_off + offsetof(CommArena, reader_panel_count);
         cfg.self_req_offset = b.comm_off + offsetof(CommArena, reader_req);
         cfg.self_data_notify = data_notify;
+    }
+    for (auto &b : blocks) {
+        if (!(b.plan.member.roles & LocalCache)) continue;
+        const auto rank = in.direct ? b.rank : b.core;
+        const auto &range = ranges.at(rank);
+        if (!range.end) continue;
+        const bool idle = !b.plan.rows && !in.c1 && !in.direct && !in.remapped && in.start != 1023;
+        b.views[idle ? 1 : 4] = range.span(in.split_k[rank], 64);
+        b.views[idle ? 3 : 5] = range.span(in.split_s[rank], 4);
+        if (b.plan.rows) b.stored->first_cache_row = range.first;
     }
 }
 
@@ -742,4 +795,14 @@ inline void connect_token(Block *blocks) {
 }
 
 }  // namespace c2
+
+inline void orchestrate(const Groups &graph, const ScanInputs &in) {
+    c2::Scan scan;
+    c2::prepare_scan(scan, graph, in);
+    CoreTaskArgs invocation;
+    invocation.launch_spec.set_block_num(scan.launch.block_args.size());
+    invocation.launch_spec.set_require_sync_start(true);
+    rt_submit_wse_task(138, invocation, scan.launch);
+    if (rt_is_fatal()) throw std::runtime_error("K138 submission failed");
+}
 }  // namespace dsv41::retrieval

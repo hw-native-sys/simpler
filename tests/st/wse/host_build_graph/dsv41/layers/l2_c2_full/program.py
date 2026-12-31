@@ -29,8 +29,8 @@ from ...operators.c2_compressor import program as compressor
 from ...operators.engram import program as engram
 from ...operators.ffn import program as ffn
 from ...operators.gate import program as gate
+from ...operators.indexer_k.program import check_retained_write
 from ...operators.indexer_qw import program as index
-from ...operators.k.program import check_retained_write
 from ...operators.mla_prolog import program as mla_program
 from ...operators.retrieval import program as retrieval
 from ...operators.sparse_attn import program as attention
@@ -297,7 +297,7 @@ def plan(batch, binding, inputs, placement):
     binding.batch = batch
     stages = binding.stages
     query, kv = _projection(placement)
-    inputs = dict(inputs, compensated_wq_b=True, rotation_bytes=placement.remapped, compact_bytes=placement.remapped)
+    inputs = dict(inputs, compensated_wq_b=True, rotation_bytes=placement.remapped)
     # K138 writes the local selections for K134. The writable GM pool belongs to this generation.
     front = stages["mla"] = mla_program.bind_mla_fields(batch, inputs, query, kv)
     cache = stages["cache"] = compressor.bind_c2_fields(batch, inputs)
@@ -904,13 +904,13 @@ def _entry_columns(long_context, query, kv, *, cross=False, remapped=False):
     yield "Window", m, u8, (256, 544), _WINDOW
     yield "layer_workspace", m, u8, None, _CORES
     # K134 has a separate Core 0 sender only when the first FA lane runs on Core 113.
-    yield "compact", o, u8 if remapped else bf, (32768,) if remapped else (32, 512), _WINDOW
+    yield "compact", o, u8, (32768,), _WINDOW
     yield "slot_storage", i, u32, (8,), _WINDOW
     yield "L2.compressed_pool", m, u8, (640 if cross else 65536 if long_context else 256, 320), (None,)
     yield "K221.gather_mask", m, u32, (1,), tuple(c for c in _CORES if c not in _WINDOW)
     yield "HCQA.work", m, u8, (215040,), _DENSE
     yield "QANorm.packet", o, u8, (132,), _DENSE
-    yield "QKV.query", o, bf, (8, 512), queries
+    yield "QKV.query", o, u8, (8192,), queries
     yield "QKV.kv", m, u8, (70720,), hidden
     yield "Window.shard", o, u8, (136,), shards
     yield "MLA.hidden", o, u8, (2048,), hidden
@@ -959,7 +959,7 @@ def _entry_columns(long_context, query, kv, *, cross=False, remapped=False):
     yield "C2.sin", i, f32, (4, 64), (0,)
     yield "C2.cos", i, f32, (4, 64), (0,)
     yield "C2.records", o, u8, (4, 68), (0,)
-    yield "K.X", m, bf, (128, 64), range(8)
+    yield "K.X", m, u8, (16384,), range(8)
     p = 5 if cross else 512 if long_context else 1
     yield "Cache.split_k", m, u8, (128 * p, 64), range(8)
     yield "Cache.split_s", m, u8, (128 * p, 4), range(8)

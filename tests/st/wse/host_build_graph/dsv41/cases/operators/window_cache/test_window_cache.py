@@ -32,6 +32,31 @@ pytestmark = [
 ]
 
 
+def check_window_sums(graph, producer, writer, valid_rows):
+    """Fixed MLA and Draft consume one byte-addressed row per active writer."""
+    sums = [edge for edge in graph["edges"] if str(edge["pred"]) == str(producer) and str(edge["succ"]) == str(writer)]
+    expected = {4 * (8 * region + row) for region in range(4) for row in range(valid_rows)}
+    assert {edge["arg"] for edge in sums} == expected
+    assert len(sums) == len({edge["tensor_id"] for edge in sums}) == 4 * valid_rows
+    for edge in sums:
+        row = edge["arg"] // 4 % 8
+        assert edge["source"] == "tensormap" and edge["consumer_dtype"] == "UINT8"
+        assert edge["producer_shape"] == [16384] and edge["consumer_shape"] == [2048]
+        assert int(edge["consumer_start_offset"]) == int(edge["producer_start_offset"]) + row * 2048
+
+
+def check_window_shards(graph, writer, replica, valid_rows):
+    """Each live row uses slot 3 of its four regional source Blocks."""
+    shards = [edge for edge in graph["edges"] if str(edge["pred"]) == str(writer) and str(edge["succ"]) == str(replica)]
+    expected = {4 * (30 * region + 20 + row) + 3 for region in range(4) for row in range(valid_rows)}
+    assert {edge["arg"] for edge in shards} == expected
+    assert len(shards) == len({edge["tensor_id"] for edge in shards}) == 4 * valid_rows
+    for edge in shards:
+        assert edge["source"] == "tensormap"
+        assert edge["producer_shape"] == edge["consumer_shape"] == [136]
+        assert edge["producer_start_offset"] == edge["consumer_start_offset"]
+
+
 @pytest.mark.parametrize("case", ("fixed_batch", "low_amplitude"))
 def test_window_cache(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
@@ -55,6 +80,9 @@ def test_window_cache(case, tmp_path, st_platform, st_device_ids, monkeypatch):
         calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
         assert {job["task"] for row in calendar["cores"] for job in row} == {0, 1}
         assert sum(bool(row) for row in calendar["cores"]) == 120
+        graph = json.loads((tmp_path / "capture/deps.json").read_text())
+        tasks = {t["kernel_ids"][0]: t["task_id"] for t in graph["tasks"]}
+        check_window_shards(graph, tasks[20], tasks[221], 8)
         binding["batch"].close()
 
 
@@ -84,7 +112,13 @@ def test_prefix_slots(tmp_path, st_platform, st_device_ids):
                 expected = golden.window_cache(kv, gamma, *rotation.transpose(2, 0, 1), initial, slots[:n])
                 endpoints = binding.output_endpoints
                 for run in (1, 2):
-                    binding["batch"].wait(program.launch(worker, handle, binding, CallConfig()), timeout=180)
+                    config = CallConfig()
+                    config.enable_dep_gen = True
+                    config.output_prefix = str(tmp_path / f"capture-{n}-{run}")
+                    binding["batch"].wait(program.launch(worker, handle, binding, config), timeout=180)
+                    graph = json.loads((tmp_path / f"capture-{n}-{run}/deps.json").read_text())
+                    tasks = {t["kernel_ids"][0]: t["task_id"] for t in graph["tasks"]}
+                    check_window_shards(graph, tasks[20], tasks[221], n)
                     for endpoint in endpoints["window"].values():
                         np.testing.assert_array_equal(read(worker, endpoint, "u1", (256, 544)), expected)
                         # Framework broadcast counters track remote bytes only, accumulating on replay.
