@@ -38,7 +38,7 @@ def qa_projection(codes, scales, weight, weight_scale):
 def recipes_mx_dot(activation, weight):
     """Project decoded MX operands; weight is [N,K].
 
-    Shared by the WO-A, WO-B and hc_qa references. The dot product is
+    Shared by the WO-B and hc_qa references. The dot product is
     accumulated in double precision and rounded to FP32 once, as ``hc_pre``
     does for its projection, so the result does not depend on the reduction
     order of the host BLAS. No product alignment, truncation or accumulation
@@ -50,6 +50,20 @@ def recipes_mx_dot(activation, weight):
         raise ValueError("incompatible projection operands")
     product = activation.astype(np.float64) @ weight.astype(np.float64).T
     return product.astype(np.float32)
+
+
+def recipes_wo_a_dot(activation, weight):
+    """Project decoded WO-A MX operands with FP32 accumulation.
+
+    WO-A matches the deployed kernel's FP32 K-block rounding, while
+    ``recipes_mx_dot`` keeps the deterministic FP64 reference for WO-B and
+    hc_qa.
+    """
+    activation = np.asarray(activation, dtype=np.float32)
+    weight = np.asarray(weight, dtype=np.float32)
+    if activation.ndim != 2 or weight.ndim != 2 or activation.shape[1] != weight.shape[1]:
+        raise ValueError("incompatible projection operands")
+    return activation @ weight.T
 
 
 def project_kv(activation, codes, scales):
@@ -174,12 +188,13 @@ def logical_wo_weights(capture):
 def recipes_wo(x, wa, sa, wb, sb):
     """Concatenate Wo-A's quantized group outputs before the Recipes Wo-B projection.
 
-    Both projections round the FP64 dot product to FP32 once. Wo-A's result is rounded to BF16
-    and quantized to MX32 before the eight groups are concatenated.
+    WO-A uses the deployed FP32-accumulated projection; WO-B rounds the FP64
+    dot product to FP32 once. Wo-A's result is rounded to BF16 and quantized to
+    MX32 before the eight groups are concatenated.
     """
     groups = []
     for group in range(8):
-        mid = bf16(recipes_mx_dot(x[:, group], mx_decode(wa[group], sa[group])))
+        mid = bf16(recipes_wo_a_dot(x[:, group], mx_decode(wa[group], sa[group])))
         groups.append(mx_decode(*quantize(mid, "ocp_e4m3")))
     activation = np.concatenate(groups, axis=1)
     return bf16(recipes_mx_dot(activation, mx_decode(wb, sb)))
