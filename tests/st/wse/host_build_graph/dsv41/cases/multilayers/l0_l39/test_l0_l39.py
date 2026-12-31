@@ -23,7 +23,7 @@ from simpler import Worker, WorkerSpec
 
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
-from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math, tolerances
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import owner_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
@@ -38,6 +38,11 @@ pytestmark = [
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(1),
 ]
+
+# Cumulative ceiling for the intentional high-gain stress fixture. The measured
+# current baseline is 0.6707 at L39 (historical stress run: 0.705); 0.75 leaves
+# regression headroom while the local 0.008 gate remains the precision check.
+CHAIN_NRMS_LIMIT = 0.75
 
 
 @pytest.fixture(autouse=True)
@@ -366,6 +371,9 @@ def _check(step, model, expected, independent, baseline=None):
     pre_ok = np.allclose(pre[0], expected["pre_mix"], atol=0.002, rtol=0.012)
     chain_error = float(nrms(x, independent["x"]))
     assert np.isfinite(chain_error)
+    chain_ok = chain_error <= CHAIN_NRMS_LIMIT
+    x_rule = tolerances.measure(x, expected["x"], tolerances.HC_BF16)
+    pre_rule = tolerances.measure(pre[0], expected["pre_mix"], tolerances.HC_COEFFICIENT)
     report = dict(
         layer=step.layer,
         family=step.family,
@@ -375,9 +383,15 @@ def _check(step, model, expected, independent, baseline=None):
         worst_owner=worst_owner,
         pre_nrms=pre_error,
         chain_nrms=chain_error,
+        chain_nrms_limit=CHAIN_NRMS_LIMIT,
+        chain_ok=chain_ok,
+        x_hc_rule=x_rule,
+        pre_hc_rule=pre_rule,
         choices=gate_ok,
         ids=ids_ok,
-        passed=bool(ids_ok is not False and gate_ok and max_owner_nrms <= 0.008 and pre_error <= 0.008 and pre_ok),
+        passed=bool(
+            ids_ok is not False and gate_ok and max_owner_nrms <= 0.008 and pre_error <= 0.008 and pre_ok and chain_ok
+        ),
     )
     if baseline is not None:
         report["unsharded_x_nrms"] = float(nrms(x, baseline["x"]))

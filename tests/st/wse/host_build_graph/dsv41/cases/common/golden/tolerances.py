@@ -315,6 +315,67 @@ def measure_owner(value, ref, *, atol, rtol, max_nrms):
     )
 
 
+def measure_chain(actual, expected, tolerance=None, *, max_nrms, max_row_nrms=None, max_abs_limit=None):
+    """Measure a cumulatively propagated tensor against an independent recurrence.
+
+    ``max_nrms``, ``max_row_nrms`` and ``max_abs_limit`` bound the drift
+    accumulated through the chain.  When the compared inputs match, a
+    cann-recipes-infer / PyPTO-Lib pointwise ``tolerance`` can also be
+    supplied and must pass alongside the chain limits.
+    """
+    actual, expected = np.asarray(actual), np.asarray(expected)
+    if actual.shape != expected.shape or actual.dtype != expected.dtype:
+        return dict(
+            passed=False,
+            reason="shape/dtype mismatch",
+            elements=0,
+            actual=(list(actual.shape), str(actual.dtype)),
+            expected=(list(expected.shape), str(expected.dtype)),
+        )
+    if not (np.isfinite(actual).all() and np.isfinite(expected).all()):
+        return dict(
+            passed=False,
+            reason="non-finite values",
+            elements=int(actual.size),
+            shape=list(actual.shape),
+            dtype=str(actual.dtype),
+        )
+    rows = expected.reshape(len(expected), -1).astype(np.float64)
+    errors = actual.reshape(len(expected), -1).astype(np.float64) - rows
+    row_norms = np.linalg.norm(rows, axis=1)
+    row_errors = np.linalg.norm(errors, axis=1)
+    reference_norm = float(np.linalg.norm(rows))
+    error_norm = float(np.linalg.norm(errors))
+    nrms = error_norm / reference_norm if reference_norm else (0.0 if not error_norm else None)
+    row_nrms = row_errors / np.where(row_norms > 0, row_norms, 1.0)
+    worst_row_nrms = float(row_nrms.max(initial=0.0))
+    max_abs = float(np.max(np.abs(errors), initial=0.0))
+    result = dict(
+        passed=True,
+        elements=int(actual.size),
+        shape=list(actual.shape),
+        dtype=str(actual.dtype),
+        nrms=nrms,
+        max_nrms=max_nrms,
+        nrms_ok=bool(nrms is not None and nrms <= max_nrms),
+        row_nrms=[float(value) for value in row_nrms],
+        worst_row=int(row_nrms.argmax()) if row_nrms.size else None,
+        worst_row_nrms=worst_row_nrms,
+        max_row_nrms=max_row_nrms,
+        row_ok=bool(max_row_nrms is None or worst_row_nrms <= max_row_nrms),
+        max_abs=max_abs,
+        max_abs_limit=max_abs_limit,
+        max_abs_ok=bool(max_abs_limit is None or max_abs <= max_abs_limit),
+    )
+    result["passed"] = bool(result["nrms_ok"] and result["row_ok"] and result["max_abs_ok"])
+    if tolerance is not None:
+        operator = measure(actual, expected, tolerance)
+        result["operator_rule"] = operator
+        result["operator_ok"] = bool(operator.get("passed", False))
+        result["passed"] = bool(result["passed"] and result["operator_ok"])
+    return result
+
+
 def layer_measure(name, actual, expected):
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         return dict(

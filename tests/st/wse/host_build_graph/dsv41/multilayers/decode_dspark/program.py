@@ -49,7 +49,17 @@ def run(worker, ids, samples, weights, *, build_dir, draft_config=None, eos=None
         with drafter.deploy(worker, build_dir=root / "draft") as request:
             draft = drafter.run(request, block, weights["draft"], config=draft_config)
 
-    return dict(predictions=p, decision=decision, features=f, h=h, z=z, draft=draft, peak_bytes=peak)
+    return dict(
+        predictions=p,
+        decision=decision,
+        features=f,
+        x=x,
+        pre_mix=pre_mix,
+        h=h,
+        z=z,
+        draft=draft,
+        peak_bytes=peak,
+    )
 
 
 # ── Results ───────────────────────────

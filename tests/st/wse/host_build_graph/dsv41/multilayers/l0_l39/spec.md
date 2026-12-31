@@ -36,6 +36,16 @@ graph adds 80 output columns of three rows each. Only after completion
 can the caller copy these features and the L39 residual and mixing weights
 out of the batch. The standalone backbone omits all three taps.
 
+The capture probe runs the seven-layer subset listed above and checks the
+captured features against a CPU Golden recurrence that consumes the same
+preceding device boundaries. Each L36/L37/L38 tap and the concatenated F
+must match the CPU four-stream mean under `HC_BF16` (0.4% pointwise
+threshold, 2% allowed outliers) and NRMS at most 0.008. L39 X uses the same
+rule; L39 pre_mix requires NRMS at most 0.008 and absolute error at most
+0.002. The test writes `capture_hidden.json` with the per-tap metrics.
+Exact equality between each tap and `bf16(device_x.mean(axis=1))` remains
+checked separately.
+
 The Backbone builds its own program from the selected layer families.
 Each operator records its compiled variant before graph-local ID assignment.
 The builder checks the actual CoreCallable at each selected slot, including
@@ -193,10 +203,17 @@ CPU reduction on the same layer inputs.
   reports the whole residual for diagnosis.
 - `pre_nrms` must be at most 0.008 on matching inputs. Pre-mix also
   uses absolute tolerance 0.002 and relative tolerance 0.012.
-- `chain_nrms` compares the Device with the fully recursive CPU reference.
-  It must be finite. No end-to-end acceptance threshold has been established
-  for this synthetic EP128 recurrence. The local limit of 0.008 applies
-  only to matching inputs. For a synchronization change, require identical
-  `output_sha256` values at all 40 boundaries on the same fixture and profile.
-  This comparison tests numerical regressions independently of cumulative
-  drift from the CPU reference.
+- `chain_nrms` compares the Device with the fully recursive CPU reference at
+  every layer and must be at most 0.75. The current fixed stress fixture
+  measures 0.6707 at L39 (the earlier stress diagnostic reported 0.705), so
+  0.75 is a calibrated regression ceiling; the local 0.008 gate on matching
+  inputs remains the layer precision requirement. `layers.jsonl` records
+  `chain_nrms`, `chain_nrms_limit` and `chain_ok`. It also records
+  `x_hc_rule` and `pre_hc_rule` as diagnostic calls to the
+  cann-recipes-infer `HC_BF16` and `HC_COEFFICIENT` rules; those pointwise
+  rules target matched single-layer inputs and are not part of the pass
+  criterion for this intentionally high-gain forty-layer chain. For a
+  synchronization change, require identical `output_sha256` values at all
+  40 boundaries on the same fixture and profile. This comparison tests
+  numerical regressions independently of cumulative drift from the CPU
+  reference.

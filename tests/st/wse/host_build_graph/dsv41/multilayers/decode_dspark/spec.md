@@ -38,6 +38,42 @@ or run the next decode round.
    seven live BF16 rows must have relative L2 error at most 0.01. A zero
    reference row requires an all-zero output. The PAD row must be zero.
 
+## Target intermediate acceptance
+
+After the Target wait, the Host compares every intermediate used by the
+Draft handoff with the independent CPU recurrence while keeping the
+exact structural checks:
+
+- L36, L37 and L38 each capture the BF16 four-stream mean of the layer's
+  `Combine.x` as `[8,5120]`. They are ordered 36, 37, 38; `F[8,15360]`
+  equals their ordered concatenation and each tap matches the device
+  `bf16(x.mean(axis=1))`.
+- L39 `X[8,4,5120]`, `pre_mix[8,4]`, Target HC head `h[8,5120]` and
+  `z[8,5120]` are checked against the CPU recurrence. All tensors must
+  have the expected shape, `float32` dtype and finite values. Predicted
+  IDs remain an exact equality check.
+
+| Tensor | Global NRMS | Worst row NRMS | Max abs | Measured baseline (NRMS / row / max abs) |
+| ------ | ----------: | -------------: | ------: | ---------------------------------------- |
+| L36 feature | 0.032 | 0.040 | 0.25 | 0.0268 / 0.0329 / 0.1875 |
+| L37 feature | 0.032 | 0.040 | 0.25 | 0.0271 / 0.0333 / 0.1953 |
+| L38 feature | 0.032 | 0.040 | 0.25 | 0.0272 / 0.0333 / 0.1953 |
+| F | 0.032 | 0.040 | 0.25 | 0.0270 / 0.0331 / 0.1953 |
+| L39 X | 0.032 | 0.040 | 0.25 | 0.0277 / 0.0340 / 0.1875 |
+| L39 pre_mix | 0.012 | 0.018 | 0.02 | 0.0095 / 0.0139 / 0.0121 |
+| HC h | 0.032 | 0.040 | 0.5 | 0.0283 / 0.0343 / 0.4375 |
+| HC z | 0.032 | 0.040 | 0.2 | 0.0282 / 0.0340 / 0.1447 |
+
+The limits are calibrated on the fixed `wo_exponent=120` stress fixture
+at upstream/main: each cap keeps at least 13% margin over the measured
+worst case. The single-operator cann-recipes-infer rules in
+`cases/common/golden/tolerances.py` (`HC_BF16`, `HC_COEFFICIENT`,
+`RMS_BF16`) target matched inputs; their pointwise 0.4%-0.78% relative
+limits are not suitable for forty layers of accumulated drift, where
+near-zero reference values dominate relative error. Those rules remain
+the tolerance reference for matched-input layer checks. These limits
+do not claim checkpoint or real-weight accuracy.
+
 ## Fixture and evidence
 
 The CPU reference recomputes the model from the same inputs and supplies
@@ -67,9 +103,15 @@ The fixture uses synthetic routed FP4 and shared FP8 weights. This case
 does not validate checkpoint quality, live inter-Device dispatch or latency.
 
 Use `DSV41_MULTI_WORK` to retain the `decode_dspark_8` folder.
-`target.npz` stores both feature matrices and the device predictions.
-`summary.json` records predictions, emitted IDs, Target drift, peak backbone
-SRAM, Draft submission count, peak physical Core, application SRAM and per-row score errors with their worst global vocabulary column.
+`target.npz` stores the actual and reference arrays for each feature tap,
+`F`, L39 `X`, `pre_mix`, `h`, `z` and the device predictions.
+`summary.json` records predictions, emitted IDs, `target.passed` with each
+tensor's shape, dtype, finite flag, global and per-row NRMS, worst row,
+max abs and limits, peak backbone SRAM, Draft submission count, peak
+physical Core, application SRAM and per-row score errors with their worst
+global vocabulary column. A precision failure names the tap or layer
+(`L36.feature`, `F`, `L39.x`, `L39.pre_mix`, `HC.h`, `HC.z`) and every
+exceeded metric.
 
 ## Run boundaries and ownership
 
