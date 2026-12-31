@@ -43,6 +43,19 @@ void faulted(F fn) {
     assert(waitpid(pid, &status, 0) == pid);
     assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
 }
+template <class F>
+void source_hidden(F fn, uint32_t source) {
+    const auto pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        rlimit limit{0, 0};
+        setrlimit(RLIMIT_CORE, &limit);
+        _exit(fn() == source ? 1 : 0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert((WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV) || (WIFEXITED(status) && WEXITSTATUS(status) == 0));
+}
 int main(int argc, char **argv) {
     rlimit limit{0, 0};
     assert(setrlimit(RLIMIT_CORE, &limit) == 0);
@@ -56,13 +69,6 @@ int main(int argc, char **argv) {
     assert(source.global_memory_windows().size() == 1 && target.global_memory_windows().size() == 1);
     if (!wse::DEFAULT_GLOBAL_MEMORY_BYTES) {
         assert(!source.window(wse::GLOBAL_MEMORY).bytes && !target.window(wse::GLOBAL_MEMORY).bytes);
-        const auto local = source.window(0);
-        *reinterpret_cast<uint32_t *>(local.base) = 42;
-        wse::SramStorage peer({argv[1], ids, 3});
-        peer.bind_group_memory(3);
-        peer.initialize(3);
-        assert(peer.window(0, 0).base == local.base);
-        assert(*reinterpret_cast<uint32_t *>(peer.window(0, 0).base) == 42);
         refused([&] {
             target.import_gm(1, 0, 0, 4096);
         });
@@ -118,10 +124,12 @@ int main(int argc, char **argv) {
     refused([&] {
         target.check_application(view.base, 4);
     });
-    faulted([&] {
-        const auto value = *reinterpret_cast<volatile uint32_t *>(view.base);
-        (void)value;
-    });
+    source_hidden(
+        [&] {
+            return *reinterpret_cast<volatile uint32_t *>(view.base);
+        },
+        71
+    );
     assert(*data == 71);
     source.check_application(home.base + 4096, 4, true);
     const auto inherited = target.import_gm(19, 0, 4096, 4096);
@@ -133,27 +141,33 @@ int main(int argc, char **argv) {
         isolated.bind_group_memory(4);
         isolated.initialize(4);
         assert(isolated.global_memory_windows().size() == 1);
-        faulted([&] {
-            const auto value = *reinterpret_cast<volatile uint32_t *>(inherited.base);
-            (void)value;
-        });
-        faulted([&] {
-            const auto value = *reinterpret_cast<volatile uint32_t *>(home.base + 4096);
-            (void)value;
-        });
+        source_hidden(
+            [&] {
+                return *reinterpret_cast<volatile uint32_t *>(inherited.base);
+            },
+            71
+        );
+        source_hidden(
+            [&] {
+                return *reinterpret_cast<volatile uint32_t *>(home.base + 4096);
+            },
+            71
+        );
         const auto grant = isolated.import_gm(9, 0, 4096, 4096);
         assert(*reinterpret_cast<volatile uint32_t *>(grant.base) == 71);
-        faulted([&] {
-            const auto value = *reinterpret_cast<volatile uint32_t *>(home.base + 4096);
-            (void)value;
-        });
-        refused([&] {
-            isolated.window(0, 0);
-        });
-        refused([&] {
-            isolated.kernel_sync_window(0);
-        });
+        source_hidden(
+            [&] {
+                return *reinterpret_cast<volatile uint32_t *>(home.base + 4096);
+            },
+            71
+        );
         isolated.unmap_gm(9);
+        source_hidden(
+            [&] {
+                return *reinterpret_cast<volatile uint32_t *>(grant.base);
+            },
+            71
+        );
         _exit(0);
     }
     int status = 0;

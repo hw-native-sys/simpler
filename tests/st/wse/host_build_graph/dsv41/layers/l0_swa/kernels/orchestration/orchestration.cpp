@@ -38,10 +38,10 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
     auto fields = std::make_unique<Fields>();
     decode_layer(root, *fields, active);
     // A domain can be reused only with the same ordered membership in this invocation.
-    std::map<uint32_t, std::vector<wse::GroupEndpoint>> groups;
-    const Groups graph = [&](uint32_t id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    std::map<uint32_t, std::vector<wse::GroupMember>> groups;
+    const Groups graph = [&](uint32_t id, std::vector<wse::GroupMember> members, bool canonical) {
         const auto key = [](const auto &ep) {
-            return std::make_tuple(ep.device_id, ep.core_id, ep.pe_id);
+            return std::make_tuple(ep.core_id, ep.pe_id);
         };
         if (canonical)
             std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
@@ -55,7 +55,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
                                        }
                                    ))
             return;
-        if (!rt_is_fatal()) rt_define_wse_domain_group(id, members);
+        if (!rt_is_fatal()) rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("SWA group definition failed");
         groups[id] = std::move(members);
     };
@@ -73,8 +73,8 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields, bool active) {
     std::array<bool, Cores> used{};
     for (unsigned b = 0; b < Cores; ++b) {
         const auto core = ffn::expert_core(b);
-        const unsigned o = 30 * (core / 36) + core % 36;
-        if (o >= Cores || 36 * (o / 30) + o % 30 != core || used[o])
+        const unsigned o = 30 * (core / 30) + core % 30;
+        if (o >= Cores || 30 * (o / 30) + o % 30 != core || used[o])
             throw std::invalid_argument("invalid SWA expert placement");
         used[o] = true;
         CoreSegments model(root.tensor(Models + o).ref(), core);
@@ -99,7 +99,7 @@ void bind_segments(const ChipTaskArgs &root, Fields &fields, bool active) {
 
 void decode_layer(const ChipTaskArgs &root, Fields &fields, bool active) {
     auto &[front, fa, tail, lookup] = fields;
-    const bool remapped = root.tensor_count() == Lookup + 1;
+    const bool remapped = !active && root.tensor(OutputChain + 144).ref().dtype == DataType::UINT8;
     mla_prolog::decode_fields(front, root, FrontColumns, mla_prolog::Swa, remapped);
     sparse_attn::decode_swa(fa, root, Attention, Lookup - Attention);
     fa.publication = 1;
@@ -111,12 +111,7 @@ void decode_layer(const ChipTaskArgs &root, Fields &fields, bool active) {
     tail.experts.dispatch_group = 4;
     ffn::decode_tail(tail, root, OutputChain, Experts);
     tail.experts.score_group = 3;
-    if (remapped) {
-        ffn::remap_swa(tail);
-        CoreSegments extra(root.tensor(Lookup).ref(), 143);
-        extra.take(tail.wo.extra_workspace, 65536);
-        extra.finish();
-    }
+    if (remapped) ffn::remap_swa(tail);
     bind_segments(root, fields, active);
 
     // An active lookup publishes the residual into the HC frame before K201 reads it.

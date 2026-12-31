@@ -24,7 +24,6 @@ struct Table {
 };
 
 struct CommHeader {
-    uint32_t device;
     uint32_t local_core;
     uint32_t hidden_gather_mask;
     uint32_t hidden_gather_n[4];
@@ -34,7 +33,7 @@ struct CommHeader {
     uint32_t disp_bcast_n;
     uint32_t disp_bcast_bytes;
     uint32_t is_slot_root;
-    uint32_t reserved[3];
+    uint32_t reserved[4];
 };
 static_assert(sizeof(CommHeader) == 64);
 
@@ -163,7 +162,7 @@ static_assert(std::is_standard_layout_v<GateWorkspace> && sizeof(GateWorkspace) 
 
 namespace dsv41::gate {
 constexpr unsigned owner(unsigned b) {
-    if (b % 30 == 0) return 36 * (b / 30);
+    if (b % 30 == 0) return 30 * (b / 30);
     unsigned counts[4] = {1, 1, 1, 0};
     unsigned region = 0;
     for (unsigned i = 1; i <= b; ++i) {
@@ -174,7 +173,7 @@ constexpr unsigned owner(unsigned b) {
             if (counts[j] < counts[region]) region = j;
         ++counts[region];
     }
-    return 36 * region + counts[region] - 1 + (region == 3 && b < 80);
+    return 30 * region + counts[region] - 1 + (region == 3 && b < 80);
 }
 constexpr unsigned up_slot(unsigned b) {
     if (b >= 90 || b % 30 == 24 || b % 30 == 25) return 4;
@@ -186,7 +185,7 @@ constexpr unsigned up_lane(unsigned b) {
 }
 constexpr unsigned score_rank(unsigned b) {
     const auto core = owner(b);
-    return core % 36 < 20 ? (core % 36) * 4 + core / 36 : 127;
+    return core % 30 < 20 ? (core % 30) * 4 + core / 30 : 127;
 }
 constexpr unsigned model_size(unsigned score) { return score >= 80 ? 0 : 49152 + (score < 8 ? 1536 : 0); }
 struct Work {

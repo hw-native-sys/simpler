@@ -137,11 +137,12 @@ struct HeapPlacementHeader {
     uint64_t max_host_bytes{0};
     uint64_t max_conflict_checks{0};
     uint64_t ntasks{0};
+    HeapPlacementStrategy strategy{HeapPlacementStrategy::GREEDY};
 
     [[nodiscard]] bool operator==(const HeapPlacementHeader &other) const noexcept {
         return raw_heap_bytes == other.raw_heap_bytes && respect_early_dispatch == other.respect_early_dispatch &&
                max_host_bytes == other.max_host_bytes && max_conflict_checks == other.max_conflict_checks &&
-               ntasks == other.ntasks;
+               ntasks == other.ntasks && strategy == other.strategy;
     }
 };
 
@@ -189,6 +190,7 @@ uint64_t hash_placement_key(const HeapPlacement &placement) noexcept {
     mix(placement.header.max_host_bytes);
     mix(placement.header.max_conflict_checks);
     mix(placement.header.ntasks);
+    mix(static_cast<uint64_t>(placement.header.strategy));
     mix(placement.buf_info.size());
     for (int32_t word : placement.key_tasks)
         mix(static_cast<uint64_t>(static_cast<uint32_t>(word)));
@@ -569,8 +571,7 @@ bool split_owned_buffer_range(
 bool build_flat_placement_snapshot(
     const OrchestratorState &orch, int32_t total_tasks, const std::vector<FlatHeapBuffer> &buffers,
     const std::vector<uint8_t> &ed_flags, const std::vector<int32_t> &flat_users, size_t total_user_entries,
-    size_t total_fanin_edges, const HeapPlanOptions &options, uint64_t raw_bytes, const uint64_t *offsets_ptr,
-    HeapPlacement &out
+    size_t total_fanin_edges, const HeapPlacementHeader &header, const uint64_t *offsets_ptr, HeapPlacement &out
 ) {
     // Small graphs are cheap to pack. Bound each individual retained placement snapshot using
     // the exact same byte accounting as HeapPlacementCache::publish (kMaxEntryBytes = 4 MiB).
@@ -631,10 +632,7 @@ bool build_flat_placement_snapshot(
         users_off += buf.user_count;
     }
 
-    out.header = {
-        raw_bytes, options.respect_early_dispatch ? 1ULL : 0ULL, options.max_host_bytes, options.max_conflict_checks,
-        ntasks,
-    };
+    out.header = header;
     out.key_tasks = std::move(key_tasks);
     out.key_users = std::move(key_users);
     out.buf_info = std::move(buf_info);
@@ -1008,10 +1006,99 @@ bool prepare_buffers_and_order(
     return true;
 }
 
+// Search depth is bounded by the number of movable buffers. Even without
+// pruning, eight buffers have at most 8! complete address orders.
+struct ConflictSearch {
+    static constexpr size_t kWidth = kHeapConflictSearchWidth;
+    static constexpr uint64_t kAlign = PACKED_OUTPUT_ALIGN;
+
+    std::vector<HeapBuffer> &buffers;
+    const std::vector<size_t> &order;
+    uint64_t &best;
+    size_t count;
+    std::array<uint64_t, kWidth> floors{};
+    std::array<uint64_t, kWidth> conflicts{};
+    std::array<uint64_t, kWidth> ends{};
+    uint64_t lower_bound{0};
+
+    uint64_t size(size_t i) const { return buffers[order[i]].aligned_size; }
+
+    void solve(const std::vector<BufferLifetime> &lifetimes) {
+        uint64_t fixed_peak = 0;
+        for (size_t i = count; i < order.size(); ++i)
+            fixed_peak = std::max(fixed_peak, buffers[order[i]].new_offset + size(i));
+        if (fixed_peak >= best) return;
+        lower_bound = fixed_peak;
+        for (size_t i = 0; i < count; ++i) {
+            const auto a = order[i];
+            for (size_t j = i + 1; j < order.size(); ++j) {
+                const auto b = order[j];
+                if (!buffers[a].pinned && !buffers[b].pinned &&
+                    (strictly_before(lifetimes[a], lifetimes[b]) || strictly_before(lifetimes[b], lifetimes[a])))
+                    continue;
+                // Fixed buffers end no higher than any selected buffer. A conflicting
+                // one therefore lies entirely below it in the incumbent layout.
+                if (j >= count) {
+                    floors[i] = std::max(floors[i], buffers[b].new_offset + size(j));
+                } else {
+                    conflicts[i] |= uint64_t{1} << j;
+                    conflicts[j] |= uint64_t{1} << i;
+                }
+            }
+            floors[i] = CHIP_ALIGN_UP(floors[i], kAlign);
+            lower_bound = std::max(lower_bound, floors[i] + size(i));
+            if (lower_bound >= best) return;
+        }
+
+        // Each seed grows a clique by intersecting its members' neighborhoods.
+        // Only the last buffer in a clique can omit its trailing alignment gap.
+        for (size_t i = 0; i < count; ++i) {
+            uint64_t bytes = CHIP_ALIGN_UP(size(i), kAlign);
+            uint64_t gap = bytes - size(i), base = floors[i];
+            for (uint64_t rest = conflicts[i]; rest;) {
+                const size_t j = __builtin_ctzll(rest);
+                const auto stride = CHIP_ALIGN_UP(size(j), kAlign);
+                bytes += stride;
+                base = std::min(base, floors[j]);
+                gap = std::max(gap, stride - size(j));
+                rest &= conflicts[j];
+            }
+            lower_bound = std::max(lower_bound, base + bytes - gap);
+            if (lower_bound >= best) return;
+        }
+        visit((uint64_t{1} << count) - 1, 0, 0, fixed_peak);
+    }
+
+    // A compact layout has each start at its floor or just above a conflicting end.
+    // Enumerate in (start, index) order, so a tied set has one representation.
+    void visit(uint64_t remaining, uint64_t last_start, size_t first_tie, uint64_t peak) {
+        if (!remaining) {
+            best = peak;
+            for (size_t i = 0; i < count; ++i)
+                buffers[order[i]].new_offset = ends[i] - size(i);
+            return;
+        }
+        for (auto choices = remaining; choices; choices &= choices - 1) {
+            if (best <= lower_bound || peak >= best) return;
+            const size_t i = __builtin_ctzll(choices);
+            uint64_t end = floors[i];
+            for (auto prior = conflicts[i] & ~remaining; prior; prior &= prior - 1)
+                end = std::max(end, ends[__builtin_ctzll(prior)]);
+            const uint64_t start = CHIP_ALIGN_UP(end, kAlign);
+            // Delaying this buffer can only add conflicts below it.
+            if (start >= best || size(i) >= best - start) return;
+            if (start < last_start || (start == last_start && i < first_tie)) continue;
+            ends[i] = start + size(i);
+            visit(remaining ^ (uint64_t{1} << i), start, i + 1, std::max(peak, ends[i]));
+        }
+    }
+};
+
 bool pack_pure_dag(
-    std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes, const std::vector<size_t> &order,
-    uint64_t align, uint64_t max_conflict_checks, uint64_t &peak_out
+    std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes, std::vector<size_t> &order,
+    uint64_t raw_peak, uint64_t max_conflict_checks, uint64_t &peak_out, HeapPlacementStrategy strategy
 ) {
+    constexpr uint64_t align = PACKED_OUTPUT_ALIGN;
     SlotIndex slots;
     slots.entries.reserve(order.size());
     slots.slots.reserve(order.size());
@@ -1039,6 +1126,22 @@ bool pack_pure_dag(
         }
     }
     peak_out = CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
+    if (strategy == HeapPlacementStrategy::GREEDY || order.size() < 2) return true;
+
+    const auto count = std::min(order.size(), ConflictSearch::kWidth);
+    const auto pairs = count * (order.size() - count) + count * (count - 1) / 2;
+    if (max_conflict_checks && pairs > max_conflict_checks - conflict_checks) return true;
+    if (count < order.size()) {
+        // Limit branching to the buffers with the highest end addresses.
+        std::partial_sort(order.begin(), order.begin() + count, order.end(), [&](size_t a, size_t b) {
+            const auto lhs = buffers[a].new_offset + buffers[a].aligned_size;
+            const auto rhs = buffers[b].new_offset + buffers[b].aligned_size;
+            return lhs != rhs ? lhs > rhs : a < b;
+        });
+    }
+    auto best = std::min(peak_out, raw_peak);
+    ConflictSearch{buffers, order, best, count}.solve(lifetimes);
+    if (best < raw_peak) peak_out = best;
     return true;
 }
 
@@ -1127,7 +1230,8 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, uint64_t max_conflict_checks, bool respect_early_dispatch
+    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, uint64_t max_conflict_checks, bool respect_early_dispatch,
+    HeapPlacementStrategy strategy
 ) {
     peak_out = 0;
     if (buffers.empty()) return true;
@@ -1146,7 +1250,7 @@ bool pack_graph_heap(
     }
 
     const uint64_t original_peak = restore_original_offsets(buffers, 0);
-    if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, max_conflict_checks, peak_out) ||
+    if (!pack_pure_dag(buffers, lifetimes, order, original_peak, max_conflict_checks, peak_out, strategy) ||
         peak_out > original_peak) {
         peak_out = restore_original_offsets(buffers, 0);
     }
@@ -1318,6 +1422,7 @@ bool plan_and_rewrite_host_heap(
         options.max_host_bytes,
         options.max_conflict_checks,
         ntasks,
+        options.strategy,
     };
     bool has_other_header_matches = false;
     const auto previous = placement_cache.find_mru(cache_header, has_other_header_matches);
@@ -2417,7 +2522,8 @@ bool plan_and_rewrite_host_heap(
             }
 
             if (!pack_pure_dag(
-                    plan_buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak
+                    plan_buffers, lifetimes, order, raw_heap_bytes, options.max_conflict_checks, planned_peak,
+                    options.strategy
                 )) {
                 spec_guard.rollback();
                 if (stats != nullptr) {
@@ -2451,7 +2557,7 @@ bool plan_and_rewrite_host_heap(
                     HeapPlacement placement;
                     if (build_flat_placement_snapshot(
                             orch, total_tasks, buffers, ed_flags, flat_users, total_user_entries, total_fanin_edges,
-                            options, raw_heap_bytes, scratch_offsets_ptr, placement
+                            cache_header, scratch_offsets_ptr, placement
                         )) {
                         placement.peak = planned_peak;
                         placement.reused =

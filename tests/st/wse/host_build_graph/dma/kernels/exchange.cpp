@@ -57,8 +57,7 @@ extern "C" void kernel_entry(int64_t *args) {
             strided ? 96u : 64u,
             counter
         };
-        auto event = wse::dma_submit(args, transfer);
-        wse::dma_wait_source(args, event);
+        wse::dma_copy_sync(args, transfer);
         return;
     }
 

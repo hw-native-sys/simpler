@@ -188,17 +188,17 @@ def bind_window_fields(batch, inputs, query_cores, kv_cores):
             result.append(ep)
         return tuple(result)
 
-    receivers = tuple(36 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
-    others = tuple(36 * r + j for r in range(4) for j in range(2, 30, 3))
+    receivers = tuple(30 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
+    others = tuple(30 * r + j for r in range(4) for j in range(2, 30, 3))
     # Each request seeds the 80 FA windows and clears masks and KV collective readiness.
     # Rotation and shard columns follow physical core order, independent of K20 launch order.
     return {
         "Window": column(receivers, 139264, batch.workspace, window, (256, 544)),
         "slot_storage": column(receivers, 32, batch.input, slots, (8,), DataType.UINT32),
         "K221.gather_mask": column(others, 4, batch.workspace, 0, (1,), DataType.UINT32),
-        "QANorm.packet": column(tuple(36 * (i % 4) + i // 4 for i in range(80)), 132, batch.output),
+        "QANorm.packet": column(tuple(30 * (i % 4) + i // 4 for i in range(80)), 132, batch.output),
         "QKV.query": column(sorted(query), 8192, batch.output, shape=(8, 512), dtype=DataType.BFLOAT16),
-        "QKV.kv": column(tuple(36 * (i % 4) + 20 + i // 4 for i in range(40)), 70720, batch.workspace, 0),
+        "QKV.kv": column(tuple(30 * (i % 4) + 20 + i // 4 for i in range(40)), 70720, batch.workspace, 0),
         "Window.shard": column(sorted(kv[:32]), 136, batch.output),
         "rotation": column(sorted(query + kv[:32]), 2048, batch.input, rotation_bytes)
         if inputs.get("rotation_bytes") or inputs.get("stage_placements", {}).get("wo_input")
@@ -233,7 +233,7 @@ def prepare(
         query, kv = _sites(query_cores or (tuple(range(16)),) * 4, kv_cores or (tuple(range(20, 30)),) * 4)
 
         def actual(c):
-            return physical_core_id(30 * (c // 36) + c % 36, core_ids)
+            return physical_core_id(30 * (c // 30) + c % 30, core_ids)
 
         query, kv = tuple(map(actual, query)), tuple(map(actual, kv))
         args = TaskArgs()
@@ -350,7 +350,7 @@ def _sites(query_cores, kv_cores):
         or any(len(row) != 10 or set(row) != set(range(20, 30)) for row in kv)
     ):
         raise ValueError("invalid projection owner rows")
-    return tuple(tuple(36 * r + row[r][j] for j in range(len(row[0])) for r in range(4)) for row in (query, kv))
+    return tuple(tuple(30 * r + row[r][j] for j in range(len(row[0])) for r in range(4)) for row in (query, kv))
 
 
 def capture(path):

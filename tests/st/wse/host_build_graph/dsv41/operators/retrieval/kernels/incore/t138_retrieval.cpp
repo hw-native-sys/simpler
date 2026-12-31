@@ -20,8 +20,10 @@ inline void run(int64_t *args) {
     const unsigned comm_offset = static_cast<unsigned>(control);
     const auto block = wse::init_block_group(args);
     const auto group = wse::init_group(args, groups & 255);
+    const unsigned layer = groups >> 8;
+    if (layer != DirectLayerGroup) __builtin_trap();
     pipe_sync();
-    wse::init_group(args, groups >> 8).sync();
+    wse::init_group(args, layer).sync();
 
     auto *frame = field<uint8_t>(args, 0);
     const auto roles = active ? reinterpret_cast<Participant *>(frame)->roles : *field<uint32_t>(args, 0);
@@ -87,6 +89,7 @@ inline void run(int64_t *args) {
     auto block = wse::init_block_group(args);
     auto group = wse::init_group(args, groups & 255);
     if (groups >> 8) {
+        if ((groups >> 8) != DirectLayerGroup) __builtin_trap();
         pipe_sync();
         wse::init_group(args, groups >> 8).sync();
     }
@@ -190,29 +193,9 @@ inline void run(int64_t *args) {
     if (groups >> 8) wse::init_group(args, groups >> 8).sync();
 }
 }  // namespace dsv41::retrieval::c1
-namespace dsv41::retrieval {
-inline void external(int64_t *args) {
-    const unsigned flags = args[ScanFields], pe = get_pe_id();
-    const bool server = flags & 1;
-    if (server)
-        index_scan_tile::serve_cache_readers(args, c2::field<ServerArena>(args, 0), pe, wse::init_block_group(args));
-    if ((flags & 2) && !pe) {
-        const unsigned first = server ? 4 : 1;
-        uint32_t state[9]{};
-        for (unsigned i = first; i < 8; ++i) {
-            const auto off = i - first;
-            __builtin_memcpy(state + off, c2::field<uint8_t>(args, i), 4 * (i == 7 ? 9 - off : 1));
-        }
-        const auto &pair = *reinterpret_cast<const wse::CollectiveGroup<2> *>(state + 2);
-        wse::alltoallv(args, pair, nullptr, 0, {state[7], state[8]});
-    }
-    pipe_sync();
-}
-}  // namespace dsv41::retrieval
 extern "C" void kernel_entry(int64_t *args) {
     operator_linx::invoke(args, [&] {
-        if (uint64_t(args[dsv41::retrieval::ScanFields + 1]) == (1ull << 62)) dsv41::retrieval::external(args);
-        else if (uint64_t(args[dsv41::retrieval::ScanFields + 1]) >> 63) dsv41::retrieval::c1::run(args);
+        if (uint64_t(args[dsv41::retrieval::ScanFields + 1]) >> 63) dsv41::retrieval::c1::run(args);
         else dsv41::retrieval::c2::run(args);
     });
 }

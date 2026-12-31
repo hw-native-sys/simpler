@@ -37,10 +37,10 @@ struct Layer {
 
 // Both cache branches and all three layers share group 4 for one graph.
 struct Groups {
-    std::map<unsigned, std::vector<wse::GroupEndpoint>> definitions;
-    void operator()(unsigned id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    std::map<unsigned, std::vector<wse::GroupMember>> definitions;
+    void operator()(unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
         auto key = [](const auto &m) {
-            return std::make_tuple(m.device_id, m.core_id, m.pe_id);
+            return std::make_tuple(m.core_id, m.pe_id);
         };
         if (canonical)
             std::sort(members.begin(), members.end(), [&](auto &a, auto &b) {
@@ -52,7 +52,7 @@ struct Groups {
                 return key(a) == key(b);
             }))
             return;
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("Draft group declaration failed");
         prior = std::move(members);
     }

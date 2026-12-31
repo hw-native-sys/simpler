@@ -53,7 +53,8 @@ relative and 0.008 maximum NRMS. Zero references require an exact match. A fully
 K104 and returns the original input shards for `engram_y`.
 
 The `remapped_output_stages` request places the first K26 block on Core
-143 and appends its 65536-byte workspace at slot 2026. Core 0 receives
+119 (swapped with Core 0 in `wo_input`) and stores its 65536-byte workspace
+in Core 119's `layer_workspace`. Core 0 receives
 its packet in the 347136-byte local WO arena. For this deployment only,
 send-only blocks share the K26 and K101 signatures. Rotation is allocated
 as UINT8[2048] with the FP32 encoding, and WO attention as UINT8[1024]
@@ -71,7 +72,8 @@ before submitting any task. The parent supplies the groups for nested
 execution and sets `row.engram` for active L1 requests. Fully masked
 requests skip the lookup. The parent submits K136 with the packed expert
 views and owns the resulting activation until its last
-reader. The three transfers from Core 128 to 127 each carry 1024 bytes.
+reader. The three transfers from the packed-row owner Core to the K136
+receiver Core each carry 1024 bytes.
 
 ## Observations
 

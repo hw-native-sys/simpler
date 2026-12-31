@@ -103,7 +103,8 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, monkeypatch):
     cores = None
     if case == "hybrid640":
         cores = [physical_core_id(owner) for owner in range(CORES)]
-        cores[FA_GROUPS[-1][-1]] = 143
+        last = FA_GROUPS[-1][-1]
+        cores[last], cores[119] = cores[119], cores[last]
         monkeypatch.setenv("SIMPLER_WSE_CAPTURE_SYNC", "1")
         if "SIMPLER_WSE_MEMORY_CAPTURE_ID" not in os.environ:
             monkeypatch.setenv("SIMPLER_WSE_CAPTURE_MEMORY", "0")
@@ -139,7 +140,7 @@ def test_sparse_attn(case, tmp_path, st_platform, st_device_ids, monkeypatch):
 @pytest.mark.parametrize("long_context", [False, True])
 def test_c2_fields(long_context, st_platform, st_device_ids):
     start, slots, lanes = (131064, 65536, 4) if long_context else (1, 256, 1)
-    cores = [36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5)]
+    cores = [30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5)]
     readers = [cores[10 * t + lane] for t in range(8) for lane in range(1, lanes + 1)]
     table = np.arange(slots // 128, dtype="<u4")[::-1]
     ids = [np.arange(512 if long_context else 1 + t // 2, dtype="<i4") for t in range(8)]

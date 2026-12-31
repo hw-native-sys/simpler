@@ -48,7 +48,7 @@ static void write_coefficients(uint8_t *local, uint8_t *model, unsigned pe) {
     );
 }
 
-static void finalize(uint8_t *local, uint8_t *model, unsigned pe) {
+static void finalize(uint8_t *local, unsigned pe) {
     const unsigned pitch = 1280;
     for (unsigned t = 2 * pe; t < 2 * pe + 2; ++t) {
         auto *q = at<float>(local, layout::PACKED - layout::STATISTICS) + t * pitch;
@@ -62,7 +62,23 @@ static void finalize(uint8_t *local, uint8_t *model, unsigned pe) {
             TSTORE(md, dest);
         }
     }
-    write_coefficients(local, model, pe);
+}
+
+// Each PE sums one quarter of a gathered chunk in logical K-shard order.
+static void sum_qa_chunk(uint8_t *temp, unsigned pe) {
+    constexpr unsigned width = layout::STAT_PAYLOAD / (4 * sizeof(float));
+    auto *rows = at<float>(temp, layout::COMM_DST) + pe * width;
+    Vector<float, width> total;
+    Memory<float, width> first(rows);
+    TLOAD(total, first);
+    for (unsigned rank = 1; rank < FrontMembers; ++rank) {
+        Memory<float, width> row(rows + rank * (layout::STAT_PAYLOAD / sizeof(float)));
+        Vector<float, width> partial;
+        TLOAD(partial, row);
+        TADD(total, total, partial);
+    }
+    Memory<float, width> result(at<float>(temp, layout::COMM_SRC) + pe * width);
+    TSTORE(result, total);
 }
 
 extern "C" void kernel_entry(int64_t *args) {
@@ -76,19 +92,39 @@ extern "C" void kernel_entry(int64_t *args) {
         project_qa_columns(local, address(args[1]), pe);
         pipe_sync();
         block.sync();
-        const auto &table = *reinterpret_cast<const layout::Table<FrontMembers> *>(
-            local + (layout::PACKED_TABLE_OFF - layout::STATISTICS)
-        );
-        if (!pe) wse::allreduce<float>(args, table.group, table.buffers, layout::QA_PAYLOAD, wse::ReduceOp::SUM);
+        // K201 supplies 26 statistics per 32-float row. Once write_coefficients consumes
+        // slots 0 through 24, QA staging uses all 1024 bytes including row padding.
+        write_coefficients(local, address(args[1]), pe);
         pipe_sync();
         block.sync();
-        constexpr uint32_t chunk = layout::QA_PAYLOAD / 4;
-        peer::copy_bytes(
-            local + (layout::PACKED - layout::STATISTICS) + pe * chunk, temp + layout::COMM_DST + pe * chunk, chunk
+        const auto &gather = *reinterpret_cast<const layout::Table<FrontMembers> *>(
+            local + (layout::STAT_TABLE_OFF - layout::STATISTICS)
         );
-        pipe_sync();
-        block.sync();
-        finalize(local, address(args[1]), pe);
+        const auto &bcast = *reinterpret_cast<const layout::Table<FrontMembers> *>(
+            local + (layout::STAT_BCAST_TABLE_OFF - layout::STATISTICS)
+        );
+        constexpr uint32_t chunk = layout::STAT_PAYLOAD;
+        constexpr uint32_t slice = chunk / 4;
+        auto *staging = local + pe * slice;
+        for (uint32_t offset = 0; offset < layout::QA_PAYLOAD; offset += chunk) {
+            auto *packed = local + (layout::PACKED - layout::STATISTICS) + offset + pe * slice;
+            peer::copy_bytes(staging, packed, slice);
+            pipe_sync();
+            block.sync();
+            if (!pe) wse::gather(args, gather.group, gather.buffers, chunk);
+            pipe_sync();
+            block.sync();
+            if (gather.group.rank() == 0) sum_qa_chunk(temp, pe);
+            pipe_sync();
+            block.sync();
+            if (!pe) wse::broadcast(args, bcast.group, bcast.buffers, chunk);
+            pipe_sync();
+            block.sync();
+            peer::copy_bytes(packed, staging, slice);
+            pipe_sync();
+            block.sync();
+        }
+        finalize(local, pe);
         pipe_sync();
     });
 }

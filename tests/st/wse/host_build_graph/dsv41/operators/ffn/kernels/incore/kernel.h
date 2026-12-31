@@ -330,28 +330,6 @@ static void pack_local(const Expert &e, unsigned width, unsigned capacity) {
 template <bool Compensated>
 void ffn_entry(int64_t *args) {
     const unsigned capacity = args[6], pe = get_pe_id(), slot = args[8] >> 8, b = args[10];
-    if (!capacity) {
-        if (!pe) {
-            const uint64_t meta = static_cast<uint64_t>(args[7]);
-            const uint32_t device = static_cast<uint32_t>(meta & 0xffu);
-            const uint32_t src_core = static_cast<uint32_t>((meta >> 8) & 0xffu);
-            const uint32_t count = static_cast<uint32_t>((meta >> 16) & 0xffu);
-            for (uint32_t i = 0; i < count; ++i) {
-                const uint64_t s0 = static_cast<uint64_t>(args[8 + 2 * i]);
-                const uint64_t s1 = static_cast<uint64_t>(args[9 + 2 * i]);
-                const uint32_t src_off = static_cast<uint32_t>(s0 & 0xffffffffu);
-                const uint32_t dst_off = static_cast<uint32_t>(s0 >> 32);
-                const uint32_t bytes = static_cast<uint32_t>(s1 & 0xffffffu);
-                const uint32_t notify_off = static_cast<uint32_t>((s1 >> 24) & 0xffffffffu);
-                const uint32_t dst_core = static_cast<uint32_t>(s1 >> 56);
-                wse::CollectiveGroup<2> pair{0u, {{{device, src_core}, {device, dst_core}}}};
-                wse::AllToAllVSend send{1u, src_off, dst_off, bytes, notify_off};
-                wse::alltoallv(args, pair, &send, 1u, {0u, 0u});
-            }
-        }
-        pipe_sync();
-        return;
-    }
     const bool keep = args[7], root = b % 30 == 0;
     const auto bytes = [&](unsigned index) {
         const auto &t = *reinterpret_cast<const Tensor *>(args[index]);
@@ -385,18 +363,6 @@ void ffn_entry(int64_t *args) {
         auto phase = wse::init_group(args, args[9]);
         pipe_sync();
         phase.sync();
-        const auto &ext = *reinterpret_cast<const dsv41::ffn::ExtDispatchTable *>(plan_base + dsv41::ffn::ExtRecvOff);
-        if (ext.has_any_ext) {
-            if (!pe) {
-                for (uint32_t i = 0; i < ext.count; ++i) {
-                    const auto &e = ext.entries[i];
-                    wse::CollectiveGroup<2> pair{1u, {{{ext.device, e.src_core}, {ext.device, ext.self_core}}}};
-                    wse::alltoallv(args, pair, nullptr, 0u, {e.notify_offset, e.bytes});
-                }
-            }
-            pipe_sync();
-            phase.sync();
-        }
         auto run_a2a = [&](const uint8_t *plan, unsigned rows, unsigned total) {
             using Header = dsv41::ffn::GroupHeader<120>;
             const auto &hdr = *reinterpret_cast<const Header *>(plan);

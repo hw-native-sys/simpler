@@ -12,12 +12,10 @@ import json
 
 import pytest
 
-from simpler_setup.tools.wse.barrier_records import associate, read_records
+from simpler_setup.tools.wse.barrier_records import _group_membership_errors, read_records
 from simpler_setup.tools.wse.capture_export import _join_local_chip_traces
 from simpler_setup.tools.wse.group_trace import (
-    _metadata,
     append_barrier_events,
-    append_domain_barriers,
     generate_group_trace,
 )
 from simpler_setup.tools.wse.swimlane import generate_wse_trace
@@ -85,6 +83,13 @@ def write(directory, header, rows, *, footer=True):
         records.append(dict(record="footer", events=len(rows)))
     path = directory / header["barrier_file"]
     path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+
+def test_group_membership_rejects_empty_and_multiple_devices():
+    events = [dict(kind="group", group_device_count=1, group_root_device=0)]
+    assert _group_membership_errors(events, [], [], "empty")
+    arrivals = [dict(device_id=0), dict(device_id=1)]
+    assert _group_membership_errors(events, arrivals, [(0, 1), (1, 1)], "multiple-devices")
 
 
 def test_last_arrival_startup_and_kernel_share_physical_tracks(tmp_path):
@@ -224,96 +229,6 @@ def test_wrong_dispatch_sidecar_cannot_supply_kernels(tmp_path):
     trace = generate_group_trace(tmp_path)
     assert trace["metadata"]["status"] == "mismatched"
     assert trace["metadata"]["kernel_intervals"] == 0
-
-
-def domain_recording(device):
-    header, template = recording(1, f"wse_barriers.device{device}.jsonl")
-    identity = {key: header[key] for key in template[0] if key in header and key != "record"}
-    identity.update(
-        device_id=device, host_pid=1000 + device, chip_rank=device, group_index=int(device == 3), group_size=3
-    )
-    header.update(identity)
-    rows = []
-    for local in range(2):
-        rank = 2 * int(device == 3) + local
-        base = {**template[0], **identity, "core_id": 2, "pe_id": 2 + local, "block_idx": 0, "task_id": device + 1}
-        for phase, stamp in (("begin", 100), ("end", 300)):
-            rows.append({**base, "kind": "kernel", "phase": phase, "monotonic_ns": stamp})
-        for epoch in (1, 2):
-            for phase, stamp in (("arrive", 100 + epoch * 50 + rank), ("release", 110 + epoch * 50 + rank)):
-                rows.append(
-                    {
-                        **base,
-                        "kind": "group",
-                        "phase": phase,
-                        "rank": rank,
-                        "member_count": 4,
-                        "monotonic_ns": stamp,
-                        "epoch": epoch,
-                        "group_root_device": 0,
-                        "group_device_count": 2,
-                    }
-                )
-    return header, rows
-
-
-def test_domain_group_joins_different_dispatches_on_actual_pe_tracks(tmp_path):
-    for device in (0, 3):
-        write(tmp_path, *domain_recording(device))
-    trace = generate_group_trace(tmp_path)
-    assert trace["metadata"]["status"] == "complete"
-    assert trace["metadata"]["barrier_rounds"] == 2
-    waits = [e for e in trace["traceEvents"] if e.get("cat") == "wse.sync.barrier"]
-    assert len(waits) == 8
-    assert {(e["args"]["device_id"], e["args"]["pe_id"]) for e in waits} == {(d, p) for d in (0, 3) for p in (2, 3)}
-    assert all(e["args"]["device_id"] == 3 and e["args"]["pe_id"] == 3 for e in waits if e["args"]["last_arrival"])
-    flows = [e for e in trace["traceEvents"] if e.get("name") == "Group barrier release"]
-    assert len(flows) == 16
-    assert any(e["ph"] == "f" and e["pid"] == 1 for e in flows)
-
-
-@pytest.mark.parametrize("fault", ["missing-release", "wrong-run-kernel"])
-def test_domain_group_does_not_accept_missing_or_foreign_evidence(tmp_path, fault):
-    write(tmp_path, *domain_recording(0))
-    header, rows = domain_recording(3)
-    if fault == "missing-release":
-        rows = [
-            r
-            for r in rows
-            if not (r["kind"] == "group" and r["phase"] == "release" and r["epoch"] == 1 and r["rank"] == 3)
-        ]
-    else:
-        for row in rows:
-            if row["kind"] == "kernel":
-                row["run_id"] = 99
-    write(tmp_path, header, rows)
-    trace = generate_group_trace(tmp_path)
-    assert trace["metadata"]["status"] == ("incomplete" if fault == "missing-release" else "mismatched")
-    assert trace["metadata"]["diagnostics"]
-
-
-@pytest.mark.parametrize("missing_binding", [False, True])
-def test_merged_domain_waits_use_only_kernels_validated_by_each_device(tmp_path, missing_binding):
-    evidence = []
-    for device in (0, 3):
-        header, rows = domain_recording(device)
-        write(tmp_path, header, rows)
-        issues = []
-        kernels, rounds = associate(rows, issues, include_domain=False)
-        assert not issues and not rounds
-        if missing_binding and device == 3:
-            kernels.clear()
-        evidence.append({"device_id": device, **_metadata({header["barrier_file"]: header}, kernels, rounds, issues)})
-    trace = generate_group_trace(tmp_path)
-    trace["traceEvents"] = [e for e in trace["traceEvents"] if e.get("cat") not in {"wse.sync.barrier", "flow"}]
-    trace["metadata"].update(memory_capture_id="capture", barrier_evidence=evidence)
-    append_domain_barriers(trace, tmp_path)
-    assert trace["metadata"]["domain_barrier_evidence"]["status"] == ("mismatched" if missing_binding else "complete")
-    kernels = {(e["pid"], e["tid"]) for e in trace["traceEvents"] if e.get("cat") == "wse.kernel"}
-    waits = [e for e in trace["traceEvents"] if e.get("cat") == "wse.sync.barrier"]
-    assert {(e["pid"], e["tid"]) for e in waits} <= kernels
-    assert len(waits) == (4 if missing_binding else 8)
-    assert all(e["args"]["status"] == ("incomplete or mismatched" if missing_binding else "complete") for e in waits)
 
 
 def test_older_recording_requests_recapture_without_inferred_members(tmp_path):

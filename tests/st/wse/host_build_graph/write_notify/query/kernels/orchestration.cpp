@@ -15,7 +15,17 @@ constexpr int Heads = 32, Width = 512, Sources = 64, Receivers = 80;
 
 void deliver(const ChipTaskArgs &args, uint32_t receiver, uint32_t token, int first_head, int output) {
     const uint32_t shape[]{Heads, Width}, row[]{1, Width}, source_offset[]{token, 0};
-    auto query = rt_wse_tensor(receiver, TensorCreateInfo(shape, 2, DataType::BFLOAT16));
+    // Projection ranks interleave the four Reticles. A dynamic invocation passes only its half.
+    const auto first_rank = args.scalar_count() ? (args.scalar<uint32_t>(0) % 3) * Heads : first_head;
+    const auto source_core = [first_rank](uint32_t head) {
+        const auto rank = first_rank + head;
+        return (rank % 4) * 30 + rank / 4;
+    };
+    // A local memcpy cannot contribute to a remote notification counter.
+    auto mode = DepMode::DATA_DRIVEN;
+    for (uint32_t head = 0; head < Heads; ++head)
+        if (source_core(head) == receiver) mode = DepMode::AUTO;
+    auto query = rt_wse_tensor(receiver, TensorCreateInfo(shape, 2, DataType::BFLOAT16), mode);
     if (rt_is_fatal()) return;
     for (uint32_t head = 0; head < Heads; ++head) {
         const uint32_t destination_offset[]{head, 0};
@@ -24,7 +34,7 @@ void deliver(const ChipTaskArgs &args, uint32_t receiver, uint32_t token, int fi
         CoreTaskArgs copy;
         copy.add_input(source);
         copy.add_output(destination);
-        rt_submit_wse_comm_task(copy);
+        rt_submit_wse_task(1, copy, {.placement = {{source_core(head)}}});
         if (rt_is_fatal()) return;
     }
     CoreTaskArgs consume;
@@ -54,7 +64,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     // Each token uses two head columns, with five receivers per column.
     for (int index = 0; index < Receivers; ++index) {
         const auto token = index / 10, half = index / 5 % 2, lane = index % 5;
-        const auto receiver = 36 * (token / 2) + 6 * lane + 3 * (token % 2) + half;
+        const auto receiver = 30 * (token / 2) + 6 * lane + 3 * (token % 2) + half;
         deliver(args, receiver, token, half * Heads, Sources + index);
         if (rt_is_fatal()) return;
     }

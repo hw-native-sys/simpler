@@ -12,8 +12,9 @@ notices until a flake in it reddens an unrelated PR.
 
 PR CI runs A5 UT when the A5 device or SDK output is true. A5 onboard scene
 tests use `a5_changed && st_affected`. Native capture-only PRs skip the framework job.
-The maintainer/admin command `/run a3-network1` requests Daily's A3 two-machine
-Network1 suite independently of the automatic change gates.
+Maintainers and admins can request two-machine Network1 tests independently
+of the automatic change gates. `/run a3-network1` runs Daily's A3 suite.
+`/run a5-network1` runs the A5 Direct MPI peer-read matrix on demand.
 
 This rule is about keeping the gates honest. It is not a description of the
 current filters; those change. It is the set of invariants they must satisfy.

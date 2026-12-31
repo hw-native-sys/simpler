@@ -55,7 +55,7 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) 
     return {.expected_arg_count = dsv41::drafter::DraftFields + 30};
 }
 
-extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
+extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) try {
     using namespace dsv41;
     auto fields = std::make_unique<drafter::Fields>();
     auto &f = *fields;
@@ -75,6 +75,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &root) {
         f.experts(i, draft::submit);
     }
     output_head::deploy(last.x, last.pre_mix, f.head_gamma, f.head_w, f.h, f.z, f.logits, f.head_ws, f.cores);
+} catch (const std::invalid_argument &error) {
+    rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "%s", error.what());
 }
 
 // ── Argument Decoding ─────────────────
@@ -92,7 +94,7 @@ void decode(Fields &f, const ChipTaskArgs &root) {
     for (unsigned r = 0; r < 120; ++r) {
         const unsigned o = 30 * (r % 4) + r / 4;
         const auto core = unsigned((root.scalar<uint64_t>(r / 8) >> (8 * (r % 8))) & 255);
-        if (core != 36 * (r % 4) + r / 4) throw std::invalid_argument("invalid Draft placement");
+        if (core != 30 * (r % 4) + r / 4) throw std::invalid_argument("invalid Draft placement");
         f.cores[r] = placement[o] = core;
         const auto score = vocab::score_bytes(r), table = 640 * score;
         f.logits[r] = single.bytes(o, core, score);

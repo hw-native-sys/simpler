@@ -119,7 +119,7 @@ def mla_plan(inputs, query_cores, kv_cores):
 
 def mla_pack_cores(query_cores):
     """K26 enumerates both halves of each reticle before the next reticle."""
-    return tuple(36 * region + local for region, row in enumerate(query_cores) for local in row)
+    return tuple(30 * region + local for region, row in enumerate(query_cores) for local in row)
 
 
 @dataclass(frozen=True, eq=False)
@@ -164,7 +164,7 @@ def graph_fields(inputs, query, kv):
         read = window_qkv.capture(inputs["options"]["rotation"])
         rot = np.stack([read(n, "<f4", (8, 64))[:, ::2] for n in ("cos", "sin")], axis=2)
     rotation = window_qkv.bf16_rotation(np.asarray(getattr(rot, "data", rot))).astype("<f4", copy=False).tobytes()
-    receivers = tuple(36 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
+    receivers = tuple(30 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
     q, k = window_qkv._sites(query, kv)
     fields = {
         "Window": dict.fromkeys(receivers, window),
@@ -236,20 +236,20 @@ def deploy(
     query = tuple(row[:16] for row in qa)
     kv = kv_cores or (tuple(range(20, 30)),) * 4
     q, k = window_qkv._sites(query, kv)
-    placement = tuple(36 * r + c for r, row in enumerate(qa) for c in (*row, *range(20, 30)))
+    placement = tuple(30 * r + c for r, row in enumerate(qa) for c in (*row, *range(20, 30)))
     hc = hc_qa.cores_for(80, placement)
     if len(group_ids) != 3 or group_ids[1] != 4:
         raise ValueError("invalid MLA groups")
     model, workspace = mla_plan(inputs, query, kv)
     original = dict(model)
     for rank, c in enumerate(hc):
-        source = 36 * (rank % 4) + rank // 4
+        source = 30 * (rank % 4) + rank // 4
         model[c] = original[source][:194176] + original[c][194176:]
     compensated = bool(inputs.get("compensated_wq_b", False))
     with preparation(worker) as batch:
         fields = bind_mla_fields(batch, inputs, query, kv, placement=placement)
         args = fields["args"]
-        cores = tuple(36 * r + i for r in range(4) for i in range(30))
+        cores = tuple(30 * r + i for r in range(4) for i in range(30))
         for data, tag in ((model, TensorArgType.INPUT), (workspace, TensorArgType.INOUT)):
             sizes = tuple(len(data[c]) if data is model else data[c] for c in cores)
             addresses, _ = allocate_frames(batch, cores, sizes)
@@ -310,13 +310,13 @@ def launch(worker, entry, binding, config):
 def validate_receivers(binding):
     """Check the standalone receiver columns against placement, including equal-valued replicas."""
     args = binding["args"]
-    receivers = tuple(36 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
+    receivers = tuple(30 * r + j for r in range(4) for j in range(30) if j % 3 != 2)
     query = sorted(binding["query"])
     for name, start, cores, shape, dtype in (
         ("Window", 0, receivers, (256, 544), DataType.UINT8),
         ("compact", 80, receivers, (32, 512), DataType.BFLOAT16),
         ("QKV.query", 440, query, (8, 512), DataType.BFLOAT16),
-        ("MLA.hidden", 576, tuple(36 * (r % 4) + 20 + r // 4 for r in range(40)), (2048,), DataType.UINT8),
+        ("MLA.hidden", 576, tuple(30 * (r % 4) + 20 + r // 4 for r in range(40)), (2048,), DataType.UINT8),
         ("MLA.qr", 616, query, (10560,), DataType.UINT8),
     ):
         for i, (core, ep) in enumerate(zip(cores, binding["roots"][name], strict=True)):
@@ -348,7 +348,7 @@ def output_bindings(binding):
         views(name, "QKV.kv", offset, n, binding["kv"])
     views("kv_shards", "Window.shard", 0, 136, binding["kv"][:32])
     for name, key in (("query", "compact"), ("window", "Window")):
-        result[name] = {30 * (ep.core // 36) + ep.core % 36: ep for ep in roots[key]}
+        result[name] = {30 * (ep.core // 30) + ep.core % 30: ep for ep in roots[key]}
     return result
 
 

@@ -132,7 +132,7 @@ def c1_plan(inputs):
     key, scratch = k_plan(inputs)
     weights, sizes = {}, {}
     for rank in range(80):
-        core = 36 * (rank % 4) + rank // 4
+        core = 30 * (rank % 4) + rank // 4
         data = encode_bf16(np.asarray(wk)[:, rank * 64 : rank * 64 + 64].T)
         if core < 8:
             data += np.asarray(gamma, "<f4").tobytes() + key[core]
@@ -599,10 +599,9 @@ def positions(members, rows):
 
 def _frames(worker, memories, devices, sites, sizes, batch, offset, activations):
     for memory, device in zip(memories, devices, strict=True):
-        local = memory.get_base_addr(coreid=0)
-        declared = memory.get_base_addr(coreid=0, deviceid=device)
-        if local.identity != declared.identity or local.base != declared.base:
+        if worker._config.get("device_id", 0) != device:
             raise ValueError("compressor physical Device differs from the selected Device")
+        memory.get_base_addr(coreid=0)
     cores = tuple(site[1] for site in sites)
     if batch is not None:
         allocated, _ = allocate_frames(batch, cores, sizes)

@@ -39,12 +39,6 @@ const char *record_kind(WseEventKind kind) {
         return "BLOCK_SKIPPED";
     case WseEventKind::TASK_DONE:
         return "TASK_DONE";
-    case WseEventKind::COMM_SUBMITTED:
-        return "COMM_SUBMITTED";
-    case WseEventKind::COMM_ARRIVED:
-        return "COMM_ARRIVED";
-    case WseEventKind::COMM_RELEASED:
-        return "COMM_RELEASED";
     case WseEventKind::INPUTS_READY:
         return "INPUTS_READY";
     case WseEventKind::GROUP_START_READY:
@@ -222,10 +216,8 @@ bool write_swimlane_records(
     write_tasks(out, descriptor);
     out << "],\n\"pe_records\":[";
     bool first = true;
-    const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
     for (const auto *event : events) {
         const auto &e = *event;
-        if (e.receiver && e.kind == WseEventKind::TASK_DONE) continue;
         const char *kind = record_kind(e.kind);
         if (!kind || !e.monotonic_ns) continue;
         if (level < 2 && e.kind != WseEventKind::THREAD_BEGIN && e.kind != WseEventKind::THREAD_END &&
@@ -236,21 +228,12 @@ bool write_swimlane_records(
         first = false;
         out << ",\"core_id\":" << (e.core == UINT32_MAX ? "null" : std::to_string(e.core))
             << ",\"pe_id\":" << (e.pe == UINT32_MAX ? "null" : std::to_string(e.pe));
-        if (e.kind == WseEventKind::COMM_SUBMITTED || e.kind == WseEventKind::COMM_RELEASED ||
-            e.kind == WseEventKind::COMM_ARRIVED) {
-            const auto &comm = descriptor.communication(nodes[e.task]);
-            out << ",\"transfer_id\":" << e.task << ",\"generation\":" << comm.generation
-                << ",\"target\":" << comm.target;
-            if (e.receiver) out << ",\"bytes\":" << e.value;
-            else out << ",\"segment\":" << e.block << ",\"request_id\":" << e.value;
-        } else {
-            out << ",\"mode\":\"" << wse_kernel_mode_name(e.mode) << "\",\"tick\":" << e.tick
-                << ",\"participants\":" << e.participants << ",\"generation\":" << e.generation;
-            if (e.rank != UINT32_MAX) out << ",\"rank\":" << e.rank;
-            if (e.kind >= WseEventKind::READ_ROW && e.kind <= WseEventKind::RETIRE_ROW)
-                out << ",\"duration_ns\":" << e.value;
-            if (e.kind != WseEventKind::TASK_DONE) out << ",\"block_idx\":" << e.block;
-        }
+        out << ",\"mode\":\"" << wse_kernel_mode_name(e.mode) << "\",\"tick\":" << e.tick
+            << ",\"participants\":" << e.participants << ",\"generation\":" << e.generation;
+        if (e.rank != UINT32_MAX) out << ",\"rank\":" << e.rank;
+        if (e.kind >= WseEventKind::READ_ROW && e.kind <= WseEventKind::RETIRE_ROW)
+            out << ",\"duration_ns\":" << e.value;
+        if (e.kind != WseEventKind::TASK_DONE) out << ",\"block_idx\":" << e.block;
         out << '}';
     }
     out << ']';
@@ -259,8 +242,7 @@ bool write_swimlane_records(
         out << ",\"calendar_sync\":[";
         bool first_record = true;
         const uint32_t workers = cores * WSE_PE_PER_CORE;
-        // The last set of lanes captures asynchronous receiver publications.
-        for (uint32_t lane = 0; lane < workers + 2 * cores; ++lane) {
+        for (uint32_t lane = 0; lane < workers + cores; ++lane) {
             uint64_t count = 0;
             const auto *records = sync_records(run, lane, &count);
             for (uint64_t i = 0; i < count; ++i) {
@@ -270,7 +252,7 @@ bool write_swimlane_records(
                                                                           "add";
                 out << (first_record ? "" : ",\n") << "{\"seq\":" << r.sequence
                     << ",\"monotonic_ns\":" << r.monotonic_ns
-                    << ",\"core_id\":" << (lane < workers ? lane / WSE_PE_PER_CORE : (lane - workers) % cores)
+                    << ",\"core_id\":" << (lane < workers ? lane / WSE_PE_PER_CORE : lane - workers)
                     << ",\"pe_id\":" << (lane < workers ? std::to_string(lane % WSE_PE_PER_CORE) : "null")
                     << ",\"task_id\":" << r.task;
                 if (r.block != UINT32_MAX) out << ",\"block_idx\":" << r.block;

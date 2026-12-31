@@ -97,7 +97,7 @@ def verify_routed_sends(events, *, device, sender, receiver, sources, workspace,
     if len(set(sources)) != 3 or sender == receiver:
         raise ValueError("invalid external packed sources")
     notify = workspace + 11968 + 8 * notify_slot
-    if workspace < 0 or workspace % 64 or not 0 <= notify_slot < 32 or notify >= 1 << 27:
+    if workspace < 0 or workspace % 64 or not 0 <= notify_slot < 32 or notify >= 1 << 32:
         raise ValueError("invalid K136 notification offset")
     for slot, (event, source) in enumerate(zip(events, sources, strict=True)):
         fields = dict(

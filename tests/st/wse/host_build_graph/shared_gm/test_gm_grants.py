@@ -28,7 +28,7 @@ from . import program
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(3, aligned=True),
+    pytest.mark.device_count(3),
 ]
 
 
@@ -112,7 +112,7 @@ def test_explicit_cross_domain_gm_grant(tmp_path, st_platform, st_device_ids, mo
 
 
 def test_grant_release_drains_a_gated_kernel_before_unmapping(tmp_path, st_platform, st_device_ids):
-    directory = Path(__file__).parents[1] / "shared_sram" / "kernels"
+    directory = Path(__file__).parent / "kernels"
     arrival_read, arrival_write = os.pipe()
     gate_read, gate_write = os.pipe()
     worker = Worker(

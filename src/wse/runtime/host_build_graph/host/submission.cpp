@@ -13,7 +13,6 @@
 #include <algorithm>
 #include <set>
 #include <cstdio>
-#include <tuple>
 #include "wse/group.h"
 #include <memory>
 #include <mutex>
@@ -62,7 +61,7 @@ simpler::hbg::Tensor global_tensor(
     return {};
 }
 
-uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_offset, uint32_t width) {
+uint64_t kernel_sync_address(OrchContext *ctx, uint64_t byte_offset, uint32_t width) {
     const auto &state = launch_state(ctx);
     if (active_graph_recording(ctx->orchestrator) || (width != 1 && width != 2 && width != 4 && width != 8) ||
         byte_offset % width) {
@@ -71,30 +70,26 @@ uint64_t kernel_sync_address(OrchContext *ctx, uint32_t device, uint64_t byte_of
         );
         return 0;
     }
-    for (const auto &mapping : state.sync_windows) {
-        if (mapping.device_id != device) continue;
-        if (byte_offset <= mapping.window.bytes && width <= mapping.window.bytes - byte_offset)
-            return mapping.window.base + byte_offset;
-        break;
-    }
+    if (state.sync_window.base && byte_offset <= state.sync_window.bytes &&
+        width <= state.sync_window.bytes - byte_offset)
+        return state.sync_window.base + byte_offset;
     ctx->orchestrator->report_fatal(
-        SIMPLER_ERROR_INVALID_ARGS, __func__, "Device %u has no application Kernel Sync word covering this binding",
-        device
+        SIMPLER_ERROR_INVALID_ARGS, __func__, "Device has no application Kernel Sync word covering this binding"
     );
     return 0;
 }
 
-void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupEndpoint> members) {
+void define_group(OrchContext *ctx, uint32_t id, std::vector<wse::GroupMember> members) {
     auto &state = launch_state(ctx);
     try {
         if (active_graph_recording(ctx->orchestrator))
             throw std::invalid_argument("WSE groups cannot be defined during Graph recording");
         if (id >= WSE_GROUP_COUNT || members.empty())
             throw std::invalid_argument("WSE group requires nonempty members and ID in [0,72)");
-        std::set<std::tuple<uint32_t, uint32_t, uint32_t>> unique;
+        std::set<std::pair<uint32_t, uint32_t>> unique;
         for (const auto &m : members) {
             if (m.core_id >= uint32_t(ctx->orchestrator->total_cluster_count) || m.pe_id >= WSE_PE_PER_CORE ||
-                !unique.emplace(m.device_id, m.core_id, m.pe_id).second)
+                !unique.emplace(m.core_id, m.pe_id).second)
                 throw std::invalid_argument("WSE group has duplicate or invalid members");
         }
         std::lock_guard lock(state.launches_mutex);
@@ -136,10 +131,7 @@ simpler::hbg::Tensor create_tensor(OrchContext *ctx, uint32_t core, const Tensor
     }
 }
 
-TaskOutputTensors submit_impl(
-    OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch,
-    const WseCommPlan *comm = nullptr
-) {
+TaskOutputTensors submit_impl(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
     auto &orch = *ctx->orchestrator;
     auto &state = launch_state(ctx);
     if (orch.is_fatal()) return {};
@@ -148,9 +140,9 @@ TaskOutputTensors submit_impl(
         const bool per_block = !launch.block_args.empty();
         const bool managed = state.sram.active();
         const bool sync_start = args.launch_spec.require_sync_start();
-        if (!comm && (kernel < 0 || static_cast<size_t>(kernel) >= state.registered_modes.size()))
+        if (kernel < 0 || static_cast<size_t>(kernel) >= state.registered_modes.size())
             throw std::invalid_argument("WSE kernel ID is outside the bound callable");
-        const auto registered = comm ? WseKernelMode::MULTI_THREAD : state.registered_modes[kernel];
+        const auto registered = state.registered_modes[kernel];
         if (const auto *error = wse::launch_mode_error(launch.mode, registered, sync_start, !launch.group_ids.empty()))
             throw std::invalid_argument(std::string(error) + ": " + wse_kernel_mode_name(launch.mode));
         const bool single_thread = launch.mode == WseKernelMode::SINGLE_THREAD;
@@ -178,20 +170,10 @@ TaskOutputTensors submit_impl(
         if (recording && !launch.group_ids.empty())
             throw std::invalid_argument("WSE group launches cannot be recorded in a Graph");
         WseKernelLaunch captured;
-        if (comm) captured.comm = *comm;
         if (managed) {
             require_auto(ctx);
             if (args.predicate().op != PredicateOp::NONE || args.allow_early_resolve())
                 throw std::invalid_argument("managed WSE graphs require unconditional tasks with ordinary completion");
-        }
-        if (!launch.collective_peers.empty()) {
-            std::set<std::pair<uint32_t, uint32_t>> unique;
-            for (const auto &peer : launch.collective_peers) {
-                if (peer.device_id == state.launches.device_id || peer.core_id >= uint32_t(orch.total_cluster_count) ||
-                    !unique.emplace(peer.device_id, peer.core_id).second)
-                    throw std::invalid_argument("Invalid or duplicate remote collective Core");
-            }
-            captured.collective_peers = launch.collective_peers;
         }
         captured.mode = launch.mode;
         captured.shared_arguments = !per_block;
@@ -284,7 +266,7 @@ TaskOutputTensors submit_impl(
                 }
                 block.tensors[i].copy(tensor);
                 if (collect_accesses) {
-                    // AutoSram tracks exact ranges, including holes in pitched DMA.
+                    // AutoSram tracks exact ranges, including holes in strided views.
                     tensors[tags.size()] = &tensor;
                     tags.push_back(managed && !tensor.manual_dep ? TensorArgType::NO_DEP : input->tag(i));
                 }
@@ -305,8 +287,8 @@ TaskOutputTensors submit_impl(
             }
             if (managed && collect_accesses)
                 state.sram.track_block(
-                    *input, captured.comm, orch.task_allocator.active_count(),
-                    !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b, sync_start, deps, state.launches
+                    *input, orch.task_allocator.active_count(), !per_block && count > 1 ? WseTensorWait::ALL_BLOCKS : b,
+                    sync_start, deps, state.launches
                 );
             block.scalars.resize(input->scalar_count());
             input->pack_scalars(block.scalars.data());
@@ -401,25 +383,6 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
     }
     return result;
 }
-
-TaskOutputTensors submit_comm(OrchContext *ctx, const CoreTaskArgs &args, const WseCommSpec &spec) {
-    try {
-        require_auto(ctx);
-        auto &state = launch_state(ctx);
-        const auto [source, comm] = state.sram.communication(args, spec, state.launches);
-        WseLaunchSpec placement;
-        placement.placement.emplace_back(source, std::vector<uint32_t>{spec.pe});
-        return submit_impl(ctx, INVALID_KERNEL_ID, args, placement, &comm);
-    } catch (const std::exception &e) {
-        std::fprintf(
-            stderr, "WSE communication task %d rejected (rows=%llu width=%llu): %s\n",
-            static_cast<int>(ctx->orchestrator->task_allocator.active_count()),
-            static_cast<unsigned long long>(spec.rows), static_cast<unsigned long long>(spec.row_bytes), e.what()
-        );
-        ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "%s", e.what());
-        return {};
-    }
-}
 }  // namespace
 
 void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
@@ -429,7 +392,6 @@ void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     ops.kernel_sync_address = kernel_sync_address;
     ops.define_group = define_group;
     ops.submit_wse = submit;
-    ops.submit_comm = submit_comm;
     ops.bind_sram = bind_sram;
     ops.tensor = create_tensor;
     ops.launch_state = &state;

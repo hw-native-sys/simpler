@@ -11,12 +11,15 @@
 #pragma once
 
 #include "common/hardware_spec.h"
+#include <atomic>
 #include <cstdint>
 #include <dlfcn.h>
 #include <stdexcept>
 #include <string>
 
 namespace wse {
+struct RunAborted {};
+
 // The executor lends its Core's immutable region map to this worker.
 struct Invocation {
     int32_t core, pe;
@@ -24,6 +27,7 @@ struct Invocation {
     uint32_t count;
     int32_t remote_read = -1;
     uint64_t first = UINT64_MAX, end = 0;
+    const std::atomic<bool> *run_failed{};
 };
 
 // Also called by the compiler's load callbacks. Looking up the current

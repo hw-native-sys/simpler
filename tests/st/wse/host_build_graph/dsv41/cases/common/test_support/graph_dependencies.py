@@ -296,7 +296,7 @@ def decode(record, role, child, devices):
 
     def row(count, first):
         result = tuple((scalars[first + i // 8] >> (8 * (i % 8))) & 0xFF for i in range(count))
-        assert len(set(result)) == count and all(site < 144 for site in result), f"{role} invalid Core placement"
+        assert len(set(result)) == count and all(site < 120 for site in result), f"{role} invalid Core placement"
         return result
 
     if role in ("idx_qb", "idx_post"):
@@ -535,7 +535,7 @@ def _host_orders(binding, layer, combine):
     cores = tuple(physical_core_id(o) for o in range(CORES))
     query = (0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17)
     kv = (21, 22, 24, 25, 27, 28, 26, 29, 20, 23)
-    pack = tuple(36 * r + c for r in range(4) for c in query)
+    pack = tuple(30 * r + c for r in range(4) for c in query)
     wo = tuple(physical_core_id(interleaved_owner(r), placements.get("wo_projection")) for r in range(80))
     gate = expert_owners(placement=placements.get("gate"))
     experts = expert_owners(placement=placements.get("ffn"))
@@ -544,10 +544,10 @@ def _host_orders(binding, layer, combine):
         229: cores,
         1: dense,
         14: dense,
-        18: tuple(36 * r + c for c in kv for r in range(4)),
-        20: tuple(36 * r + c for r in range(4) for c in kv[:8]),
-        226: tuple(36 * r + c for r in range(4) for c in (*query, 2, 5, 11, 14)),
-        17: tuple(36 * r + c for c in query for r in range(4)),
+        18: tuple(30 * r + c for c in kv for r in range(4)),
+        20: tuple(30 * r + c for r in range(4) for c in kv[:8]),
+        226: tuple(30 * r + c for r in range(4) for c in (*query, 2, 5, 11, 14)),
+        17: tuple(30 * r + c for c in query for r in range(4)),
         216: cores,
         221: cores,
         134: tuple(physical_core_id(o) for group in FA_GROUPS for o in group),

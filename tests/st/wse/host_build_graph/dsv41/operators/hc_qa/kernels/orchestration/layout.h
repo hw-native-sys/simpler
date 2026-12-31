@@ -49,27 +49,22 @@ inline constexpr uint32_t STAT_PAYLOAD = 8 * 32 * sizeof(float);
 inline constexpr uint32_t QA_PAYLOAD = 8 * 1280 * sizeof(float);
 inline constexpr auto STAT_REQ = wse::uniform_requirements(RANKS, STAT_PAYLOAD, wse::gather_requirements);
 inline constexpr auto STAT_BCAST_REQ = wse::uniform_requirements(RANKS, STAT_PAYLOAD, wse::broadcast_requirements);
-inline constexpr auto QA_REQ = wse::uniform_requirements(RANKS, QA_PAYLOAD, wse::allreduce_requirements<float>);
+static_assert(QA_PAYLOAD % STAT_PAYLOAD == 0);
 inline constexpr uint32_t COMM_SRC = 0;
 inline constexpr uint32_t COMM_DST = 1024;
-inline constexpr uint32_t COMM_SCRATCH = align_up(COMM_DST + QA_PAYLOAD);
 inline constexpr uint32_t TEMP_BYTES = 126976;
 static_assert(STAT_REQ.scratch_bytes <= TEMP_BYTES && COMM_DST + STAT_PAYLOAD * RANKS <= TEMP_BYTES);
-static_assert(COMM_SCRATCH + QA_REQ.scratch_bytes <= TEMP_BYTES);
 inline constexpr uint32_t COMM_NOTIFY = ARENA_BYTES + 64;
 inline constexpr uint32_t STAT_NOTIFY_OFF = COMM_NOTIFY;
 inline constexpr uint32_t STAT_BCAST_NOTIFY_OFF =
     STAT_NOTIFY_OFF + align_up(static_cast<uint32_t>(wse::collective_counter_bytes(STAT_REQ.counter_count)));
-inline constexpr uint32_t PACKED_NOTIFY_OFF =
+inline constexpr uint32_t INPUT_NOTIFY_OFF =
     STAT_BCAST_NOTIFY_OFF +
     align_up(static_cast<uint32_t>(wse::collective_counter_bytes(STAT_BCAST_REQ.counter_count)));
-inline constexpr uint32_t INPUT_NOTIFY_OFF =
-    PACKED_NOTIFY_OFF + align_up(static_cast<uint32_t>(wse::collective_counter_bytes(QA_REQ.counter_count)));
 inline constexpr uint32_t COMM_NOTIFY_BYTES = (INPUT_NOTIFY_OFF + 64) - COMM_NOTIFY;
 inline constexpr uint32_t STAT_TABLE_OFF = INPUT_NOTIFY_OFF + 64;
 inline constexpr uint32_t STAT_BCAST_TABLE_OFF = STAT_TABLE_OFF + align_up(sizeof(Table<RANKS>));
-inline constexpr uint32_t PACKED_TABLE_OFF = STAT_BCAST_TABLE_OFF + align_up(sizeof(Table<RANKS>));
-inline constexpr uint32_t INPUT_MASK_OFF = PACKED_TABLE_OFF + align_up(sizeof(Table<RANKS>));
+inline constexpr uint32_t INPUT_MASK_OFF = STAT_BCAST_TABLE_OFF + align_up(sizeof(Table<RANKS>));
 inline constexpr uint32_t INPUT_PLAN_OFF = INPUT_MASK_OFF + 64;
 inline constexpr uint32_t INPUT_PLAN_CAPACITY = 4096;
 inline constexpr uint32_t REQUIRED_FRAME_BYTES = INPUT_PLAN_OFF + INPUT_PLAN_CAPACITY;

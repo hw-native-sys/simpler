@@ -20,7 +20,7 @@
 namespace simpler::percounter {
 
 // Only packets exceeding the RTS relocation count need ordinary GM slots.
-// Keep the shared binding stride even though Graph invocations are unsupported.
+// A Graph shell always needs writable execution state.
 struct CalendarBoundArgs {
     DispatchPayload arguments;
     DispatchPredicate predicate;
@@ -40,7 +40,13 @@ inline constexpr uint64_t calendar_working_bytes(uint64_t tasks) {
 // Build the ABI vector in writable memory. All tensor descriptors and
 // source pools stay at their original, packet-relative addresses.
 inline bool bind_calendar_launch_arguments(CalendarTaskBinding &binding, const ChipTaskStorage &source) {
-    if (source.slot.task_kind == TaskKind::GRAPH) return false;
+    if (source.slot.task_kind == TaskKind::GRAPH) {
+        auto *shell = new (&binding.graph) ChipTaskStorage{};
+        shell->bind_initial_task(source);
+        shell->slot.reset_execution_state();
+        shell->payload.reset_execution_state();
+        return true;
+    }
     const auto &payload = source.payload;
     if (static_cast<uint32_t>(payload.tensor_count) > MAX_TENSOR_ARGS ||
         static_cast<uint32_t>(payload.scalar_count) > MAX_SCALAR_ARGS)

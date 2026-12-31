@@ -104,10 +104,9 @@ In `calendar.json`, `waits` preserves all logical Task dependencies.
 Each row's `sync_waits` lists the completion words it actually checks.
 A later row on the same Core observes a local producer's retirement
 through row order. Remote consumers and rowless controls retain their
-waits. A managed push can outlive its issuing row. A successor on the
-destination Core waits on its local threshold in `arrival_waits`.
-An off-Core successor waits on the completion word published by
-that destination once both submission and arrival have finished.
+waits. A copy kernel follows these same rules. Readers of a
+`DATA_DRIVEN` output check its byte threshold through `tensor_waits`.
+An explicit dependency on the producer still waits for Task completion.
 
 A local Task reports completion on its last calendar row, even when
 Block IDs run out of order. If a completion word is needed, that row
@@ -128,17 +127,16 @@ Cores that only receive data. The last arrival checks the Task total.
 The simulator reports `RUN_DONE` after every Core and PE has retired.
 Cancellation wakes both dependency and end-of-run waiters.
 
-DMA has separate completion points:
+DMA source release and output readiness have separate completion points.
 
 - Kernel return does not drain [kernel-issued DMA](sram.md#asynchronous-dma-pushes-and-gm-prefetches).
   Keep the source stable and consume each ticket once with `dma_wait_source`
   before returning. WSEsim waits for the copy, but source release is not
   the receiver's notification. A receiver using `dma_wait_notify` can
   observe the destination byte threshold before the issuer consumes its ticket.
-- For a managed `WRITE_WITH_NOTIFY`, the source row can retire after
-  submission. The receiver completes the communication Task only after
-  submission and destination visibility at the requested byte threshold.
-  The scheduler reclaims source tickets separately.
+- A copy kernel can use `dma_with_notify_sync` to submit and wait for
+  one chunk per call. The source Core advances to the next calendar
+  row after all participants return.
 - A [data-driven output](sram.md#data-driven-kernel-outputs) notification
   can release readers of that view while its producer is still running.
   It does not complete the producer Task or satisfy ordinary control edges.

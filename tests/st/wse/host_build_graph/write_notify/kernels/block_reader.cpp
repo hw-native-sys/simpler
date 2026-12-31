@@ -18,7 +18,10 @@
 extern "C" void kernel_entry(int64_t *args) {
     const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
     const auto &output = *reinterpret_cast<const Tensor *>(args[2]);
-    if (args[4] == 2) wse::init_group(args, 0).sync();
+    if (args[4] == 2) {
+        wse::init_group(args, 0).sync();
+        if (wse::init_block_group(args).rank()) return;
+    }
     const bool shared = args[4] == 1;
     const auto bytes = shared ? 512 : input.nbytes();
     const auto offset = shared ? 512 * get_block_idx(args) : 0;

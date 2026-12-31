@@ -21,7 +21,7 @@ receiver pool per active Core. All four signatures have zero scalars.
 
 The Host supplies weights, request data, initial cache state, per-Core
 budgets and observable outputs. Gate receives one 8-row shared request on
-Core 108. Engram receives the token mask, windows, multipliers, bucket
+Core 90. Engram receives the token mask, windows, multipliers, bucket
 sizes and resident table IDs. C++ fills each local dispatch frame and
 derives the lookup offsets and count. The last 80 inputs carry the eight
 U32 Window slots as 32 bytes so K221 can use the same byte-typed argument
@@ -29,7 +29,7 @@ for a private gather mask on the other 40 Cores.
 
 The 1289 backbone arguments comprise 828 inputs, 108 cache-state
 tensors including four GM homes, 129 workspace budgets and 224
-observable results including the eight read-write C2 roots.
+OUT tensors including the eight C2 roots.
 The Host provides one FP32[8,32,2] query rotation row per Indexer
 layer on Core 0. Indexer expands the pairs locally for QB or Post.
 K uses the compressor's separate rotation rows and a 4 KiB FP32
@@ -129,8 +129,9 @@ combine. The case does not simulate inter-rank dispatch and combine traffic.
 For every L24 invocation in the complete graph, L23 supplies the activation.
 L20 supplies the cache, split index and original candidate records. K136
 on group 3 delivers the activation after the packed rows arrive. The routed
-sender on Core 128 transmits three 1024-byte records in slot order to Core
-127 with one notification threshold of 3072 bytes. For each of L36–38,
+sender, the expert owner Core that holds the packed rows, transmits three
+1024-byte records in slot order to the K136 receiver Core with one
+notification threshold of 3072 bytes. For each of L36–38,
 the corresponding K230 and next front end are independent readers of that
 layer's K136. The Host assembles F in increasing layer and shard order.
 
@@ -145,12 +146,15 @@ combined pages for K and Scan. L20 supplies real history for all three
 columns. K receives eight typed 17 KiB BF16 workspace grants because its
 compressor and projection require BF16 slices. C++ shapes each projection
 tile and zeroes its padding. The C2 reduction and K broadcast records
-stay in the cache workspace. A short header keeps its initialized tail. Readers use the count followed by
-that many IDs. The managed query receiver contains 32768 bytes of BF16 data.
+stay in the cache workspace. C++ initializes fresh headers with -1.
+K138 writes the count and live IDs through slot 6 on each C2 root and
+publishes them to the ten slot 7 replicas. No prior root value is read.
+Other blocks retain their role-specific slot 6 operands.
+Readers use the count followed by that many IDs. The managed query receiver contains 32768 bytes of BF16 data.
 
 ### Placement and lifetime
 
-The single-Device 144-Core profile (`dsv41_l0_l39_144core.json`) provides 160 MiB per Core. The runtime reserves
+The single-Device 120-Core profile (`dsv41_l0_l39.json`) provides 160 MiB per Core. The runtime reserves
 2 MiB for task and tensor descriptors, leaving 158 MiB for application data.
 Weights, private windows, inputs and scratch frames share one SRAM binding.
 The same allocator reserves the cache records, candidates and selection
@@ -160,7 +164,8 @@ Core before initialization. GM pools are outside this budget.
 Each participating Core owns a read-only model column and a separate
 writable workspace. The latter starts with one 33 KiB Combine budget
 per layer on the 80 receiver Cores, including the shared landing buffer.
-Its notification offsets must fit 27 bits. Remaining workspace and model segments start at 128-byte
+Its unsigned notification offsets must fit 32 bits and stay inside the SRAM window.
+Remaining workspace and model segments start at 128-byte
 boundaries. No layer reuses a sibling's scratch or notification area.
 
 The test reconstructs the live reservations and pool intervals from

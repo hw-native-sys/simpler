@@ -121,7 +121,7 @@ void connect(F &f, Layer &layer, const Row &row, const Residual *previous) {
     if constexpr (Capture)
         if (n >= 36 && n <= 38) {
             for (unsigned r = 0; r < layer.cores.size(); ++r) {
-                layer.cores[r] = 36 * (r % 4) + r / 4;
+                layer.cores[r] = 30 * (r % 4) + r / 4;
                 layer.features[r] = row("Capture.F", layer.cores[r]);
             }
             target_hidden::preflight(layer.output.x, layer.features, layer.cores);
@@ -199,13 +199,13 @@ Graph decode(const ChipTaskArgs &root) {
 // ── Business Orchestration ────────────
 
 void orchestrate(Graph &layers) {
-    using Members = std::vector<wse::GroupEndpoint>;
+    using Members = std::vector<wse::GroupMember>;
     std::map<uint32_t, Members> groups;
     // Canonical membership is independent of the business rank order in each leaf table.
     auto graph = [&](uint32_t id, const Members &requested, bool canonical) {
         Members members = requested;
         auto key = [](const auto &m) {
-            return std::make_tuple(m.device_id, m.core_id, m.pe_id);
+            return std::make_tuple(m.core_id, m.pe_id);
         };
         if (canonical)
             std::sort(members.begin(), members.end(), [&](auto &a, auto &b) {
@@ -217,7 +217,7 @@ void orchestrate(Graph &layers) {
                 return key(a) == key(b);
             }))
             return;
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("backbone group declaration failed");
         groups[id] = std::move(members);
     };

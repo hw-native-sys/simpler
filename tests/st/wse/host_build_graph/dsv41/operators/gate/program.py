@@ -29,7 +29,7 @@ def build_fields(*, build_dir, resident=False):
     compiler = KernelCompiler("wsesim")
     path = Path(__file__).parent / "kernels"
     Path(build_dir).mkdir(parents=True, exist_ok=True)
-    signature = [D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT, D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 9
+    signature = [D.INOUT, D.INOUT, D.IN, D.INOUT, D.INOUT, D.INOUT] + [D.IN] * 3 + [D.SCALAR] * 5
     binary = compiler.compile_incore(
         str(path / "incore/t238_gate.cpp"),
         core_type="",
@@ -82,7 +82,7 @@ def _score_owners(inputs, owners):
         cores = tuple(ep.core for ep in sources)
     else:
         hc = placement_override(inputs.get("stage_placements", {}).get("hc_ffn"))
-        cores = tuple(hc[30 * (i % 4) + i // 4] if hc is not None else 36 * (i % 4) + i // 4 for i in range(80))
+        cores = tuple(hc[30 * (i % 4) + i // 4] if hc is not None else 30 * (i % 4) + i // 4 for i in range(80))
     if len(cores) != 80 or len(set(cores)) != 80:
         raise ValueError("Gate requires 80 distinct X sources")
     spare = iter(c for c in owners if c not in cores)

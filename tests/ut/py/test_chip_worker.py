@@ -1935,13 +1935,14 @@ class TestWorkerNativeChip:
             with pytest.raises(RuntimeError, match="507047") as second_retry:
                 second.wait(timeout=5)
             assert str(second_retry.value) == str(second_failure.value)
+            # The parent can report both errors before the child finishes draining the joined run.
+            assert control.test_progress_wait(43, 2, 5000), "unproved native borrows must be retained"
             if cleanup_refusal:
                 assert control.test_progress_get(4) >= 2
                 assert control.test_progress_get(42) == 0
             else:
                 assert control.test_progress_get(42) >= 2
                 assert control.test_progress_get(4) == 0
-            assert control.test_progress_get(43) >= 2, "unproved native borrows must be retained"
             assert control.test_progress_get(37) == 0
             # Once A fails, the existing owner teardown may attempt B's bounded
             # physical wait. It still cannot prove completion in this scenario.

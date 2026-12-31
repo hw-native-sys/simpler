@@ -103,7 +103,7 @@ partial workspace after consumption. No ID beyond Count participates.
 
 ## Fixed L2 short placement with a remote head root
 
-When the first head root moves from core 0 to 143, K216 and K221 keep
+When the first head root moves from core 0 to 113, K216 and K221 keep
 the original compact query and Window on core 0. K134 then launches 80
 compute blocks and one sender. Only this fixed placement encodes compact
 BF16[32,512], eight UINT64 metadata words and 128 FP32 mask values as
@@ -118,7 +118,7 @@ one Window slice cover the source. Core 0 sends the full 32768-byte Query
 first. The Window transfer follows in first-use order, merging consecutive
 source and destination rows. Positions 0 and 1 need 1088 bytes. Repeated
 position 1 needs one 544-byte transfer at offset 544. Both messages share
-one completion counter on 143. After this completion the root expands
+one completion counter on 113. After this completion the root expands
 Query in place in descending part order. Each of the other four lanes
 receives four 8192-byte parts. The root remaps visible physical IDs to
 compact row indices and consumes the delivered Window before reusing the

@@ -39,9 +39,9 @@ def test_gather_reads_only_quantized_shards_and_preserves_padding(tmp_path, st_d
         worker.init()
         # The fixture owns its fixed guard regions before the Q batch allocates its private fields.
         memory = worker.device_memory()
-        guard_cores = tuple(36 * (i % 4) + i // 4 for i in range(80))
+        guard_cores = tuple(30 * (i % 4) + i // 4 for i in range(80))
         if outside:
-            guard_cores = (*guard_cores[:-1], 143)
+            guard_cores = (*guard_cores[:-1], 119)
         reservations = memory.alloc_local(guard_cores, shape=(0x41100,), dtype=DataType.UINT8)
         binding = None
         try:
@@ -51,7 +51,7 @@ def test_gather_reads_only_quantized_shards_and_preserves_padding(tmp_path, st_d
             binding = program.prepare(worker, dict(inputs, qr_source=source), producer=producer)
             calendar = run_indexer_binding(worker, program, binding, tmp_path)
             if outside:
-                assert calendar["cores"][143]
+                assert calendar["cores"][119]
             plan = inputs["plan"]
             for (owner, name), value in expected.items():
                 if name in ("qb_input_payload", "qb_input_scale"):

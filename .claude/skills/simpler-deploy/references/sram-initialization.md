@@ -1,24 +1,22 @@
 # Initialize WSE SRAM before launch
 
-Use this path for local L3 `wsesim` with `host_build_graph`, fixed memory
+Use this path for local L2 `wsesim` with `host_build_graph`, fixed memory
 and native SRAM visibility. Verify the selected integration tree provides
 `SramBinding` and the selected communication entry before using these examples.
 If missing, record the dependency gap and resolve it before implementation.
-Keep supported mixed-domain paths distinct.
 Reject inaccessible sources before H2D. Never silently switch to GM staging,
 split the submission or extend runtime limits to make a case fit.
 
 ## One owner per invocation
 
-Read the [binding contract](../../../../src/wse/docs/sram.md#initialize-local-sram-before-submission)
-and [ordered SRAM source contract](../../../../src/wse/docs/sram-domain.md#bind-ordered-sram-sources).
+Read the [binding contract](../../../../src/wse/docs/sram.md#initialize-local-sram-before-submission).
 A standalone program opens one batch and calls its operator's preparation.
 A layer opens one batch around the whole graph. Pass it to every child on the
 planning thread. The child registers views and writes only. Never nest
 bindings on the same Worker.
 
 The following sketches use application-supplied preparation functions,
-registered handles, argument packing, ordered child indices and configuration.
+registered handles, argument packing and configuration.
 Keep the prepared state with the caller across separate prepare and launch APIs.
 
 ```python
@@ -42,12 +40,15 @@ from that scope’s views, one argument set per child in launch order. Route eve
 overrides, through the same binding. Validate overrides against those views.
 
 ```python
-def launch(batch, handle, arguments, config, children):
+def launch(batch, handle, arguments, config):
     def root(orch, _args, _config):
-        orch.submit_next_level_group(handle, arguments, config, workers=children)
+        orch.submit_next_level(handle, arguments, config)
 
     return batch.launch(root)
 ```
+
+L3 joint submission remains supported, but fixed SRAM preparation is L2-only.
+Complete preparation on each participating L2 Worker before joint submission.
 
 Normal context exit preflights the entire batch and synchronously copies
 static data. Launch only after that succeeds. The caller waits on the returned

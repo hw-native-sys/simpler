@@ -16,9 +16,13 @@ import pytest
 from simpler import Worker, WorkerSpec
 from simpler.task_interface import CallConfig
 
-from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read, upload
 from tests.st.wse.host_build_graph.dsv41.cases.operators.hc_qa import golden
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program
+
+# Rank zero has seven Gather children.
+STAT_NOTIFY_OFFSET = 71680 + 64
+GATHER_CHILDREN = 7
 
 pytestmark = [
     pytest.mark.manual(["wsesim"]),
@@ -49,7 +53,7 @@ def _observe(worker, locations, inputs):
     encoded = program.encode_inputs(inputs)
     values = {}
     for rank, (frame, model) in enumerate(zip(locations["frame"], locations["weights"], strict=True)):
-        assert frame.core == model.core == 36 * (rank % 4) + rank // 4
+        assert frame.core == model.core == 30 * (rank % 4) + rank // 4
         record = read(worker, model, "u1", (193920,)).tobytes()
         _check_weights(record, encoded, rank)
         for name, offset, length, dtype, shape in (
@@ -84,6 +88,18 @@ def test_hc_qa(case, tmp_path, st_platform, st_device_ids):
             batch.wait(batch.launch(handle, binding["args"], config), timeout=300)
             calendar = json.loads((tmp_path / "capture/calendar.json").read_text())
             assert {job["task"] for row in calendar["cores"] for job in row} == {0, 1}
+            if case == "sharded":
+                # Gather stores seven arrivals followed by seven targets on rank zero.
+                root = binding["locations"]["frame"][0]
+                counters = root.slice(STAT_NOTIFY_OFFSET, 2 * GATHER_CHILDREN * 4)
+                first = read(worker, counters, "<u4", (2, GATHER_CHILDREN))
+                np.testing.assert_array_equal(first[0], first[1])
+                assert first.max() == 41 * 32 * 1024
+                # Recreate 3196 completed launches without running thousands of iterations.
+                upload(worker, counters.address, (first * 3196).tobytes())
+                for _ in range(2):
+                    batch.wait(batch.launch(handle, binding["args"], CallConfig()), timeout=300)
+                    np.testing.assert_array_equal(read(worker, counters, "<u4", (2, GATHER_CHILDREN)), first)
             observed = _observe(worker, binding["locations"], inputs)
             for check in (golden.check_precision, golden.check_mx_panels):
                 errors, checked = check(case, observed)

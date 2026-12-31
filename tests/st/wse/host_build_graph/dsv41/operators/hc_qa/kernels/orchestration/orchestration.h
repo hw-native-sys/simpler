@@ -24,7 +24,7 @@ namespace dsv41::hc_qa {
 
 inline constexpr unsigned ReticleCount = 4;
 inline constexpr unsigned LogicalCoresPerRegion = 30;
-inline constexpr unsigned PhysicalCoresPerRegion = 36;
+inline constexpr unsigned PhysicalCoresPerRegion = 30;
 
 constexpr unsigned region_owner(unsigned region, unsigned local) { return region * LogicalCoresPerRegion + local; }
 
@@ -36,7 +36,7 @@ constexpr unsigned physical_core_id(unsigned owner) {
 }
 
 inline constexpr unsigned PhysicalCoreBits = 8;
-inline constexpr unsigned PhysicalCoreCount = 144;
+inline constexpr unsigned PhysicalCoreCount = 120;
 inline constexpr unsigned CoresPerWord = sizeof(uint64_t);
 constexpr unsigned core_words(unsigned count) { return (count + CoresPerWord - 1) / CoresPerWord; }
 
@@ -83,11 +83,11 @@ inline uint32_t workspace_offset(
 }
 
 struct Placement {
-    uint32_t device, core, offset;
-    auto key() const { return std::tie(device, core); }
+    uint32_t core, offset;
+    auto key() const { return std::tie(core); }
 };
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     std::array<Tensor, 80> frame, weights, x, pre_mix;
@@ -150,24 +150,22 @@ struct Communication {
     std::array<uint8_t *, compact::RANKS> frame_ptrs{};
     std::array<uint8_t *, compact::RANKS> stat_dests{};
     std::array<uint8_t *, compact::RANKS> stat_bcast_dests{};
-    std::array<uint8_t *, compact::RANKS> packed_dests{};
     std::array<uint8_t *, compact::RANKS> input_dests{};
     std::array<uint32_t, compact::RANKS> input_notifies{};
 
-    void bind(unsigned rank, uint32_t device, unsigned core, uint32_t frame_off, uint64_t base);
+    void bind(unsigned rank, unsigned core, uint32_t frame_off, uint64_t base);
     void initialize_frames();
     void write_collectives();
     void write_inputs(unsigned mask, const RankViews &views);
 };
 
 inline void submit_stage(const Groups &graph, const Fields &fields, bool normalizing) {
-    const auto device = rt_wse_device_id();
     const auto group = fields.group, mask = fields.mask;
     if (group >= WSE_GROUP_COUNT || mask & ~3u) throw std::invalid_argument("invalid HC QA Group or mask");
     std::array<bool, PhysicalCoreCount> seen{};
     std::vector<CoreTaskArgs> blocks(Owners);
     RankViews views(Owners);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     Communication comm;
     WseLaunchSpec launch;
     launch.thread_num = 4;
@@ -179,7 +177,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         if (core >= seen.size() || seen[core]) throw std::invalid_argument("invalid HC QA core");
         seen[core] = true;
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[rank];
         v[0] = fields.frame[rank];
 
@@ -190,7 +188,7 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
         workspace_offset(win, v[0], weight, compact::FRAME_BYTES, compact::WEIGHT_BYTES, 64);
         const auto addr = v[0].buffer.addr + v[0].start_offset;
         const auto frame_off = frame_offset(win.base, win.bytes, addr, v[0].nbytes(), compact::FRAME_BYTES, 64);
-        if (normalizing) comm.bind(rank, device, core, frame_off, win.base);
+        if (normalizing) comm.bind(rank, core, frame_off, win.base);
 
         // K201 reads Engram x separately. K1 starts after Norm, which has independent readers.
         auto &block = blocks[rank];
@@ -225,12 +223,12 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
             }
             v[3] = weight.slice(0, 0, compact::PROJECTION);
             block.add_input(v[1], v[2], v[3]);
-            block.add_scalar(rank, device, group, fields.epsilon, mask);
+            block.add_scalar(rank, 0u, group, fields.epsilon, mask);
         } else {
             // The K1 slice includes all four tenth panels and excludes the record padding.
             v[3] = weight.slice(0, compact::PROJECTION, compact::WEIGHT_END);
             block.add_input(v[3]);
-            block.add_scalar(rank, device, group);
+            block.add_scalar(rank, 0u, group);
         }
         block.add_scalar(compact::PRIVATE_BYTES - prefix);
         launch.placement.emplace_back(core);
@@ -252,14 +250,13 @@ inline void submit_stage(const Groups &graph, const Fields &fields, bool normali
     if (rt_is_fatal()) throw std::runtime_error("failed to submit hc_qa task");
 }
 
-inline void Communication::bind(unsigned rank, uint32_t device, unsigned core, uint32_t frame_off, uint64_t base) {
-    places[rank] = {device, core, frame_off};
+inline void Communication::bind(unsigned rank, unsigned core, uint32_t frame_off, uint64_t base) {
+    places[rank] = {core, frame_off};
     input_notifies[rank] = frame_off + compact::INPUT_NOTIFY_OFF;
     auto *frame = reinterpret_cast<uint8_t *>(base + frame_off);
     frame_ptrs[rank] = frame;
     stat_dests[rank] = frame + compact::STAT_TABLE_OFF;
     stat_bcast_dests[rank] = frame + compact::STAT_BCAST_TABLE_OFF;
-    packed_dests[rank] = frame + compact::PACKED_TABLE_OFF;
     input_dests[rank] = frame + compact::INPUT_PLAN_OFF;
 }
 
@@ -271,7 +268,7 @@ inline void write_hc_table(
     wse::CollectiveGroup<compact::RANKS> group{};
     std::array<wse::CollectiveBuffer, compact::RANKS> bufs{};
     for (size_t r = 0; r < compact::RANKS; ++r) {
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
         bufs[r] = buffer_at(r, places[r]);
         if (!wse::detail::valid_buffers(bufs[r], uint64_t(places[r].offset) + compact::FRAME_BYTES, false))
             throw std::invalid_argument("invalid HC QA collective buffer");
@@ -292,11 +289,10 @@ inline void Communication::initialize_frames() {
             std::memset(frame + compact::CUBE_A + 128 * token + 64, 0, 64);
             std::memset(frame + compact::CUBE_AS + 4 * token + 2, 127, 2);
         }
-        std::memset(frame + compact::COMM_NOTIFY, 0, compact::COMM_NOTIFY_BYTES);
     }
 }
 
-// Rank zero gathers statistics and broadcasts the reduction. The packed QA exchange uses separate counters.
+// K201 and K1 share the gather and broadcast tables for one launch.
 inline void Communication::write_collectives() {
     write_hc_table(places, stat_dests, [&](size_t r, const Placement &m) {
         const auto req = wse::gather_requirements(compact::RANKS, static_cast<uint32_t>(r), compact::STAT_PAYLOAD);
@@ -324,18 +320,6 @@ inline void Communication::write_collectives() {
             0u,
             req.counter_count ? m.offset + compact::STAT_BCAST_NOTIFY_OFF : 0u,
             req.counter_count
-        };
-    });
-    write_hc_table(places, packed_dests, [&](size_t, const Placement &m) {
-        return wse::CollectiveBuffer{
-            m.offset + static_cast<uint32_t>(compact::PACKED),
-            compact::QA_PAYLOAD,
-            (m.offset + compact::PRIVATE_BYTES) + compact::COMM_DST,
-            compact::QA_PAYLOAD,
-            (m.offset + compact::PRIVATE_BYTES) + compact::COMM_SCRATCH,
-            compact::QA_REQ.scratch_bytes,
-            m.offset + compact::PACKED_NOTIFY_OFF,
-            compact::QA_REQ.counter_count
         };
     });
 }
@@ -366,7 +350,7 @@ inline void write_hc_inputs(
     }
     wse::CollectiveGroup<compact::RANKS> group{};
     for (size_t r = 0; r < compact::RANKS; ++r)
-        group.members[r] = {places[r].device, places[r].core};
+        group.members[r] = {places[r].core};
     for (size_t r = 0; r < compact::RANKS; ++r) {
         const uint64_t needed =
             sizeof(wse::CollectiveGroup<compact::RANKS>) + 12 + sends[r].size() * sizeof(wse::AllToAllVSend);
@@ -440,7 +424,7 @@ inline void deploy(
         const uint32_t start = frame.buffer.addr + frame.start_offset - window.base;
         const uint32_t scatter = start + sizeof(Statistics);
         const uint32_t source = rank < HiddenRanks ? z[rank].buffer.addr + z[rank].start_offset - window.base : 0;
-        replica.group.members[rank] = {rt_wse_device_id(), core};
+        replica.group.members[rank] = {core};
         replica.buffers[rank] = {
             source,
             Hidden[rank].bytes,

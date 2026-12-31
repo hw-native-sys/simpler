@@ -24,7 +24,7 @@ has a 16-byte participant record followed by communication state at byte
 
 The layer passes `decode_fields` the first page slot, the authorized field
 count and the context mode. Short and L14 requests grant 94 fields.
-Cross-page and 128K requests grant 200. Pinned short placement moves logical owner zero to core 143 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
+Cross-page and 128K requests grant 200. Pinned short placement swaps logical owner zero with core 113 and grants 96 fields, including eight remote pages. The L14 Engram suffix of 104 fields belongs to
 the layer. All three variants require UINT8 throughout the Scan range.
 
 Scan binds 6 or 112 independent split page slices, 8 roots and 80 FA heads
@@ -34,11 +34,17 @@ replicas supply the local slices for active owners below 8. A remote
 reader uses its own page slice and requests data from owner modulo 8.
 A short batch needs six remote readers. A long batch has 14 per server.
 
+For Q and W delivery, the Host prefers split-K replicas on Scan cores.
+If the two placements are disjoint, all eight replicas are candidates.
+C++ orchestration builds the collective groups and combines roles on
+each physical core.
+
 The 2052-byte selection vectors encode one signed count and 512 signed IDs.
-Only the first `4 * (1 + min(512, visible))` bytes are writable. The short
-batch retains a protected host suffix of minus ones. The long batch writes
-the complete vector. The eight Merge roots are distinct from the local
-FA heads even when both live on the same core.
+K138 writes the first `4 * (1 + min(512, visible))` bytes. Slot 6 is an
+output on the eight root blocks, distinct from the local FA heads in
+slot 7. Other blocks retain their slot 6 communication or scratch roles.
+Standalone short layers register the remaining -1 suffix as Host input.
+Long batches write the complete vector.
 
 K138 uses eight byte tensors and two scalars per block. The first scalar
 selects the token and layer groups. The second carries the communication offset and role controls. Each block uses disjoint views of its own fields.
@@ -88,8 +94,9 @@ Each field has its own U8 allocation. An inactive reader has no page
 operand. Its slot carries a disjoint part of the local Plan that it reads.
 Full broadcasts a selection to ten local readers and candidates to fifteen
 stripes. Rescan reads the original candidate header and broadcasts only the
-new selection. The Host protects unused suffixes with -1. K138 fills any
-runtime shortfall inside its authorized prefix before publication.
+new selection. Standalone layers protect unused suffixes with -1 on the
+Host. K138 fills any runtime shortfall inside its authorized prefix before
+publication.
 
 ## Direct entry
 
@@ -97,9 +104,9 @@ The standalone entry consumes separate split K/S roots, eight server
 workspaces, per-stripe work and active inputs, selection roots and FA
 receivers. The explicit placement describes each stripe's core, token-local
 slot, merge stripe and server rank. Shared server workspaces place the
-24576-byte server after the compute frame. A non-stripe server and an
-external FA receiver on one core share one block. External notification
-storage is private to that receiver. A separate rescan invocation may
+24576-byte server after the compute frame. Eight tokens with fifteen
+stripes each cover all 120 Cores, so every server and FA receiver is a
+stripe block; no extra role block is needed. A separate rescan invocation may
 include K134 in the same graph. The attention inputs follow the scan fields
 and K134 receives the local selection views from the producer.
 
@@ -111,6 +118,9 @@ its first write.
 ## Resident backbone
 
 MultiLayer grants Scan its exact scratch and the candidate and selection
-targets for each generation. A short header keeps a -1 tail. The backbone
-observes only numeric roots. The long-history probe also reads selected
+targets for each generation. The Host registers complete observed headers
+as outputs. C++ initializes each new header to -1, including internal
+targets, before K138 publishes its live prefix. A rescan borrows L20
+candidates read-only and initializes only its new selection headers.
+The backbone observes only numeric roots. The long-history probe also reads selected
 first-lane replicas. The C1 chain observes all candidate and FA replicas.

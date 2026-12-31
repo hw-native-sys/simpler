@@ -221,11 +221,7 @@ inline const TaskPayload &payload(const void *image, const sm_layout::SegmentOff
 }
 inline bool graph_storage_bytes(const Graph &recorded_graph, uint64_t *bytes) {
     GraphExecutionStorageLayout layout{};
-    if (!graph_execution_storage_layout(
-            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
-        ) ||
-        layout.total_bytes > static_cast<size_t>(INT32_MAX))
+    if (!graph_kernel_execution_layout(recorded_graph, &layout) || layout.total_bytes > static_cast<size_t>(INT32_MAX))
         return false;
     *bytes = layout.total_bytes;
     return true;

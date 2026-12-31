@@ -33,7 +33,7 @@
 #include "common/unified_log.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/shared_memory.h"
-#include "calendar_validation.h"
+#include "graph_prepare.h"
 #include "runtime.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "scheduler/wire_types.h"
@@ -60,6 +60,21 @@ inline uint32_t percounter_read_slot(uint64_t address) {
     const auto *word = reinterpret_cast<const uint32_t *>(address);
     cache_invalidate_range(word, sizeof(*word));
     return __atomic_load_n(word, __ATOMIC_ACQUIRE);
+}
+
+inline uint32_t percounter_read_graph_progress(uint64_t address) {
+    return __atomic_load_n(reinterpret_cast<const uint32_t *>(address), __ATOMIC_RELAXED);
+}
+
+inline uint64_t percounter_report_graph_prepare_error(PercounterGraphPrepare &progress, SharedMemoryHeader *header) {
+    const uint64_t error = __atomic_load_n(&progress.error, __ATOMIC_ACQUIRE);
+    if (error == 0) return 0;
+    if (header != nullptr && !latch_aicore_scheduler_runtime_error(&header->sched_error_code, error)) return error;
+    const uint64_t failed = __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE);
+    if (failed == UINT64_MAX) LOG_ERROR("A6 HBG: calendar row assembly failed, code=%" PRIu64, error);
+    else if (failed != 0)
+        LOG_ERROR("A6 HBG: Graph invocation %" PRIu64 " failed to prepare, code=%" PRIu64, failed - 1, error);
+    return error;
 }
 
 /**
@@ -186,7 +201,7 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         LOG_ERROR("A6 HBG calendar: invalid execution image or worker topology");
         return -1;
     }
-    if (calendar->barrier_count != 0) {
+    if (calendar->barrier_count != 0 || calendar->boundary_count != 0) {
         if (calendar->worker_count != static_cast<uint32_t>(lifecycle.core_count()) || !barrier_topology_ordered ||
             runtime->dev.scheduler_bootstrap.calendar_worker_limits != 0 || !control->requires_mix_init) {
             LOG_ERROR(
@@ -250,7 +265,8 @@ inline bool percounter_task_published(const CalendarSink &sink) {
     return (percounter_read_slot(sink.address) & CALENDAR_COUNT_MASK) >= sink.target;
 }
 
-// AICPU observes range-exit thresholds in GM. HSCB records are private to the executing cores.
+// HSCB counters are private to the executing cores. Observe range exits
+// in GM and Graph boundary and retirement credits on the CntNotify slot.
 class CalendarProgressWatchdog {
 public:
     CalendarProgressWatchdog(PercounterControl &control, uint64_t timeout_cycles) :
@@ -298,7 +314,9 @@ private:
         const auto *slots = percounter_calendar_slots(calendar);
         uint64_t total = 0;
         for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
-            total += percounter_read_slot(slots[i]) & CALENDAR_COUNT_MASK;
+            total += (slots[i] == calendar.progress_notify ? percounter_read_graph_progress(slots[i]) :
+                                                             percounter_read_slot(slots[i])) &
+                     CALENDAR_COUNT_MASK;
         return total;
     }
 
@@ -317,6 +335,12 @@ inline void percounter_observe_completion_counts(
     resolved = 0;
     completion_target = 0;
     if (control == nullptr || calendar == nullptr) return;
+    const uint64_t progress_notify = calendar->progress_notify;
+    if (progress_notify != 0) {
+        completion_target = uint64_t{calendar->boundary_count} + calendar->worker_count;
+        resolved = percounter_read_graph_progress(progress_notify) & CALENDAR_COUNT_MASK;
+        return;
+    }
     const uint64_t sink_count = control->sink_count;
     const uint64_t table_count = control->table_task_count;
     if (sink_count == 0 || table_count == 0) return;
@@ -357,7 +381,11 @@ inline uint64_t percounter_check_lane_error(
     return error;
 }
 
-inline int32_t percounter_abort_calendar_run(SharedMemoryHeader *header, uint64_t error) {
+inline int32_t percounter_abort_calendar_run(
+    PercounterControl *control, PercounterGraphPrepare *graph_prepare, SharedMemoryHeader *header, uint64_t error
+) {
+    if (error == 0) return 0;
+    if (graph_prepare != nullptr) calendar_abort_pending_graph_prepare(control, *graph_prepare);
     (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
     const int32_t rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
     return rc != 0 ? rc : -1;
@@ -374,8 +402,10 @@ inline int32_t percounter_abort_calendar_run(SharedMemoryHeader *header, uint64_
  *
  * The header outranks what the supervisor returned, and `latch` keeps the
  * first error, so a run that already failed keeps the error it failed with.
+ * The prepare record is read without reporting: whatever first found it named
+ * the invocation already.
  */
-inline int32_t percounter_settle_run_error(Runtime *runtime) {
+inline int32_t percounter_settle_run_error(Runtime *runtime, bool check_graph_prepare = true) {
     if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return 0;
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const int32_t latched = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
@@ -383,14 +413,21 @@ inline int32_t percounter_settle_run_error(Runtime *runtime) {
     auto *control = percounter_control(runtime);
     if (control == nullptr) return 0;
     cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
-    const uint64_t error = __atomic_load_n(&control->lane_error, __ATOMIC_ACQUIRE);
+    uint64_t error = __atomic_load_n(&control->lane_error, __ATOMIC_ACQUIRE);
+    if (error == 0 && check_graph_prepare && valid_calendar_graph_prepare_region(control)) {
+        const auto *progress = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+        error = __atomic_load_n(&progress->error, __ATOMIC_ACQUIRE);
+    }
     if (error == 0) return 0;
     LOG_ERROR("A6 HBG calendar: run error %" PRIu64 " settled at the terminal", error);
     (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
     return runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
 }
 
-/** Wait until the top-level sinks complete, an error arrives, or progress stalls. */
+/**
+ * Wait until the top-level sinks complete, an error arrives, or progress stalls.
+ * Graph runs publish one credit per boundary and lane.
+ */
 template <typename ServiceArgsDump>
 inline int32_t percounter_supervise(
     Runtime *runtime, uint64_t timeout_cycles, int32_t aicpu_thread_count, int32_t thread_idx,
@@ -408,9 +445,17 @@ inline int32_t percounter_supervise(
     if (timing != nullptr) timing->observe_start_cycles = get_sys_cnt_aicpu();
     const auto *calendar = calendar_header_at(control);
     cache_invalidate_range(calendar, sizeof(*calendar));
-    const uint64_t completion_target = control->sink_count;
+    const uint64_t progress_notify = calendar->progress_notify;
+    const uint64_t completion_target =
+        progress_notify == 0 ? control->sink_count : uint64_t{calendar->boundary_count} + calendar->worker_count;
     const CalendarSinks sinks(control);
     cache_invalidate_range(percounter_calendar_slots(*calendar), calendar->notify_slots_count * sizeof(uint64_t));
+    auto *graph_prepare = control->graph_invocation_count == 0 ?
+                              nullptr :
+                              percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    bool prepare_active = graph_prepare != nullptr;
+    uint64_t prepared_tasks = 0;
+    uint64_t written_bytes = 0;
     // Published sink counters stay satisfied for the rest of the run.
     uint64_t resolved = 0;
     uint64_t resolved_credits = 0;
@@ -418,19 +463,40 @@ inline int32_t percounter_supervise(
     uint32_t error_poll_count = 0;
     uint64_t error = 0;
     while (true) {
+        uint64_t prepared_delta = 0;
+        uint64_t written_delta = 0;
+        if (prepare_active) {
+            if (timing != nullptr && timing->graph_prepare_start_cycles == 0)
+                timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
+            prepare_active = calendar_graph_prepare_step(runtime, control, thread_idx, &prepared_delta, &written_delta);
+            prepared_tasks += prepared_delta;
+            written_bytes += written_delta;
+            if (timing != nullptr && (prepared_delta != 0 || written_delta != 0))
+                timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
+            if (calendar_prepare_failed(*graph_prepare)) {
+                error = percounter_report_graph_prepare_error(*graph_prepare, header);
+                if (error == 0) error = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
+                break;
+            }
+        }
         const uint64_t previous_credits = resolved_credits;
-        // Independent sinks end distinct chains. Each target includes all
-        // credits previously published on its chain, including prior blocks.
-        while (resolved < completion_target) {
-            const auto sink = sinks[resolved];
-            if (!percounter_task_published(sink)) break;
-            resolved_credits += sink.target;
-            ++resolved;
+        if (progress_notify != 0) {
+            resolved = percounter_read_graph_progress(progress_notify) & CALENDAR_COUNT_MASK;
+            resolved_credits = resolved;
+        } else {
+            // Independent sinks end distinct chains. Each target includes all
+            // credits previously published on its chain, including prior blocks.
+            while (resolved < completion_target) {
+                const auto sink = sinks[resolved];
+                if (!percounter_task_published(sink)) break;
+                resolved_credits += sink.target;
+                ++resolved;
+            }
         }
         const bool sinks_done = resolved >= completion_target;
         const uint64_t now = get_sys_cnt_aicpu();
-        const bool other_progress = service_args_dump();
-        if (sinks_done) {
+        const bool other_progress = service_args_dump() || prepared_delta != 0 || written_delta != 0;
+        if (!prepare_active && sinks_done) {
             if (timing != nullptr) timing->sinks_observed_cycles = now;
             break;
         }
@@ -441,6 +507,11 @@ inline int32_t percounter_supervise(
         if (++error_poll_count == 64) {
             error_poll_count = 0;
             chip_swimlane_aicpu_poll_self_scheduled_cores(thread_idx, aicpu_thread_count, runtime->get_worker_count());
+            if (graph_prepare != nullptr && calendar_prepare_failed(*graph_prepare)) {
+                error = percounter_report_graph_prepare_error(*graph_prepare, header);
+                if (error == 0) error = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
+                break;
+            }
             if (const uint64_t lane_err = percounter_check_lane_error(control, *header, resolved, completion_target);
                 lane_err != 0) {
                 error = lane_err;
@@ -454,14 +525,16 @@ inline int32_t percounter_supervise(
             );
             break;
         }
-        SPIN_WAIT_HINT();
+        if (!prepare_active) SPIN_WAIT_HINT();
     }
     if (timing != nullptr) {
+        timing->graph_tasks_prepared += prepared_tasks;
+        timing->calendar_bytes_written += written_bytes;
         timing->observe_end_cycles = get_sys_cnt_aicpu();
         cache_flush_range(timing, sizeof(*timing));
     }
     if (error == 0) return 0;
-    return percounter_abort_calendar_run(header, error);
+    return percounter_abort_calendar_run(control, graph_prepare, header, error);
 }
 
 }  // namespace simpler::percounter

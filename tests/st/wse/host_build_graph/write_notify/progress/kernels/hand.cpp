@@ -24,14 +24,13 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto dst = address(1);
     const auto counter = dst + 64;
     if (get_core_id() == 6) {
-        const auto event = wse::dma_submit(args, {dst, address(0), 1, 64, 0, 0, counter});
-        wse::dma_wait_source(args, event);
+        wse::dma_copy_sync(args, {dst, address(0), 1, 64, 0, 0, counter});
         return;
     }
     const auto ready = wse::dma_subscribe(args, counter, 64);
     auto block = wse::init_block_group(args);
     block.sync();
-    // Hold the managed DMA until every selected destination PE is inside this kernel.
+    // Hold the copy kernel's DMA until every selected destination PE is inside this kernel.
     if (get_pe_id() == 0) {
         if (write(static_cast<int>(args[2]), "x", 1) != 1) throw std::runtime_error("cannot release WSE DMA gate");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);

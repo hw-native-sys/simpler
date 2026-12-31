@@ -94,7 +94,7 @@ def verify_rollback(platform, devices):
 pytestmark = [
     pytest.mark.platforms(["wsesim"]),
     pytest.mark.runtime("host_build_graph"),
-    pytest.mark.device_count(3, aligned=True),
+    pytest.mark.device_count(3),
 ]
 
 

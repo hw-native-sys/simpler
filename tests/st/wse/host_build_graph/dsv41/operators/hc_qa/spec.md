@@ -22,8 +22,8 @@ are bytes from the start of this second view.
 
 | Field | Offset | Consumer |
 | ----- | -----: | -------- |
-| scales | 0 | K1 coefficient finalization |
-| base | 64 | K1 coefficient finalization |
+| scales | 0 | K1 `write_coefficients` |
+| base | 64 | K1 `write_coefficients` |
 | WQA panels 0 through 8 | 192 | K1 panel index 9 × PE + panel |
 | WSCALE | 147648 | K1 offset 128 × (10 × PE + panel) within the scale field |
 | WQA panel 9 | 152768 | K1 offset 4096 × PE within the last field |
@@ -47,16 +47,26 @@ view, with its temporary area at 83968. K1 binds [6272,215040) starting at the
 statistics, leaving Norm available to independent readers. Its temporary area
 starts at 81792 within this view. All blocks use the same dtype in each slot.
 
-K201 gathers and broadcasts FP32 statistics, writes the 1024-byte Norm shard
-at 5248 and publishes the local CUBE rows at 70592 and scales at 71616.
-Before submitting K201, HC QA orchestration zeros the unused half of each
-128-byte row, sets both unused scale bytes per row to 127, clears the
-notification counters and installs this Run's tables. It leaves Engram's
-input prefix untouched. K1 reads these rows and statistics,
-reduces FP32 projections, then writes 768 bytes of coefficients at 48832
-and 20480 bytes of BF16 QA at 49600. The frame remains live through the
-last consumers of residual, Norm, QA and coefficients. Communication tables
-and counters start at 71680. The 126976-byte temporary area begins at 88064.
+K201 synchronizes the 80 ranks before its four PEs clear the local arrival and
+target words starting at 71744. A second group barrier publishes the reset before
+any input exchange, Gather or Broadcast. K201 and K1 share counters for
+41 rounds per launch. HC QA orchestration writes the current placement's
+tables and input masks before submitting K201, without reading old frame data.
+
+K201 gathers and broadcasts eight FP32 rows at 6272. The 1024-byte
+workspace contains 26 values per 32-float row (832 bytes of statistics)
+and six zeros per row. K201 uses slot 25 for Norm at 5248 and publishes
+the local CUBE rows at 70592 and scales at 71616. HC QA orchestration
+fills the unused half of each 128-byte row with zeros and the two unused
+scale bytes per row with 127. It leaves Engram's input prefix untouched.
+
+K1 writes 768 bytes of coefficients at 48832 from slots 0–24 before
+reusing the entire 1024-byte statistics buffer for QA. For each of 40
+chunks, rank zero gathers all 80 FP32 shards, adds them in ascending rank
+order across four PEs and broadcasts the result. K1 then converts the
+projection to 20480 bytes of BF16 QA at 49600. The frame remains live
+through the last consumers of residual, Norm, QA and coefficients.
+Temporary storage occupies 126976 bytes starting at 88064.
 The resident MLA graph reserves the frame in its local workspace. K229
 reads the exact Norm shard, which remains available for post-Run checks.
 The standalone HC QA program retains its named observation views.

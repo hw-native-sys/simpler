@@ -22,7 +22,7 @@
 
 namespace dsv41::c1 {
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct History {
     const Tensor &pool, &main_pages;
@@ -34,11 +34,11 @@ struct History {
 
 // The group history belongs to one entry. Ordered and canonical memberships remain distinct.
 inline void define_group(
-    std::map<uint32_t, std::vector<wse::GroupEndpoint>> &groups, uint32_t id, std::vector<wse::GroupEndpoint> members,
+    std::map<uint32_t, std::vector<wse::GroupMember>> &groups, uint32_t id, std::vector<wse::GroupMember> members,
     bool canonical
 ) {
     auto key = [](const auto &e) {
-        return std::make_tuple(e.device_id, e.core_id, e.pe_id);
+        return std::make_tuple(e.core_id, e.pe_id);
     };
     if (canonical)
         std::sort(members.begin(), members.end(), [&](const auto &a, const auto &b) {
@@ -52,7 +52,7 @@ inline void define_group(
                                      }
                                  ))
         return;
-    rt_define_wse_domain_group(id, members);
+    rt_define_wse_group(id, members);
     if (rt_is_fatal()) throw std::runtime_error("C1 group declaration failed");
     groups[id] = std::move(members);
 }
@@ -126,8 +126,8 @@ void partition_columns(const StageColumns &parents, const StageBudget (&budgets)
         Tensor view;
         columns.at({s.weight, s.core}).take(view, s.size);
         if (std::string_view(s.stage) == "combine" &&
-            view.buffer.addr + view.start_offset - rt_wse_local_sram(s.core).base + view.nbytes() > (1u << 27))
-            throw std::invalid_argument("Combine notification exceeds 27 bits");
+            view.buffer.addr + view.start_offset - rt_wse_local_sram(s.core).base + view.nbytes() > (1ull << 32))
+            throw std::invalid_argument("Combine notification exceeds the 32-bit notification field");
         bind(s, view);
     }
     for (const auto &[key, column] : columns)

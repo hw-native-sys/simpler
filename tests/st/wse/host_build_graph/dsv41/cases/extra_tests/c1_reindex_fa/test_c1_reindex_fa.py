@@ -63,7 +63,7 @@ def test_c1_reindex_fa(case, remap, tmp_path, st_platform, st_device_ids, monkey
     inputs = reindex_golden.make_inputs(case)
     args = split_scan_inputs(inputs, shift_pages=case == "history_128k")
     if remap:
-        args["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        args["core_ids"] = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), physical_core_id(0))
     logical = reindex_golden.logical_inputs(inputs)
     ids = [ordered_ids(scores, coordinates, 512) for scores, coordinates in reindex_golden.compute_scores(logical)]
     expected_headers = headers(ids, 512).view("<i4").reshape(8, 513)

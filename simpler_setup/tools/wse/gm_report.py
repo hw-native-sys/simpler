@@ -139,7 +139,7 @@ def summarize(capture, annotations):
                 if target not in domains or device not in domains[target]["mapped_device_ids"]:
                     raise ValueError(f"Device {device} accessed unmapped GM {target}")
             elif access["memory"] == "local":
-                target = (access.get("source_device_id", device), _integer(access, "core_id"))
+                target = (device, _integer(access, "core_id"))
             else:
                 continue
             core, pe = access.get("issuer_core_id"), access.get("pe_id")

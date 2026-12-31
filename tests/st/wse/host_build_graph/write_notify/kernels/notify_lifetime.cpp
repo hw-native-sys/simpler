@@ -37,7 +37,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         CoreTaskArgs send;
         send.add_input(work);
         send.add_output(args.tensor(i + 1).ref());
-        const auto sent = rt_submit_wse_comm_task(send, {.pe = i}).task_id();
+        const auto sent = rt_submit_wse_task(0, send, {.placement = {{0, {i}}}}).task_id();
         if (mode & (1u << i)) ordered[count++] = sent;
     }
     CoreTaskArgs replace, result;

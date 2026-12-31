@@ -121,7 +121,7 @@ def test_draft_attention(tmp_path, st_platform, st_device_ids, monkeypatch):
         for layer, n in enumerate((4, 1, 8)):
             cores = list(DEFAULT_CORE_IDS)
             if layer == 0:
-                cores[0], cores[20] = 143, 142
+                cores[0], cores[20] = cores[20], cores[0]
             params = make_params(layer)
             expected = reference(x, pre, c, n, params)
             folder = tmp_path / f"layer{layer}"
@@ -195,7 +195,7 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
     dense = tuple(placement[interleaved_owner(i)] for i in range(80))
     kv = tuple(placement[interleaved_owner(i)] for i in range(80, 120))
     groups = {
-        201: (1, dense, 1),
+        201: (1, dense, 2),  # Retire the preceding launch and publish the counter reset.
         229: (4, placement, 2),
         18: (7, kv, 1),
         1: (1, dense, 1),
@@ -446,7 +446,8 @@ def test_draft_moe(st_platform, st_device_ids, tmp_path, monkeypatch):
     swapped = list(DEFAULT_CORE_IDS)
     swapped[0], swapped[30] = swapped[30], swapped[0]
     spare = list(DEFAULT_CORE_IDS)
-    spare[0], spare[30] = 142, 143
+    spare[0], spare[119] = spare[119], spare[0]
+    spare[30], spare[89] = spare[89], spare[30]
     cases = [({}, 8, None), (mixed, 4, None), (mixed, 4, swapped), (mixed, 4, spare), (empty, 0, None)]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()

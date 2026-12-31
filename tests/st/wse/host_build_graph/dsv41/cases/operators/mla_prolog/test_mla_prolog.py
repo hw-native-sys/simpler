@@ -119,12 +119,12 @@ def _same_outputs(first, second):
 
 
 def test_fixed_compact_receivers(tmp_path, monkeypatch, st_platform, st_device_ids):
-    """K134 moves to core 143. The fixed K216 and K221 receivers stay on their original cores."""
+    """K134 moves to core 113. The fixed K216 and K221 receivers stay on their original cores."""
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     inputs = golden.make_inputs("compensated_component_chain")
     query = ((0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17),) * 4
     kv = ((21, 22, 24, 25, 27, 28, 26, 29, 20, 23),) * 4
-    receivers = [36 * region + j for region in range(4) for j in range(30) if j % 3 != 2]
+    receivers = [30 * region + j for region in range(4) for j in range(30) if j % 3 != 2]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         for remapped in (False, True):

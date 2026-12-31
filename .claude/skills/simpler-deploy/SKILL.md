@@ -51,7 +51,7 @@ the indicated step on failure and repeat every affected downstream check.
 | 4. Implement | From the approved design and both tables build one deployment. For each removed task or embedded operation identify its former bytes, new delivery path and completion edge. Delete dead interfaces throughout the call chain. | Restore any lost behavior through steps 2–3. |
 | 5. Exercise | Run the [acceptance matrix](references/deployment.md#acceptance-matrix) on independent operators, real resident chains, full layers and affected callers in that order. Use actual submissions for validation. | Fix selection leaks at test ownership, discrepancies at their first failing stage. Rerun the matrix. |
 
-For local L3 WSEsim HBG with fixed SRAM, read the
+For local L2 WSEsim HBG with fixed SRAM, read the
 [SRAM initialization guide](references/sram-initialization.md) before planning
 storage. Apply these boundaries to standalone and composed calls.
 
@@ -159,8 +159,8 @@ or implicit alternate algorithms. A compound failure must stay visible.
 
 For a single-submit target, each operator, composite or layer must issue **one L3
 Run and one NEXT_LEVEL computation node**, with exactly one Chip dispatch per
-participating Device. For four Devices the synchronous counts are one root
-submission, one grouped node, four dispatches and one final wait. Async
+participating Device (or one direct L2 dispatch on a single Device). For N Devices in a grouped L3 submission, the synchronous counts are one root
+submission, one grouped node, N dispatches and one final wait. Async
 callers may own the final wait. Keep all runtime stages, children and payload transfers
 in that graph. Count static H2D separately. No intermediate Host wait, intermediate readback for
 resubmission, or fallback to staged execution. Record independent external

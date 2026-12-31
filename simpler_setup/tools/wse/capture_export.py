@@ -41,7 +41,6 @@ def _native_trace(capture):
     events = _physical_tracks({1}, cores, pes, lanes, {1: executor_cores})
     events[0]["args"]["name"] = "WSE observations"
     earliest = [s["begin_ns"] for s in scopes]
-    earliest.extend(s["begin_ns"] for s in capture.get("local_copies", ()))
     earliest.extend(r["monotonic_ns"] for r in capture["accesses"] if r["actor"] != "pe")
     if capture.get("runtime_accesses"):
         earliest.append(capture["runtime_accesses"][0]["monotonic_ns"])
@@ -58,8 +57,6 @@ def _native_trace(capture):
                 target[side + "_core"] = operand["core_id"]
             else:
                 target["src_gm_domain_id"] = operand["gm_domain_id"]
-            if "source_device_id" in operand:
-                target[side + "_device_id"] = operand["source_device_id"]
             target[side + "_offset"] = operand["offset"]
             target[side + "_stride_bytes"] = operand["stride_bytes"]
         if "read" not in operands and capture.get("mode") == "remote":
@@ -190,7 +187,7 @@ def export_capture(directory, *, memory, sync, chip_level):
     if not (memory or sync or chip_level):
         return
     if (memory or sync) and whole_run.is_large_capture(directory):
-        with whole_run.summary_for_export(directory, chip_level=chip_level) as capture:
+        with whole_run.summary_for_export(directory) as capture:
             return _export(directory, capture, memory, sync, chip_level)
     capture = _read(memory_capture.convert(directory)) if memory or sync else None
     return _export(directory, capture, memory, sync, chip_level)

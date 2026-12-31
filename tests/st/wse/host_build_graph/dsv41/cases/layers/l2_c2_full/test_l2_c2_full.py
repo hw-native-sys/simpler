@@ -88,7 +88,7 @@ def _check_full_entry(binding, root, inputs, placement, remap):
     # The remapped request has eight remote page readers. A full Top-512 uses four FA lanes per half.
     count = 200 if large else 96 if remap else 94
     scan = (2422 if large else 2063) + int(remap or placement.start == 1023)
-    assert (root.tensor_count(), root.scalar_count()) == (scan + count + 104 * engram + 2 * remap, 0)
+    assert (root.tensor_count(), root.scalar_count()) == (scan + count + 104 * engram, 0)
     pages = scan - (32 if large else 8)
     assert validate(root, count) == binding.roots
     # Model columns are read-only. Every workspace has its own writable allocation.
@@ -96,7 +96,7 @@ def _check_full_entry(binding, root, inputs, placement, remap):
         assert root.tag(80 + i) == TensorArgType.INOUT
         assert root.tag(1521 + i) == TensorArgType.INPUT
         assert root.tensor(80 + i).buffer.identity != root.tensor(1521 + i).buffer.identity
-    # K216 keeps its original physical destination. Remapped K134 receives bytes on Core 143.
+    # K216 keeps its original physical destination. Remapped K134 receives bytes on Core 113.
     meta = scan - (32 if large else 8) - 176
     assert meta == (2214 if large else 1879) + int(remap or placement.start == 1023)
     for first, scalar, shape, size, align, tag in (
@@ -118,12 +118,10 @@ def _check_full_entry(binding, root, inputs, placement, remap):
                 validate(_replace_tensor(root, first, typed), count)
     if remap:
         memory = binding.worker.device_memory()
-        for slot, core in ((200, 0), (meta, 143), (meta + 80, 143), (2160, 143)):
+        for slot, core in ((200, 0), (meta, 113), (meta + 80, 113)):
             home = memory.get_base_addr(coreid=core)
             start, length = native_span(root.tensor(slot))
             assert 0 <= start - home.base <= home.nbytes - length
-        assert root.tag(2160) == TensorArgType.INOUT and root.tag(2161) == TensorArgType.INPUT
-        assert root.tensor(2160).buffer.identity != root.tensor(2161).buffer.identity
     with pytest.raises(ValueError, match="pool"):
         validate(_replace_tensor(root, 360, root.tensor(401)), count)
     with pytest.raises(ValueError, match="Scan"):
@@ -150,11 +148,11 @@ def fields(binding, expected):
 
 
 def _roles(binding, inputs, placement, remap):
-    dense = tuple(36 * (r % 4) + r // 4 for r in range(80))
+    dense = tuple(30 * (r % 4) + r // 4 for r in range(80))
     cores = tuple(physical_core_id(o) for o in range(CORES))
     q = (0, 3, 6, 9, 12, 15, 18, 8, 1, 4, 7, 10, 13, 16, 19, 17)
     kv = (21, 22, 24, 25, 27, 28, 26, 29, 20, 23)
-    query = tuple(36 * r + c for c in q for r in range(4))
+    query = tuple(30 * r + c for c in q for r in range(4))
     post = binding.stages["index"]["scan_q"]
     receivers = tuple(
         core
@@ -166,13 +164,13 @@ def _roles(binding, inputs, placement, remap):
     orders = {
         201: dense,
         229: cores,
-        18: tuple(36 * r + c for c in kv for r in range(4)),
-        20: tuple(36 * r + c for r in range(4) for c in kv[:8]),
+        18: tuple(30 * r + c for c in kv for r in range(4)),
+        20: tuple(30 * r + c for r in range(4) for c in kv[:8]),
         61: dense,
         131: dense,
         1: dense,
         14: dense,
-        226: tuple(36 * r + c for r in range(4) for c in (*q, 2, 5, 11, 14)),
+        226: tuple(30 * r + c for r in range(4) for c in (*q, 2, 5, 11, 14)),
         17: query,
         "qb": query,
         216: cores,
@@ -181,7 +179,7 @@ def _roles(binding, inputs, placement, remap):
         132: tuple(range(8)),
         138: tuple(c for row in placement.sites for _, c in row),
         134: tuple(physical_core_id(o) for group in FA_GROUPS for o in group),
-        26: tuple(36 * r + c for r in range(4) for c in q),
+        26: tuple(30 * r + c for r in range(4) for c in q),
         101: dense,
         234: dense,
         238: expert_owners(),
@@ -189,18 +187,18 @@ def _roles(binding, inputs, placement, remap):
     }
     if inputs.engram is not None:
         orders[104] = dense
-    # Core 143 takes the first Scan, FA and Gate role. The last blocks are pure senders.
+    # Core 113 takes the first Scan, FA and Gate role (swapped with Core 113's idle Scan/Gate role on Core 0).
     if remap:
-        orders[134] = (143, *orders[134][1:], 0)
-        orders[26] = (*orders[26], 143)
-        orders[238] = (143, *orders[238][1:], 0)
+        orders[134] = (113, *orders[134][1:], 0)
+        orders[26] = (*orders[26], 113)
+        orders[238] = tuple(113 if c == 0 else 0 if c == 113 else c for c in orders[238])
     groups = {}
 
     def add(kernel, group, rounds, members=None):
         groups[kernel, group] = (_members(binding.device_ids, orders[kernel] if members is None else members), rounds)
 
     for k, g, n in (
-        (201, 3, 1),
+        (201, 3, 2),
         (1, 3, 1),
         (229, 4, 2),
         (18, 7, 1),
@@ -219,7 +217,7 @@ def _roles(binding, inputs, placement, remap):
     # The pure sender participates in the task but stays outside the compute group.
     add(134, 2, 1, orders[134][:80])
     add(238, 4, 12, orders[238][:120])
-    add(238, 5, 3, (143, *dense[1:]) if remap else dense)
+    add(238, 5, 3, dense)
     if 104 in orders:
         add(104, 3, 3)
     long_context = inputs.options["index_start"] != 1
@@ -418,7 +416,7 @@ def run_case(case, work, *, platform, device_id, chip_level=0, publish_delay_ite
     config.output_prefix = str(prefix)
     built = program.build_full(build_dir=work / "build", with_engram=inputs.engram is not None)
     cores = tuple(physical_core_id(o) for o in range(CORES))
-    remapped = (143, *cores[1:])
+    remapped = (113, *cores[1:113], 0, *cores[114:])
     placements = dict(q=remapped, attention=remapped, gate=remapped) if remap else None
     placement, _, _ = program.plan_layout(vars(inputs), placements)
     with Worker(WorkerSpec(2, device_id=device_id), platform=platform, runtime="host_build_graph") as worker:

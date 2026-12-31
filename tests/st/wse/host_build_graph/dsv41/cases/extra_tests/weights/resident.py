@@ -148,11 +148,11 @@ def _check_reduction(worker, deployment):
     for r, ws in enumerate(deployment.allocations):
         assert ws.nbytes == 17408 + 1024 * (r == home)
         assert ws.core == deployment.inputs[r].core
-        raw = read(worker, ws.slice(64, 644), "u1", (644,))
+        raw = read(worker, ws.slice(64, 324), "u1", (324,))
         assert struct.unpack_from("<I", raw)[0] == order.index(r)
         for i, rank in enumerate(order):
             peer = deployment.inputs[rank]
-            assert struct.unpack_from("<II", raw, 4 + i * 8) == (peer.device_id, peer.core)
+            assert struct.unpack_from("<I", raw, 4 + i * 4) == (peer.core,)
     owner = deployment.allocations[home]
     assert deployment.weight.core == owner.core
     total = read(worker, owner.slice(17408, 1024), "u1", (1024,))

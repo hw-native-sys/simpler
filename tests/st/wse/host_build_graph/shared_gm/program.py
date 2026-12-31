@@ -8,7 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Prepare complete page operands; bind one explicit grant in a single root."""
 
-import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +15,6 @@ from pathlib import Path
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
-from simpler_setup import environment
 from tests.st.wse.host_build_graph.scene_helpers import build_callable
 
 PAGE_BYTES = os.sysconf("SC_PAGE_SIZE")
@@ -62,8 +60,7 @@ def prepare(worker, inputs, devices):
         worker.copy_to(output, host)
     finally:
         worker.release_buffer(host)
-    config = json.loads((environment.PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())
-    return Binding(source, output, observation, devices[1] // config["hardware"]["devices_per_gm_domain"], 2 * page)
+    return Binding(source, output, observation, devices[1], 2 * page)
 
 
 def arguments(binding, alias, mode, *, words=PAGE_WORDS):

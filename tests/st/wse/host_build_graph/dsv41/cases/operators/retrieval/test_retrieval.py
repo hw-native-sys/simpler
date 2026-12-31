@@ -55,12 +55,12 @@ def _scan_inputs(case, variant):
     inputs = samples.make_inputs(case)
     if variant == "remapped":
         inputs["core_ids"] = tuple(
-            region * REGION_CORES + (REGION_CORES - 1 - 5 * index) % REGION_CORES
+            region * REGION_CORES + (REGION_CORES - 1 - 7 * index) % REGION_CORES
             for region in range(RETICLES)
             for index in range(LOGICAL_OWNERS_PER_REGION)
         )
     if variant == "delivery":
-        inputs["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        inputs["core_ids"] = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)
         inputs["candidate_offset"] = 6 << 20
     return inputs
 
@@ -156,7 +156,7 @@ def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
     monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
     inputs = samples.make_inputs(case, ratio=2)
     if variant == "remapped":
-        inputs["core_ids"] = (143, *(physical_core_id(owner) for owner in range(1, CORES)))
+        inputs["core_ids"] = (119, *(physical_core_id(owner) for owner in range(1, CORES - 1)), 0)
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         if variant == "bound-cache":
@@ -192,104 +192,6 @@ def test_c2_retrieval(case, variant, tmp_path, st_platform, st_device_ids, monke
                 assert scan.outputs["split_k"] is inputs["index_cache"]["split_k"]
         finally:
             scan.batch.close()
-
-
-def test_c2_external_fa_receiver(tmp_path, st_platform, st_device_ids, monkeypatch):
-    """Verify C2 FA publication when a receiver Core lies outside the 120 Scan Cores."""
-    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    inputs = samples.make_inputs("fixed_batch", ratio=2)
-    scan_cores = tuple(range(CORES))
-    ext_core = 128
-    inputs["core_ids"] = scan_cores
-    orig_fa_sites = program._fa_sites
-
-    def remapped_fa_sites(plan):
-        sites = orig_fa_sites(plan)
-        moved = {}
-        for site, fa in sites.items():
-            moved[(0, ext_core) if fa == (0, 0, 1) else site] = fa
-        return moved
-
-    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
-        worker.init()
-        with patch.object(program, "_fa_sites", side_effect=remapped_fa_sites):
-            scan = program.prepare(worker, inputs, mode=RetrievalMode.C2)
-        handle = None
-        try:
-            ext_ep = scan.outputs["selection_fa"][0, 0, 1]
-            assert ext_ep.core == ext_core and ext_core not in scan_cores
-            assert ext_ep.device_id == st_device_ids[0]
-            handle = worker.register(program.build_program(scan, tmp_path / "build"))
-            previous = None
-            with patch.object(worker, "copy_to", side_effect=AssertionError("Scan replay uploaded SRAM")):
-                for _ in range(2):
-                    scan.batch.wait(program.launch(worker, handle, scan, CallConfig()), timeout=300)
-                    views = check_retrieval(worker, scan, golden.C2_REFERENCE, inputs)
-                    check_scan_headers(worker, scan, views)
-                    assert golden.verify_scan_sources(worker, scan) > 0
-                    if previous is not None:
-                        for name, rows in views.items():
-                            for owner, row in rows.items():
-                                np.testing.assert_array_equal(row, previous[name][owner])
-                    previous = views
-        finally:
-            try:
-                scan.batch.close()
-            finally:
-                if handle is not None and scan.batch._state == "closed":
-                    worker.unregister(handle)
-
-
-def test_c2_external_cache_and_fa_overlap(tmp_path, st_platform, st_device_ids, monkeypatch):
-    """Verify C2 retrieval when an external Core acts as both Cache Server and FA Receiver."""
-    monkeypatch.setenv("DSV41_FIXTURES", str(tmp_path / "fixtures"))
-    base = samples.make_inputs("fixed_batch", ratio=2)
-    scan_cores = tuple(range(8, 8 + CORES))
-    base["core_ids"] = scan_cores
-    orig_fa_sites = program._fa_sites
-
-    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
-        worker.init()
-        inputs = bound_scan_inputs(worker, base, st_device_ids)
-        cache_cores = sorted({ep.core for ep in inputs["index_cache"]["split_k"]["endpoints"].values()})
-        assert len(cache_cores) == 8 and set(cache_cores).isdisjoint(scan_cores)
-        overlap_core = cache_cores[0]
-
-        def remapped_fa_sites(plan):
-            sites = orig_fa_sites(plan)
-            moved = {}
-            for site, fa in sites.items():
-                moved[(0, overlap_core) if fa == (0, 0, 1) else site] = fa
-            return moved
-
-        with patch.object(program, "_fa_sites", side_effect=remapped_fa_sites):
-            scan = program.prepare(worker, inputs, mode=RetrievalMode.C2)
-        handle = None
-        try:
-            assert len(scan.arenas) == CORES
-            assert scan.outputs["selection_fa"][0, 0, 1].core == overlap_core
-            handle = worker.register(program.build_program(scan, tmp_path / "build"))
-            previous = None
-            with patch.object(worker, "copy_to", side_effect=AssertionError("Scan replay uploaded SRAM")):
-                for _ in range(2):
-                    scan.batch.wait(program.launch(worker, handle, scan, CallConfig()), timeout=300)
-                    views = check_retrieval(worker, scan, golden.C2_REFERENCE, inputs)
-                    check_scan_headers(worker, scan, views)
-                    assert golden.verify_scan_sources(worker, scan) > 0
-                    if previous is not None:
-                        for name, rows in views.items():
-                            for owner, row in rows.items():
-                                np.testing.assert_array_equal(row, previous[name][owner])
-                    previous = views
-        finally:
-            try:
-                scan.batch.close()
-            finally:
-                if handle is not None and scan.batch._state == "closed":
-                    worker.unregister(handle)
-
-
-# ── Resource Planning ─────────────────
 
 
 @pytest.mark.parametrize("start", [8, 131064])

@@ -43,7 +43,7 @@ pytestmark = [
 
 
 def _root(binding, name, rank):
-    core = 36 * (rank % 4) + rank // 4
+    core = 30 * (rank % 4) + rank // 4
     slot = 30 * (rank % 4) + rank // 4 if name in ("layer_workspace", "ModelWeights") else rank
     return tensor_endpoint(
         binding.roots[name][slot], binding.worker.device_memory(), child=0, core=core, device_id=binding.device_ids[0]
@@ -65,9 +65,9 @@ def _check_tables(binding):
     def table(raw, offset, members, local, kind):
         assert struct.unpack_from("<I", raw, offset)[0] == local
         for i, r in enumerate(members):
-            assert struct.unpack_from("<II", raw, offset + 4 + 8 * i) == (work[r].device_id, work[r].core)
+            assert struct.unpack_from("<I", raw, offset + 4 + 4 * i) == (work[r].core,)
             src, n, dst, m, scratch, size, notify, count = struct.unpack_from(
-                "<8I", raw, offset + 4 + 8 * len(members) + 32 * i
+                "<8I", raw, offset + 4 + 4 * len(members) + 32 * i
             )
             base = bases[r]
             if kind == "statistics":
@@ -90,10 +90,10 @@ def _check_tables(binding):
         assert raw[:64] == b"\x01" + bytes(63)
         table(raw, 64, range(80), rank, "statistics")
         if rank < 4:
-            table(raw, 3268, range(4), rank, "lookup")
+            table(raw, 2948, range(4), rank, "lookup")
         else:
-            assert raw[3268:3432] == bytes(164)
-        table(raw, 3432, range(rank % 4, 80, 4), rank // 4, "broadcast")
+            assert raw[2948:3096] == bytes(148)
+        table(raw, 3096, range(rank % 4, 80, 4), rank // 4, "broadcast")
         assert raw[4236:4400] == bytes(164)
 
 
@@ -226,7 +226,9 @@ def test_whole_operator(worker, case, tmp_path, st_platform):
         owners = (*range(1, CORES), 0) if case == "remapped" else None
         placement = None
         if owners is not None:
-            placement = tuple(143 if i == 30 else physical_core_id(i) for i in range(CORES))
+            placement = list(physical_core_id(i) for i in range(CORES))
+            placement[30], placement[119] = placement[119], placement[30]
+            placement = tuple(placement)
         binding = deploy(worker, inputs, case=case, owners=owners, placement=placement)
         if not binding.all_masked:
             handle = worker.register(engram.build(st_platform, build_dir=tmp_path))
@@ -249,7 +251,7 @@ def test_whole_operator(worker, case, tmp_path, st_platform):
             }
             if case == "remapped":
                 cores = tuple(placement[interleaved_owner(owner)] for owner in owners[:80])
-                assert tuple(y.core for y in binding.outputs["y"]) == cores and 143 in cores
+                assert tuple(y.core for y in binding.outputs["y"]) == cores and 119 in cores
             if not binding.all_masked:
                 quiet = engram.deploy(worker, inputs, owners=owners, placement=placement, lookup_outputs=False)
                 try:

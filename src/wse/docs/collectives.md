@@ -1,9 +1,9 @@
-# WSE collectives within a GM domain
+# WSE collectives on one Device
 
 Plan capacities at compile time. During Host orchestration, write each Core's group
 and buffer records to its local SRAM before submitting the task. The kernel reads
 these records by const reference. Each rank binds one application
-SRAM window. Group ranks select distinct (Device, Core) pairs. Offsets and lengths
+SRAM window. Group ranks select distinct Cores on the executing Device. Offsets and lengths
 are bytes relative to the owning Core's window. Rank 0 is the root for rooted
 operations. All ranks agree on member order. Each AllToAllV rank supplies its own arguments. The other operations share a resource table.
 
@@ -71,38 +71,23 @@ Each slot has a single receiver. Independent operations need disjoint slots.
 
 All ten primitives take a [`wse::CollectiveGroup<N>`](../platform/include/wse/collective_group.h).
 Each Core has one logical rank. The Host stores the local rank and the same
-ordered array of distinct `{device_id, core_id}` pairs in each Core's SRAM.
+ordered array of distinct `CollectiveMember{core_id}` entries in each Core's SRAM.
 The array order determines buffer indices, roots and AllToAllV destinations.
 No synchronization Group ID or registration is required.
 
 One thread issues the collective for its Core. The operator must order local
 producers before that call and local consumers after it. The group itself
 does not elect a thread. WO Input gathers eight heads per group. HC FFN
-combines all eight rows in one 80-Core AllReduce across four Devices.
+combines all eight rows in one 80-Core AllReduce on the executing Device.
 These operators retain the original input synchronization separately.
 
-## Device membership
+## Core membership
 
-Bind local SRAM windows as tensor operands. For cross-Device operations,
-list the remote Cores needed by this launch once per child. For example,
-given an ordered group spanning Devices 4 and 6 in the same GM domain,
-
-```cpp
-for (const auto &member : group.members)
-    if (member.device_id != rt_wse_device_id())
-        launch.collective_peers.push_back(member);
-```
-
-The runtime uses this list to publish remote SRAM windows. Rank order comes
-from the group in SRAM. Submit the children together. Bind each local application window as a tensor and
-keep all sources live through completion. Initialize counters and targets before any child
-can send. Each process resolves the physical Device and Core to its own mapping
-and adds the corresponding rank's byte offset. DMA writes the payload to peer
-SRAM and updates the receiving Core's counter. See the
-[interleaved four-Device test](../../../tests/st/wse/host_build_graph/collective/domain.cpp).
-
-The default profile has one Device per GM domain. Use a shared-domain profile
-for multiple Devices. A foreign GM read grant does not extend this scope.
+Bind local SRAM windows as tensor operands. Rank order comes from the group
+in SRAM. Keep all sources live through completion and initialize counters and
+targets before any Core can send. Each Core resolves each rank's `core_id` to
+its local SRAM mapping and adds the corresponding rank's byte offset. DMA
+writes the payload to peer Core SRAM and updates the receiving Core's counter.
 
 ## Primitive operands
 
@@ -122,7 +107,7 @@ table contains only addresses and capacities. The function selects the operation
 
 The kernel uses PTO TileOps for local SRAM work. For example, Broadcast
 copies the root input to its own output with `TLOAD` and `TSTORE`. The root
-and intermediate ranks then send from their outputs with `dma_submit`.
+and intermediate ranks then send from their outputs with `dma_copy_sync`.
 A non-root rank waits for its parent's bytes before forwarding.
 
 Reduce, ReduceScatter and AllReduce wait for incoming bytes, load the local
@@ -220,7 +205,7 @@ after 15 seconds and leaves the event claimed until Run teardown.
 The [teaching kernels](../../../examples/wse/host_build_graph/sa_collectives/kernels/collectives.cpp)
 use two ordinary SPMD tasks with one PE per Core. In the
 [setup task](../../../examples/wse/host_build_graph/sa_collectives/kernels/setup.cpp),
-each receiver initializes its own keys. The communication task depends
+each receiver initializes its own keys. The collective kernel depends
 on setup and needs no Group or synchronized start. Each sender stores a
 4,096-byte FP32 tile in its own slot in the receiver's SRAM. Core 2 waits
 for 8,192 bytes from the two producers. In ReduceSum only the root waits
@@ -242,8 +227,7 @@ which publishes 4,096 bytes on completion. Only Core 2 subscribes. Its
 
 ```cpp
 // Core 0 uses <wse/dma.h>. The DMA credits each completed copy.
-auto ticket = wse::dma_submit(args, {dst, src, 1, bytes, 0, 0, key});
-wse::dma_wait_source(args, ticket);
+wse::dma_copy_sync(args, {dst, src, 1, bytes, 0, 0, key});
 
 // Core 1 uses <wse/tstore_with_notify.h> and its own slot on Core 2.
 wse::tstore_publish(args, target, tile, key);
@@ -277,12 +261,11 @@ The key identifies the receiving Core's SA counter. The engine checks
 the owner and reserves the payload bytes before accepting the request.
 Pending DMA prevents a reset and counts toward the uint32 limit.
 Only bytes already copied count toward the wait. Publishing the same
-DMA bytes again would double count them. The sender must still consume
-its source ticket.
+DMA bytes again would double count them. `dma_copy_sync` consumes the source ticket before returning.
 
 A [raw DMA counter](sram.md#write-with-notify-and-receiver-subscriptions)
 uses a word in the destination SRAM and a `dma_wait_notify` wait.
-Use that path for transfers across Devices. SA keys belong to one Device Run.
+Use that path for transfers between Cores on the Device. SA keys belong to one Device Run.
 
 Run the examples from the repository root after building `wsesim`.
 
@@ -345,7 +328,7 @@ identical offsets on Cores 1, 3, 5, 7, 9, 11, 13 and 15 in rank order.
 ```cpp
 AllReduceTable table{};
 for (unsigned r = 0; r < 8; ++r) {
-    table.group.members[r] = {rt_wse_device_id(), 2 * r + 1};
+    table.group.members[r] = {2 * r + 1};
     table.buffers[r] = {SRC_OFFSET, INPUT_BYTES, DST_OFFSET, OUTPUT_BYTES,
                         SCRATCH_OFFSET, SCRATCH_BYTES, NOTIFY_OFFSET, COUNTER_COUNT};
 }
@@ -381,7 +364,7 @@ void reduce_core(int64_t *args, uint64_t base) {
 
 The [test orchestration](../../../tests/st/wse/host_build_graph/collective/layout.h)
 also prepares subgroup records, sparse layouts and per-rank AllToAllV descriptors.
-The [managed DMA handoff test](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
+The [synchronous send and AllToAllV test](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
 uses a graph-allocated scratch tensor. The Host stores relative offsets in SRAM.
 Once the graph has assigned the tensor address, the kernel adds its offset to
 the destination and notification fields in a local copy.

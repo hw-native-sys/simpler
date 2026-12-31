@@ -86,7 +86,7 @@ def build(platform="wsesim", *, build_dir):
 
 # ── Resource Planning ─────────────────
 
-_LAYER_CORES = tuple(36 * (r % 4) + r // 4 for r in range(80))
+_LAYER_CORES = tuple(30 * (r % 4) + r // 4 for r in range(80))
 
 
 def engram_plan(inputs, *, resident=False):

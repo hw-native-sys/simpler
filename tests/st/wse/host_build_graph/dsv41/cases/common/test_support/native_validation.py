@@ -107,8 +107,7 @@ def tensor_endpoint(tensor, memory, *, child, core, device_id, allow_global=Fals
     if not isinstance(tensor, Tensor):
         raise TypeError("resident field must be an ordinary Tensor")
     window = memory.get_base_addr(coreid=core)
-    declared = memory.get_base_addr(coreid=core, deviceid=device_id)
-    if window.identity != declared.identity or window.base != declared.base:
+    if memory._worker._config.get("device_id", 0) != device_id:
         raise ValueError("resident physical Device differs from the selected Device")
     address, extent = native_span(tensor)
     relative = address - window.base

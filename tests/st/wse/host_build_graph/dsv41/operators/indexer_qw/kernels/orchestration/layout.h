@@ -27,7 +27,7 @@ struct IndexInputs {
     bool independent = false;
     std::array<unsigned, 120> placement;
     std::array<unsigned, 64> query_owner;
-    unsigned physical(unsigned o) const { return independent ? placement[o] : 36 * (o / 30) + o % 30; }
+    unsigned physical(unsigned o) const { return independent ? placement[o] : 30 * (o / 30) + o % 30; }
     unsigned model_start() const { return independent ? 0 : 4096; }
     unsigned w_owner = 0;
     std::array<Tensor, 120> sine, cosine;
@@ -40,8 +40,8 @@ struct IndexInputs {
     std::array<unsigned, 120> rank, token, receivers;
     unsigned count;
 };
-inline unsigned core(unsigned o) { return 36 * (o / 30) + o % 30; }
-inline unsigned owner(unsigned k) { return 30 * (k / 36) + k % 36; }
+inline unsigned core(unsigned o) { return 30 * (o / 30) + o % 30; }
+inline unsigned owner(unsigned k) { return 30 * (k / 30) + k % 30; }
 inline unsigned projection_bytes(const IndexInputs &f, unsigned o) {
     return (o % 30 < 20 ? 4096 : 0) + (f.rank[o] < 64 ? 84480 : 0);
 }

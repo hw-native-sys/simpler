@@ -12,6 +12,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.graph_dependencies import (
@@ -22,12 +23,13 @@ from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l20_l24_l25.test_l20_l24_l25 import (
     check_combine_reservation,
     check_combine_row,
+    check_shared_half,
 )
 from tests.st.wse.host_build_graph.dsv41.common.communication.tensor_transfer import Endpoint
 
 
-def _row(base, size, core=11, device=3):
-    return Endpoint(SimpleNamespace(base=base, nbytes=size), size, 0, core, device)
+def _row(base, size, core=11):
+    return Endpoint(SimpleNamespace(base=base, nbytes=size), size, 0, core, 0)
 
 
 @pytest.mark.parametrize(
@@ -38,30 +40,56 @@ def _row(base, size, core=11, device=3):
         ("shared", 2048, {"nbytes": 1024}, "extent"),
         ("pre_mix", 128, {"device_id": 2}, "physical source"),
         ("remote", 3072, {"offset": 256}, "shard or offset"),
-        ("remote", 3072, {"child": 1}, "physical source"),
     ],
 )
 def test_combine_requires_exact_physical_sources(name, size, change, diagnostic):
     base = 0x40000
     current = _row(base + size, size)
-    check_combine_row(current, base, 1, 11, 3, size)
+    check_combine_row(current, base, 1, 11, 0, size)
+    with pytest.raises(ValueError, match="resident endpoint"):
+        replace(current, child=1)
     if "offset" in change:
         wrong = _row(base + size + change["offset"], size)
     else:
         wrong = replace(current, **change)
     with pytest.raises(AssertionError, match=diagnostic):
-        check_combine_row(wrong, base, 1, 11, 3, size)
+        check_combine_row(wrong, base, 1, 11, 0, size)
+
+
+def test_shared_delivery_rejects_an_aligned_copy_outside_slot_one(monkeypatch):
+    base = 0x40000
+    frame = _row(base, 33 * 1024)
+    x = _row(0x80000, 4096)
+    data = np.zeros(frame.nbytes, dtype="u1")
+    payload = np.arange(1024, dtype="u1").reshape(8, 128)
+    record = (11, base, 32768, base + 32768, 1024, x.address.base, 4096)
+
+    def read_frame(worker, target, dtype, shape):
+        start = target.address.base - base
+        return data[start : start + target.nbytes].reshape(shape)
+
+    monkeypatch.setattr(Endpoint, "slice", lambda ep, offset, size: _row(ep.address.base + offset, size))
+    monkeypatch.setattr(check_shared_half.__module__ + ".read", read_frame)
+    data[:1024] = payload.ravel()
+    with pytest.raises(AssertionError):
+        check_shared_half(None, frame, x, record, payload)
+    data[:1024] = 0
+    data[-1024:] = payload.ravel()
+    check_shared_half(None, frame, x, record, payload)
+    for slot, wrong in ((0, 12), (3, base + 32769), (4, 512), (5, x.address.base + 4096)):
+        with pytest.raises(AssertionError):
+            check_shared_half(None, frame, x, (*record[:slot], wrong, *record[slot + 1 :]), payload)
 
 
 def test_combine_rejects_reordered_selections():
     bases = [0x40000 + 4096 * i for i in range(8)]
     selection = [_row(address, 48, i) for i, address in enumerate(bases)]
     for rank, ep in enumerate(selection):
-        check_combine_row(ep, bases[rank], 0, rank, 3, 48)
+        check_combine_row(ep, bases[rank], 0, rank, 0, 48)
     with pytest.raises(AssertionError, match="physical source"):
-        check_combine_row(selection[1], bases[0], 0, 0, 3, 48)
+        check_combine_row(selection[1], bases[0], 0, 0, 0, 48)
     with pytest.raises(AssertionError, match="shard or offset"):
-        check_combine_row(selection[0], bases[0], 1, 0, 3, 48)
+        check_combine_row(selection[0], bases[0], 1, 0, 0, 48)
 
 
 @pytest.mark.parametrize("layers", [1, 3])

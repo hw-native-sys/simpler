@@ -35,13 +35,6 @@ rt_wse_tensor(uint32_t core, const TensorCreateInfo &info, DepMode mode = DepMod
     return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info, mode);
 }
 
-// One input and one destination view, plus optional control dependencies.
-static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args, const WseCommSpec &spec = {}) {
-    auto *ctx = current_orch_context();
-    if (ctx->ops->is_fatal(ctx)) return {};
-    return static_cast<const WseOrchOps *>(ctx->ops)->submit_comm(ctx, args, spec);
-}
-
 // Resolve a contiguous GM range in the address space of the Device executing this orchestration.
 static inline simpler::hbg::Tensor
 rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {
@@ -49,35 +42,23 @@ rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->global_tensor(ctx, domain_id, byte_offset, shape, ndims, dtype);
 }
-// Bind only an aligned application synchronization word in this Device's native domain.
-static inline uint64_t rt_wse_kernel_sync_address(uint32_t device, uint64_t byte_offset, uint32_t word_bytes = 4) {
+// Bind only an aligned application synchronization word on this Device.
+static inline uint64_t rt_wse_kernel_sync_address(uint64_t byte_offset, uint32_t word_bytes = 4) {
     auto *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) return 0;
-    return static_cast<const WseOrchOps *>(ctx->ops)->kernel_sync_address(ctx, device, byte_offset, word_bytes);
+    return static_cast<const WseOrchOps *>(ctx->ops)->kernel_sync_address(ctx, byte_offset, word_bytes);
 }
 static inline uint32_t rt_wse_device_id() {
     return static_cast<const WseOrchOps *>(current_orch_context()->ops)->device_id;
 }
-// The local Device's application windows precede peer mappings in physical Core order.
 static inline wse::MemoryWindow rt_wse_local_sram(uint32_t core) {
     const auto *ops = static_cast<const WseOrchOps *>(current_orch_context()->ops);
     if (!ops->sram || core >= ops->sram->size()) throw std::out_of_range("Missing local SRAM window");
     const auto &window = ops->sram->at(core);
-    if (window.device_id != ops->device_id || window.owner != core) throw std::out_of_range("Invalid local SRAM Core");
+    if (window.owner != core) throw std::out_of_range("Invalid local SRAM Core");
     return {window.base, window.bytes};
 }
-static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::GroupMember> &members) {
-    auto *ctx = current_orch_context();
-    if (ctx->ops->is_fatal(ctx)) return;
-    const auto *ops = static_cast<const WseOrchOps *>(ctx->ops);
-    std::vector<wse::GroupEndpoint> endpoints;
-    endpoints.reserve(members.size());
-    for (const auto &member : members)
-        endpoints.push_back({ops->device_id, member.core_id, member.pe_id});
-    ops->define_group(ctx, id, std::move(endpoints));
-}
-// All participating Devices declare the same ordered physical endpoints.
-static inline void rt_define_wse_domain_group(uint32_t id, std::vector<wse::GroupEndpoint> members) {
+static inline void rt_define_wse_group(uint32_t id, std::vector<wse::GroupMember> members) {
     auto *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) return;
     static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, std::move(members));

@@ -8,7 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """WSE SRAM identity, batch validation and ownership across Worker sessions."""
 
-import gc
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,17 +18,19 @@ import pytest
 from simpler import Worker, WorkerSpec
 from simpler.buffer import AccessMode, BufferDescriptor
 from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, TensorArgType
-from simpler.worker import RunReclamationUnconfirmed
 from simpler.wse import SramBinding, exclusive, sram_init
 
 
 @pytest.fixture
 def worker():
-    with Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="wsesim", runtime="host_build_graph"
-    ) as instance:
+    with Worker(WorkerSpec(2, device_id=0), platform="wsesim", runtime="host_build_graph") as instance:
         instance.init()
         yield instance
+
+
+@pytest.fixture
+def entry(worker, wse_empty_callable):
+    return worker.register(wse_empty_callable)
 
 
 def allocate(memory, size):
@@ -40,56 +41,62 @@ def writable(binding, address, size):
     return binding.view(address.tensor((size,), DataType.UINT8), child=0, core=2, address=address)
 
 
-def test_sram_view_keeps_original_allocation_and_strides():
-    spec = WorkerSpec(3, children=[WorkerSpec(2, worker_id=25, device_id=0), WorkerSpec(2, worker_id=7, device_id=1)])
-    with Worker(spec, platform="wsesim", runtime="host_build_graph") as worker:
-        worker.init()
-        memory = worker.device_memory(worker_id=25)
-        window = memory.get_base_addr(coreid=2)
-        allocate(memory, 512)
-        allocation = allocate(memory, 64)
-        tensor = (allocation + 12).tensor((2, 3), DataType.BFLOAT16, strides=(8, 1), byte_offset=4)
-        with SramBinding(worker) as binding:
-            view = binding.input(tensor, child=25, core=2)
-            assert (view.child, view.device) == (25, 0)
-            binding.indirect_input(view)
-            assert view.window.identity == window.identity != allocation.identity
-            assert view.tensor.buffer.identity == allocation.identity
-            assert view.tensor.byte_offset == 16
-            assert tuple(view.tensor.strides) == (8, 1)
-            assert (view.base, view.offset) == (window.base + 528, 528)
-            assert (view.nbytes, view.span) == (12, 22)
-        binding.launch(lambda *_: None).wait(timeout=30)
-        binding.close()
-        memory.free_local([allocation])
+def test_l3_worker_rejected():
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform="wsesim", runtime="host_build_graph"
+    ) as l3_worker:
+        l3_worker.init()
+        with pytest.raises(ValueError, match="L2"), SramBinding(l3_worker):
+            pass
 
 
-def test_stale_tensor_rejected_after_address_reuse(worker):
-    memory = worker.device_memory(worker_id=0)
+def test_sram_view_keeps_original_allocation_and_strides(worker, entry):
+    memory = worker.device_memory()
+    window = memory.get_base_addr(coreid=2)
+    allocate(memory, 512)
+    allocation = allocate(memory, 64)
+    tensor = (allocation + 12).tensor((2, 3), DataType.BFLOAT16, strides=(8, 1), byte_offset=4)
+    with SramBinding(worker) as binding:
+        view = binding.input(tensor, child=0, core=2)
+        assert (view.child, view.device) == (0, 0)
+        binding.indirect_input(view)
+        assert view.window.identity == window.identity != allocation.identity
+        assert view.tensor.buffer.identity == allocation.identity
+        assert view.tensor.byte_offset == 16
+        assert tuple(view.tensor.strides) == (8, 1)
+        assert (view.base, view.offset) == (window.base + 528, 528)
+        assert (view.nbytes, view.span) == (12, 22)
+    args = TaskArgs()
+    args.add_tensor(allocation.tensor((64,), DataType.UINT8), TensorArgType.INPUT)
+    binding.wait(binding.launch(entry, args), timeout=30)
+    binding.close()
+    memory.free_local([allocation])
+
+
+def test_stale_tensor_rejected_after_address_reuse(worker, entry):
+    memory = worker.device_memory()
     allocation = allocate(memory, 64)
     old = allocation.tensor((64,), DataType.UINT8)
     base = allocation.base
     with SramBinding(worker) as ready:
         ready.input(old, child=0, core=2)
-    ready.launch(lambda *_: None).wait(timeout=30)
+    ready.wait(ready.launch(entry), timeout=30)
     memory.free_local([allocation])
     replacement = allocate(memory, 64)
     assert replacement.base == base and replacement.identity != old.buffer.identity
-    with patch.object(worker, "submit", wraps=worker.submit) as submits:
+    with patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submits:
         with pytest.raises(ValueError):
-            ready.launch(lambda *_: None)
+            ready.launch(entry)
         submits.assert_not_called()
     with pytest.raises(ValueError), SramBinding(worker) as binding:
         binding.input(old, child=0, core=2)
 
 
 def test_reject_foreign_identity_even_at_local_address(worker):
-    with Worker(
-        WorkerSpec(3, children=[WorkerSpec(2, device_id=1)]), platform="wsesim", runtime="host_build_graph"
-    ) as other:
+    with Worker(WorkerSpec(2, device_id=1), platform="wsesim", runtime="host_build_graph") as other:
         other.init()
-        foreign = allocate(other.device_memory(worker_id=0), 64)
-        local = allocate(worker.device_memory(worker_id=0), 64)
+        foreign = allocate(other.device_memory(), 64)
+        local = allocate(worker.device_memory(), 64)
         d = local.tensor((64,), DataType.UINT8).buffer
         alias = BufferDescriptor(
             foreign.identity, d.address_space, d.access, d.backend_kind, d.nbytes, d.body, d.owner_worker_path_id
@@ -288,9 +295,9 @@ def test_wrong_core_and_global_memory_rejected(worker):
             binding.input(address.tensor((4,), DataType.UINT8), child=0, core=2)
 
 
-def test_second_transfer_failure_cleans_up_and_retries_the_whole_batch(worker, slab):
+def test_second_transfer_failure_cleans_up_and_retries_the_whole_batch(worker, entry, slab):
     allocation, read = slab
-    memory = worker.device_memory(worker_id=0)
+    memory = worker.device_memory()
     owned_allocations = []
     batch = SramBinding(worker)
     staging = []
@@ -311,7 +318,7 @@ def test_second_transfer_failure_cleans_up_and_retries_the_whole_batch(worker, s
             binding.workspace(writable(binding, allocation + 4, 1), data=0)
             binding.input(writable(binding, allocation + 8, 4), data=b"efgh")
 
-    with patch.object(worker, "submit", wraps=worker.submit) as submits:
+    with patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submits:
         with (
             patch.object(worker, "copy_to", fail_second),
             patch.object(worker, "release_buffer", wraps=worker.release_buffer) as releases,
@@ -319,7 +326,7 @@ def test_second_transfer_failure_cleans_up_and_retries_the_whole_batch(worker, s
         ):
             prepare(batch)
         with pytest.raises(RuntimeError):
-            batch.launch(lambda *_: None)
+            batch.launch(entry)
         submits.assert_not_called()
     assert len(staging) == 2 and staging[0] is staging[1] and staging[0].closed
     releases.assert_called_once_with(staging[0])
@@ -338,14 +345,14 @@ def test_second_transfer_failure_cleans_up_and_retries_the_whole_batch(worker, s
         prepare(retry)
     allocations.assert_called_once()
     assert read() == b"abcd" + bytes(1) + bytes(range(5, 8)) + b"efgh" + bytes(range(12, 64))
-    retry.launch(lambda *_: None).wait(timeout=30)
+    retry.wait(retry.launch(entry), timeout=30)
     retry.close()
     memory.free_local([allocation])
 
 
-def test_abandon_before_launch_and_replace_after_wait(worker, slab):
+def test_abandon_before_launch_and_replace_after_wait(worker, entry, slab):
     allocation, read = slab
-    memory = worker.device_memory(worker_id=0)
+    memory = worker.device_memory()
     owned = allocate(memory, 64)
     with SramBinding(worker) as abandoned:
         abandoned.callback(memory.free_local, [owned])
@@ -360,164 +367,43 @@ def test_abandon_before_launch_and_replace_after_wait(worker, slab):
         first.indirect_input(first.input(indirect.tensor((64,), DataType.UINT8), child=0, core=2))
     staging.assert_not_called()
 
-    def root(*args):
-        with pytest.raises(RuntimeError, match="in-flight"):
-            memory.free_local([indirect])
-
+    args = TaskArgs()
+    args.add_tensor(indirect.tensor((64,), DataType.UINT8), TensorArgType.INPUT)
     for _ in range(2):
-        handle = first.launch(root)
-        with pytest.raises(RuntimeError, match="in-flight"):
-            memory.free_local([indirect])
-        handle.wait(timeout=30)
+        handle = first.launch(entry, args)
+        first.wait(handle, timeout=30)
     memory.free_local([indirect])
     with SramBinding(worker) as replacement:
         replacement.workspace(writable(replacement, allocation, 2), data=0)
     for stale in (abandoned, first):
         with pytest.raises(RuntimeError):
-            stale.launch(lambda *_: None)
+            stale.launch(entry)
         stale.close()
     assert read() == bytes(2) + bytes(range(2, 64))
     replacement.close()
     memory.free_local([allocation])
 
 
-def test_submit_rejected_before_acceptance_allows_new_binding(worker):
-    released = []
-    with SramBinding(worker) as binding:
-        binding.callback(released.append, "resource")
-    with (
-        patch.object(worker, "submit", side_effect=ValueError("rejected")),
-        pytest.raises(ValueError, match="rejected"),
-    ):
-        binding.launch(lambda *_: None)
-    assert released == ["resource"]
-    with SramBinding(worker) as retry:
-        pass
-    retry.launch(lambda *_: None).wait(timeout=30)
-    retry.close()
-
-
-def test_failed_run_cannot_be_replayed(worker):
-    wait = worker._wait_run_handle
-
-    def fail_after_fence(run_id, timeout):
-        assert wait(run_id, timeout)
-        raise RuntimeError("execution failed")
-
+def test_failed_run_cannot_be_replayed(worker, entry):
+    native = Mock(_owner_recovery_required=False, lane_poisoned=False)
+    native.wait.side_effect = RuntimeError("execution failed")
     with SramBinding(worker) as binding:
         pass
-    handle = binding.launch(lambda *_: None)
-    with (
-        patch.object(worker, "_wait_run_handle", fail_after_fence),
-        pytest.raises(RuntimeError, match="execution failed"),
-    ):
-        handle.wait(timeout=30)
+    with patch.object(type(worker._chip_worker), "_submit_chip_run_direct", return_value=native):
+        handle = binding.launch(entry)
+    with pytest.raises(RuntimeError, match="execution failed"):
+        binding.wait(handle, timeout=30)
     assert handle.finalized
-    with patch.object(worker, "submit", wraps=worker.submit) as submits:
+    with patch.object(worker, "_submit_locked", wraps=worker._submit_locked) as submits:
         with pytest.raises(RuntimeError, match="previous WSE Run failed"):
-            binding.launch(lambda *_: None)
+            binding.launch(entry)
         submits.assert_not_called()
     binding.close()
 
 
-def test_replay_checks_terminal_result_after_successful_callback(worker):
-    complete = worker._complete_outer_callback
-    interrupt = KeyboardInterrupt("interrupted terminal publication")
-    interrupted = False
-
-    def interrupt_once(handle):
-        nonlocal interrupted
-        if not interrupted:
-            interrupted = True
-            raise interrupt
-        return complete(handle)
-
-    with SramBinding(worker) as binding:
-        pass
-    with patch.object(worker, "submit", wraps=worker.submit) as submits:
-        handle = binding.launch(lambda *_: None)
-        with patch.object(worker, "_complete_outer_callback", interrupt_once):
-            for _ in range(2):
-                with pytest.raises(KeyboardInterrupt) as failed:
-                    handle.wait(timeout=30)
-                assert failed.value is interrupt
-        assert handle.finalized
-        with pytest.raises(RuntimeError, match="previous WSE Run failed") as replay:
-            binding.launch(lambda *_: None)
-        assert replay.value.__cause__ is interrupt
-        submits.assert_called_once()
-    binding.close()
-
-
-def test_replay_does_not_wait_on_a_finalized_run_again(worker):
-    with SramBinding(worker) as binding:
-        pass
-    first = binding.launch(lambda *_: None)
-    first.wait(timeout=30)
-    with patch.object(first, "wait", wraps=first.wait) as wait:
-        binding.launch(lambda *_: None).wait(timeout=30)
-        wait.assert_not_called()
-    binding.close()
-
-
-def test_failed_graph_construction_releases_binding(worker):
-    released = []
-
-    def fail(*args):
-        raise ValueError("invalid graph")
-
-    with SramBinding(worker) as binding:
-        binding.callback(released.append, "resource")
-    with pytest.raises(ValueError, match="invalid graph"):
-        binding.launch(fail)
-    assert released == ["resource"]
-    with exclusive(worker):
-        worker.submit(worker.register(lambda *_: None, kind="orch")).wait(timeout=30)
-
-
-def test_interrupted_cleanup_failure_quarantines_worker(worker):
-    released = []
-
-    def fail(*args):
-        raise ValueError("invalid graph")
-
-    with SramBinding(worker) as binding:
-        binding.callback(released.append, "resource")
-    with patch.object(worker, "_wait_run_handle", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
-        binding.launch(fail)
-    with patch.object(worker, "_ordered_cleanup_error", RuntimeError("cleanup failed")):
-        with pytest.raises(RuntimeError, match="teardown"):
-            binding.close()
-    with pytest.raises(RuntimeError, match="teardown"), exclusive(worker):
-        pytest.fail("cleanup failure allowed handoff")
-    assert released == []
-
-
-def test_unconfirmed_cancellation_blocks_handoff_even_without_run_handle(worker):
-    released = []
-
-    def unsettled(graph, *, completion_callback):
-        error = ValueError("invalid graph")
-        completion_callback(RunReclamationUnconfirmed(error))
-        raise error
-
-    with SramBinding(worker) as binding:
-        binding.callback(released.append, "resource")
-    with patch.object(worker, "submit", unsettled), pytest.raises(ValueError, match="invalid graph"):
-        binding.launch(lambda *_: None)
-    assert released == []
-    with pytest.raises(RuntimeError):
-        binding.close()
-    del binding
-    gc.collect()
-    with pytest.raises(RuntimeError), exclusive(worker):
-        pytest.fail("unconfirmed cancellation allowed handoff")
-    assert released == []
-
-
-def test_exclusion_during_transfer_and_before_launch(worker, slab):
+def test_exclusion_during_transfer_and_before_launch(worker, entry, slab):
     allocation, read = slab
-    memory = worker.device_memory(worker_id=0)
+    memory = worker.device_memory()
     uploaded, resume = Event(), Event()
     copy_to = worker.copy_to
     binding = SramBinding(worker)
@@ -539,7 +425,7 @@ def test_exclusion_during_transfer_and_before_launch(worker, slab):
         admitted = []
         for operation in (
             lambda: memory.free_local([allocation]),
-            lambda: worker.submit(worker.register(lambda *_: None, kind="orch")),
+            lambda: worker.submit(entry),
             worker.close,
         ):
             with pytest.raises(RuntimeError), exclusive(worker):
@@ -553,7 +439,7 @@ def test_exclusion_during_transfer_and_before_launch(worker, slab):
             assert uploaded.wait(30)
             compete()
             with pytest.raises(RuntimeError):
-                binding.launch(lambda *_: None)
+                binding.launch(entry)
             with pytest.raises(RuntimeError):
                 binding.close()
         finally:
@@ -561,7 +447,7 @@ def test_exclusion_during_transfer_and_before_launch(worker, slab):
             prepared.result(timeout=30)
         compete()
     assert read() == b"ABCDEFGH" + bytes(range(8, 64))
-    binding.launch(lambda *_: None).wait(timeout=30)
+    binding.wait(binding.launch(entry), timeout=30)
     with exclusive(worker):
         memory.free_local([allocation])
 

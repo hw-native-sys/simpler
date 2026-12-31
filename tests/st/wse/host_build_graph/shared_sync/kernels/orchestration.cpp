@@ -9,21 +9,26 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "orchestration_api.h"
-extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 8}; }
+extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 7}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    const uint32_t producer = args.scalar<uint32_t>(0), consumer = args.scalar<uint32_t>(1);
-    const uint64_t epoch = args.scalar<uint64_t>(2);
-    const uint32_t invalid = args.scalar<uint32_t>(3);
+    const uint64_t epoch = args.scalar<uint64_t>(0);
+    const uint32_t invalid = args.scalar<uint32_t>(1);
     const uint64_t offset = invalid == 4 ? UINT64_MAX - 7 : invalid == 2 ? 1 : 0;
     const uint32_t width = invalid == 5 ? 0 : invalid == 3 ? 3 : 8;
-    const auto ready = rt_wse_kernel_sync_address(invalid == 1 ? producer + 4 : producer, offset, width);
-    const auto ack = rt_wse_kernel_sync_address(consumer, 0, 8);
-    CoreTaskArgs task;
-    for (uint32_t t = 0; t < 4; ++t)
-        task.add_inout(args.tensor(t).ref());
-    const bool produces = rt_wse_device_id() == producer;
-    task.add_scalar(ready, ack, epoch, uint32_t(produces));
+    const auto ready = rt_wse_kernel_sync_address(offset, width);
+    const auto ack = rt_wse_kernel_sync_address(64, 8);
+    CoreTaskArgs producer, consumer, invocation;
+    for (uint32_t t = 0; t < 3; ++t) {
+        producer.add_inout(args.tensor(t).ref());
+        consumer.add_inout(args.tensor(t).ref());
+    }
+    producer.add_inout(args.tensor(3).ref());
+    consumer.add_inout(args.tensor(4).ref());
+    producer.add_scalar(ready, ack, epoch, uint32_t{1});
+    consumer.add_scalar(ready, ack, epoch, uint32_t{0});
     WseLaunchSpec launch;
-    launch.placement = produces ? std::vector<WseBlockPlacement>{{2, {2}}} : std::vector<WseBlockPlacement>{{6, {3}}};
-    rt_submit_wse_task(0, task, launch);
+    launch.placement = {{2, {2}}, {6, {3}}};
+    launch.block_args = {&producer, &consumer};
+    invocation.launch_spec.set_block_num(2);
+    rt_submit_wse_task(0, invocation, launch);
 }

@@ -13,33 +13,24 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-Each of the 144 Cores can address all application SRAM windows on its Device.
-The default `hardware.devices_per_gm_domain` is 1. Each L3 child owns
-an independent 64 GiB GM window. Equal offsets on different Devices name
-different storage. An explicit read-only grant imports a page from another
-Device without a second capacity charge.
+Each of the 120 Cores owns one application SRAM window. DMA and TSTORE may
+target a peer Core's window, but a PE loads only from its own Core's window.
+Each L3 child owns an independent 64 GiB GM window. Equal offsets on different
+Devices name different storage. An explicit read-only grant imports a page from
+another Device without a second capacity charge.
 
-The [shared-domain test model](../../../tests/st/wse/configs/README.md)
-groups four consecutive physical Device IDs into one GM domain.
-An L3 Worker may start any subset in any order. Each domain belongs to that
-Worker. Its lowest participating Device ID accounts for the full GM capacity
-in `committed_device_memory`. The spec sets the capacity of **one domain** with
-`hardware.global_memory_bytes`. Zero disables its window. Each standalone L2
-Worker and each new L3 Worker initializes its own storage.
+The spec sets the capacity of each Device's GM with `hardware.global_memory_bytes`.
+Zero disables its window. Each standalone L2 Worker and each new L3 Worker
+initializes its own storage.
 
 During local L3 startup the parent creates a private directory and passes its
-path and the physical Device list to each child. After fork, the WSE runtime
-uses its compiled spec to reserve one agreed address space for the participating
-domains. A child maps only its home GM and same-domain application SRAM/Kernel Sync;
-foreign domains remain inaccessible reservation holes. GM domains occupy distinct
-offsets in the group's sparse backing file. An `address-space` agreement records
-the common base, extent and model/topology fingerprint. An occupied address or
-incompatible model fails attachment without replacing unrelated mappings.
-The parent retains the directory through
-Worker execution for lazily created collective control and failure records,
-then removes it after child teardown. Startup rollback also removes it after
-reaping the children. Their GM mappings remain valid
-until their native contexts are destroyed, including across device
+path and the physical Device list to each child. After fork, each child maps
+only its own slice of the group's sparse GM backing file; local SRAM and sync
+SRAM remain private anonymous mappings per Device.
+The parent retains the directory through Worker execution for GM grants and
+multi-Device submission admission, then removes it after child teardown.
+Startup rollback also removes it after reaping the children. Their GM mappings
+remain valid until their native contexts are destroyed, including across device
 finalization and reinitialization on the same context. A child that cannot
 attach fails Worker initialization and reports its Device and the reason.
 
@@ -53,9 +44,6 @@ words from the start of the calendar region. Its tail holds one DMA completion
 word per submission slot, separately from application notification words. The platform initializes the memory when
 creating the Worker. Kernel words persist between submissions until their owners
 reset them at a safe synchronization point.
-
-See [same-domain SRAM addressing](sram-domain.md) for active Device mappings and reserved slots,
-physical Device selectors, allocation, input binding and lifetime rules.
 
 ## Worker usage
 
@@ -207,22 +195,27 @@ on Core 72. Submit its consumer with `add_input(x)`.
 ```cpp
 rt_wse_bind_sram(3);
 const uint32_t shape[]{2048};
-auto x = rt_wse_tensor(72, TensorCreateInfo(shape, 1, DataType::UINT8));
+auto x = rt_wse_tensor(72, TensorCreateInfo(shape, 1, DataType::UINT8), DepMode::DATA_DRIVEN);
 if (rt_is_fatal()) return;
 CoreTaskArgs transfer;
 transfer.add_input(args.tensor(0).ref());
 transfer.add_output(x);
-auto sent = rt_submit_wse_comm_task(transfer);
+rt_submit_wse_task(0, transfer, {.placement = {{0}}});
 ```
 
 Use `Tensor::view` on an existing logical root for partial writes. A
 single-Block compute producer can also call `add_output(TensorCreateInfo)`
 and obtain its logical output with `get_ref`. The Host checks the required
-byte ranges and packs each Core separately. A same-address alias publishes a
-dependency, a local copy needs no counter and a remote push contributes
-`rows * row_bytes` on the destination. Byte pitches exclude padding from
-the count. The source PE can execute independent work after submission.
-The graph keeps the source live through destination visibility.
+byte ranges and packs each Core separately. Register the
+[copy kernel](../../../tests/st/wse/host_build_graph/write_notify/kernels/copy.cpp)
+as kernel 0 with signature `[IN, OUT]`. Both views must be contiguous and
+have the same byte count. The template rejects partial overlap before writing.
+Other kernels can still compute in place.
+The template issues 1024-byte DMA chunks
+from the source Core for remote SRAM outputs. Each synchronous copy consumes its
+ticket before issuing the next segment. The source Core can start its
+next calendar row only after the send returns. Other Cores can progress
+independently.
 
 For managed graphs, the Host checks the declared access direction of both
 SRAM and GM arguments. A task can read an `OUT` argument only after earlier
@@ -231,49 +224,14 @@ dependencies must already order the read after those writes. The Host
 checks that path without adding an edge. Independent GM views created
 with `rt_global_tensor` still require a valid mapping and access grant.
 Manual ordering does not grant permission to overwrite an `IN` argument.
-For pitched local copies, each source row must be disjoint from every
-destination row. The unused gaps can overlap.
-
-Memory capture records the issuing PE, interval and occupied rows of a
-`LOCAL_COPY` as one read and one write. An alias moves no bytes. Remote
-transfers use the existing DMA engine records. After a successful drain,
-the runtime reports the expected kernel invocations, local copies and DMA
-payload for the dispatch. This lets a transfer-only graph export without
-inventing a kernel interval. Both detailed and summary exports check each
-dispatch separately. Missing expected observations fail coverage.
-
-An unrolled repeat into the same destination slice may set
-`WseCommSpec::previous_round` to the previous transfer's `task_id()`.
-This continues the counter and waits for prior readers. Independent remote
-transfers use separate counters and disjoint destination runs. The Host
-checks the actual rows of pitched copies, including fixed application
-destinations. Even a one-byte intersection requires a different layout.
-To write another round into a slot, keep the original slice and geometry
-and name its previous transfer. Use an ordinary tracked view for each
-managed endpoint. Private DMA uses separate counters. A kernel must release its DMA
-tickets before managed DMA uses the same PE and finish producing its data
-before the kernel returns. A kernel's first DMA submission or
-collective preflight drains that PE's managed tickets. The collective
-requires an idle PE and can use both slots. The owner consumes each
-ticket once through `wait_source`. Compute without DMA can proceed
-while managed requests are outstanding.
 
 The [mixed AllToAllV example](../../../tests/st/wse/host_build_graph/write_notify/progress/kernels/mixed.cpp)
-declares its scratch space as a graph tensor. The planner places the
-64-byte payload and two private counter words inside the same pool as
-the scheduler's independent notification word. A deployment that already
-reserved all remaining SRAM cannot also allocate a separate pool there.
+uses an `AUTO` scratch Tensor for its 64-byte payload and two private counters.
 
-At swimlane level 2 or higher, each remote transfer has a single visibility
-event on the destination Core's Receiver track. Each source DMA engine
-links its final payload write to that event, which then links to the Core
-executor that dispatches the consumer. In the five-task example, four requests share one
-1024-byte threshold and another request satisfies a 2048-byte threshold.
-Only PEs 2 and 3 run the consumer. Source ticket release is a separate event.
-
-Use `calendar.json` to check bound views and waits. Join the events in
-`wse_events.jsonl` to the DMA swimlane by issuing Core and request ID within
-one dispatch. The simulator records the final counter values in ascending
+In the five-task example, three 1024-byte requests share one 3072-byte
+threshold because both output views have the same reader. Check
+`tensor_waits` in `calendar.json` and the physical requests in the level 2
+DMA trace. The simulator records final counter values in ascending
 address order in `wse_sram.json` after DMA drains. On successful completion,
 WSE matches the native pool locations to the allocations held by this run.
 It writes the pool identities and the reservations present at submission
@@ -283,11 +241,8 @@ appear in `fixed_ranges` alongside other local allocations.
 ### Per-Core notification counters
 
 Each destination Core issues its own counter IDs for a submission.
-`DATA_DRIVEN` kernel outputs and managed WriteWithNotify transfers draw
-from the same pool on that Core. For example, two outputs on Cores 2 and
-3 can both use ID 0. A subsequent transfer to Core 2 gets ID 1.
-An explicit `previous_round` keeps the original Core and ID and advances
-its generation and byte threshold. Private DMA counters remain caller-owned.
+Independently consumed `DATA_DRIVEN` outputs on Core 2 can receive
+IDs 0 and 1 while Core 3 also uses ID 0. Private counters remain caller-owned.
 
 Set `hardware.notify_counters_per_core` in the simulation configuration
 to a single count or an array of `core_count` counts. Each entry accepts
@@ -301,7 +256,7 @@ submission or the new SA registration even if another Core has free IDs.
 The graph identifies a counter by `(core, counter_id)`. During admission
 WSEsim maps ID 0 to the first word in the reserved tail of that Core's
 graph pool. ID 0 is valid. A raw DMA address of zero disables notification.
-In `calendar.json`, use `core` (or `dst_core` on a transfer) and
+In `calendar.json`, use each `tensor_waits` entry's `core` and
 `counter_id` for identity. The `counter` field reports the bound address.
 Each `hbg_pools` entry in `wse_sram.json` reports `counter_capacity`,
 `counter_count` and the final `counter_values` indexed by local ID.
@@ -310,11 +265,8 @@ Counters are released with the submission's pool.
 For graph outputs, WSEsim uses the destination Core and counter address
 to look up one subscription by local ID. DMA and synchronous stores contribute
 to the same word. A kernel output can become ready while its producer is
-running. A managed transfer also requires its submission row to retire.
-The receiver checks the count on both arrival and row retirement so either
-can happen first. Each NotifyID uses one 16-byte subscription across all its
-rounds. It publishes each cumulative threshold once. A late reader can still
-wait on an earlier threshold.
+running. Each ID uses one 8-byte subscription in Runtime Reserve.
+It publishes the threshold once for all readers.
 
 ### Data-driven kernel outputs
 
@@ -322,14 +274,18 @@ Choose the InCore call based on who binds the destination and counter.
 
 | Transfer | Explicit destination and notification | Original graph output |
 | -------- | ------------------------------------- | --------------------- |
-| Asynchronous DMA | `wse::dma_submit(args, transfer)` | `wse::dma_with_notify(args, output, src, bytes, offset)` |
+| Synchronous DMA | `wse::dma_copy_sync(args, transfer)` | `wse::dma_with_notify_sync(args, output, src, bytes, offset)` |
+| Asynchronous DMA | `wse::dma_copy_async(args, transfer)` | `wse::dma_with_notify_async(args, output, src, bytes, offset)` |
 | Synchronous TSTORE | [`wse::tstore_publish(args, dst, tile, key)`](collectives.md#combining-dma-and-sa-on-one-counter) | `wse::tstore_with_notify(args, output, tile, offset)` |
 
 For an explicit TSTORE, `dst` is a PTO view and `key` identifies a
-receiver-initialized SA counter. For either graph call, the last
+receiver-initialized SA counter. For graph calls, the last
 argument is an optional byte offset. The graph selects the counter
-for `DATA_DRIVEN` and skips notification for `AUTO`. Only DMA returns
-a source ticket.
+for `DATA_DRIVEN` and skips notification for `AUTO`. Only asynchronous DMA returns a ticket to the caller.
+A synchronous DMA call waits for its own transfer and consumes its ticket.
+On return, this copy no longer needs the source. Keep the source stable
+for any other outstanding readers. The call does not wait for other
+producers of the same output or for the receiver to consume it.
 
 Use `DepMode::DATA_DRIVEN` for a managed SRAM Tensor written through DMA
 or synchronous TSTORE by one or more InCore kernels. Before dispatch, the runtime waits for
@@ -339,8 +295,7 @@ view still waits for that entire view.
 After all readers are known, the Host assigns IDs in submission order.
 Output views can share a counter when they land on the same Core, have
 the same nonempty set of consuming Task and Block pairs, and their total
-fits in 32 bits. Each managed transfer keeps its own counter across
-its explicit rounds. Sharing a counter leaves the payload slots disjoint.
+fits in 32 bits. Sharing a counter leaves the payload slots disjoint.
 
 ```cpp
 // Host. Bind the pools once before submitting tasks.
@@ -362,16 +317,15 @@ rt_submit_wse_task(1, reader, {.placement = {{2}}});
 const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
 const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
 const auto src = input.buffer.addr + input.start_offset;
-auto first = wse::dma_with_notify(args, output, src, 512);
-auto second = wse::dma_with_notify(args, output, src + 512, 512, 512);
-wse::dma_wait_source(args, first);
-wse::dma_wait_source(args, second);
+wse::dma_with_notify_sync(args, output, src, 512);
+wse::dma_with_notify_sync(args, output, src + 512, 512, 512);
 ```
 
 Include `<wse/dma.h>`. Pass the original output argument by reference.
 The fourth argument is the byte count and the optional fifth argument
 is the byte offset from the start of the output view, defaulting to zero.
-Each call returns a DMA ticket. Consume it once and keep the source
+Use `dma_with_notify_async` when independent work can run before the wait.
+Consume its ticket once with `dma_wait_source` and keep the source
 stable until then.
 The usual DMA endpoint and per-PE ticket limits apply. Direct DMA port
 calls must use the executing physical PE ID. A logical rank can differ
@@ -391,7 +345,7 @@ without a DMA ticket. Both helpers charge the same per-view byte budget.
 
 ```cpp
 // Fill a 1,024-byte output with one DMA and a partial UINT8 tile.
-auto ticket = wse::dma_with_notify(args, output, src, 640);
+auto ticket = wse::dma_with_notify_async(args, output, src, 640);
 pto::VecTileM16<uint8_t, 4, 128, 4, 96> tail;
 pto::global_tensor<uint8_t, pto::RowMajor<4, 96>> input_tail(
     reinterpret_cast<uint8_t *>(src + 640));
@@ -423,7 +377,7 @@ an ordinary input still gates the entire task.
 
 For a launch with explicit Groups, the Host orders the required writer rows
 before the first Block of the launch. A Group round can span several Tasks.
-When the graph has Tensor waits or local reuse ordering, the Host matches the
+For managed SRAM graphs the Host matches the
 nth placement of each local member and schedules external prerequisites
 ahead of the participants.
 A Task waiting for a member's completion is scheduled after all local
@@ -439,8 +393,7 @@ alone cannot detect a repeated range hiding a hole. For both dedicated and
 shared counters, WSEsim tracks submitted bytes locally per output argument
 across all producing PEs. The producer never reads the destination counter.
 It rejects excess bytes before issue and checks for missing bytes and
-outstanding DMA tickets at Block exit. Use a separate logical Tensor
-for another round. Each submission initializes its own counters.
+outstanding DMA tickets at Block exit. Each submission initializes its own counters.
 
 With the default `DepMode::AUTO`, both helpers perform the write without
 notification and readers wait for writer completion. In either mode explicit controls
@@ -449,67 +402,83 @@ writer before readers. A blocked Core cannot skip to a later row. An early
 arrival permits reads of the delivered range. The writer may still be
 using other operands. Group reuse still requires completion.
 
+#### Reusing a DATA_DRIVEN Tensor across rounds
+
+The [40-round loop](../../../tests/st/wse/host_build_graph/write_notify/kernels/tensor_rounds.cpp)
+reuses one Tensor and its views. Submit all readers before rewriting a view.
+The first exact rewrite starts a new round for the whole root. Write the
+same disjoint intervals in any order. Each interval needs a reader before
+reuse. A missing part cannot carry over from the previous round.
+
+The Host checks that every reader, including forwarding DMA, finishes before
+the next round can write. If this fails, preparation identifies the conflicting
+Blocks. Use separate roots for overlapping rounds. A safe loop keeps its address
+and counter IDs. Views can share an ID if their readers match in every round.
+For `q` bytes per round, thresholds advance by `q` up to `UINT32_MAX`.
+
 #### Landing slots and reusable storage
 
-Each Core reserves disjoint landing slots for the lifetime of this graph.
-The Host pins the entire root of each `DATA_DRIVEN` Tensor, each managed
-cross-Core push destination and each `AUTO` Tensor written by a kernel on
-another Core. Several disjoint output views may share their own root.
-Neither another root nor a temporary can occupy its bytes. For example,
-two 512 B landing slots on one Core start at offsets 0 and 1024. With
-two 4 B counters the pool needs 1544 B. A 640 B pool fails preparation
-even if a Task dependency orders the two writers.
+The Host binds counter IDs, builds the Device calendar and packs one SRAM pool
+per Core. It assigns fixed addresses to roots and their views once the calendar
+fits and passes the round checks. The Device needs no allocator.
 
-The Host first packs ordinary storage using Task completion dependencies.
-It can then reserve a per-Core output ring for local single-Block kernel
-outputs that each feed exactly one managed cross-Core send and have no
-other users. The Host assigns aligned slot offsets in submission order.
-No allocation runs on the Device. The ring has enough slots to cover all
-simultaneously live outputs and uses two slots for overlap when the budget
-permits. Ring space cannot increase the original peak or exceed the pool.
-If multiple Tasks bind the same Group declaration, each Core whose Task
-layout fits keeps that layout. A wrap could otherwise make a barrier
-member wait for a send that depends on its peer leaving the barrier.
-When a ring is needed to fit the pool, its handoffs participate in Group
-ordering even if the graph has no Tensor waits.
+Task waits cover all predecessor Blocks. Compute Blocks on one Core execute
+in calendar order. Across Cores, tick values alone give no ordering guarantee.
+A Ready wait allows reads while the producer continues with other outputs.
 
-The Host places each send before the next writer of the same ring slot
-on the same Core. Other slots can still overlap with the DMA. Before
-wrapping, the Core consumes any outstanding source tickets for that
-slot, including those issued on other PEs. The receiver consumes its
-own landing slot independently. An explicit dependency on the send
-still waits for destination arrival. A successor on the receiving Core
-uses its local threshold (`arrival_waits` in `calendar.json`). A successor
-on another Core waits on a chip completion word (`sync_waits`) published
-by the receiver. The word represents completion of that send and never
-releases a storage slot.
+Local buffers and remote landing buffers, including pushes and remote `AUTO`
+outputs, can share bytes only if every old access finishes before the next
+access can start. A remote write may start at Block entry. For `DATA_DRIVEN`
+outputs, readers that wait for every written part cover the writes. An unread
+part keeps the writer live through Block exit.
 
-If a Core still exceeds its pool in a graph with Tensor waits, the Host
-tries placing equal-sized ordinary buffers in first-use order without
-adding dependencies. If this fails and no Group is shared by multiple
-Tasks, the Host can order local kernels by submission for both packing
-and calendar construction. With this ordering it tries declaration order
-first, then first-use order if the buffers still exceed the pool.
-Only compute Tasks whose Blocks all run on
-that Core participate. Row order alone cannot retire an asynchronous
-send. A source with multiple managed sends needs enough space or
-dependencies that protect every send.
+For example, Core 2 writes two 512 B Tensors to Core 0. If the second writer
+waits for the first reader, both can use offset zero. Two 4 B counters bring
+the total to 520 B. Ordering just the writers leaves the reader unprotected,
+so preparation rejects the same pool.
 
-All layouts keep landing slots disjoint. If no safe layout fits, or the
-calendar contains a cycle, preparation fails. A kernel must consume its
-own DMA tickets before returning. A compute-only row may run while an
-unrelated managed send is pending.
+A copy kernel reads its source until it consumes its DMA tickets. Block exit
+covers all of them. The next row on that Core may reuse the source after all
+other readers finish. A Ready wait on the destination alone cannot prove this.
+
+For a fixed calendar, WSE tries greedy placement and searches for a smaller
+peak. Above eight live roots, the search moves only the eight with the highest
+end addresses. The Host also compares a greedy layout based on Task completion
+in that case. The payload peak excludes counters. The Worker still reserves
+the configured pool.
+
+Under pressure the Host tries placing equal-sized buffers in first-use order.
+If the pool still overflows or local readers could overlap the next round,
+the Host can rebuild the calendar once. It checks rounds even with spare space.
+It orders Tasks confined to the affected Core by submission. This can place a
+reader before a local Task that the next remote writer waits for. The Host
+must still prove that every reader finishes before that writer starts. A single-Block
+Task sharing a barrier with other Tasks on this Device can follow a local
+predecessor only if the Group permits that order. The Host skips any such
+edge that would reverse a barrier dependency. Cross-Device Groups do not
+participate. The Host rechecks lifetimes and rounds without adding Device waits.
+
+If no safe layout fits or the calendar contains a cycle, preparation fails.
+On refusal, `peak` reports the smallest payload found on that calendar.
+`lower_bound` sums distinct root sizes at the busiest Block event, excluding
+padding between roots. If the bound exceeds capacity, the reason is
+`capacity`. Otherwise `no-fitting-layout` means the planner found no fit
+and the bound cannot establish a capacity shortfall.
+
+On any execution failure,
+the runtime wakes DMA waiters and stops new submissions. The engine drains
+accepted requests before the graph releases storage.
 
 The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sram_lifetime.py)
-cover multi-destination sends, pressure, Group ordering and ring wrap.
-Inspect `landing`, `reused_from` and `output_ring_slot` in `wse_sram.json`.
-In `wse_events.jsonl`, `COMM_RELEASED` records source ticket reclamation.
+cover multi-destination sends, pressure, Group ordering and source reuse.
+In `wse_sram.json`, `landing` identifies a remote write and `reused_from`
+follows scheduled accesses even when Task IDs run in reverse.
 
 The descriptor stores consecutive output indices as ranges. Blocks of a
 Task with identical ordered input lists share one list. In `calendar.json`,
 `tensor_wait_bytes` reports the packed table size. Each row's `tensor_waits`
 retains the original order, per-view `bytes` and physical counter `target`.
-Only the first use of each counter per Core checks its arrival. The
+Each Core checks a given counter and threshold pair on its first use. The
 `ready_checks` field counts these conditions, excluding retries and Task completion waits. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and
@@ -517,36 +486,13 @@ a producer with both ordinary and data-driven outputs.
 
 ### Initialize local SRAM before submission
 
-A local L2 or L3 `wsesim` Worker running `host_build_graph` can prepare static inputs
+A local L2 `wsesim` Worker running `host_build_graph` can prepare static inputs
 in `simpler.wse.SramBinding`. Enter the context inside program preparation.
 Exiting it validates the entire batch and performs synchronous Host copies.
 The resulting binding is ready for one native `submit` per launch.
 
-This L3 example uses an existing allocation on child 0, Core 3 and a registered
-reader. Its native argument and the upload name the same four bytes.
-
-```python
-from simpler.task_interface import DataType, TaskArgs, TensorArgType
-from simpler.wse import SramBinding
-
-with SramBinding(worker) as binding:
-    address = allocation + 12
-    field = binding.input(address.tensor((4,), DataType.UINT8), child=0, core=3, address=address, data=b"data")
-
-
-def root(orch, _args, _config):
-    args = TaskArgs()
-    args.add_tensor(field.tensor, TensorArgType.INPUT)
-    orch.submit_next_level(read_handle, args, worker=field.child)
-
-
-run = binding.launch(root)
-run.wait()
-binding.close()
-```
-
-On an L2 Worker, use child 0 for the local Device. Pass the registered
-Chip handle and arguments directly.
+This L2 example uses an existing allocation on Core 3 and a registered reader.
+Use child 0 for the local Device. Pass the registered Chip handle and arguments directly.
 Use `binding.wait(run)` so the binding can confirm reclamation before reuse.
 
 ```python
@@ -560,6 +506,9 @@ run = binding.launch(read_handle, args)
 binding.wait(run)
 binding.close()
 ```
+
+L3 joint submission remains supported. Fixed SRAM preparation is an L2 operation;
+complete it on each participating L2 Worker before the joint submission.
 
 The optional L2 `before_submit` callback runs after the Worker reserves
 the callable, arguments and graph pools, outside the registration lock.
@@ -590,9 +539,8 @@ an `SramOperand` that preserves the original Tensor.
   logical bytes and `span` includes stride gaps. Protection covers that
   entire span, so initialization in a gap between rows is rejected.
   Declare separate row views if those gaps must remain available.
-- On L3, `indirect_input(operand)` pins an indirectly referenced operand
-  before the root callback without adding a graph argument. On L2, the
-  arguments must retain the operand's allocation or its root window.
+- `indirect_input(operand)` pins an indirectly referenced operand. The
+  submitted arguments must retain the operand's allocation or its root window.
   For a root view with an explicit `address`, the submitted views must
   cover its entire byte span, including stride gaps. A disjoint slice
   of the same window does not protect those bytes.
@@ -636,11 +584,6 @@ exclusive operation after confirmed cleanup retires the old binding.
   fresh preparation even if cleanup succeeded. A replay attempt reports
   the previous failure and closes the binding.
 - On timeout, wait again on the same handle. `done` alone does not authorize reuse.
-- On L3, if `launch` is interrupted after submission but before returning the
-  handle, including during cancellation, the binding retains the outstanding
-  Run and blocks handoff. Call
-  `binding.close()` to finish waiting and release resources. This can block
-  until the Run drains. Retry `close()` if the wait is interrupted again.
 - If the completion callback receives `RunReclamationUnconfirmed`, the
   caller may see only the original error. If cleanup or the next WSE
   operation reports unconfirmed reclamation, keep resources alive and
@@ -689,12 +632,12 @@ prefetch from its home GM, for example to stage an off-chip KV page.
 | Producer | Local SRAM | Peer SRAM | Push |
 | Consumer | Home GM | Local SRAM | Prefetch |
 
-An SRAM push can target an active peer Core on any Device in the
-issuer's GM domain. The engine rejects remote SRAM sources before
-reserving a ticket, even if the two Devices use the same Core ID.
+An SRAM push can target an active peer Core on the issuing Device. The
+engine rejects peer SRAM as a DMA source before reserving a ticket; a
+consumer prefetches from home GM into its own SRAM instead.
 A raw counter must reside in the destination Core's application SRAM.
 A sender can also use an SA key registered by a receiver on the same Device.
-Mapped foreign GM remains
+Kernel sync SRAM, runtime reserves and SRAM on other Devices are excluded. Mapped foreign GM remains
 accessible to direct `TLOAD` only. Trace records identify the issuer and both
 endpoints, with offsets relative to their respective windows. Export Push
 recordings with the matching simulator tools. A reader that assumes every
@@ -715,7 +658,7 @@ into three adjacent rows on a peer Core.
 
 ```cpp
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
-auto event = wse::dma_submit(args, copy);
+auto event = wse::dma_copy_async(args, copy);
 // The issuing PE can compute on other data here.
 wse::dma_wait_source(args, event);
 ```
@@ -762,8 +705,7 @@ receiver initializes their shared counter to zero before either submission.
 ```cpp
 // Each producer uses its own dst, src and destination counter mapping.
 wse::DmaTransfer transfer{dst, src, 1, bytes, 0, 0, remote_counter_addr};
-auto event = wse::dma_submit(args, transfer);
-wse::dma_wait_source(args, event);
+wse::dma_copy_sync(args, transfer);
 ```
 
 ```cpp
@@ -783,8 +725,9 @@ and then 384, even if some writes arrived before subscription.
 The nonblocking subscription holds a local counter address and an absolute
 threshold. `dma_test(args, ready)` uses an acquire load and returns true at
 `counter >= threshold`. `dma_wait_notify` checks the same condition before sleeping,
-so late subscribers also observe completion. Linux uses a process-shared
-futex so a remote Device process can wake the receiver. Waiters recheck
+so late subscribers also observe completion. Linux uses a process-private
+futex (`FUTEX_WAIT_PRIVATE` / `FUTEX_WAKE_PRIVATE`) because all participating
+Cores share one Device process. Waiters recheck
 cancellation periodically. Other hosts yield between checks. Collective waits and waits in tasks bound
 to a Group fail after 15 seconds if the threshold remains unmet. The deadline
 starts at the wait and leaves nonblocking subscriptions and tests unaffected.
@@ -832,9 +775,10 @@ and Core and shared read-only by its Blocks. Explicit per-Block descriptors
 remain independent. Task records reference predecessor completion signals.
 
 The 72-byte Block row references its data-driven conditions in the Core's
-`dependencies` section. Only the first row using a counter on each Core
-needs a condition. Each condition costs 16 bytes in 64-bit WSEsim.
-These arrays count against the Runtime reserve.
+`dependencies` section. Each Core reserves one 16-byte condition per distinct
+counter and threshold pair in 64-bit WSEsim. Three rounds on one counter
+need 48 bytes of conditions and share one subscription slot. These arrays
+count against the Runtime reserve.
 
 Core executors publish one contribution per retired Block to the task's
 completion word in the chip-shared runtime sync range when one is allocated.
@@ -928,11 +872,9 @@ the default `--decode events`. The summary discards individual events after
 validation and writes `memory_summary.json`. With `--tile-detail operands`, the
 summary tracks the disjoint address ranges of each active Tile. Repeated accesses
 to the same range add to the measured byte count without growing that range set.
-In a mixed dispatch, the calendar counts scheduled DMA and kernels may issue
-additional requests. A raw summary leaves `dispatches_verified` false for
-these dispatches. With chip recording enabled, automatic export compares
-each dispatch's DMA completions by issuing Core, PE, request ID, completion
-time and byte count before publishing a verified summary.
+Local copies appear as ordinary kernel accesses. For cross-Core copies,
+the event decoder matches DMA accesses to physical requests on the chip
+swimlane. Use `calendar.json` to inspect a consumer's Tensor waits.
 
 The summary splits application traffic into `measured_bytes` by actor and
 `logical_tile_bytes` by locality and direction when semantic transfers are present.
@@ -943,7 +885,7 @@ gives `0`, and Tile-only capture gives `null` for measured PE bytes. L3 summarie
 retain these fields per Device. Correlating individual events with the swimlane
 requires decoding events.
 
-Record all calendar tasks in one launch. To inspect a kernel or local copy,
+Record all calendar tasks in one launch. To inspect a kernel,
 use its task ID from the recorded calendar and export a view offline. The
 example exports task 1.
 

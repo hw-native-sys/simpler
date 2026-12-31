@@ -30,8 +30,8 @@ from ..sparse_attn import program as attention
 
 CORES = 120
 RETICLES = 4
-DEVICE_CORES = 144
-REGION_CORES = 36
+DEVICE_CORES = 120
+REGION_CORES = 30
 LOGICAL_OWNERS_PER_REGION = 30
 LI_GROUPS = tuple(tuple(30 * (t // 2) + 3 * (t % 2) + s // 5 + 6 * (s % 5) for s in range(15)) for t in range(8))
 FA_GROUPS = tuple(group[5 * h : 5 * (h + 1)] for group in LI_GROUPS for h in (0, 1))
@@ -69,7 +69,6 @@ def build_program(binding, work_dir, *, platform="wsesim", pto_isa_root=None):
 STRIPES = 15
 SELECTION = 513
 CAND_POOL = 2049
-REGION_CORES = 36
 
 
 def _rescan_rows(visible, stripe):
@@ -809,21 +808,22 @@ def _c1_fields(inputs, placement, *, graph):
         ):
             raise ValueError("C1 Scan placement differs from projection")
         blocks = (visible + 7) // 8
-        candidate = None if inputs.get("graph_inputs") else _candidate_image(inputs, t, blocks, rescan and not graph)
+        candidate = None if graph else _candidate_image(inputs, t, blocks, rescan)
         for stripe, (_, core) in enumerate(slots):
             sizes[core] = _scan_budget(inputs, placement, parts, stripe, visible, core)
             if parts[stripe].rows and (core >= 8 or (rescan and not graph)):
                 span = slice(None) if rescan else scan_page_slice(start, 1, t, stripe)
                 pages[core] = table[span].tobytes()
-            if inputs.get("graph_inputs"):
+            if graph and inputs.get("graph_inputs"):
                 if stripe in inputs["observe_stripes"]:
                     heads[core] = None
             else:
                 if not graph or not rescan:
                     candidates[core] = candidate
                 if stripe < 10:
-                    heads[core] = _header_image(513, visible)
-            live[core] = (4 * (1 + min(blocks, 2048)), 4 * (1 + min(visible, 512)))
+                    heads[core] = None if graph else _header_image(513, visible)
+            if not graph:
+                live[core] = (4 * (1 + min(blocks, 2048)), 4 * (1 + min(visible, 512)))
     fields = {"Scan.pages.C1": pages}
     if candidates:
         fields["C1.candidate"] = candidates
@@ -889,8 +889,10 @@ def _scan_fields(inputs, placement):
     slices, sizes, roots, receivers = {}, {}, {}, {}
     cache = frozenset((0, i) for i in range(8))
     for t, owners in enumerate(LI_GROUPS):
-        remap = placement.slots[0][0] == (0, 143)
-        slots = tuple((0, 143 if remap and o == 0 else physical_core_id(o)) for o in owners)
+        remap = placement.slots[0][0] == (0, 113)
+        slots = tuple(
+            (0, 113 if remap and o == 0 else 0 if remap and o == 113 else physical_core_id(o)) for o in owners
+        )
         fragments = partition((start + t + 1) // 2)
         sites, merge = choose_sites(slots, fragments, cache, pinned=remap)
         if (
@@ -910,7 +912,6 @@ def _scan_fields(inputs, placement):
             if start == 1023:
                 frame = 70528 if core == merge[1] else 57216
             if remap:
-                sizes[0] = 24576
                 frame = 56960 if s in (0, 14) else 16512
             if inputs.get("graph_inputs"):
                 sizes[core] = ((61 if core == merge[1] else 20) + 24 * (core < 8)) * 1024

@@ -24,6 +24,10 @@
 
 namespace wse {
 namespace {
+void check_run() {
+    if (const auto *ctx = invocation(); ctx && ctx->run_failed && *ctx->run_failed) throw RunAborted{};
+}
+
 uint64_t monotonic_ns() {
     timespec now{};
     clock_gettime(CLOCK_MONOTONIC, &now);
@@ -39,22 +43,13 @@ bool fits(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t row_byt
 }  // namespace
 
 DmaEngine::DmaEngine(
-    uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t domain_width
+    uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t device_id
 ) :
     core_(core),
     windows_(windows),
-    cores_(
-        std::count_if(
-            windows.begin(), windows.end(),
-            [&](const auto &source) {
-                return source.device_id == windows.front().device_id;
-            }
-        )
-    ),
-    domain_width_(domain_width),
+    device_id_(device_id),
     home_gm_(home_gm) {
-    if (!domain_width) throw std::invalid_argument("WSE DMA requires a positive physical domain width");
-    if (core >= cores_) throw std::invalid_argument("WSE DMA Core has no application SRAM");
+    if (core >= windows_.size()) throw std::invalid_argument("WSE DMA Core has no application SRAM");
     worker_ = std::thread(&DmaEngine::run, this);
 }
 
@@ -91,6 +86,12 @@ DmaPort DmaEngine::port() {
             for (uint32_t i = 0; i < DmaSlotsPerPe; ++i)
                 if (engine.slots_[pe * DmaSlotsPerPe + i].id) return true;
             return false;
+        },
+        [](void *self) {
+            auto &engine = *static_cast<DmaEngine *>(self);
+            // Pair with wait_source's predicate so cancellation cannot miss a waiter.
+            std::lock_guard lock(engine.mutex_);
+            engine.changed_.notify_all();
         }
     };
 }
@@ -140,31 +141,30 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
     check_dma_pe(core_, pe);
     check_sram_reads();
     std::lock_guard lock(mutex_);
+    check_run();
     if (!accepting_) throw std::logic_error("WSE DMA port is unavailable");
     if (t.rows > 1 && t.dst_stride_bytes < t.row_bytes) throw std::invalid_argument("WSE DMA destination rows overlap");
+    // Only the issuing Core may read its SRAM. A peer's data must be pushed by its producer.
     const auto &local = windows_[core_];
     const bool prefetch = fits(home_gm_, t.src, t.rows, t.row_bytes, t.src_stride_bytes);
     if (!prefetch && !fits({local.base, local.bytes}, t.src, t.rows, t.row_bytes, t.src_stride_bytes))
         throw std::out_of_range("WSE DMA source must fit in home GM or the issuing Core's application SRAM");
 
     const auto destination = [&](const SramAllocation &window) {
-        return window.device_id / domain_width_ == local.device_id / domain_width_ &&
-               fits({window.base, window.bytes}, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes);
+        return fits({window.base, window.bytes}, t.dst, t.rows, t.row_bytes, t.dst_stride_bytes);
     };
-    int32_t dst_window = core_;
+    int32_t dst_window = static_cast<int32_t>(core_);
     if (prefetch) {
         if (!destination(local)) throw std::out_of_range("WSE GM prefetch requires a local SRAM destination");
     } else {
         const auto it = std::find_if(windows_.begin(), windows_.end(), destination);
         if (it == windows_.end() || &*it == &local)
-            throw std::out_of_range("WSE DMA push requires a peer SRAM destination in the same domain");
+            throw std::out_of_range("WSE DMA push requires a peer SRAM destination");
         dst_window = static_cast<int32_t>(it - windows_.begin());
     }
     const bool sa_notify = is_sa_key(t.notify_address);
     if (t.notify_address && t.rows > std::numeric_limits<uint32_t>::max() / t.row_bytes)
         throw std::overflow_error("WSE DMA byte count exceeds counter capacity");
-    if (sa_notify && windows_[dst_window].device_id != local.device_id)
-        throw std::out_of_range("WSE DMA SA key requires a destination on the same Device");
     if (t.notify_address && !sa_notify) {
         const auto &dst = windows_[dst_window];
         if (t.notify_address % alignof(uint32_t) ||
@@ -186,7 +186,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
         ++slot;
     if (slot == end) throw std::runtime_error("WSE DMA PE has no free submission slots");
     if (last_id_ == std::numeric_limits<uint64_t>::max()) throw std::overflow_error("WSE DMA event ID exhausted");
-    if (sa_notify) sa_->reserve_dma(windows_[dst_window].owner % cores_, t.notify_address, t.row_bytes * t.rows);
+    if (sa_notify) sa_->reserve_dma(windows_[dst_window].owner, t.notify_address, t.row_bytes * t.rows);
     const DmaEvent event{slot, ++last_id_, reinterpret_cast<uintptr_t>(this)};
     slots_[slot] = {t, event.id, 0, 0, prefetch, dst_window};
     __atomic_store_n(words_ + slot, DmaCompletionWord{}, __ATOMIC_RELAXED);
@@ -197,6 +197,7 @@ DmaEvent DmaEngine::submit(uint32_t pe, const DmaTransfer &t) {
 }
 
 bool DmaEngine::completed(DmaEvent event) const {
+    check_run();
     if (!slots_ || event.engine != reinterpret_cast<uintptr_t>(this) || event.slot >= DmaSlotsPerCore || !event.id ||
         slots_[event.slot].id != event.id)
         throw std::invalid_argument("invalid or released WSE DMA event");
@@ -219,9 +220,9 @@ DmaTraceEntry DmaEngine::record(DmaPhase phase, uint32_t slot) const {
         core_,
         slot / DmaSlotsPerPe,
         d.prefetch ? GLOBAL_MEMORY : static_cast<int32_t>(core_),
-        windows_[core_].device_id,
-        static_cast<uint32_t>(windows_[d.dst_window].owner % cores_),
-        windows_[d.dst_window].device_id,
+        device_id_,
+        windows_[d.dst_window].owner,
+        device_id_,
         {slot, d.id, reinterpret_cast<uintptr_t>(this)},
         d.transfer,
         d.transfer.src - (d.prefetch ? home_gm_.base : windows_[core_].base),

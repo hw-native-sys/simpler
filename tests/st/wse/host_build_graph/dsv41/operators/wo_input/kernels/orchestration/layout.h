@@ -60,10 +60,9 @@ struct ExchangeHeader {
     uint32_t attn_dist_bytes;
     uint32_t attn_send_count;
     uint32_t flags;  // bit 0: has_rot_hop, bit 1: has_attn_hop, bit 2: has_attn_dist
-    uint32_t device;
     uint32_t local_core;
     uint32_t ex_off;
-    uint32_t reserved;
+    uint32_t reserved[2];
 };
 static_assert(sizeof(ExchangeHeader) <= 64);
 

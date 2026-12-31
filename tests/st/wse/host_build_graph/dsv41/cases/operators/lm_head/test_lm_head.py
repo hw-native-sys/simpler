@@ -31,8 +31,8 @@ def test_lm_head(case, tmp_path, st_platform, st_device_ids):
 
 
 def test_lm_head_placement_remapped(tmp_path, st_platform, st_device_ids):
-    cores = tuple(36 * (owner // 30) + owner % 30 for owner in range(120))
-    run_case("full_vocabulary", tmp_path, st_platform, st_device_ids, placement=(143, *cores[1:]))
+    cores = tuple(30 * (owner // 30) + owner % 30 for owner in range(120))
+    run_case("full_vocabulary", tmp_path, st_platform, st_device_ids, placement=(119, *cores[1:-1], 0))
 
 
 def run_case(case, tmp_path, st_platform, st_device_ids, *, placement=None, repetitions=1):
@@ -71,7 +71,7 @@ def check_operands(binding, placement):
         assert output.nbytes == 16 * (end - first)
         assert output.address.base == source.address.base + source.nbytes
         assert output.core == source.core == binding.placement[rank][1]
-        core = 36 * (rank % 4) + rank // 4 if placement is None else placement[30 * (rank % 4) + rank // 4]
+        core = 30 * (rank % 4) + rank // 4 if placement is None else placement[30 * (rank % 4) + rank // 4]
         weight = binding.fields[rank, "w"]
         assert source.nbytes == 81920 and weight.nbytes == 10240 * (end - first)
         assert weight.address.identity != source.address.identity

@@ -17,9 +17,9 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs move, sender, receivers;
     move.add_input(args.tensor(0).ref());
     move.add_output(args.tensor(1).ref());
-    const auto done = rt_submit_wse_comm_task(move).task_id();
+    const auto done = rt_submit_wse_task(1, move, {.placement = {{6}}}).task_id();
 
-    // Only the sender needs the managed transfer to be visible. The two
+    // Only the sender depends on the copy kernel. The two
     // kernels synchronize their private buffer using its own DMA counter.
     sender.add_input(args.tensor(0).ref());
     sender.add_no_dep(args.tensor(2).ref());

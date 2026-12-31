@@ -30,11 +30,10 @@ extern "C" void kernel_entry(int64_t *args) {
         auto *state = reinterpret_cast<uint32_t *>(address(1) + 64);
         state[0] = state[1] = 0;
     }
-    barrier.sync();
     if (rank == 1 && write(static_cast<int>(args[4]), "x", 1) != 1)
-        throw std::runtime_error("cannot release managed DMA");
-    // The sender's PE still owns the managed ticket on entry. AllToAllV
-    // checks has_tickets before taking the same hardware slots.
+        throw std::runtime_error("cannot release the copy kernel");
+    // Rank 0 enters only after its synchronous send. Rank 1 opens the DMA gate before the barrier.
+    barrier.sync();
     if (rank == 0) {
         auto send = table.send;
         send.dst_offset += to;

@@ -16,93 +16,225 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include "host_build_graph/host/heap_planner.h"
 #include "submission.h"
+#include "calendar_plan.h"
 #include "sram_access.h"
 #include "hardware_defaults.h"
+#include "host_build_graph/host/heap_planner.h"
 #include "sim_counter_bindings.h"
 
 namespace wse {
 namespace {
 using View = simpler::hbg::Tensor;
+using simpler::hbg::HeapBuffer;
+using Fanins = std::vector<std::vector<int32_t>>;
+using simpler::hbg::HeapPlacementStrategy;
 constexpr uint64_t logical_base = HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY;
 
 void require(bool condition, const char *reason) {
     if (!condition) throw std::invalid_argument(reason);
 }
 
-void place_virtual(simpler::hbg::HeapBuffer &buf, uint64_t &next) {
+void place_virtual(HeapBuffer &buf, uint64_t &next) {
     buf.vaddr = next;
     next += CHIP_ALIGN_UP(buf.vsize, PACKED_OUTPUT_ALIGN);
 }
 
+enum class LocalOrder { CHAIN, GROUP, EXCLUDED };
+
+LocalOrder local_order(const WseLaunchRecords &records, const CalendarTask &task, uint32_t id, uint32_t core) {
+    if (task.block_cores.empty()) return LocalOrder::EXCLUDED;
+    for (auto c : task.block_cores)
+        if (c != core) return LocalOrder::EXCLUDED;
+    if (!task.uses_group) return LocalOrder::CHAIN;
+    if (task.block_cores.size() != 1) return LocalOrder::EXCLUDED;
+    const auto &launch = records.ordinary.at(id);
+    const auto &block = launch.blocks.front().plan;
+    const auto *end = block.thread_pes + block.thread_num;
+    auto order = LocalOrder::CHAIN;
+    for (auto index : launch.groups) {
+        for (const auto &member : records.groups.at(index).members) {
+            if (member.core_id != core || std::find(block.thread_pes, end, member.pe_id) == end)
+                order = LocalOrder::GROUP;
+        }
+    }
+    return order;
+}
+
+// A Task sharing a barrier with another Task may follow a local reader,
+// but must not force the rest of the Core to wait behind that barrier.
+bool order_core(WseLaunchRecords &records, const std::vector<CalendarTask> &tasks, uint32_t core) {
+    const auto start = records.local_order.size();
+    uint32_t previous = UINT32_MAX;
+    for (uint32_t t = 0; t < tasks.size(); ++t) {
+        const auto order = local_order(records, tasks[t], t, core);
+        if (order == LocalOrder::EXCLUDED) continue;
+        if (previous != UINT32_MAX) records.local_order.emplace_back(previous, t);
+        if (order == LocalOrder::CHAIN) previous = t;
+    }
+    return records.local_order.size() > start;
+}
+
 // The common packer breaks equal-size ties by virtual address. Keep the
 // buffer-to-root mapping and a disjoint raw layout for its fallback.
-bool order_by_first_use(std::vector<simpler::hbg::HeapBuffer> &buffers) {
-    std::vector<simpler::hbg::HeapBuffer *> order;
+bool order_by_first_use(std::vector<HeapBuffer> &buffers) {
+    std::vector<HeapBuffer *> order;
     order.reserve(buffers.size());
     for (auto &buf : buffers)
-        if (!buf.pinned) order.push_back(&buf);
+        order.push_back(&buf);
     const auto earlier = [](const auto *a, const auto *b) {
         return a->users.front() < b->users.front();
     };
     if (std::is_sorted(order.begin(), order.end(), earlier)) return false;
     std::stable_sort(order.begin(), order.end(), earlier);
     uint64_t next = 0;
-    size_t index = 0;
-    for (auto &buf : buffers)
-        place_virtual(buf.pinned ? buf : *order[index++], next);
+    for (auto *buf : order)
+        place_virtual(*buf, next);
     return true;
 }
 
-// The common packer computes completion ancestry. For a sparse Core, project
-// the DAG onto the tasks using its roots. A bit represents the last local
-// user along a path, including paths crossing other Cores. The packer takes
-// the transitive closure of these edges and keeps the original user order.
-bool pack_core_heap(
-    std::vector<simpler::hbg::HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &early, uint64_t &peak
-) {
-    // A single live root has no reuse decisions or ancestry to compute.
+// Project the event graph onto the accesses to this Core's buffers.
+// Propagate the nearest users along each path, including paths across Cores.
+// The common packer only needs an ancestry matrix for the projected graph.
+Fanins project_accesses(std::vector<HeapBuffer> &buffers, const Fanins &fanins) {
     if (buffers.size() == 1) {
-        auto &only = buffers.front();
-        only.new_offset = 0;
-        only.aligned_size = CHIP_ALIGN_UP(only.vsize, CHIP_ALIGN_SIZE);
-        peak = only.aligned_size;
-        return true;
+        buffers.front().users = {0};
+        return Fanins(1);
     }
     std::vector<int32_t> users;
     for (const auto &buf : buffers)
         users.insert(users.end(), buf.users.begin(), buf.users.end());
     std::sort(users.begin(), users.end());
     users.erase(std::unique(users.begin(), users.end()), users.end());
-    if (users.size() > std::numeric_limits<uint64_t>::digits || users.size() == fanins.size())
-        return simpler::hbg::pack_graph_heap(buffers, fanins, early, peak);
-
-    std::vector<std::vector<int32_t>> projected(users.size());
+    Fanins projected(users.size());
     std::vector<uint64_t> last(users.back() + 1);
-    size_t next = 0;
-    for (int32_t task = 0; task <= users.back(); ++task) {
-        uint64_t mask = 0;
-        for (auto pred : fanins[task])
-            mask |= last[pred];
-        if (task != users[next]) {
-            last[task] = mask;
-            continue;
+    constexpr size_t bits = std::numeric_limits<uint64_t>::digits;
+    for (size_t base = 0; base < users.size(); base += bits) {
+        size_t next = 0;
+        for (int32_t event = 0; event <= users.back(); ++event) {
+            uint64_t mask = 0;
+            for (auto pred : fanins[event])
+                mask |= last[pred];
+            if (event != users[next]) {
+                last[event] = mask;
+                continue;
+            }
+            for (; mask; mask &= mask - 1)
+                projected[next].push_back(base + __builtin_ctzll(mask));
+            last[event] = next >= base && next - base < bits ? uint64_t{1} << (next - base) : 0;
+            ++next;
         }
-        for (; mask; mask &= mask - 1)
-            projected[next].push_back(__builtin_ctzll(mask));
-        last[task] = uint64_t{1} << next++;
     }
     for (auto &buf : buffers)
         for (auto &id : buf.users)
             id = static_cast<int32_t>(std::lower_bound(users.begin(), users.end(), id) - users.begin());
-    const auto ok = simpler::hbg::pack_graph_heap(buffers, projected, std::vector<uint8_t>(users.size()), peak);
-    for (auto &buf : buffers)
-        for (auto &id : buf.users)
-            id = users[id];
-    return ok;
+    return projected;
 }
+
+// A different tag starts a fresh query without clearing the whole graph.
+void mark_ancestors(const Fanins &fanins, int32_t start, int32_t earliest, std::vector<uint32_t> &seen, uint32_t tag) {
+    std::vector<int32_t> pending{start};
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        if (id < earliest || seen[id] == tag) continue;
+        seen[id] = tag;
+        pending.insert(pending.end(), fanins[id].begin(), fanins[id].end());
+    }
+}
+
+// Number events in a topological order. A tick is useful for sorting, but
+// creates no dependency between Cores. The heap planner sees Block finishes.
+struct SramOrder {
+    Fanins fanins;
+    std::vector<std::vector<int32_t>> blocks;
+
+    SramOrder(const std::vector<CalendarTask> &tasks, const CoreCalendar &calendar, const WseLaunchRecords &records) :
+        blocks(tasks.size()) {
+        const auto &rows = calendar.rows;
+        const auto count = tasks.size();
+        require(count + 2 * rows.size() <= INT32_MAX, "WSE SRAM calendar is too large");
+        // At each tick process Task completions (including rowless controls)
+        // before the Blocks they unblock. Task IDs order chains of controls.
+        std::vector<std::pair<uint32_t, uint32_t>> events;
+        events.reserve(count + rows.size());
+        std::vector<uint32_t> finish(count);
+        for (uint32_t i = 0; i < rows.size(); ++i) {
+            const auto &row = rows[i];
+            events.emplace_back(row.tick, count + i);
+            finish[row.task] = std::max(finish[row.task], row.tick + 1);
+        }
+        for (uint32_t t = 0; t < count; ++t) {
+            blocks[t].resize(tasks[t].block_cores.size());
+            for (auto pred : tasks[t].waits)
+                finish[t] = std::max(finish[t], finish[pred]);
+            events.emplace_back(finish[t], t);
+        }
+        std::sort(events.begin(), events.end());
+
+        fanins.reserve(count + 2 * rows.size());
+        std::vector<int32_t> done(count), previous(calendar.indices.size() - 1, -1);
+        for (const auto &[tick, id] : events) {
+            const auto event = static_cast<int32_t>(fanins.size());
+            auto &deps = fanins.emplace_back();
+            if (id < count) {
+                done[id] = event;
+                deps = blocks[id];
+                if (deps.empty())
+                    for (auto pred : tasks[id].waits)
+                        deps.push_back(done[pred]);
+                continue;
+            }
+            const auto &row = rows[id - count];
+            const auto &task = tasks[row.task];
+            const auto core = task.block_cores[row.block];
+            for (auto pred : task.waits)
+                deps.push_back(done[pred]);
+            if (previous[core] >= 0) deps.push_back(previous[core]);
+            // Ready implies the writer started, including its prerequisites.
+            // Its other inputs may still be in use after publication.
+            WseTensorWait::for_row(records.tensor_waits.data(), records.tensor_waits.size(), row, [&](uint32_t i) {
+                const auto &n = records.notifications[i];
+                deps.push_back(blocks[n.producer][n.block] - 1);
+            });
+            const auto end = event + 1;
+            fanins.push_back({event});
+            blocks[row.task][row.block] = end;
+            // The issuing kernel consumes all DMA tickets before its Block retires.
+            previous[core] = end;
+        }
+    }
+
+    // Every previous reader must retire before any writer starts the next round.
+    template <class Report>
+    void for_each_round_conflict(const WseLaunchRecords &records, Report report) const {
+        std::vector<uint32_t> seen;
+        std::vector<std::pair<uint32_t, uint32_t>> readers;
+        for (const auto &[key, root] : records.layout.roots) {
+            if (root.rounds.empty()) continue;
+            seen.resize(fanins.size(), UINT32_MAX);
+            size_t user = 0;
+            for (size_t r = 1; r < root.rounds.size(); ++r) {
+                readers.clear();
+                int32_t earliest = INT32_MAX;
+                for (; user < root.rounds[r - 1].users_end; ++user) {
+                    const auto &use = root.users[user];
+                    if (!use.read) continue;
+                    use.for_blocks(blocks[use.task].size(), [&](uint32_t b) {
+                        readers.emplace_back(use.task, b);
+                        earliest = std::min(earliest, blocks[use.task][b]);
+                    });
+                }
+                for (auto writer : root.rounds[r].writers) {
+                    const auto &n = records.notifications[writer];
+                    mark_ancestors(fanins, blocks[n.producer][n.block] - 1, earliest, seen, writer);
+                    for (auto [task, block] : readers)
+                        if (seen[blocks[task][block]] != writer) report(task, block, n);
+                }
+            }
+        }
+    }
+};
 
 SramView span(const View &v) {
     SramView region;
@@ -111,8 +243,6 @@ SramView span(const View &v) {
 }
 
 uint64_t offset(const View &v) { return v.start_offset * get_element_size(v.dtype); }
-
-uint64_t address(const View &v) { return v.buffer.addr + offset(v); }
 
 bool overlaps(uint64_t a, uint64_t n, uint64_t b, uint64_t m) { return a < b ? b - a < n : a - b < m; }
 
@@ -141,19 +271,13 @@ void ranges(const View &view, Emit emit) {
 }
 }  // namespace
 
-SramView AutoSram::resolve(const View &v) const {
+SramView AutoSram::resolve_pool(const View &v) const {
     const auto [start, bytes, owner] = span(v);
-    const auto root = roots_.find(v.buffer.addr);
-    if (root != roots_.end()) {
-        require(v.buffer.size == root->second.bytes, "changed logical WSE SRAM extent");
-        return {start, bytes, root->second.core};
-    }
     require(
         v.buffer.addr < HEAP_VIRTUAL_BASE && v.buffer.size <= HEAP_VIRTUAL_BASE - v.buffer.addr, "unbound WSE SRAM root"
     );
     for (const auto &window : windows_) {
-        if (window.device_id == device_ && start >= window.base && bytes <= window.bytes &&
-            start - window.base <= window.bytes - bytes)
+        if (start >= window.base && bytes <= window.bytes && start - window.base <= window.bytes - bytes)
             return {start, bytes, window.owner};
     }
     throw std::invalid_argument("WSE SRAM view must be in an application window on the executing Device");
@@ -178,36 +302,24 @@ void AutoSram::bind(int32_t external_tensors) {
                 view.dtype == DataType::UINT8,
             "WSE SRAM pool must be a contiguous INOUT byte argument"
         );
-        const auto [base, bytes, core] = resolve(view);
+        const auto [base, bytes, core] = resolve_pool(view);
         require(
             view.buffer.addr < HEAP_VIRTUAL_BASE && !(base % CHIP_ALIGN_SIZE) && !(bytes % alignof(uint32_t)),
             "WSE SRAM pool must be an aligned contiguous byte view"
         );
         require(core < DEFAULT_CORES, "missing WSE Core counter configuration");
         const auto capacity = static_cast<uint32_t>(DEFAULT_NOTIFY_COUNTERS[core]);
-        require(
-            pools_.emplace(core, Pool{base, bytes, {core, capacity, {}}}).second, "duplicate WSE SRAM pool for Core"
-        );
+        require(pools_.emplace(core, Pool{base, bytes, {core, capacity}}).second, "duplicate WSE SRAM pool for Core");
     }
 }
 
 WseCounterRef AutoSram::CoreCounters::allocate() {
-    if (generations.size() >= capacity)
+    if (count >= capacity)
         throw std::length_error(
             "WSE notification counters exhausted on Core " + std::to_string(core) +
             " capacity=" + std::to_string(capacity)
         );
-    const auto id = static_cast<uint32_t>(generations.size());
-    generations.push_back(0);
-    return {core, id};
-}
-
-void AutoSram::CoreCounters::advance(WseCounterRef counter, uint32_t generation) {
-    require(
-        counter.core == core && counter.id < generations.size() && generations[counter.id] == generation,
-        "stale WSE notification predecessor"
-    );
-    ++generations[counter.id];
+    return {core, count++};
 }
 
 View AutoSram::create(uint32_t core, const TensorCreateInfo &info, DepMode mode) {
@@ -226,89 +338,6 @@ View AutoSram::create(uint32_t core, const TensorCreateInfo &info, DepMode mode)
     View view{};
     init_tensor_from_create_info(view, info, reinterpret_cast<void *>(key), bytes);
     return view;
-}
-
-std::pair<uint32_t, WseCommPlan>
-AutoSram::communication(const CoreTaskArgs &args, const WseCommSpec &spec, const WseLaunchRecords &records) {
-    require(
-        !args.has_error() && args.tensor_count() == 2 && !args.scalar_count() && args.tag(0) == TensorArgType::INPUT &&
-            args.tag(1) == TensorArgType::OUTPUT_EXISTING && args.launch_spec.block_num() == 1 &&
-            !args.launch_spec.require_sync_start() && args.predicate().op == PredicateOp::NONE &&
-            !args.allow_early_resolve() && spec.pe < WSE_PE_PER_CORE,
-        "WSE communication requires one unconditional source and one destination view"
-    );
-    require(active(), "bind WSE SRAM pools before submitting communication");
-    const auto &s = args.tensor(0).ref();
-    const auto &d = args.tensor(1).ref();
-    const auto [a, src_bytes, src] = resolve(s);
-    const auto [b, dst_bytes, dst] = resolve(d);
-    require(!s.manual_dep && !d.manual_dep, "WSE communication needs tracked operands");
-    auto width = spec.row_bytes;
-    if (!width) {
-        require(
-            spec.rows == 1 && s.is_contiguous && d.is_contiguous && src_bytes == dst_bytes,
-            "implicit WSE copy requires equal contiguous views"
-        );
-        width = src_bytes;
-    }
-    require(spec.rows && spec.rows <= UINT32_MAX / width, "WSE communication byte count exceeds counter");
-    auto pitch = [&](const View &view, uint64_t bytes, uint64_t step) {
-        if (!step) step = width;
-        require(
-            step >= width && bytes >= width && spec.rows - 1 <= (bytes - width) / step,
-            "invalid WSE DMA stride or extent"
-        );
-        if (!view.is_contiguous)
-            require(
-                view.ndims == 2 && view.strides[1] == 1 && spec.rows == view.shapes[0] &&
-                    width == uint64_t(view.shapes[1]) * get_element_size(view.dtype) &&
-                    step == uint64_t(view.strides[0]) * get_element_size(view.dtype),
-                "WSE DMA geometry differs from strided view"
-            );
-        return step;
-    };
-    DmaTransfer t{0, 0, spec.rows, width, pitch(s, src_bytes, spec.src_pitch), pitch(d, dst_bytes, spec.dst_pitch), 0};
-    const bool same_storage =
-        s.buffer.addr == d.buffer.addr || (s.buffer.addr < HEAP_VIRTUAL_BASE && d.buffer.addr < HEAP_VIRTUAL_BASE);
-    auto kind = WseCommKind::LOCAL_COPY;
-    uint32_t target = 0, generation = 0, previous = UINT32_MAX;
-    require(src != dst || !spec.previous_round.is_valid(), "local transfers have no notification round");
-    if (src != dst) {
-        kind = WseCommKind::WRITE_WITH_NOTIFY;
-        require(pools_.count(dst), "missing WSE DMA destination counter pool");
-        target = static_cast<uint32_t>(spec.rows * width);
-        if (spec.previous_round.is_valid()) {
-            require(spec.previous_round.is_global(), "WSE notification round belongs to another graph");
-            previous = spec.previous_round.local_id();
-            auto prior = records.ordinary.find(previous);
-            require(
-                prior != records.ordinary.end() && prior->second.comm.kind == WseCommKind::WRITE_WITH_NOTIFY,
-                "missing WSE notification predecessor"
-            );
-            const auto &old = prior->second.comm;
-            const auto &slot = prior->second.blocks.front().tensors[1];
-            require(
-                old.dst_core == dst && slot.buffer.addr == d.buffer.addr && offset(slot) == offset(d) &&
-                    t.rows == old.transfer.rows && t.row_bytes == old.transfer.row_bytes &&
-                    t.dst_stride_bytes == old.transfer.dst_stride_bytes,
-                "WSE notification slot changed between rounds"
-            );
-            require(old.target <= UINT32_MAX - target, "WSE cumulative notification threshold overflow");
-            target += old.target;
-            generation = old.generation + 1;
-        }
-    } else if (same_storage) {
-        if (a == b && (t.rows == 1 || t.src_stride_bytes == t.dst_stride_bytes) && s.version == d.version)
-            kind = WseCommKind::ALIAS;
-        else require(!local_copy_overlaps(a, b, t), "WSE local copy overlaps its source");
-    }
-    require(
-        spec.method == WseCommMethod::AUTO ||
-            (spec.method == WseCommMethod::LOCAL_COPY && kind == WseCommKind::LOCAL_COPY) ||
-            (spec.method == WseCommMethod::WRITE_WITH_NOTIFY && kind == WseCommKind::WRITE_WITH_NOTIFY),
-        "WSE communication method conflicts with placement"
-    );
-    return {src, {kind, dst, t, target, generation, previous}};
 }
 
 // A boundary OUT can be forwarded only after the graph has written the exact run.
@@ -399,19 +428,39 @@ void AutoSram::track_delivery(Root &root, const Access &op, uint32_t slot, WseLa
         return pos < part.end;
     });
     if (op.write) {
-        require(it == parts.end() || it->begin >= op.end, "overlapping data-driven WSE outputs");
+        if (it == parts.end() || it->begin >= op.end) {
+            require(root.rounds.empty(), "WSE Tensor output layout changed between rounds");
+            it = parts.insert(it, Delivery{op.begin, op.end, UINT32_MAX});
+        }
+        require(it->begin == op.begin && it->end == op.end, "overlapping data-driven WSE outputs");
+        if (it->notify_index != UINT32_MAX) {
+            // Freeze the intervals on first reuse. Clear each binding so a
+            // later reader cannot pick up a still missing part from an old round.
+            require(it->last_consumer != UINT32_MAX, "overlapping data-driven WSE outputs");
+            auto &prior = root.rounds.emplace_back();
+            prior.users_end = root.users.size() - 1;
+            for (auto &part : parts) {
+                require(part.last_consumer != UINT32_MAX, "unconsumed WSE Tensor round output");
+                require(part.last_consumer < task, "WSE Tensor cannot change rounds within a Task");
+                prior.writers.push_back(part.notify_index);
+                part = {part.begin, part.end, UINT32_MAX};
+            }
+        }
         require(records.notifications.size() < UINT32_MAX, "too many WSE Tensor notifications");
         const auto index = static_cast<uint32_t>(records.notifications.size());
         records.notifications.push_back(
             {task, static_cast<uint32_t>(op.block), slot, {root.core}, static_cast<uint32_t>(op.end - op.begin)}
         );
-        parts.insert(it, Delivery{op.begin, op.end, index});
+        it->notify_index = index;
         return;
     }
     // Blocks are submitted in order. Repeated slots and strided runs within a Block share a wait.
     const auto block = static_cast<uint32_t>(op.block);
     for (auto cursor = op.begin; cursor < op.end; ++it) {
-        require(it != parts.end() && it->begin <= cursor, "unwritten data-driven WSE Tensor range");
+        require(
+            it != parts.end() && it->begin <= cursor && it->notify_index != UINT32_MAX,
+            "unwritten data-driven WSE Tensor range"
+        );
         require(records.notifications[it->notify_index].producer < task, "WSE Tensor depends on its own writer");
         if (it->last_consumer != task || it->last_block != block) {
             auto &waits = records.tensor_waits;
@@ -427,15 +476,12 @@ void AutoSram::track_delivery(Root &root, const Access &op, uint32_t slot, WseLa
 }
 
 void AutoSram::track_block(
-    const CoreTaskArgs &args, const WseCommPlan &comm, int32_t task, uint32_t block_id, bool sync_start,
-    std::vector<TaskId> &deps, WseLaunchRecords &records
+    const CoreTaskArgs &args, int32_t task, uint32_t block_id, bool sync_start, std::vector<TaskId> &deps,
+    WseLaunchRecords &records
 ) {
-    const bool transfer = comm.kind != WseCommKind::NONE;
-    if (transfer && comm.generation) deps.push_back(TaskId::make_global(comm.previous));
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
         const auto &v = args.tensor(i).ref();
         const auto dir = args.tag(i);
-        // Alias publishes a new readiness point at the same address, including its control edges.
         auto root = roots_.find(v.buffer.addr);
         const bool managed = root != roots_.end();
         const auto region = span(v);
@@ -446,7 +492,7 @@ void AutoSram::track_block(
             if (storage.mode == DepMode::DATA_DRIVEN) {
                 if (dir != TensorArgType::INPUT) {
                     require(
-                        dir == TensorArgType::OUTPUT_EXISTING && !transfer && block_id != WseTensorWait::ALL_BLOCKS,
+                        dir == TensorArgType::OUTPUT_EXISTING && block_id != WseTensorWait::ALL_BLOCKS,
                         "each data-driven WSE output requires a single producing kernel Block"
                     );
                     require(v.is_contiguous && v.nbytes() == region.bytes, "data-driven WSE output must be contiguous");
@@ -458,6 +504,7 @@ void AutoSram::track_block(
             if (users.empty() || users.back().task != id || users.back().block != block_id)
                 users.push_back({id, block_id, false});
             users.back().write |= dir != TensorArgType::INPUT;
+            users.back().read |= dir == TensorArgType::INPUT;
             storage.version = v.version;
         } else {
             require(v.buffer.addr < logical_base, "foreign WSE logical storage");
@@ -474,7 +521,6 @@ void AutoSram::track_block(
                     const bool write = dir != TensorArgType::INPUT;
                     const bool initialized = external_input(start, size, write);
                     const Access op{start, start + size, task, v.version, write, true, block_id};
-                    untracked_.push_back(op);
                     if (!initialized) {
                         require(dir != TensorArgType::NO_DEP, "untracked access to WSE OUT");
                         access(0, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
@@ -486,42 +532,45 @@ void AutoSram::track_block(
         const uint64_t start = managed ? offset(v) : region.address;
         auto emit = [&](uint64_t pos, uint64_t size) {
             const bool write = dir != TensorArgType::INPUT;
-            const bool alias = comm.kind == WseCommKind::ALIAS;
-            const bool initialized = !managed && external_input(start + pos, size, write && !alias);
+            const bool initialized = !managed && external_input(start + pos, size, write);
             Access op{start + pos, start + pos + size, task, v.version, write, false, block_id};
-            if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY && write && !comm.generation) {
-                // previous_round already verified the exact destination and pitch.
-                auto &runs = landing_runs_[managed ? v.buffer.addr : 0];
-                const auto next = runs.lower_bound(op.begin);
-                require(
-                    (next == runs.end() || next->first >= op.end) &&
-                        (next == runs.begin() || std::prev(next)->second <= op.begin),
-                    "overlapping WSE DMA landing slots"
-                );
-                runs.emplace_hint(next, op.begin, op.end);
-            }
             if (managed && root->second.mode == DepMode::DATA_DRIVEN) {
                 // Synchronized readers require the union before any member starts. Writers still own distinct outputs.
                 if (!write && sync_start) op.block = WseTensorWait::ALL_BLOCKS;
                 track_delivery(root->second, op, i, records);
                 return;
             }
-            access(managed ? v.buffer.addr : 0, op, dir != TensorArgType::OUTPUT_EXISTING || alias, initialized, deps);
+            access(managed ? v.buffer.addr : 0, op, dir != TensorArgType::OUTPUT_EXISTING, initialized, deps);
         };
-        if (transfer) {
-            const auto &t = comm.transfer;
-            auto pitch = i == 0 ? t.src_stride_bytes : t.dst_stride_bytes;
-            if (pitch == t.row_bytes) emit(0, t.rows * t.row_bytes);
-            else
-                for (uint64_t row = 0; row < t.rows; ++row)
-                    emit(row * pitch, t.row_bytes);
-        } else ranges(v, emit);
+        ranges(v, emit);
+    }
+}
+
+void AutoSram::bind_rounds(Root &root, std::vector<uint64_t> &labels, uint64_t base, std::vector<uint32_t> &previous) {
+    auto &rounds = root.rounds;
+    auto &last = rounds.emplace_back().writers;
+    for (const auto &part : root.deliveries) {
+        require(part.notify_index != UINT32_MAX, "WSE Tensor output layout changed between rounds");
+        last.push_back(part.notify_index);
+    }
+    // Share a counter only if the same readers consume both parts in every round.
+    std::map<std::vector<uint64_t>, uint64_t> groups;
+    for (size_t i = 0; i < last.size(); ++i) {
+        std::vector<uint64_t> readers;
+        readers.reserve(rounds.size());
+        for (const auto &round : rounds)
+            readers.push_back(labels[round.writers[i]]);
+        auto [group, added] = groups.emplace(std::move(readers), base + previous.size());
+        for (size_t r = 0; r < rounds.size(); ++r) {
+            labels[rounds[r].writers[i]] = group->second + r;
+            if (added) previous.push_back(r ? rounds[r - 1].writers[i] : UINT32_MAX);
+        }
     }
 }
 
 // Refine the partition once per reader. Outputs have the same final
 // label exactly when every reader waits for both or neither.
-void AutoSram::bind_counters(WseLaunchRecords &records, uint32_t tasks) {
+void AutoSram::bind_counters(WseLaunchRecords &records) {
     auto &outputs = records.notifications;
     std::vector<uint64_t> labels(outputs.size());
     uint64_t next = 1;
@@ -540,101 +589,57 @@ void AutoSram::bind_counters(WseLaunchRecords &records, uint32_t tasks) {
         }
     }
 
-    // Allocate once in submission order, after the last reader is known.
-    // Explicit rounds alone can inherit a managed transfer's counter.
+    // Only repeated roots have labels starting at next, one per counter per round.
+    std::vector<uint32_t> previous;
+    for (auto &[key, root] : roots_)
+        if (!root.rounds.empty()) bind_rounds(root, labels, next, previous);
     std::map<std::pair<uint32_t, uint64_t>, uint32_t> group;
-    uint32_t i = 0;
-    for (uint32_t task = 0; task < tasks; ++task) {
-        for (; i < outputs.size() && outputs[i].producer == task; ++i) {
-            auto &out = outputs[i];
-            auto &counters = pools_.at(out.counter.core).counters;
-            out.leader = i;
-            out.target = out.bytes;
-            if (labels[i]) {
-                auto [it, added] = group.emplace(std::make_pair(out.counter.core, labels[i]), i);
-                auto &first = outputs[it->second];
-                if (!added && out.bytes <= UINT32_MAX - first.target) {
-                    first.target += out.bytes;
-                    out.leader = it->second;
-                    out.counter = first.counter;
-                    continue;
-                }
-                it->second = i;
+    for (uint32_t i = 0; i < outputs.size(); ++i) {
+        auto &out = outputs[i];
+        auto &counters = pools_.at(out.counter.core).counters;
+        out.leader = i;
+        out.target = out.bytes;
+        const auto prior = labels[i] < next ? UINT32_MAX : previous[labels[i] - next];
+        if (labels[i]) {
+            auto [it, added] = group.emplace(std::make_pair(out.counter.core, labels[i]), i);
+            auto &first = outputs[it->second];
+            if (!added && out.bytes <= UINT32_MAX - first.target) {
+                first.target += out.bytes;
+                out.leader = it->second;
+                out.counter = first.counter;
+                continue;
             }
-            out.counter = counters.allocate();
+            require(added || prior == UINT32_MAX, "WSE cumulative notification threshold overflow");
+            it->second = i;
         }
-        const auto it = records.ordinary.find(task);
-        if (it == records.ordinary.end()) continue;
-        auto &comm = it->second.comm;
-        if (comm.kind != WseCommKind::WRITE_WITH_NOTIFY) continue;
-        auto &counters = pools_.at(comm.dst_core).counters;
-        if (comm.generation) {
-            const auto &old = records.ordinary.at(comm.previous).comm;
-            counters.advance(old.counter(), old.generation);
-            comm.counter_id = old.counter_id;
-        } else comm.counter_id = counters.allocate().id;
+        if (prior != UINT32_MAX) {
+            const auto &old = outputs[outputs[prior].leader];
+            require(old.target <= UINT32_MAX - out.bytes, "WSE cumulative notification threshold overflow");
+            out.counter = old.counter;
+            out.target += old.target;
+        } else out.counter = counters.allocate();
     }
 }
 
-// The Host unrolls the output ring. Only a local kernel output with
-// exactly one managed send and no other readers can recycle on that send.
-// Leave the ordinary layout intact if a separate ring cannot fit.
-void AutoSram::plan_output_ring(
-    const std::vector<uint64_t> &keys, WseLaunchRecords &records, uint64_t capacity, uint64_t &peak
-) {
-    std::vector<uint64_t> outputs;
-    uint64_t prefix = 0, width = 0;
-    for (auto key : keys) {
-        const auto &root = roots_.at(key);
-        const auto &first = root.users.front();
-        const auto &last = root.users.back();
-        const auto bytes = CHIP_ALIGN_UP(root.bytes, CHIP_ALIGN_SIZE);
-        const auto &writer = records.ordinary.at(first.task);
-        if (!root.landing && root.users.size() == 2 && first.write && !last.write &&
-            writer.comm.kind == WseCommKind::NONE && writer.blocks.size() == 1 &&
-            records.ordinary.at(last.task).comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
-            outputs.push_back(key);
-            width = std::max(width, bytes);
-        } else prefix = std::max(prefix, root.offset + bytes);
+namespace {
+// Distinct roots used by one Block event must fit together, before padding.
+uint64_t payload_lower_bound(const std::vector<HeapBuffer> &buffers) {
+    std::map<int32_t, uint64_t> event_bytes;
+    uint64_t bound = 0;
+    for (const auto &buf : buffers) {
+        for (auto event : buf.users) {
+            auto &bytes = event_bytes[event];
+            bytes += buf.aligned_size;
+            bound = std::max(bound, bytes);
+        }
     }
-    if (outputs.size() < 2) return;
-    const auto start = CHIP_ALIGN_UP(prefix, PACKED_OUTPUT_ALIGN);
-    const auto limit = std::min(peak, capacity);
-    if (start >= limit || width > limit - start) return;
-    const auto stride = CHIP_ALIGN_UP(width, PACKED_OUTPUT_ALIGN);
-    const auto slots = 1 + (limit - start - width) / stride;
-    std::stable_sort(outputs.begin(), outputs.end(), [&](auto a, auto b) {
-        return roots_.at(a).users.front().task < roots_.at(b).users.front().task;
-    });
-
-    // Keep enough positions to avoid a wrap before an earlier send can
-    // even be submitted. Allow two outstanding sends when the pool permits.
-    size_t head = 0, depth = 1;
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        const auto first = roots_.at(outputs[i]).users.front().task;
-        while (head < i && roots_.at(outputs[head]).users.back().task < first)
-            ++head;
-        depth = std::max(depth, i + 1 - head);
-    }
-    if (depth > slots) return;
-    depth = std::max<size_t>(depth, std::min<uint64_t>(slots, DmaSlotsPerPe));
-    peak = start + (depth - 1) * stride + width;
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        auto &root = roots_.at(outputs[i]);
-        root.ring_slot = i % depth;
-        root.offset = start + root.ring_slot * stride;
-        if (i < depth) continue;
-        const auto old = outputs[i - depth];
-        const auto send = roots_.at(old).users.back().task;
-        records.ordinary.at(send).comm.reclaim_before = root.users.front().task;
-        records.local_order.emplace_back(send, root.users.front().task);
-    }
+    return bound;
 }
 
-void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int32_t count) {
-    std::vector<std::vector<int32_t>> fanins(count);
-    std::vector<bool> seen_groups(records.groups.size());
-    bool shared_group = false;
+}  // namespace
+
+void AutoSram::prepare(OrchestratorState &orch, WseLaunchRecords &records, int32_t count) {
+    Fanins fanins(count);
     for (int32_t i = 0; i < count; ++i) {
         auto &storage = orch.sm_header->tasks.storage_at(i);
         auto &payload = storage.payload;
@@ -643,12 +648,6 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
         require(
             !payload.tensor_count || launch != records.ordinary.end(), "untracked Tensor arguments in managed WSE graph"
         );
-        if (launch != records.ordinary.end()) {
-            for (auto group : launch->second.groups) {
-                shared_group |= seen_groups[group];
-                seen_groups[group] = true;
-            }
-        }
         if (payload.fanin_count) fanins[i].assign(payload.fanin_data(), payload.fanin_data() + payload.fanin_count);
         for (const auto pred : fanins[i])
             if (pred < 0 || pred >= i)
@@ -656,178 +655,175 @@ void AutoSram::finalize(OrchestratorState &orch, WseLaunchRecords &records, int3
                     "invalid WSE dependency from task " + std::to_string(pred) + " to task " + std::to_string(i)
                 );
     }
-    // Private kernel operands are legal, but they cannot hide reads or
-    // writes of a range for which the scheduler owns the DMA lifetime.
-    for (const auto &raw : untracked_) {
-        for (const auto &op : history_[0]) {
-            if (op.end <= raw.begin || op.begin >= raw.end ||
-                records.ordinary.at(op.task).comm.kind == WseCommKind::NONE)
-                continue;
-            throw std::invalid_argument(
-                "untracked operand in task " + std::to_string(raw.task) + " aliases DMA task " +
-                std::to_string(op.task) + " at [" + std::to_string(std::max(raw.begin, op.begin)) + "," +
-                std::to_string(std::min(raw.end, op.end)) + ")"
-            );
-        }
-    }
-    std::vector<int32_t> seen(count, -1);
+    std::vector<uint32_t> seen(count, UINT32_MAX);
     for (auto [before, after, begin, end] : order_checks_) {
-        if (seen[before] == after) continue;
-        std::vector<int32_t> pending{after};
-        while (!pending.empty()) {
-            const auto node = pending.back();
-            pending.pop_back();
-            for (const auto pred : fanins[node]) {
-                if (seen[pred] != after) {
-                    seen[pred] = after;
-                    pending.push_back(pred);
-                }
-            }
-        }
-        if (seen[before] != after)
+        const auto tag = static_cast<uint32_t>(after);
+        if (seen[after] != tag) mark_ancestors(fanins, after, 0, seen, tag);
+        if (seen[before] != tag)
             throw std::invalid_argument(
                 "unordered overlapping WSE accesses by tasks " + std::to_string(before) + " and " +
                 std::to_string(after) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
             );
     }
-    bind_counters(records, count);
-    std::vector<uint8_t> early(count, 0);
-    std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
-    for (auto &[key, root] : roots_) {
-        if (root.users.empty()) continue;
-        // The whole allocation owns its landing space for this launch, including
-        // gaps between views. A remote kernel output can use DMA even in AUTO.
-        root.landing = root.mode == DepMode::DATA_DRIVEN;
-        for (const auto &use : root.users) {
-            if (root.landing) break;
-            if (!use.write) continue;
-            const auto &blocks = records.ordinary.at(use.task).blocks;
-            if (use.block == WseTensorWait::ALL_BLOCKS) {
-                root.landing = std::any_of(blocks.begin(), blocks.end(), [&](const auto &b) {
-                    return b.plan.core_id != root.core;
-                });
-            } else root.landing = blocks.at(use.block).plan.core_id != root.core;
+    bind_counters(records);
+    for (const auto &[core, pool] : pools_) {
+        const auto counters = pool.counters.count;
+        require(SimCounterBindings::bytes(counters) <= pool.bytes, "WSE DMA counter pool exhausted");
+        records.pools.push_back({core, pool.base, pool.bytes, counters, pool.counters.capacity});
+    }
+    records.layout.roots = std::move(roots_);
+}
+
+bool AutoSram::Layout::place(
+    SharedMemoryHeader &sm, WseLaunchRecords &records, const std::vector<CalendarTask> &tasks,
+    const CoreCalendar &calendar
+) {
+    const SramOrder order(tasks, calendar, records);
+    const bool retry = !records.local_order.empty();
+    std::set<uint32_t> reorder;
+    std::string conflict;
+    order.for_each_round_conflict(records, [&](uint32_t task, uint32_t block, const WseTensorNotify &n) {
+        const auto core = tasks[task].block_cores[block];
+        // A remote writer may wait on a local Task currently scheduled before
+        // the reader. Only the rebuilt calendar can prove the full path.
+        if (!retry && local_order(records, tasks[task], task, core) == LocalOrder::CHAIN) {
+            for (auto t = task + 1; t <= n.producer; ++t) {
+                if (local_order(records, tasks[t], t, core) == LocalOrder::EXCLUDED) continue;
+                reorder.insert(core);
+                return;
+            }
         }
+        if (conflict.empty()) {
+            // A capacity retry on another Core can change the path to this writer.
+            conflict = "open WSE Tensor round: reader task=" + std::to_string(task) +
+                       " block=" + std::to_string(block) + " may overlap writer task=" + std::to_string(n.producer) +
+                       " block=" + std::to_string(n.block);
+        }
+    });
+    for (auto core : reorder)
+        require(order_core(records, tasks, core), "open WSE Tensor round cannot be ordered locally");
+    records.storage.clear();
+    std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
+    for (auto &[key, root] : roots) {
+        if (root.users.empty()) continue;
         roots_by_core[root.core].push_back(key);
     }
-    // A transfer remains a user of both ranges through destination visibility.
-    // WSEsim has finished reading the source by the time it publishes the last byte.
-    for (const auto &[core, pool] : pools_) {
-        const auto counter_count = static_cast<uint32_t>(pool.counters.generations.size());
-        const auto counter_bytes = SimCounterBindings::bytes(counter_count);
-        require(counter_bytes <= pool.bytes, "WSE DMA counter pool exhausted");
-        records.pools.push_back({core, pool.base, pool.bytes, counter_count, pool.counters.capacity});
-        std::vector<simpler::hbg::HeapBuffer> buffers;
+    Fanins task_fanins;
+    for (const auto &pool : records.pools) {
+        const auto core = pool.core;
+        if (reorder.count(core)) continue;
+        const auto counter_bytes = SimCounterBindings::bytes(pool.counter_count);
+        std::vector<HeapBuffer> buffers;
         const auto &keys = roots_by_core[core];
         buffers.reserve(keys.size());
         uint64_t raw = 0;
         for (const auto key : keys) {
-            const auto &root = roots_.at(key);
+            auto &root = roots.at(key);
             auto &buf = buffers.emplace_back();
             buf.vsize = root.bytes;
             place_virtual(buf, raw);
-            buf.pinned = root.landing;
-            for (const auto &use : root.users)
-                if (buf.users.empty() || buf.users.back() != int32_t(use.task)) buf.users.push_back(use.task);
+            // The write may begin as soon as its Block starts. When every
+            // part has a Ready reader, their finishes cover the end of the
+            // write even if the producer continues computing. Earlier rounds
+            // already require consumption of every part in track_delivery.
+            const bool covered = root.mode == DepMode::DATA_DRIVEN &&
+                                 std::all_of(root.deliveries.begin(), root.deliveries.end(), [](const auto &part) {
+                                     return part.last_consumer != UINT32_MAX;
+                                 });
+            for (const auto &use : root.users) {
+                const auto &ids = order.blocks[use.task];
+                use.for_blocks(ids.size(), [&](uint32_t b) {
+                    if (use.write && tasks[use.task].block_cores[b] != core) root.landing = true;
+                    buf.users.push_back(covered && use.write && !use.read ? ids[b] - 1 : ids[b]);
+                });
+            }
+            std::sort(buf.users.begin(), buf.users.end());
+            root.first = buf.users.front();
+            root.last = buf.users.back();
         }
         if (buffers.empty()) continue;
-        uint64_t peak = 0;
-        auto pack = [&] {
-            require(pack_core_heap(buffers, fanins, early, peak), "invalid WSE lifetime graph");
-            for (size_t i = 0; i < keys.size(); ++i)
-                roots_.at(keys[i]).offset = buffers[i].new_offset;
-        };
-        pack();
-        // A ring wrap can order a barrier member after a send waiting for its peer.
-        // Keep a fitting Task layout when a Group is bound by multiple Tasks.
         const auto capacity = pool.bytes - counter_bytes;
-        if (!shared_group || peak > capacity) plan_output_ring(keys, records, capacity, peak);
-        if (peak > capacity && !records.tensor_waits.empty() && order_by_first_use(buffers)) {
-            pack();
-            if (peak > capacity) {
-                // Try declaration order first when adding local calendar constraints.
-                raw = 0;
-                for (auto &buf : buffers)
-                    place_virtual(buf, raw);
+        const auto fanins = project_accesses(buffers, order.fanins);
+        uint64_t peak = UINT64_MAX;
+        auto pack = [&](std::vector<HeapBuffer> &candidate, const Fanins &graph, HeapPlacementStrategy strategy) {
+            uint64_t bytes = 0;
+            require(
+                simpler::hbg::pack_graph_heap(
+                    candidate, graph, std::vector<uint8_t>(graph.size()), bytes,
+                    simpler::hbg::kDefaultHeapPlannerMaxConflictChecks, true, strategy
+                ),
+                "invalid WSE lifetime graph"
+            );
+            if (bytes >= peak) return;
+            peak = bytes;
+            for (size_t i = 0; i < keys.size(); ++i)
+                roots.at(keys[i]).offset = candidate[i].new_offset;
+        };
+        pack(buffers, fanins, HeapPlacementStrategy::CONFLICT_SEARCH);
+        // Whole-Task completion orders every Block in the successor. Its layout
+        // stays valid on any calendar. A partial search can miss that layout.
+        if (keys.size() > simpler::hbg::kHeapConflictSearchWidth) {
+            if (task_fanins.empty())
+                for (const auto &task : tasks)
+                    task_fanins.emplace_back(task.waits.begin(), task.waits.end());
+            auto whole = buffers;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                auto &buf = whole[i];
+                buf.users.clear();
+                for (const auto &use : roots.at(keys[i]).users)
+                    buf.users.push_back(use.task);
             }
+            const auto projected = project_accesses(whole, task_fanins);
+            pack(whole, projected, HeapPlacementStrategy::GREEDY);
         }
-        if (peak > capacity && !records.tensor_waits.empty() && !shared_group) {
-            // Under pressure, let the packer use a fixed order of local kernels.
-            // A push may outlive its row and cannot participate in this chain.
-            std::set<uint32_t> local;
-            for (const auto &buffer : buffers) {
-                if (buffer.pinned) continue;
-                for (auto task : buffer.users) {
-                    const auto &launch = records.ordinary.at(task);
-                    if (launch.comm.kind == WseCommKind::NONE &&
-                        std::all_of(launch.blocks.begin(), launch.blocks.end(), [&](const auto &block) {
-                            return block.plan.core_id == core;
-                        }))
-                        local.insert(task);
-                }
-            }
-            const auto start = records.local_order.size();
-            for (auto it = local.begin(); it != local.end(); ++it) {
-                if (it == local.begin()) continue;
-                const auto previous = *std::prev(it);
-                auto &deps = fanins[*it];
-                if (std::find(deps.begin(), deps.end(), previous) != deps.end()) continue;
-                deps.push_back(previous);
-                records.local_order.emplace_back(previous, *it);
-            }
-            if (records.local_order.size() != start) {
-                pack();
-                // Local order can make new pairs eligible to share a slot.
-                if (peak > capacity && order_by_first_use(buffers)) pack();
-            }
-            for (auto i = start; i < records.local_order.size(); ++i)
-                fanins[records.local_order[i].second].pop_back();
-        }
+        if (peak > capacity && order_by_first_use(buffers))
+            pack(buffers, fanins, HeapPlacementStrategy::CONFLICT_SEARCH);
+        if (peak > capacity && !retry && order_core(records, tasks, core)) continue;
         if (peak > capacity) {
             std::string live;
             for (auto key : keys) {
-                const auto &root = roots_.at(key);
+                const auto &root = roots.at(key);
                 live += " id=" + std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) +
                         " bytes=" + std::to_string(root.bytes) + " tasks=" + std::to_string(root.users.front().task) +
                         ".." + std::to_string(root.users.back().task);
             }
+            const auto bound = payload_lower_bound(buffers);
             throw std::length_error(
-                "WSE SRAM exhausted Core " + std::to_string(core) +
-                " available=" + std::to_string(pool.bytes - counter_bytes) + " peak=" + std::to_string(peak) +
-                " alignment=" + std::to_string(PACKED_OUTPUT_ALIGN) + live
+                "WSE SRAM exhausted Core " + std::to_string(core) + " available=" + std::to_string(capacity) +
+                " peak=" + std::to_string(peak) + " alignment=" + std::to_string(PACKED_OUTPUT_ALIGN) +
+                " lower_bound=" + std::to_string(bound) +
+                (bound > capacity ? " reason=capacity" : " reason=no-fitting-layout") + live
             );
         }
         for (size_t i = 0; i < keys.size(); ++i) {
-            auto &root = roots_.at(keys[i]);
+            auto &root = roots.at(keys[i]);
             auto &buf = buffers[i];
             root.address = pool.base + root.offset;
             records.storage.push_back(
                 {uint32_t((keys[i] - logical_base) / PACKED_OUTPUT_ALIGN), core, root.address, root.bytes, root.offset,
-                 buf.aligned_size, peak, root.users.front().task, root.users.back().task, root.version, root.landing,
-                 root.ring_slot}
+                 buf.aligned_size, peak, root.users.front().task, root.users.back().task, uint32_t(root.first),
+                 uint32_t(root.last), root.version, root.landing}
             );
         }
     }
+    if (!retry && !records.local_order.empty()) return false;
+    if (!conflict.empty()) throw std::invalid_argument(conflict);
     auto bind_view = [&](View &v) {
-        auto it = roots_.find(v.buffer.addr);
-        if (it != roots_.end()) {
+        auto it = roots.find(v.buffer.addr);
+        if (it != roots.end()) {
             require(it->second.address, "unresolved WSE logical SRAM reference");
             v.buffer.addr = it->second.address;
         }
     };
     for (auto &[id, launch] : records.ordinary) {
-        auto &payload = orch.sm_header->tasks.storage_at(id).payload;
+        auto &payload = sm.tasks.storage_at(id).payload;
         for (int i = 0; i < payload.tensor_count; ++i)
             bind_view(payload.tensor_data()[i]);
         for (auto &block : launch.blocks)
             for (auto &v : block.tensors)
                 bind_view(v);
-        if (launch.comm.kind != WseCommKind::NONE) {
-            const auto &views = launch.blocks.front().tensors;
-            auto &t = launch.comm.transfer;
-            t.src = address(views[0]);
-            t.dst = address(views[1]);
-        }
     }
+    roots.clear();
+    return true;
 }
 }  // namespace wse

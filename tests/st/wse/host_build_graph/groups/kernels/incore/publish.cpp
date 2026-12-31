@@ -28,7 +28,7 @@ extern "C" void kernel_entry(int64_t *args) {
         block.sync();
         if (row == 1) {
             const auto from = tensor.buffer.addr + tensor.start_offset * sizeof(float);
-            auto event = wse::dma_submit(args, {dst, from, 2, 64, 128, 96, dst + 192});
+            auto event = wse::dma_copy_async(args, {dst, from, 2, 64, 128, 96, dst + 192});
             wse::dma_wait_source(args, event);
         }
         group.sync();

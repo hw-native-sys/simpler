@@ -35,8 +35,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         return;
     }
     if (mode == 2) {
-        submit(64, 8, 35, 36);
-        submit(0, 1, 71, 74);
+        submit(64, 8, 59, 60);
+        submit(0, 1, 89, 90);
         return;
     }
     if (mode == 3) {
@@ -44,11 +44,17 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         submit(0, 1, 36, 37);
         return;
     }
+    if (mode == 4) {
+        submit(64, 1, 29, 30);
+        submit(65, 1, 59, 60);
+        submit(66, 1, 89, 90);
+        return;
+    }
     const auto local = submit(0, 16, 0, 1);
     submit(16, 16, 37, 38);
     submit(32, 16, 72, 73);
-    submit(48, 16, 142, 143);
-    const auto cross = submit(64, 8, 35, 36);
+    submit(48, 16, 112, 113);
+    const auto cross = submit(64, 8, 59, 60);
     submit(0, 1, 2, 3, &local);
-    submit(WSE_GROUP_COUNT - 1, 1, 71, 74, &cross);
+    submit(WSE_GROUP_COUNT - 1, 1, 89, 90, &cross);
 }

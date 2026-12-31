@@ -168,6 +168,7 @@ def test_single_device_l20(pool_offset, tmp_path, st_platform, st_device_ids, mo
 def test_single_device_combine(tmp_path, st_platform, st_device_ids, monkeypatch):
     from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import (  # noqa: PLC0415
         evaluate_recipes,
+        layer_outputs,
         recipes_moe_tail,
     )
     from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read  # noqa: PLC0415
@@ -197,6 +198,11 @@ def test_single_device_combine(tmp_path, st_platform, st_device_ids, monkeypatch
             binding = chain.deploy(worker, {20: inputs}, built=built, build_dir=build_dir, config=config)
         try:
             submit.assert_called_once()
+            expected = layer_outputs(sample, reference)
+            verify_candidate_pool(binding.layers[20])
+            for name, key in (("candidate_blocks", "candidate_blocks"), ("selected_records", "selected_positions")):
+                for ep, header in zip(binding.outputs[name], expected[key], strict=True):
+                    np.testing.assert_array_equal(read(worker, ep, "u1", header.shape), header)
             x = np.stack([read(worker, ep, "bf16", (8, 4, 64)) for ep in binding.outputs["x"]]).reshape(80, 32, 64)
             pre_mix = np.stack([read(worker, ep, "<f4", (8, 4)) for ep in binding.outputs["pre_mix"]])
             assert nrms(x, x_shards(expected_x)) <= 0.008

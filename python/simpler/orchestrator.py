@@ -1317,16 +1317,6 @@ class Orchestrator:
             bindings=bindings,
         )
 
-    def _retain_device_inputs(self, inputs: tuple[tuple[int, TaskArgs], ...]) -> None:
-        """Pin indirect device operands through this run's fence, without submitting a task."""
-        worker = self._worker
-        if worker is None or worker._building_run_resources is None:
-            raise RuntimeError("indirect inputs require an active graph callback")
-        with worker._child_prov_lock:
-            for child, args in inputs:
-                worker._child_prov_check_dispatch_locked(args, child, api="retain_device_inputs")
-            worker._record_submission_uses([args for _, args in inputs], provenance_locked=True)
-
     def get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
         """Look up an owned domain by name or ref, or borrow an already-granted domain by ref."""
         return self._lookup_domain(name, None)

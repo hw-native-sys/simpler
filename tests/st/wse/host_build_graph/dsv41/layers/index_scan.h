@@ -48,9 +48,8 @@ ScanTargets plan_scan_targets(const Row &row) {
     ScanTargets targets{};
     const bool c1 = row.variant.c1(), rescan = row.variant.rescan();
     for (unsigned o = 0; o < 120; ++o) {
-        const auto core = 36 * (o / 30) + o % 30;
         const unsigned t = 2 * (o / 30) + (o % 6) / 3, s = 5 * (o % 3) + (o % 30) / 6;
-        const auto storage = row.workspace("scan", core);
+        const auto storage = row.workspace("scan", o);
         const auto size =
             c1 ? retrieval::c1::workspace_bytes(o, row.start, rescan) : retrieval::workspace_bytes(o, row.start);
         if (storage.dtype != DataType::UINT8 || !storage.is_contiguous || size > storage.nbytes())
@@ -64,7 +63,7 @@ ScanTargets plan_scan_targets(const Row &row) {
                 cursor += (bytes + 127) & ~127u;
                 return storage.slice(0, start, start + bytes);
             };
-            auto target = row.has(name, core) ? row(name, core) : reserve();
+            auto target = row.has(name, o) ? row(name, o) : reserve();
             if (target.dtype != DataType::UINT8 || !target.is_contiguous || target.nbytes() != bytes)
                 throw std::invalid_argument("invalid Scan target");
             // Scan only publishes a live prefix. Keep the unused IDs at -1.

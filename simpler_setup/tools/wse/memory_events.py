@@ -14,7 +14,7 @@ from collections import defaultdict
 from itertools import accumulate
 
 from . import PTO_MEMORY_INSTRUCTIONS, event_tasks, traffic_bytes
-from .memory_capture import RUN, SUMMARY, _check_dispatches, _tile_counts, issuer_pe
+from .memory_capture import RUN, SUMMARY, _tile_counts, issuer_pe
 from .sync_events import append_kernel_sync, kernel_sync_evidence, sync_write_words
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
@@ -30,14 +30,13 @@ def _integer(row, key, minimum=0):
 
 
 def _window(row, home_domain=None):
-    prefix = f"Device {_integer(row, 'source_device_id')} / " if "source_device_id" in row else ""
     if row["memory"] == "global" and row.get("core_id") is None:
         domain = _integer(row, "gm_domain_id") if "gm_domain_id" in row else home_domain
         return f"GM {domain}" if domain is not None else "global"
     if row["memory"] == "sync" and row.get("core_id") is None:
-        return prefix + row["memory"]
+        return row["memory"]
     if row["memory"] == "local":
-        return prefix + f"core-{_integer(row, 'core_id')}"
+        return f"core-{_integer(row, 'core_id')}"
     raise ValueError(f"invalid memory window: {row}")
 
 
@@ -120,79 +119,6 @@ def _scope_coverage(capture, origin, indexed, slices, issues):
     if missing:
         issues.append(_diagnostic("error", f"Missing memory capture scopes for {missing} PE execution intervals."))
     return matched, expected
-
-
-def _recording_starts(trace):
-    meta = trace["metadata"]
-    return set(meta.get("recordings", {}).values()) or {meta.get("pe_start_ns")}
-
-
-def _managed_coverage(capture, swimlane, dma_ends):
-    """Only a drained dispatch with independent calendar evidence can certify zero kernels."""
-    dispatches = capture.get("managed_dispatches", ())
-    if not dispatches or event_tasks(capture):
-        return False
-    meta = swimlane["metadata"]
-    level = meta["chip_swimlane_level"]
-    starts = _recording_starts(swimlane)
-    events = swimlane["traceEvents"]
-    origin = meta["timeline_origin_ns"]
-    if "activity" in capture:
-        kernels = [r["begin"] for r in capture["activity"] if "task" in r and not r.get("local_copy")]
-        copies = [(r["begin"], r["end"]) for r in capture["activity"] if r.get("local_copy")]
-    else:
-        kernels = [s["begin_ns"] for s in capture["kernel_scopes"]]
-        copies = [(s["begin_ns"], s["end_ns"]) for s in capture.get("local_copies", ())]
-    completions = []
-    for (core, request), (_, index) in dma_ends.items():
-        event = events[index]
-        args = event["args"]
-        completions.append((origin + round(event["ts"] * 1000), core, args["pe_id"], request, args["bytes"]))
-    arrivals = sorted(origin + round(e["ts"] * 1000) for e in events if e.get("cat") == "wse.receiver")
-    for row in dispatches:
-        start, end = row["pe_start_ns"], row["end_ns"]
-        if level and start not in starts:
-            raise ValueError("managed dispatch missing from the recorded timeline")
-        starts.discard(start)
-        if level >= 2 and bisect_right(arrivals, end) - bisect_left(arrivals, start) != row["pushes"]:
-            raise ValueError("incomplete receiver evidence for managed dispatch")
-    _check_dispatches(dispatches, kernels, copies, completions, memory=capture.get("memory_capture", True))
-    return not kernels and (not level or not starts)
-
-
-def _copy_slices(capture, swimlane, slices, origin):
-    """Use measured PE copy intervals without inventing kernel invocations."""
-    copies = capture.get("local_copies", ())
-    if not copies:
-        return {}
-    tids = {
-        e["args"]["name"]: e["tid"] for e in swimlane["traceEvents"] if e.get("name") == "thread_name" and e["pid"] == 1
-    }
-    expected = {}
-    for copy in copies:
-        task, block, core, pe, start, end = (
-            _integer(copy, k) for k in ("task_id", "block_idx", "core_id", "pe_id", "begin_ns", "end_ns")
-        )
-        if end < start or block:
-            raise ValueError("invalid local copy scope")
-        for op in ("read", "write"):
-            key = task, core, pe, start, end, op
-            if key in expected:
-                raise ValueError("duplicate local copy scope")
-            expected[key] = len(slices)
-        slices.append(
-            dict(
-                label=f"Local copy · T{task}",
-                task=task,
-                core=core,
-                pe=pe,
-                start=start - origin,
-                end=end - origin,
-                pid=1,
-                tid=tids[f"Core {core} / PE {pe}"],
-            )
-        )
-    return expected
 
 
 def _diagnostic(severity, message):
@@ -280,41 +206,8 @@ def _footprint(row):
     return spans
 
 
-def _local_copy_operation(row, spans):
-    rows, width, stride = (_integer(row, k) for k in ("rows", "row_bytes", "stride_bytes"))
-    size = _integer(row, "measured_bytes", 1)
-    if (
-        row["actor"] != "pe"
-        or row["locality"] != "local"
-        or row["core_id"] != row["issuer_core_id"]
-        or row["block_idx"]
-        or size != rows * width
-        or row["bytes"] != size
-        or (rows > 1 and stride < width)
-    ):
-        raise ValueError("invalid local copy operand")
-    start = row["offset"]
-    if rows > 1 and stride > width:
-        if len(spans) != rows or any(lo != start + i * stride or hi - lo != width for i, (lo, hi) in enumerate(spans)):
-            raise ValueError("invalid pitched local copy ranges")
-    elif spans != [(start, start + size)]:
-        raise ValueError("invalid contiguous local copy ranges")
-    return dict(
-        instruction="LOCAL_COPY",
-        measured_bytes=size,
-        footprint_bytes=size,
-        ranges=spans,
-        rows=rows,
-        row_bytes=width,
-        stride_bytes=stride,
-        duration_ns=row["end_ns"] - row["monotonic_ns"],
-    )
-
-
 def _operation(row, detail, spans):
     instruction = row.get("instruction")
-    if instruction == "LOCAL_COPY":
-        return _local_copy_operation(row, spans)
     if row["actor"] == "dma":
         if instruction != "DMA" or row["op"] not in ("read", "write"):
             raise ValueError("invalid DMA transfer operand")
@@ -417,12 +310,6 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
         access["src_core"] = _integer(args, "src_core")
         source = f"core-{access['src_core']}"
     endpoint = source if side == "src" else f"core-{args.get('dst_core', core)}"
-    if "source_device_id" in row:
-        device = _integer(row, "source_device_id")
-        if args.get(side + "_device_id") != device:
-            raise ValueError("DMA endpoint Device differs from its measured completion")
-        access[side + "_device_id"] = device
-        endpoint = f"Device {device} / {endpoint}"
     if (
         (begin_ns is not None and begin_ns > access["stamp"])
         or round(event["ts"] * 1000) != access["stamp"]
@@ -545,12 +432,10 @@ def _runtime_activity(capture, windows):
 def _execution_coverage(capture, swimlane, mode, origin, indexed, slices, issues):
     scopes, required = _scope_coverage(capture, origin, indexed, slices, issues)
     dma_ends = _dma_intervals(swimlane["traceEvents"], mode) if mode else {}
-    transfer_only = _managed_coverage(capture, swimlane, dma_ends)
-    copies = _copy_slices(capture, swimlane, slices, origin)
     selected = bool(event_tasks(capture))
-    outside = selected and not required and not copies
+    outside = selected and not required
     complete = required == len(scopes) == len(capture["kernel_scopes"])
-    if complete and not required and not selected and not transfer_only:
+    if complete and not required and not selected:
         # An idle Device can report Host copies alone with the calendar recorder disabled.
         complete = (
             swimlane["metadata"]["chip_swimlane_level"] == 0
@@ -563,16 +448,11 @@ def _execution_coverage(capture, swimlane, mode, origin, indexed, slices, issues
                     "error", "No PE execution interval establishes coverage. Remote traffic totals are unknown."
                 )
             )
-    return scopes, dma_ends, copies, outside, complete
+    return scopes, dma_ends, outside, complete
 
 
-def _pe_access_slice(access, row, copies, indexed, slices, scopes):
+def _pe_access_slice(access, indexed, slices, scopes):
     task, core, pe = access["task"], access["core"], access["pe"]
-    if access["instruction"] == "LOCAL_COPY":
-        key = task, core, pe, row["monotonic_ns"], row["end_ns"], row["op"]
-        if key not in copies:
-            raise ValueError("local copy operand has no unique execution interval")
-        return copies.pop(key)
     stamp = access["stamp"]
     key = task, access["block"], core, pe
     hits = [i for i in indexed[key] if slices[i]["start"] <= stamp <= slices[i]["end"]]
@@ -597,7 +477,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     groups, regions = _regions(annotations, windows, issues, home_domain)
     origin, indexed, slices = _swimlane_slices(swimlane, capture["kernel_scopes"])
     tasks = event_tasks(capture)
-    scopes, dma_ends, copies, outside_selection, complete = _execution_coverage(
+    scopes, dma_ends, outside_selection, complete = _execution_coverage(
         capture, swimlane, mode, origin, indexed, slices, issues
     )
     counts = dict.fromkeys(
@@ -679,7 +559,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
                         f"{operation['measured_bytes']} measured bytes.",
                     )
                 )
-            access["slice"] = _pe_access_slice(access, row, copies, indexed, slices, scopes)
+            access["slice"] = _pe_access_slice(access, indexed, slices, scopes)
             if access["slice"] is None:
                 complete = False
                 issues.append(
@@ -693,8 +573,6 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         if mode == "remote" and access["path"] != "remote":
             raise ValueError("remote-only capture contains a non-remote access")
         accesses.append(access)
-    if copies and mode == "all":
-        raise ValueError("missing local copy operand")
     _verify_dma_coverage(accesses, dma_ends, mode)
     empty_calls, calls_complete = _empty_calls(capture, origin, indexed, scopes, issues)
     complete = complete and calls_complete
@@ -866,8 +744,6 @@ def _append_access_slices(events, selected, joined, host, shift):
         name = f"{row['path'].title()} {row['op']}"
         if "instruction" in row:
             label = row["instruction"]
-            if label == "LOCAL_COPY":
-                label = f"Copy {row['op']}"
             if label in ("scalar", "operand"):
                 label = f"{'Scalar' if label == 'scalar' else 'CPU'} {row['op']}"
             target = args["target"].replace("core-", "Core ")
@@ -1039,15 +915,6 @@ def append_memory_events(trace, capture, selection, annotations=None):
         metadata["wse_memory"].update({k: joined[k] for k in ("selected_tasks", "projected_tasks") if k in joined})
 
 
-def _dispatch_receipts(stream, trace):
-    starts = _recording_starts(trace)
-    return [r for r in stream.get("managed_dispatches", ()) if r["pe_start_ns"] in starts]
-
-
-def _in_dispatch(dispatches, begin, end):
-    return any(r["pe_start_ns"] <= begin <= end <= r["end_ns"] for r in dispatches)
-
-
 def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
     """Select PE intervals and DMA completions from this Device's process-wide capture."""
     streams = [s for s in capture["devices"] if s["device_id"] == device_id]
@@ -1055,8 +922,6 @@ def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
         raise ValueError(f"expected one memory capture for Device {device_id}")
     stream = streams[0]
     origin, indexed, slices = _swimlane_slices(trace)
-    dispatches = _dispatch_receipts(stream, trace)
-    copies = [s for s in stream.get("local_copies", ()) if _in_dispatch(dispatches, s["begin_ns"], s["end_ns"])]
 
     def on_pe(row, core_key="issuer_core_id", clock_key="monotonic_ns"):
         key = row["task_id"], row["block_idx"], row[core_key], row["pe_id"]
@@ -1077,9 +942,7 @@ def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
     remote = None if stream["remote_bytes"] is None else stream["remote_bytes"].copy()
     for index, row in enumerate(stream["accesses"]):
         # Host copies have no dispatch identity. Keep them in the process-wide report.
-        if row.get("instruction") == "LOCAL_COPY":
-            include = _in_dispatch(dispatches, row["monotonic_ns"], row["end_ns"])
-        elif row["actor"] == "dma":
+        if row["actor"] == "dma":
             include = (row["issuer_core_id"], row["request_id"], row["monotonic_ns"]) in completions
         else:
             include = row["actor"] == "pe" and on_pe(row)
@@ -1098,8 +961,6 @@ def _dispatch_capture(capture, trace, device_id, *, competing_words=None):
     return {
         **stream,
         "dispatch_only": True,
-        "managed_dispatches": dispatches,
-        "local_copies": copies,
         # Runtime observations have no dispatch identity. The Device timeline owns them.
         "runtime_accesses": [],
         "sync_write_words": (

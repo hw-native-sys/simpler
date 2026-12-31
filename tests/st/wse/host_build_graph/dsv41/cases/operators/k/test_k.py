@@ -54,13 +54,13 @@ def _binding_mode(worker, inputs, mode, memories, *, device_ids=(0,)):
     cache = None
     members = (5, 31, 62, 93, 17, 44, 75, 106)
     prepared.update(k_members=members, k_owner=62, kernel_id=4)
-    if mode in ("external", "external_143", "local", "prefix"):
+    if mode in ("external", "external_119", "local", "prefix"):
         bindings = {}
         for rank, owner in enumerate(members):
             reticle, local = (rank % 4, 20 + rank // 4) if mode.startswith("external") else (0, 10 + rank)
             core = physical_core_id(region_owner(reticle, local))
-            if mode == "external_143" and rank == 0:
-                core = 143
+            if mode == "external_119" and rank == 0:
+                core = 119
             payload = np.pad(
                 inputs["x"][:, rank * 64 : (rank + 1) * 64], ((0, 128 - len(inputs["x"])), (0, 0))
             ).tobytes()
@@ -157,9 +157,9 @@ def _check_reductions(worker, binding):
         words = read(worker, directory, "<u4", (directory.nbytes // 4,))
         assert words[0] == 1 and words[16] == order.index(r)
         for i, source in enumerate(order):
-            assert tuple(words[17 + 2 * i : 19 + 2 * i]) == (binding.device_ids[0], binding.cores[source])
+            assert words[17 + i] == binding.cores[source]
             base = worker.device_memory().get_base_addr(coreid=binding.cores[source])
-            offset, size = words[33 + 8 * i : 35 + 8 * i]
+            offset, size = words[25 + 8 * i : 27 + 8 * i]
             assert base + int(offset) == fields[source, "partial"].address
             assert size == binding.rows * 512
 
@@ -240,14 +240,14 @@ pytestmark = [
         "remapped_pipeline",
         "local",
         "external",
-        "external_143",
+        "external_119",
         "latent",
         "cache",
         "prefix",
     ],
 )
 def test_k(case, tmp_path, st_platform, st_device_ids):
-    resident = case in ("local", "external", "external_143", "latent", "cache", "prefix")
+    resident = case in ("local", "external", "external_119", "latent", "cache", "prefix")
     pipeline = resident or "pipeline" in case
     source_case = {"four_pe_tree": "tree_sensitive", "remapped_pipeline": "pipeline"}.get(case, case)
     inputs = (application.pipeline_inputs if pipeline else application.make_inputs)(
@@ -256,10 +256,10 @@ def test_k(case, tmp_path, st_platform, st_device_ids):
     expected = golden.pipeline_reference(inputs) if pipeline else golden.reference(inputs)
     placement = None
     if case == "remapped_pipeline":
-        # Move the eight ordered members to Core 143's region.
+        # Move the eight ordered members to Core 119's region.
         placement = list(physical_core_id(owner) for owner in range(CORES))
-        placement[:8], placement[-8:] = [143, *placement[-7:]], placement[:8]
-    elif case == "external_143":
+        placement[:8], placement[-8:] = placement[-8:], placement[:8]
+    elif case == "external_119":
         placement = tuple(physical_core_id(owner) for owner in range(CORES))
     postprocess = "four_pe" if case == "four_pe_tree" else "single_pe_sram"
     compiled = program.build(build_dir=tmp_path / "build", k_postprocess=postprocess)
@@ -324,8 +324,8 @@ def test_k(case, tmp_path, st_platform, st_device_ids):
         assert tuple(active) == tuple(sorted(binding.cores))
         assert len(active) == (8 if pipeline else 1)
         if case == "remapped_pipeline":
-            assert 143 in binding.cores
-        if case == "external_143":
-            assert calendar["cores"][143] and 143 not in binding.cores
+            assert 119 in binding.cores
+        if case == "external_119":
+            assert calendar["cores"][119] and 119 not in binding.cores
         entry.retire(run)
         binding.batch.close()

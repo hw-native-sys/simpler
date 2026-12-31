@@ -294,9 +294,9 @@ def test_core_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, 
         assert all(completed[parent] < event["seq"] for parent in calendar["waits"][event["task"]])
 
 
-def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids):
-    # Logical block indices differ from physical Core IDs, leaving C90–C113 idle.
-    cores = [*range(114, 144), *range(90)]
+def test_120_blocks_on_one_120_core_device(tmp_path, st_platform, st_device_ids):
+    # Logical block indices differ from physical Core IDs; all 120 Cores are used.
+    cores = [*range(90, 120), *range(90)]
     kernel = build_callable(
         st_platform,
         Path(__file__).parent / "kernels",
@@ -309,7 +309,7 @@ def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids)
         worker.init()
         memory = worker.device_memory()
         with pytest.raises((ValueError, IndexError)):
-            memory.get_base_addr(coreid=144)
+            memory.get_base_addr(coreid=120)
         args = TaskArgs()
         output = torch.full((4, 4), -1, dtype=torch.int64)
         for core in cores:
@@ -328,10 +328,10 @@ def test_120_blocks_on_one_144_core_device(tmp_path, st_platform, st_device_ids)
         worker.close()
 
     header, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
-    assert header["core_count"] == 144
+    assert header["core_count"] == 120
     assert_calendar_matches_dispatch(tmp_path, header, events)
     calendar = json.loads((tmp_path / "calendar.json").read_text())
-    expected = [[] for _ in range(144)]
+    expected = [[] for _ in range(120)]
     for block, core in enumerate(cores):
         expected[core].append(block)
     assert [[row["block"] for row in queue] for queue in calendar["cores"]] == expected

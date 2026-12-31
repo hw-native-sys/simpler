@@ -13,7 +13,7 @@
 from contextlib import ExitStack
 from types import SimpleNamespace
 from typing import TypedDict
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -24,9 +24,11 @@ from simpler.wse import SramBinding
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
 from tests.st.wse.host_build_graph.dsv41.layers.l2_c2_full import program as full
 from tests.st.wse.host_build_graph.dsv41.layers.l20_c1_full import program as c1
+from tests.st.wse.host_build_graph.dsv41.multilayers.l20_l24_l25 import program as chain
 from tests.st.wse.host_build_graph.dsv41.operators.ffn import program as ffn
 from tests.st.wse.host_build_graph.dsv41.operators.gate import program as gate
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc
+from tests.st.wse.host_build_graph.dsv41.operators.retrieval import program as retrieval
 from tests.st.wse.host_build_graph.dsv41.operators.window_qkv.program import RotationReplica
 
 
@@ -290,3 +292,30 @@ def test_ffn_down_exposes_local_and_packed_shards_only_when_retained(worker, kee
             assert args.tensor_count() == 7 + 8 + 3 + 108 + 4
     finally:
         batch.close()
+
+
+@pytest.mark.parametrize("start,rescan", [(8, False), (1016, False), (1016, True)])
+def test_chain_scan_registers_whole_outputs_without_prefill(worker, start, rescan):
+    inputs = dict(
+        options=dict(index_start=start, index_ratio=1),
+        index=dict(history=[np.arange((start + 135) // 128, dtype="<u4")]),
+        publish_layer_output=True,
+        graph_inputs=False,
+    )
+    fields = retrieval.graph_fields(inputs, c1.positions(inputs, rescan=rescan))
+    assert ("C1.candidate" in fields) == (not rescan)
+    model = chain.Chain(worker, 0, start, False)
+    for name, tag, dtype, shape, *_ in chain._specs(start):
+        if name == "C1.fa" or (name == "C1.candidate" and not rescan):
+            assert tag == TensorArgType.OUTPUT_EXISTING
+            for core, data in fields[name].items():
+                assert data is None
+                model.columns.append(chain._column(name, core, tag, dtype, shape, {24 if rescan else 20: data}, start))
+    with SramBinding(worker) as batch:
+        with patch.object(batch, "output", wraps=batch.output) as output, patch.object(batch, "input") as initial:
+            chain._allocate(batch, model)
+            initial.assert_not_called()
+            assert output.call_count == (80 if rescan else 200)
+            for call, col in zip(output.call_args_list, model.columns, strict=True):
+                assert call.args[0] == col.tensor and call.kwargs["data"] is None
+    batch.close()

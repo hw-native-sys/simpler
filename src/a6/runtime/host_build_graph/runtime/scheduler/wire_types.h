@@ -92,9 +92,9 @@ static_assert(
 );
 
 enum class GraphPrepareState : uint32_t {
-    Unlocalized = 0,
-    Localized = 1,
-    Materialized = 2,
+    Pending = 0,
+    Materialized = 1,
+    Unseen = UINT32_MAX,
 };
 
 // Each invocation owns its preparation record.
@@ -105,8 +105,6 @@ struct alignas(64) PercounterGraphInvocation {
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
     uint32_t task_count;
-    uint32_t next_local_task;
-    uint32_t completed_tasks;
     GraphPrepareState prep_state;
     uint32_t entry_boundary;
 };
@@ -153,10 +151,9 @@ static_assert(
     std::is_standard_layout_v<PercounterLaneAssemblyCursor>
 );
 
-// The cursors distribute segmented lane assembly, invocation localization, body-task chunks and ordered publication.
+// Graph claims follow calendar order. Publication also waits for the corresponding lane segments.
 struct alignas(128) PercounterGraphPrepare {
-    uint64_t next_localize_step;
-    uint64_t next_bind_step;
+    uint64_t next_graph_step;
     uint64_t published_step;
     uint64_t publish_lock;
     uint64_t scheduled_graph_steps;
@@ -164,7 +161,6 @@ struct alignas(128) PercounterGraphPrepare {
     uint32_t assembled_lane_cut;
     uint32_t completed_lane_workers;
     uint32_t lane_cut_lock;
-    uint32_t lazy_cursor_base_cut;
     alignas(64) uint64_t error;
     uint64_t error_claim;
     uint64_t error_invocation;

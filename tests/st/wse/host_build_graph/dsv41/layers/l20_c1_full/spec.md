@@ -51,7 +51,7 @@ matrix. Request totals are 2381 and 2860 tensors.
 
 ## Short request observations
 
-Gate score rank r maps to Core `36*(r%4)+r//4` on the same Device.
+Gate score rank r maps to Core `30*(r%4)+r//4` on the same Device.
 Logical owners in the table follow the original output order.
 
 | End-state tensor | Observed shape per owner | dtype | Logical owner |

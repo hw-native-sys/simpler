@@ -95,9 +95,11 @@ def test_c2_group_budget(extra_head, tmp_path, st_platform, st_device_ids, monke
     for owner, core in zip(owners, cores[2:] + cores[:2], strict=True):
         placement[owner] = core
     if extra_head:
-        # Moving lane 0 of token 4 half 1 to unused Core 35 (region 0) adds a 5th crossing
-        # head Group without touching its cache-pair Group (9 cross-region slots total).
-        placement[FA_GROUPS[9][0]] = 35
+        # Moving lane 0 of token 4 half 1 to region 0 adds a 5th crossing head Group without
+        # touching its cache-pair Group (9 cross-region slots total). The 120-Core die has no
+        # spare Core, so trade places with an owner outside every FA Group.
+        spare = next(owner for owner in range(30) if all(owner not in group for group in FA_GROUPS))
+        placement[FA_GROUPS[9][0]], placement[spare] = placement[spare], placement[FA_GROUPS[9][0]]
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         if extra_head:

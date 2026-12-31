@@ -27,10 +27,10 @@
 
 namespace dsv41::c1_compressor {
 using simpler::hbg::Tensor;
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 constexpr unsigned interleaved_owner(unsigned rank) { return 30 * (rank % 4) + rank / 4; }
-constexpr unsigned physical_core_id(unsigned owner) { return 36 * (owner / 30) + owner % 30; }
+constexpr unsigned physical_core_id(unsigned owner) { return 30 * (owner / 30) + owner % 30; }
 inline constexpr unsigned Kernel = 60, Blocks = 80;
 
 struct C1Inputs : k::KeyInputs {
@@ -117,11 +117,11 @@ struct PeerSend {
     uint32_t dst_core, src_off, dst_off, bytes, notify_off;
 };
 struct InputPhase {
-    uint32_t device, local_core;
+    uint32_t local_core;
     uint32_t has_recv, recv_bytes, recv_src_core, recv_notify_off, send_count;
 };
 
-inline constexpr unsigned PhysicalCoreCount = 144;
+inline constexpr unsigned PhysicalCoreCount = 120;
 
 struct ProjectionShard {
     Tensor workspace, weights;
@@ -153,12 +153,11 @@ inline uint64_t destination(const Tensor &tensor) {
 
 inline TaskId
 submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches, const Groups &graph, unsigned group) {
-    const auto device = rt_wse_device_id();
     const auto home = pool ? pool->buffer.addr + pool->start_offset : 0;
     std::array<CoreTaskArgs, Blocks> blocks;
     std::array<int, PhysicalCoreCount> core_to_rank;
     core_to_rank.fill(-1);
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     members.reserve(Blocks * launch.thread_num);
@@ -171,7 +170,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
         const auto core = shard.core;
         if (core >= PhysicalCoreCount || core_to_rank[core] >= 0) throw std::invalid_argument("repeated C1 Core");
         core_to_rank[core] = static_cast<int>(rank);
-        cohort_group.members[rank] = {device, core};
+        cohort_group.members[rank] = {core};
         const auto &layout = shard.layout;
         const auto row = layout.row;
         if (row != Missing) {
@@ -194,7 +193,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
         block.add_input(shard.weights);
         block.add_scalar(rank, rotation, group, unsigned(mode), batches, following, prefix, writer ? home : 0);
         for (unsigned pe = 0; pe < launch.thread_num; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&block);
     }
@@ -226,7 +225,6 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
             std::memset(reinterpret_cast<void *>(ws), 0, 64);
             std::memset(reinterpret_cast<void *>(ws + ReduceNotifyOff), 0, 128);
             std::memset(reinterpret_cast<void *>(ws + ColNotifyOff), 0, 64);
-            in_phases[dst].device = device;
             in_phases[dst].local_core = core;
             if (l.gathers & (1u << b)) {
                 const auto &x = shard.input[b];
@@ -295,7 +293,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
                 const auto core = shards[owner].core;
                 const auto ws = base + l.exchange + b * BatchStride;
                 const auto target = destination(shards[owner].prefix[b]);
-                col_grp.members[row] = {device, core};
+                col_grp.members[row] = {core};
                 const auto req = wse::alltoall_requirements(8, row, 128);
                 col_bufs[row] = {
                     addr_off(core, base + l.result[b], 1024),
@@ -327,7 +325,7 @@ submit_compress(Shards &shards, const Tensor *pool, Mode mode, unsigned batches,
         args.add_input(sender.source);
         args.add_input(sender.plan);
         const unsigned count = static_cast<unsigned>(sender.sends.size());
-        args.add_scalar(uint64_t(Blocks), uint64_t(device) | (uint64_t(sc & 0xffu) << 32), uint64_t(count));
+        args.add_scalar(uint64_t(Blocks), uint64_t(sc & 0xffu) << 32, uint64_t(count));
         for (unsigned i = 0; i < MaxExtSends; ++i) {
             if (i < count) {
                 const auto &s = sender.sends[i];

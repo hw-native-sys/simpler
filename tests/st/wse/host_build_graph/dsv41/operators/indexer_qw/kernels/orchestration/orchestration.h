@@ -50,8 +50,8 @@ inline void configure(IndexInputs &f, bool c1, unsigned start, bool rescan, bool
     for (unsigned r = 0; r < 64; ++r) {
         const unsigned k = f.query_cores[r];
         const unsigned j = r / 4;
-        const auto column = k % 36;
-        if (k / 36 != r % 4 || column >= 20 || (j == 15 && k <= f.query_cores[r - 32]) || f.rank[owner(k)] != 64 ||
+        const auto column = k % 30;
+        if (k / 30 != r % 4 || column >= 20 || (j == 15 && k <= f.query_cores[r - 32]) || f.rank[owner(k)] != 64 ||
             (j % 8 == 7 ? column % 3 != 2 : column != 3 * (j % 8) + j / 8))
             throw std::invalid_argument("invalid QR placement");
         f.rank[owner(k)] = r;
@@ -216,13 +216,13 @@ inline void decode_host(IndexInputs &f, const ChipTaskArgs &root, unsigned &tens
     f.w_owner = 120;
     f.rank.fill(64);
     f.token.fill(8);
-    std::array<bool, 144> seen{};
+    std::array<bool, 120> seen{};
     auto item = [&](unsigned base, unsigned i) {
         return unsigned((root.scalar<uint64_t>(base + i / 8) >> (8 * (i % 8))) & 255);
     };
     for (unsigned o = 0; o < 120; ++o) {
         auto k = item(scalar, o);
-        if (k >= 144 || seen[k]) throw std::invalid_argument("duplicate QW placement");
+        if (k >= 120 || seen[k]) throw std::invalid_argument("duplicate QW placement");
         seen[k] = true;
         f.placement[o] = k;
         if (k == home) f.w_owner = o;

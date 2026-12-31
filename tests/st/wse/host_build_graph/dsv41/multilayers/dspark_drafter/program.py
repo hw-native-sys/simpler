@@ -105,22 +105,28 @@ def _bind_model(c, plans, experts, weights):
     return model
 
 
-def _bind_experts(c):
+def _bind_experts(c, *, diagnostics=False):
     dense = c.ranks[:80]
     c.add(dense, INOUT, 131072, count=3, data=0)
     c.add(dense, INOUT, 65536, count=3, data=0)
     route = c.add(dense, OUTPUT, 232, count=3)
     c.add(dense, OUTPUT, lambda r: 42240 if r < 60 else 64, count=3)
-    c.add(dense, OUTPUT, 40064, count=3)
+    hidden_down = c.add(dense, OUTPUT, 40064, count=3)
     xmix = c.add(dense, OUTPUT, 4224, count=3)
-    return [
-        dict(
+    tails = []
+    for slots, storage, out in zip(route, hidden_down, xmix, strict=True):
+        tail = dict(
             selected=tuple(ep.slice(0, 192) for ep in slots),
             x=tuple(ep.slice(0, 4096) for ep in out),
             pre_mix=tuple(ep.slice(4096, 128) for ep in out),
         )
-        for slots, out in zip(route, xmix, strict=True)
-    ]
+        if diagnostics:
+            tail.update(
+                dispatch=tuple(ep.slice(192, 40) for ep in slots),
+                down=tuple(ep.slice(38016, 2048) for ep in storage),
+            )
+        tails.append(tail)
+    return tails
 
 
 # ── Request Preparation ───────────────
@@ -140,7 +146,7 @@ def prepare(anchor, f, n):
     return ids, features, n, layout(n)
 
 
-def _bind(batch, block, weights):
+def _bind(batch, block, weights, *, diagnostics=False):
     ids, features, n, rows = block
     params = weights["layers"]
     if tuple(p["attention"]["layer"] for p in params) != (0, 1, 2):
@@ -155,7 +161,7 @@ def _bind(batch, block, weights):
     c.add(r, INOUT, 24576, data=0)
     c.add(r, INOUT, 196608, data=0)
     attention = swa.bind_attention(c, plans)
-    tails = _bind_experts(c)
+    tails = _bind_experts(c, diagnostics=diagnostics)
     (context,) = c.add(d, OUTPUT, 1024)
     c.add(r, OUTPUT, 4096)
     c.add(r, OUTPUT, 128)
@@ -210,13 +216,13 @@ def deploy(worker, *, build_dir):
     active = False
 
     @contextmanager
-    def request(block, weights):
+    def request(block, weights, *, diagnostics=False):
         nonlocal registration, signature, active
         if closed or active:
             raise RuntimeError("Draft deployment unavailable")
         swa.require_worker(worker)
         with SramBinding(worker) as batch:
-            c, context, layers, output = _bind(batch, block, weights)
+            c, context, layers, output = _bind(batch, block, weights, diagnostics=diagnostics)
             if registration is None:
                 chip = _compile(root, kernels, c.signature)
                 registration = swa.DraftRegistration(worker, chip)
@@ -251,16 +257,16 @@ def deploy(worker, *, build_dir):
 
 def run(request, block, weights, *, config=None, diagnostics=False):
     """Publish only after the final wait and all three preloaded EP sets have been checked."""
-    with request(block, weights) as prepared:
+    with request(block, weights, diagnostics=diagnostics) as prepared:
         batch, handle, args, c, layers, output, used = prepared
         worker = batch.worker
         run = batch.launch(handle, args, config or CallConfig())
         batch.wait(run, timeout=1200)
         results = []
         for attn, tail in layers:
-            result = swa.collect_moe(worker, tail, boundary=diagnostics)
+            result = swa.collect_moe(worker, tail, boundary=diagnostics, observe=diagnostics, summary_only=diagnostics)
             if diagnostics:
-                result.update(swa.collect_attention(worker, attn))
+                result.update(swa.collect_attention(worker, attn, diagnostics=True))
                 result["history_counters"] = np.array(
                     [
                         np.frombuffer(lm.read_bytes(worker, ep.address, 8), "<u4")

@@ -200,7 +200,7 @@ def run_rebind(work, *, platform, device_id, change, monkeypatch):
             placement = None
             if change == "sink-and-visible":
                 cores = tuple(physical_core_id(owner) for owner in range(CORES))
-                remapped = (143, *cores[1:])
+                remapped = (113, *cores[1:113], 0, *cores[114:])
                 placement = dict(q=remapped, attention=remapped, gate=remapped)
             rebound = deploy(worker, sample, stage_placements=placement)
             try:
@@ -409,7 +409,7 @@ def test_conflicting_scan_placement():
     sample = dict(options=dict(index_ratio=2, index_start=1), index=dict(history=((), ())))
     cores = tuple(physical_core_id(i) for i in range(CORES))
     with pytest.raises(ValueError, match="explicit Scan placement differs"):
-        program.plan_layout(sample, dict(q=cores, scan=(143, *cores[1:])))
+        program.plan_layout(sample, dict(q=cores, scan=(113, *cores[1:113], 0, *cores[114:])))
 
 
 def test_full_batch_rollback(tmp_path, st_platform, st_device_ids, monkeypatch):

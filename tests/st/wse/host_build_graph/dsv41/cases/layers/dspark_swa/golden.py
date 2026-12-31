@@ -82,7 +82,14 @@ def reference(x, pre_mix, c, n, params):
     post_z = hc_post(wo, x, coeff)
     mixed = hc_pre_rms(post_z, coeff[:, :4], **params["ffn"], norm_eps=RMS_NORM_EPS)
     return dict(
-        history=history, window=window, swa=swa, post_z=post_z, xffn=mixed["norm"], ffn_coeff=mixed["coefficients"]
+        history=history,
+        window=window,
+        swa=swa,
+        wo=wo,
+        attention_coeff=coeff,
+        post_z=post_z,
+        xffn=mixed["norm"],
+        ffn_coeff=mixed["coefficients"],
     )
 
 

@@ -22,8 +22,8 @@ void decode(const ChipTaskArgs &, MlaInputs &);
 }  // namespace
 
 namespace {
-bool before(const wse::GroupEndpoint &a, const wse::GroupEndpoint &b) {
-    return std::tie(a.device_id, a.core_id, a.pe_id) < std::tie(b.device_id, b.core_id, b.pe_id);
+bool before(const wse::GroupMember &a, const wse::GroupMember &b) {
+    return std::tie(a.core_id, a.pe_id) < std::tie(b.core_id, b.pe_id);
 }
 }  // namespace
 
@@ -33,8 +33,8 @@ extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &ar
 }
 
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
-    std::map<unsigned, std::vector<wse::GroupEndpoint>> declared;
-    auto groups = [&](unsigned id, std::vector<wse::GroupEndpoint> members, bool canonical) {
+    std::map<unsigned, std::vector<wse::GroupMember>> declared;
+    auto groups = [&](unsigned id, std::vector<wse::GroupMember> members, bool canonical) {
         if (canonical) std::sort(members.begin(), members.end(), before);
         auto &previous = declared[id];
         if (previous.size() == members.size() &&
@@ -42,7 +42,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
                 return !before(a, b) && !before(b, a);
             }))
             return;
-        rt_define_wse_domain_group(id, members);
+        rt_define_wse_group(id, members);
         if (rt_is_fatal()) throw std::runtime_error("group declaration failed");
         previous = std::move(members);
     };
@@ -67,9 +67,9 @@ void decode(const ChipTaskArgs &args, MlaInputs &f) {
         f.hc.cores[r] = f.w.cores[r] = core;
     }
     for (unsigned r = 0; r < 64; ++r)
-        d.query[r] = region_owner(r % 4, f.hc.cores[r] % 36);
+        d.query[r] = region_owner(r % 4, f.hc.cores[r] % 30);
     for (unsigned r = 0; r < 40; ++r)
-        d.kv[r] = region_owner(r % 4, window_cache::physical_core_id(args, 13, r, interleaved_owner(r) + 20) % 36);
+        d.kv[r] = region_owner(r % 4, window_cache::physical_core_id(args, 13, r, interleaved_owner(r) + 20) % 30);
     f.hc.group = args.scalar<unsigned>(18);
     f.w.kv_group = args.scalar<unsigned>(19);
     decode_fields(f, args, Standalone, Custom);

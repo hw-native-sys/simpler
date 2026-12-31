@@ -21,7 +21,7 @@ routed roots read two, two and one requests respectively. Encoded remote
 inputs have separate code and scale tensors on roots zero and one.
 A logical request occupies eight bytes in little-endian U32 order.
 
-Each Block has nine Tensor arguments and nine Scalars. Publishing the
+Each Block has nine Tensor arguments and five Scalars. Publishing the
 three selection replicas for Combine adds one Tensor argument per Block.
 The fields vary by role. Ranks with fewer fields receive disjoint slices
 of the control words for input transfer, gathers and broadcast. Ranks

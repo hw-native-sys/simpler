@@ -11,22 +11,23 @@
 #pragma once
 #include "launch.h"
 #include "runtime_c_api.h"
-#include "wse/group.h"
 #include "wse/barrier_trace.h"
-#include <memory>
+#include "wse/group.h"
+#include <pthread.h>
+#include <array>
 #include <map>
+#include <memory>
+#include <string>
 #include <tuple>
 #include <vector>
-#include <string>
-#include <mutex>
+
 namespace wse {
 class GroupRun;
 class BarrierTrace;
+
 class GroupService {
 public:
-    GroupService(
-        std::string directory, std::vector<int32_t> devices, uint32_t cores, uint32_t device, uint32_t domain_width
-    );
+    GroupService(std::string directory, std::vector<int32_t> devices, uint32_t cores, uint32_t device);
     ~GroupService();
     GroupService(const GroupService &) = delete;
     GroupService &operator=(const GroupService &) = delete;
@@ -38,38 +39,38 @@ public:
 
 private:
     friend class GroupRun;
-    struct Header;
-    struct Slot;
-    struct Arrival;
-    struct Invocation;
-    class Guard;
+    struct Arrival {
+        GroupMember member;
+        uint64_t departed_task;
+        uint64_t epoch;
+    };
+    struct Slot {
+        const GroupRun *owner{};
+        uint64_t generation{};
+        uint32_t logical_id{}, failed{};
+        char error[512]{};
+        std::vector<Arrival> arrivals;
+    };
     struct Key {
         uint64_t owner, run, task;
         bool operator==(const Key &o) const { return owner == o.owner && run == o.run && task == o.task; }
     };
-    void initialize_storage();
-    void lock(const Key &key);
-    void claim(const Key &key) noexcept;
-    void recover_owner() noexcept;
-    void collect_dead_members(uint32_t index = UINT32_MAX) noexcept;
+    struct Invocation;
+    class Guard;
+    void lock();
     void unlock() noexcept;
     void wake() noexcept;
-    void wait(uint32_t id, uint64_t epoch, const struct timespec &deadline, const Key &key);
+    void wait(uint32_t id, uint64_t epoch, const struct timespec &deadline);
     void fail(Slot &, const char *) noexcept;
-    Slot &slot(uint32_t index) const;
-    uint32_t resource(uint32_t device, uint32_t id) const;
-    void release(uint32_t index) noexcept;
-    Arrival *arrivals(uint32_t id) const;
-    uint32_t device_bit(uint32_t device) const;
-    void missing(uint32_t id, uint64_t epoch, char *output, size_t bytes) const noexcept;
-    std::string root_directory_, directory_;
-    std::mutex setup_mutex_;
-    void *mapping_{};
-    size_t bytes_{};
-    Header *header_{};
-    uint32_t capacity_{}, cores_{}, device_{}, domain_width_{};
-    std::vector<int32_t> devices_, domain_devices_;
+    void missing(uint32_t id, uint64_t epoch, const Key &key, char *output, size_t bytes) const noexcept;
+    std::string root_directory_;
+    pthread_mutex_t mutex_{};
+    pthread_cond_t changed_{};
+    std::array<Slot, WSE_GROUP_COUNT> slots_{};
+    uint32_t capacity_{}, cores_{}, device_{};
+    std::vector<int32_t> devices_;
 };
+
 class GroupRun {
 public:
     ~GroupRun();
@@ -83,7 +84,7 @@ private:
     explicit GroupRun(GroupService &service);
     struct Binding {
         uint32_t id{}, resource{};
-        std::vector<GroupEndpoint> members;
+        std::vector<GroupMember> members;
         std::vector<uint32_t> remaining;
         uint64_t first_task{UINT64_MAX};
         uint64_t generation{};
@@ -105,7 +106,6 @@ private:
     std::map<uint64_t, std::map<uint32_t, uint32_t>> task_bindings_;
     std::map<uint32_t, uint32_t> active_;
     std::map<uint32_t, uint64_t> generations_;
-    std::map<uint32_t, uint32_t> slot_indices_;
     std::unique_ptr<GroupService::Invocation> invocation_;
     std::unique_ptr<BarrierTrace> trace_;
     BarrierTracePort trace_port_{};

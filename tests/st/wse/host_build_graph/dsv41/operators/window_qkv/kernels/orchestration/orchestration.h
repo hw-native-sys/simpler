@@ -25,11 +25,11 @@ constexpr unsigned kernel_id(bool compensated) { return compensated ? 137 : 17; 
 using window_cache::frame_offset;
 using window_cache::interleaved_owner;
 struct Placement {
-    uint32_t device, core, offset;
-    auto key() const { return std::tie(device, core); }
+    uint32_t core, offset;
+    auto key() const { return std::tie(core); }
 };
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 namespace L = ::layout;
 // Layer entries supply the first tensor index of each contiguous column.
@@ -137,21 +137,18 @@ inline TaskId project_query(const Groups &, const Fields &f, const std::array<Te
     return task.task_id();
 }
 
-inline void prepare_kv_reduce(
-    unsigned device, const std::array<Placement, 40> &placements, const std::array<uint8_t *, 40> &frames
-);
+inline void prepare_kv_reduce(const std::array<Placement, 40> &placements, const std::array<uint8_t *, 40> &frames);
 
 // K18 consumes hidden delivery on 40 cores. PE 0 reduces 16 KiB per rank,
 // then all four PEs copy their quarters back before K20 can read the sums.
 inline void project_kv(const Groups &graph, const Fields &f, const std::array<Tensor, 40> &delivered) {
-    const auto device = rt_wse_device_id();
     const auto group = f.kv_group;
     std::vector<CoreTaskArgs> blocks(40);
     std::vector<std::array<Tensor, 3>> views(40);
     constexpr unsigned kv_body = L::CommOffset;
     std::array<Placement, 40> placements{};
     std::array<uint8_t *, 40> frames{};
-    std::vector<wse::GroupEndpoint> members;
+    std::vector<wse::GroupMember> members;
     WseLaunchSpec launch;
     launch.thread_num = 4;
     launch.group_ids = {group};
@@ -160,7 +157,7 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
     for (unsigned rank = 0; rank < 40; ++rank) {
         const auto core = f.deployment.cores[f.deployment.kv[rank]];
         for (unsigned pe = 0; pe < 4; ++pe)
-            members.push_back({device, core, pe});
+            members.push_back({core, pe});
         auto &v = views[rank];
         v = {
             f.kv[f.deployment.kv_index(rank)], delivered[rank],
@@ -171,26 +168,24 @@ inline void project_kv(const Groups &graph, const Fields &f, const std::array<Te
         const auto win = rt_wse_local_sram(core);
         const auto addr = key.buffer.addr + key.start_offset;
         const auto offset = frame_offset(win.base, win.bytes, addr, key.nbytes(), kv_body + L::KV_REQUIRED, 64);
-        placements[rank] = {device, core, static_cast<uint32_t>(offset + kv_body)};
+        placements[rank] = {core, static_cast<uint32_t>(offset + kv_body)};
         frames[rank] = reinterpret_cast<uint8_t *>(addr + kv_body);
         blocks[rank].add_inout(v[0]);
         blocks[rank].add_input(v[1], v[2]);
-        blocks[rank].add_scalar(rank, device, group);
+        blocks[rank].add_scalar(rank, 0u, group);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[rank]);
     }
     CoreTaskArgs args;
     args.launch_spec.set_block_num(blocks.size());
     args.launch_spec.set_require_sync_start(true);
-    prepare_kv_reduce(device, placements, frames);
+    prepare_kv_reduce(placements, frames);
     graph(group, members, true);
     rt_submit_wse_task(18, args, launch);
     if (rt_is_fatal()) throw std::runtime_error("failed to submit window_qkv task");
 }
 
-inline void prepare_kv_reduce(
-    unsigned device, const std::array<Placement, 40> &placements, const std::array<uint8_t *, 40> &frames
-) {
+inline void prepare_kv_reduce(const std::array<Placement, 40> &placements, const std::array<uint8_t *, 40> &frames) {
     constexpr unsigned kv_body = L::CommOffset;
     // Validate every rank before installing tables. Only fresh frames reset counters.
     wse::CollectiveGroup<40> grp{};
@@ -200,7 +195,7 @@ inline void prepare_kv_reduce(
         const auto comm_off = placements[rank].offset;
         const auto base_off = comm_off - kv_body;
         const auto win = rt_wse_local_sram(placements[rank].core);
-        grp.members[rank] = {device, placements[rank].core};
+        grp.members[rank] = {placements[rank].core};
         bufs[rank] = {
             base_off + static_cast<uint32_t>(L::SumOffset),
             L::KV_PAYLOAD,

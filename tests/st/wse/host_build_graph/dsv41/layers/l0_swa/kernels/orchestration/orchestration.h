@@ -22,7 +22,7 @@ namespace dsv41::l0_swa {
 
 // ── Business Types ────────────────────
 
-using Groups = std::function<void(uint32_t, const std::vector<wse::GroupEndpoint> &, bool)>;
+using Groups = std::function<void(uint32_t, const std::vector<wse::GroupMember> &, bool)>;
 
 struct Fields {
     mla_prolog::MlaInputs front;

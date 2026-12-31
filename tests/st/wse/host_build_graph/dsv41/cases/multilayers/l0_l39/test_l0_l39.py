@@ -23,7 +23,7 @@ from simpler import Worker, WorkerSpec
 from simpler.task_interface import ArgDirection, TensorArgType
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest
+from tests.st.wse.build_profile import L0_L39_CONFIG, build_profile, digest, profile_digest
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden import layer_math
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.layer_math import owner_norm
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import (
@@ -60,12 +60,13 @@ def wse_backbone_profile(tmp_path_factory):
     selected = os.environ.get("DSV41_PROFILE")
     if selected:
         profile = json.loads(Path(selected).read_text())
-        if profile.get("config_sha256") == digest(L0_L39_CONFIG):
+        # The manifest records the effective (defaults + overrides) profile, not the override file.
+        if profile.get("config_sha256") == profile_digest(L0_L39_CONFIG):
             for path, sha in profile["binaries"].items():
                 if digest(path) != sha:
                     raise ValueError("selected runtime binary differs from its recorded SHA256: " + path)
             return profile
-    root = tmp_path_factory.mktemp("dsv41-l0-l39-144core")
+    root = tmp_path_factory.mktemp("dsv41-l0-l39-profile")
     return build_profile(L0_L39_CONFIG, root)
 
 
@@ -77,7 +78,7 @@ def _backbone_worker(st_platform, st_device_ids, wse_backbone_profile):
         RuntimeBuilder._LIB_DIR = Path(wse_backbone_profile["lib_dir"])
         worker = Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph")
         worker.init()
-        assert worker.device_memory().get_base_addr(coreid=143).nbytes == (160 << 20) - (2 << 20)
+        assert worker.device_memory().get_base_addr(coreid=119).nbytes == (160 << 20) - (2 << 20)
         yield worker
     finally:
         try:
@@ -160,7 +161,7 @@ def audit_sram(model, directory):
     reserve = profile["runtime"]["sram_reserve_bytes_per_core"]
     used = []
     layout = sorted(trace["hbg_layout"], key=lambda x: x["core"])
-    assert [p["core"] for p in layout] == [36 * r + c for r in range(4) for c in range(30)]
+    assert [p["core"] for p in layout] == [30 * r + c for r in range(4) for c in range(30)]
     for p in layout:
         assert p["application_bytes"] + reserve == capacity
         assert p["pool_reserved"] == p["pool_bytes"] == 43392
@@ -186,7 +187,7 @@ def audit_receivers(directory, model):
     for query, kv, _ in model.projections.values():
         expected.update((c, 2048) for c in kv)
         expected.update((c, 10560) for c in query)
-        expected.update((c, 32768) for c in range(144) if c % 36 < 30 and c % 3 != 2)
+        expected.update((c, 32768) for c in range(120) if c % 3 != 2)
     assert len(values) == 184 * len(model.steps)
     assert Counter((v["core"], v["bytes"]) for v in values) == expected
     for v in values:
@@ -240,6 +241,8 @@ def _check_columns(model):
             assert col.tag == TensorArgType.INPUT and model.signature[slot] == ArgDirection.IN
         elif col.name == "layer_workspace":
             assert col.tag == TensorArgType.INOUT and model.signature[slot] == ArgDirection.INOUT
+        elif col.name in ("C2.root", "C1.fa"):
+            assert col.tag == TensorArgType.OUTPUT_EXISTING and model.signature[slot] == ArgDirection.OUT
 
 
 def _check_mla_targets(model, values, calendar):
@@ -253,7 +256,7 @@ def _check_mla_targets(model, values, calendar):
                     accesses[view["base"]].append((task["task"], block["core"], rank, slot, view))
 
     # The same physical address can hold successive layers' results.
-    compact = tuple(36 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
+    compact = tuple(30 * (t // 2) + 3 * (t % 2) + h + 6 * lane for t in range(8) for h in range(2) for lane in range(5))
     for size in (2048, 10560, 32768):
         writers = sorted({v["first_task"] for v in values if v["bytes"] == size})
         for step, writer in zip(model.steps, writers, strict=True):
@@ -338,7 +341,7 @@ def _norm_inputs(hc, readers, workspaces, regions):
     shards = []
     for rank, block in enumerate(hc):
         core = block["core"]
-        assert core == 36 * (rank % 4) + rank // 4
+        assert core == 30 * (rank % 4) + rank // 4
         frame = block["views"][0]
         view = inputs[core]
         assert _addr(frame) <= _addr(view) <= _addr(frame) + frame["bytes"] - 1024
@@ -348,6 +351,9 @@ def _norm_inputs(hc, readers, workspaces, regions):
 
 def _check_routed(experts, combine, workspaces, regions):
     senders = {b["core"]: b for b in combine}
+    assert set(senders) == set(range(120))
+    external = {b["core"] for b in combine[80:]}
+    (routed_sender,) = external.intersection(expert_owners()[:80])
     for core, writer in zip(expert_owners()[:80], experts[:80], strict=True):
         assert writer["core"] == core
         (packed,) = [v for v in writer["views"] if v["bytes"] == 3072]
@@ -359,7 +365,8 @@ def _check_routed(experts, combine, workspaces, regions):
             assert offset == cursor and size > 0
             cursor += size
         assert cursor == 3072
-        if core == 128:
+        if core == routed_sender:
+            assert len(senders[core]["views"]) == 12
             assert slices == [(256 * part, 256) for part in range(12)]
 
 
@@ -374,16 +381,38 @@ def _check_scan(post, scan, workspaces, regions, active):
         _target(writer, weight, weight["bytes"], workspaces, regions)
         assert (_addr(query), query["bytes"]) == (_addr(record), 2176)
         assert weight["bytes"] in (64, 512) and row["bytes"] == 64
-        token = 2 * (core // 36) + (core % 6) // 3
+        token = 2 * (core // 30) + (core % 6) // 3
         assert _addr(row) == _addr(weight) + (64 * token if weight["bytes"] == 512 else 0)
     return {b["core"]: b["views"][7] for b in scan}
+
+
+def _check_c2_roots(model, layer, scan, workspaces, regions):
+    """Match each K138 root output and its ten replicas to the published prefix."""
+    blocks = {block["core"]: block for block in scan}
+    assert len(blocks) == len(scan) == 120
+    for token, group in enumerate(LI_GROUPS):
+        core = physical_core_id(group[0])
+        block = blocks[core]
+        view = block["views"][6]
+        live = 4 * (1 + (token + 2) // 2)
+        if len(model.steps) == 40:
+            source = model.rows[layer, "C2.root", core]
+            assert (_addr(view), view["span"], view["bytes"]) == (source.address.base, live, live)
+            source = source.slice(0, live)
+        else:
+            source = _target(block, view, live, workspaces, regions)
+        expected = read(model.worker, source, "u1", (live,))
+        for owner in group[:10]:
+            receiver = blocks[physical_core_id(owner)]
+            replica = _target(receiver, receiver["views"][7], live, workspaces, regions)
+            np.testing.assert_array_equal(read(model.worker, replica, "u1", (live,)), expected)
 
 
 def _check_candidates(model, layer, scan, candidates, workspaces, regions):
     assert len(scan) == 120
     for block in scan:
         core = block["core"]
-        token = 2 * (core // 36) + (core % 6) // 3
+        token = 2 * (core // 30) + (core % 6) // 3
         visible = (640 if model.long_history else 8) + token + 1
         size = 4 * (1 + (visible + 7) // 8)
         view = block["views"][6]
@@ -399,7 +428,7 @@ def _check_attention(model, step, heads, pack, headers, workspaces, regions):
     roots = []
     for index, block in enumerate(heads):
         token, lane = divmod(index, 10)
-        core = 36 * (token // 2) + 3 * (token % 2) + lane // 5 + 6 * (lane % 5)
+        core = physical_core_id(LI_GROUPS[token][lane])
         assert block["core"] == core
         views = block["views"]
         _target(block, views[2], 64, workspaces, regions, alignment=8)
@@ -484,12 +513,13 @@ def _check_bindings(model, calendar):
                 assert addresses(b) == {src.address.base, dst.address.base}
         fa = gate - 4
         if step.selection == n:
+            scan = bindings[fa - 1]["blocks"]
             if n >= 20:
-                _check_candidates(model, n, bindings[fa - 1]["blocks"], candidates, workspaces, regions)
+                _check_candidates(model, n, scan, candidates, workspaces, regions)
+            else:
+                _check_c2_roots(model, n, scan, workspaces, regions)
             active = 8 if n < 20 else 120 if model.long_history else 16
-            headers[n] = _check_scan(
-                bindings[fa - 2]["blocks"], bindings[fa - 1]["blocks"], workspaces, regions, active
-            )
+            headers[n] = _check_scan(bindings[fa - 2]["blocks"], scan, workspaces, regions, active)
         _check_attention(model, step, bindings[fa]["blocks"], bindings[fa + 1]["blocks"], headers, workspaces, regions)
         previous, last = n, combine
     for core, ranges in regions.items():
@@ -543,7 +573,7 @@ def _check(step, model, expected, independent, baseline=None):
     choices = np.stack(
         [
             read(model.worker, ep.slice(0, 24), "<i4", (6,))
-            for ep in model.endpoints(step.layer, "Gate.selection", (0, 36, 72, 108, 1, 37, 73, 109))
+            for ep in model.endpoints(step.layer, "Gate.selection", (0, 30, 60, 90, 1, 31, 61, 91))
         ]
     )
     assert x.shape == (80, 32, 64) and pre.shape == (80, 8, 4)

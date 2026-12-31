@@ -44,10 +44,13 @@ runs:
         mkdir -p $(quote "$remote_logs") $(quote "$REMOTE_WORKDIR/output/network1-ci/pytest/ranks")
         npu-smi info > $(quote "$remote_logs/before.log") 2>&1 || true
         [[ -n "\$TASKQUEUE_TASK_ID" && -n "\$TASK_DEVICE" ]]
-        [ "\$(date +%s)" -lt $deadline ] || exit 124
+        left=\$(( $deadline - \$(date +%s) ))
+        (( left > 0 )) || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker.tmp")
-        mv $(quote "$remote_marker.tmp") $(quote "$remote_marker")
-        exec sleep $remaining
+        if [[ "${NETWORK1_PLATFORM:-}" == a5 ]]; then
+          exec timeout --signal=TERM --kill-after=10s "\${left}s" .venv/bin/python tools/ci/network1_hydra.py --serve
+        fi
+        exec timeout --signal=TERM --kill-after=10s "\${left}s" .venv/bin/python tools/ci/network1_hydra.py --hold
         TASK
         )
         printf -v remote_command 'bash -lc %q' "$remote_body"
@@ -74,6 +77,9 @@ runs:
 
         remaining=$(( deadline - $(date +%s) ))
         (( remaining > 0 )) || { echo 'no time remains for local pytest' >&2; exit 1; }
+        if [[ "${NETWORK1_PLATFORM:-}" == a5 ]]; then
+          PYTEST_ARGS+=" --environment-receipts --junitxml $(quote "$RUN_DIR/pytest/results.xml")"
+        fi
         local_body=$(cat <<TASK
         set -eo pipefail
         : network1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-local
@@ -127,13 +133,17 @@ runs:
               else
                 echo 'network1 pytest log was not created'
               fi
+              exit "$task_exit"
             fi
-            exit "$task_exit"
+          elif [[ "$status" != pending && "$status" != running ]]; then
+            echo "local task: $status" >&2
+            exit 1
           fi
-          [[ "$status" == pending || "$status" == running ]] || { echo "local task: $status" >&2; exit 1; }
+          # The peer can exit between polls, even on the poll that first sees local success.
           peer_status=$(network1_ssh "task-submit --status $remote_id")
           [[ "$peer_status" == running ]] || { echo "remote device reservation exited during pytest: $peer_status" >&2; exit 1; }
           (( $(date +%s) < deadline )) || { echo 'network1 job time expired' >&2; exit 1; }
+          if [[ "$status" == completed* ]]; then break; fi
           sleep 2
         done
 
@@ -155,6 +165,7 @@ runs:
           fi
         }
         complete=true
+        peer_failure=
         any_task=false
         for side in local remote; do
           id_file="$RUN_DIR/$side-task-id"
@@ -176,7 +187,16 @@ runs:
             cancelled=true
             status=$(taskctl "$side" --status "$task_id") || { complete=false; continue; }
           fi
-          if [ "$status" = running ]; then taskctl "$side" --kill "$task_id" || true; fi
+          stop_confirmed=false
+          if [ "$status" = running ]; then
+            if [[ "$side" == remote ]] &&
+               network1_ssh "cd '$REMOTE_WORKDIR' && .venv/bin/python tools/ci/network1_hydra.py --stop $task_id"; then
+              stop_confirmed=true
+            else
+              # --kill also succeeds for completed tasks. It only ensures cleanup.
+              taskctl "$side" --kill "$task_id" || true
+            fi
+          fi
           until=$(( $(date +%s) + 25 ))
           while :; do
             status=$(taskctl "$side" --status "$task_id") || { complete=false; break; }
@@ -184,10 +204,19 @@ runs:
             if (( $(date +%s) >= until )); then complete=false; break; fi
             sleep 2
           done
+          if [[ "$side" == remote && "$status" =~ ^completed\ \(exit=([0-9]+)\)$ ]]; then
+            case "${BASH_REMATCH[1]}" in
+              0) ;;
+              130|137|143) $stop_confirmed || peer_failure=$status ;;
+              *) peer_failure=$status ;;
+            esac
+          fi
           echo "network1 $side task $task_id: $status"
           taskctl "$side" --log "$task_id" || true
         done
-        if $any_task && network1_ssh "test -d '$REMOTE_WORKDIR/output/network1-ci'"; then
+        # A5 staging creates the peer evidence directory before task submission.
+        if [[ "${NETWORK1_PLATFORM:-}" == a5 ]] ||
+           { $any_task && network1_ssh "test -d '$REMOTE_WORKDIR/output/network1-ci'"; }; then
           mkdir -p "$RUN_DIR/peer"
           rsync -a -e "$RSYNC_SSH" "$REMOTE_TARGET:$REMOTE_WORKDIR/output/network1-ci/" "$RUN_DIR/peer/" || complete=false
         fi
@@ -196,5 +225,9 @@ runs:
         else
           printf '{"complete":false}\n' > "$RUN_DIR/cleanup.json"
           echo 'network1 task cleanup or log collection is unproved; retaining peer tree' >&2
+          exit 1
+        fi
+        if [[ -n "$peer_failure" ]]; then
+          echo "remote device reservation exited unexpectedly: $peer_failure" >&2
           exit 1
         fi

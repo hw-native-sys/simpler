@@ -102,9 +102,9 @@ def verify_scan_sources(worker, scan):
         raw = read(worker, arena, "u1", (-1,)).tobytes()
         assert struct.unpack_from("<3I", raw) == (len(entries), *split)
         for i, (core, codes, scales) in enumerate(entries):
-            row = struct.unpack_from("<10I", raw, 64 + 40 * i)
-            assert row[:5] == (0, device, server, device, core)
-            assert row[7:9] == (codes, scales)
+            row = struct.unpack_from("<8I", raw, 64 + 32 * i)
+            assert row[:3] == (0, server, core)
+            assert row[5:7] == (codes, scales)
     return 2 * len(scan.cache_sources)
 
 
@@ -129,16 +129,10 @@ def _c2_comm(control):
 
 
 def _workspace_roots(binding, placement):
-    cores = tuple(36 * (owner // 30) + owner % 30 for owner in range(120))
+    cores = tuple(30 * (owner // 30) + owner % 30 for owner in range(120))
     roots = binding.roots["layer_workspace"]
     assert len(roots) == len(cores)
-    if placement.slots[0][0] == (0, 143):
-        # E2160 holds Core 143 separately. Core 0 still owns the cache server.
-        (extra,) = binding.roots["extra_workspace"]
-        cores = (*cores, 143)
-        roots = (*roots, extra)
-    else:
-        assert "extra_workspace" not in binding.roots
+    assert "extra_workspace" not in binding.roots
     assert tuple(binding.layout["layer_workspace"]) == cores
     return zip(cores, roots, strict=True)
 
@@ -189,7 +183,7 @@ def _layer_frames(worker, binding, placement, owner_by_core):
         length = size - (24576 if core < 8 else 0)
         comm = length - 16384 if rows or roles & 2048 else 64
         prefix = 0
-        if placement.slots[0][0] == (0, 143) or start == 1023:
+        if placement.slots[0][0] == (0, 113) or start == 1023:
             comm = _c2_comm(control)
             prefix = 128 if not rows or core >= 8 or not roles & 4 or not roles & 2048 else 0
         base = frame.address.base - bases[core]
@@ -241,24 +235,22 @@ def verify_scan(worker, binding, placement):
                     i = readers[rank]
                     readers[rank] += 1
                     srv_off, srv = servers[rank]
-                    assert struct.unpack_from("<5I", comm, 580) == (1, device, rank, device, core)
-                    assert struct.unpack_from("<10I", srv, 64 + 40 * i) == (
+                    assert struct.unpack_from("<3I", comm, 580) == (1, rank, core)
+                    assert struct.unpack_from("<8I", srv, 64 + 32 * i) == (
                         0,
-                        device,
                         rank,
-                        device,
                         core,
+                        srv_off + 4416 + 8 * i,
                         srv_off + 5376 + 8 * i,
-                        srv_off + 6336 + 8 * i,
                         base + control[17],
                         base + control[18],
                         comm_off,
                     )
-                    assert struct.unpack_from("<7I", comm, 600) == (
-                        srv_off + 4864 + 4 * i,
+                    assert struct.unpack_from("<7I", comm, 592) == (
+                        srv_off + 3904 + 4 * i,
+                        srv_off + 4416 + 8 * i,
+                        srv_off + 6336 + 136 * i,
                         srv_off + 5376 + 8 * i,
-                        srv_off + 7296 + 136 * i,
-                        srv_off + 6336 + 8 * i,
                         comm_off + 512,
                         comm_off + 320,
                         comm_off,
@@ -266,11 +258,9 @@ def verify_scan(worker, binding, placement):
             if core not in heads:
                 continue
             if core != root.core:
-                assert struct.unpack_from("<10I", arena, 52 + 40 * sends) == (
+                assert struct.unpack_from("<8I", arena, 44 + 32 * sends) == (
                     0,
-                    device,
                     root.core,
-                    device,
                     core,
                     1,
                     root.address.base - bases[root.core],
@@ -279,7 +269,7 @@ def verify_scan(worker, binding, placement):
                     comm_off + 192,
                 )
                 assert struct.unpack_from("<3I", comm, 1024) == (0, live, comm_off + 192)
-                assert struct.unpack_from("<5I", comm, 1056) == (1, device, root.core, device, core)
+                assert struct.unpack_from("<3I", comm, 1056) == (1, root.core, core)
                 sends += 1
             deliveries.append(dict(token=t, mover=(device, core), receiver=(device, core), bytes=live))
         assert sends == 9
