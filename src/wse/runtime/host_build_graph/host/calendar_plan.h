@@ -125,7 +125,8 @@ inline bool reaches(const std::vector<TaskState> &states, uint32_t member, uint3
 // Keep a barrier round between its prerequisites and completion successors.
 // Only the calendar changes. Runtime predecessors still belong to each Task.
 inline bool order_group_tasks(
-    const std::vector<CalendarTask> &tasks, std::vector<TaskState> &states, const CalendarGroupUses &uses
+    const std::vector<CalendarTask> &tasks, std::vector<TaskState> &states, const CalendarGroupUses &uses,
+    const std::vector<std::pair<uint32_t, uint32_t>> &local_order
 ) {
     std::map<uint32_t, std::vector<const CalendarGroupUses::value_type *>> memberships;
     for (const auto &use : uses)
@@ -153,6 +154,15 @@ inline bool order_group_tasks(
             states[peer].successors.push_back(reader);
             ++states[reader].pending_waits;
         }
+    }
+
+    // A storage reuse edge is optional. Preserve any reverse path through
+    // a barrier peer and check the resulting layout on the rebuilt calendar.
+    for (auto [before, after] : local_order) {
+        if (!tasks[after].uses_group || (memberships.count(after) && reaches(states, after, before))) continue;
+        if (states[after].pending_waits == UINT32_MAX) return false;
+        states[before].successors.push_back(after);
+        ++states[after].pending_waits;
     }
 
     // Order external prerequisites before members of the same round.
@@ -262,10 +272,12 @@ inline bool build_core_calendar(
             return core == src.front();
         };
         if (!std::all_of(src.begin(), src.end(), here) || !std::all_of(dst.begin(), dst.end(), here)) return false;
+        // Defer Group targets until the barrier's completion successors are known.
+        if (!uses.empty() && tasks[after].uses_group) continue;
         states[before].successors.push_back(after);
         ++states[after].pending_waits;
     }
-    if (!uses.empty() && !order_group_tasks(tasks, states, uses)) return false;
+    if (!uses.empty() && !order_group_tasks(tasks, states, uses, local_order)) return false;
 
     std::vector<CalendarCore> cores(core_count);
     // Equal Core sets have the same resource availability, regardless of Block ID order.

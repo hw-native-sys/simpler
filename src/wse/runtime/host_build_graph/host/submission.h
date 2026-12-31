@@ -36,6 +36,7 @@ struct WseKernelLaunch {
 };
 struct WseLaunchRecords {
     uint32_t device_id{};
+    wse::AutoSram::Layout layout;
     std::vector<WsePoolPlan> pools;
     std::vector<WseStoragePlan> storage;
     std::vector<WseTensorNotify> notifications;

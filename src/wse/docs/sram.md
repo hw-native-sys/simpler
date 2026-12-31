@@ -389,7 +389,7 @@ an ordinary input still gates the entire task.
 
 For a launch with explicit Groups, the Host orders the required writer rows
 before the first Block of the launch. A Group round can span several Tasks.
-When the graph has Tensor waits or local reuse ordering, the Host matches the
+For managed SRAM graphs the Host matches the
 nth placement of each local member and schedules external prerequisites
 ahead of the participants.
 A Task waiting for a member's completion is scheduled after all local
@@ -405,8 +405,7 @@ alone cannot detect a repeated range hiding a hole. For both dedicated and
 shared counters, WSEsim tracks submitted bytes locally per output argument
 across all producing PEs. The producer never reads the destination counter.
 It rejects excess bytes before issue and checks for missing bytes and
-outstanding DMA tickets at Block exit. Use a separate logical Tensor
-for another round. Each submission initializes its own counters.
+outstanding DMA tickets at Block exit. Each submission initializes its own counters.
 
 With the default `DepMode::AUTO`, both helpers perform the write without
 notification and readers wait for writer completion. In either mode explicit controls
@@ -415,46 +414,68 @@ writer before readers. A blocked Core cannot skip to a later row. An early
 arrival permits reads of the delivered range. The writer may still be
 using other operands. Group reuse still requires completion.
 
+#### Reusing a DATA_DRIVEN Tensor across rounds
+
+The [40-round loop](../../../tests/st/wse/host_build_graph/write_notify/kernels/tensor_rounds.cpp)
+reuses one Tensor and its views. Submit all readers before rewriting a view.
+The first exact rewrite starts a new round for the whole root. Write the
+same disjoint intervals in any order. Each interval needs a reader before
+reuse. A missing part cannot carry over from the previous round.
+
+The Host checks that every reader, including forwarding DMA, finishes before
+the next round can write. If this fails, preparation identifies the conflicting
+Blocks. Use separate roots for overlapping rounds. A safe loop keeps its address
+and counter IDs. Views can share an ID if their readers match in every round.
+For `q` bytes per round, thresholds advance by `q` up to `UINT32_MAX`.
+
 #### Landing slots and reusable storage
 
-Each Core reserves disjoint landing slots for the lifetime of this graph.
-The Host pins each `DATA_DRIVEN` root and each `AUTO` root written by a kernel on
-another Core. Several disjoint output views may share their own root.
-Neither another root nor a temporary can occupy its bytes. For example,
-two 512 B landing slots on one Core start at offsets 0 and 1024. With
-two 4 B counters the pool needs 1544 B. A 640 B pool fails preparation
-even if a Task dependency orders the two writers.
+The Host binds counter IDs, builds the Device calendar and packs one SRAM pool
+per Core. It assigns fixed addresses to roots and their views once the calendar
+fits and passes the round checks. The Device needs no allocator.
 
-The Host first packs ordinary storage using Task completion dependencies.
-A copy kernel is a reader of its source. Reuse requires all readers to
-finish before the next writer, even when the destination is already readable.
+Task waits cover all predecessor Blocks. Compute Blocks on one Core execute
+in calendar order. Across Cores, tick values alone give no ordering guarantee.
+A Ready wait allows reads while the producer continues with other outputs.
 
-In an `AUTO`-only graph, use existing Tensor or control dependencies to
-order the next writer after the last reader.
+Local buffers and remote landing buffers, including pushes and remote `AUTO`
+outputs, can share bytes only if every old access finishes before the next
+access can start. A remote write may start at Block entry. For `DATA_DRIVEN`
+outputs, readers that wait for every written part cover the writes. An unread
+part keeps the writer live through Block exit.
 
-If a Core still exceeds its pool in a graph with Tensor waits, the Host
-tries placing equal-sized ordinary buffers in first-use order without
-adding dependencies. If this fails and no Group is shared by multiple
-Tasks, the Host can order local kernels by submission for both packing
-and calendar construction. With this ordering it tries declaration order
-first, then first-use order if the buffers still exceed the pool.
-Only Tasks whose Blocks all run on that Core participate.
+For example, Core 2 writes two 512 B Tensors to Core 0. If the second writer
+waits for the first reader, both can use offset zero. Two 4 B counters bring
+the total to 520 B. Ordering just the writers leaves the reader unprotected,
+so preparation rejects the same pool.
 
-All layouts keep landing slots disjoint. If no safe layout fits, or the
-calendar contains a cycle, preparation fails. A kernel must consume its
-own DMA tickets before returning successfully. On any execution failure,
+A copy kernel reads its source until it consumes its DMA tickets. Block exit
+covers all of them. The next row on that Core may reuse the source after all
+other readers finish. A Ready wait on the destination alone cannot prove this.
+
+Under pressure the Host tries placing equal-sized buffers in first-use order.
+If the pool still overflows, the Host can rebuild the calendar once.
+It orders Tasks confined to the affected Core by submission. A single-Block
+Task sharing a barrier with other Tasks on this Device can follow a local
+predecessor only if the Group permits that order. The Host skips any such
+edge that would reverse a barrier dependency. Cross-Device Groups do not
+participate. The Host rechecks lifetimes and rounds without adding Device waits.
+
+If no safe layout fits or the calendar contains a cycle, preparation fails.
+On any execution failure,
 the runtime wakes DMA waiters and stops new submissions. The engine drains
 accepted requests before the graph releases storage.
 
 The [storage tests](../../../tests/st/wse/host_build_graph/write_notify/test_sram_lifetime.py)
 cover multi-destination sends, pressure, Group ordering and source reuse.
-Inspect `landing` and `reused_from` in `wse_sram.json`.
+In `wse_sram.json`, `landing` identifies a remote write and `reused_from`
+follows scheduled accesses even when Task IDs run in reverse.
 
 The descriptor stores consecutive output indices as ranges. Blocks of a
 Task with identical ordered input lists share one list. In `calendar.json`,
 `tensor_wait_bytes` reports the packed table size. Each row's `tensor_waits`
 retains the original order, per-view `bytes` and physical counter `target`.
-Only the first use of each counter per Core checks its arrival. The
+Each Core checks a given counter and threshold pair on its first use. The
 `ready_checks` field counts these conditions, excluding retries and Task completion waits. The
 [notification test](../../../tests/st/wse/host_build_graph/write_notify/test_tensor_notify.py)
 covers independent writers of two halves, whole and partial reads, and
@@ -776,9 +797,10 @@ and Core and shared read-only by its Blocks. Explicit per-Block descriptors
 remain independent. Task records reference predecessor completion signals.
 
 The 72-byte Block row references its data-driven conditions in the Core's
-`dependencies` section. Only the first row using a counter on each Core
-needs a condition. Each condition costs 16 bytes in 64-bit WSEsim.
-These arrays count against the Runtime reserve.
+`dependencies` section. Each Core reserves one 16-byte condition per distinct
+counter and threshold pair in 64-bit WSEsim. Three rounds on one counter
+need 48 bytes of conditions and share one subscription slot. These arrays
+count against the Runtime reserve.
 
 Core executors publish one contribution per retired Block to the task's
 completion word in the chip-shared runtime sync range when one is allocated.

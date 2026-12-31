@@ -20,7 +20,7 @@ struct SyncCondition {
     uint32_t *address;
     uint32_t target, increments;
 };
-// Tensor subscriptions are armed at admission on the receiving Core.
+// The receiving Core publishes cumulative byte thresholds in steps of target.
 struct NotifySlot {
     uint32_t ready, target;
 };

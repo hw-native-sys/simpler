@@ -145,7 +145,7 @@ std::vector<std::vector<uint32_t>> ready_checks(
         }
     }
     // Walk each Core in execution order. Only its first consumer of a
-    // one-shot counter checks the arrival, irrespective of Block IDs.
+    // counter threshold checks the arrival, irrespective of Block IDs.
     std::vector<std::vector<uint32_t>> result(d.calendar_row_count);
     std::vector<uint32_t> seen(d.notify_count, UINT32_MAX);
     for (uint32_t core = 0; core < d.calendar_core_count; ++core) {
@@ -464,12 +464,13 @@ struct WseRun {
         auto &home = local(core);
         auto &slot = home.subscriptions[id];
         const auto previous = __atomic_load_n(&slot.ready, __ATOMIC_RELAXED);
-        if (previous == slot.target) return;
+        const auto target = previous + slot.target;
+        if (target <= previous) return;
         const auto *word = reinterpret_cast<const uint32_t *>(home.counter_base) + id;
-        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < slot.target) return;
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < target) return;
         --home.pending_arrivals;
         ++ready_conditions;
-        __atomic_store_n(&slot.ready, slot.target, __ATOMIC_RELEASE);
+        __atomic_store_n(&slot.ready, target, __ATOMIC_RELEASE);
         changed.notify_all();
     }
 
@@ -641,7 +642,7 @@ struct WseRun {
             throw std::invalid_argument("invalid WSE calendar boundaries");
         const auto *pools = descriptor_table<WsePoolPlan>(*d, d->pool_offset, d->pool_count);
         const wse::SimCounterBindings counters(pools, d->pool_count, cores);
-        std::vector<uint32_t> counter_counts(cores);
+        std::vector<std::vector<uint32_t>> counter_owners(cores);
         // Physical ranges protect the simulated words from ordinary tensor accesses.
         std::map<uint64_t, uint64_t> counter_ranges;
         for (uint64_t i = 0; i < d->pool_count; ++i) {
@@ -650,7 +651,7 @@ struct WseRun {
             if (pool.base < region.base || pool.base + pool.bytes > region.runtime_base)
                 throw std::invalid_argument("WSE counter pool outside destination Core");
             if (!pool.counter_count) continue;
-            counter_counts[pool.core] = pool.counter_count;
+            counter_owners[pool.core].assign(pool.counter_count, UINT32_MAX);
             counter_ranges.emplace(pool.base + pool.bytes, counters.address({pool.core, 0}));
         }
         uint64_t expected_rows = 0;
@@ -684,7 +685,7 @@ struct WseRun {
                 throw std::invalid_argument("invalid WSE Core calendar range");
             auto *c = image.objects<wse::CoreControl>(core, 1, WseSectionKind::CORE_CONTROL);
             core_controls.push_back(c);
-            c->counter_count = counter_counts[core];
+            c->counter_count = counter_owners[core].size();
             if (c->counter_count) {
                 c->counter_base = counters.address({core, 0});
                 c->subscriptions =
@@ -804,27 +805,30 @@ struct WseRun {
                 );
         }
         const auto *notifications = descriptor_table<WseTensorNotify>(*d, d->notify_offset, d->notify_count);
+        std::vector<uint32_t> remaining(d->notify_count);
         for (uint64_t i = 0; i < d->notify_count; ++i) {
             const auto &n = notifications[i];
             counters.address(n.counter);  // Validate the logical ID before indexing its subscription.
             auto &slot = subscription(n.counter);
+            auto &owner = counter_owners[n.counter.core][n.counter.id];
             if (!d->pool_count || !dma_ports || !n.bytes || n.producer >= count || !source_plans[n.producer].entry ||
                 n.block >= source_plans[n.producer].blocks || n.leader > i)
                 throw std::invalid_argument("invalid WSE Tensor notification");
             if (n.leader == i) {
-                if (slot.target || n.target < n.bytes) throw std::invalid_argument("invalid WSE Tensor counter");
+                if (owner == UINT32_MAX) slot.target = n.target;
+                else if (!slot.target || owner >= i || remaining[owner] ||
+                         uint64_t{notifications[owner].target} + slot.target != n.target)
+                    throw std::invalid_argument("invalid WSE Tensor notification round");
+                owner = i;
+                remaining[i] = slot.target;
                 ++local(n.counter.core).pending_arrivals;
-            } else {
-                const auto &leader = notifications[n.leader];
-                if (leader.leader != n.leader || &subscription(leader.counter) != &slot ||
-                    n.bytes > leader.target - slot.target)
-                    throw std::invalid_argument("invalid shared WSE Tensor counter");
-            }
-            slot.target += n.bytes;
+            } else if (!slot.target || owner != n.leader || &subscription(notifications[n.leader].counter) != &slot)
+                throw std::invalid_argument("invalid shared WSE Tensor counter");
+            if (remaining[n.leader] < n.bytes) throw std::invalid_argument("invalid WSE Tensor threshold");
+            remaining[n.leader] -= n.bytes;
         }
-        for (uint64_t i = 0; i < d->notify_count; ++i)
-            if (const auto &n = notifications[i]; n.leader == i && subscription(n.counter).target != n.target)
-                throw std::invalid_argument("invalid WSE Tensor threshold");
+        for (auto bytes : remaining)
+            if (bytes) throw std::invalid_argument("invalid WSE Tensor threshold");
         const auto checks = ready_checks(*d, source_plans, calendar, rows, indices, notifications);
         const std::vector<uint32_t> no_checks;
         uint64_t next_output = 0;

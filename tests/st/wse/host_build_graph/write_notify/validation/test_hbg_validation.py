@@ -199,7 +199,6 @@ def test_hbg_storage_and_communication(st_platform, st_device_ids, tmp_path):
         for invalid in (
             Case.GAP,
             Case.OVERLAP,
-            Case.PARALLEL,
             Case.UNBOUND,
             Case.CYCLE,
             Case.BAD_KERNEL,
@@ -215,6 +214,12 @@ def test_hbg_storage_and_communication(st_platform, st_device_ids, tmp_path):
             execute(invalid, reject=True)
 
         execute(Case.UNWRITTEN_OUTPUT, capacity=2052, reject=True)
+        execute(Case.PARALLEL, capacity=2044, reject=True)
+        result, calendar, roots = execute(Case.PARALLEL)
+        assert result == source
+        assert calendar["waits"] == [[], [0], [], [2]]
+        assert [row["task"] for row in calendar["cores"][0]] == [0, 1, 2, 3]
+        assert roots[0]["address"] == roots[1]["address"] and roots[0]["peak"] == 2048
         check_transitive_reuse(execute, source)
 
         result, calendar, roots = execute(Case.ORDERED)
@@ -250,9 +255,13 @@ def test_hbg_storage_and_communication(st_platform, st_device_ids, tmp_path):
 
 
 def check_transitive_reuse(execute, source):
-    # A path through a task on a different Core still proves reuse. Without
-    # the final edge the second root cannot fit in the same 2 KiB pool.
-    execute(Case.INDEPENDENT_PEER, reject=True)
+    # The peer reads the destination. The source is reusable when the
+    # local copy kernel returns, even without waiting for the peer.
+    result, calendar, roots = execute(Case.INDEPENDENT_PEER)
+    assert result == source
+    assert calendar["waits"] == [[], [0], [1], [], [3]]
+    local = [r for r in roots if r["core"] == 0]
+    assert len(local) == 2 and local[0]["address"] == local[1]["address"]
     result, calendar, roots = execute(Case.THROUGH_PEER)
     assert result == source
     assert calendar["waits"] == [[], [0], [1], [2], [3]]
