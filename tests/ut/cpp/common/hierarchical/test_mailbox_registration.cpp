@@ -59,6 +59,26 @@ bool all_canary(const char *begin, const char *end) {
     });
 }
 
+void expect_initialized_mailbox(const std::vector<char> &region, uint32_t grant) {
+    // A stale one-based index would report a fatal child before its first run.
+    // The shutdown word and every other byte in the frames belong to the caller.
+    const char *marker = region.data() + MAILBOX_OFF_PROGRAM_FATAL;
+    const char *table = region.data() + MAILBOX_RUN_ENTRY_TABLE_OFFSET;
+    const char *end = region.data() + mailbox_size(grant);
+    const auto zero = [](char byte) {
+        return byte == 0;
+    };
+    EXPECT_TRUE(all_canary(region.data(), marker));
+    EXPECT_TRUE(std::all_of(marker, marker + sizeof(uint64_t), zero));
+    EXPECT_TRUE(all_canary(marker + sizeof(uint64_t), table));
+    for (size_t index = 0; index < mailbox_run_entry_count(grant); ++index) {
+        const char *entry = table + index * MAILBOX_RUN_ENTRY_STRIDE;
+        EXPECT_TRUE(std::all_of(entry, entry + sizeof(MailboxRunEntry), zero)) << "entry " << index;
+        EXPECT_TRUE(all_canary(entry + sizeof(MailboxRunEntry), entry + MAILBOX_RUN_ENTRY_STRIDE)) << "entry " << index;
+    }
+    EXPECT_TRUE(all_canary(end, region.data() + region.size()));
+}
+
 }  // namespace
 
 TEST(MailboxRegistration, RunEntryPacksIdentityAfterTheTwoGenerationWords) {
@@ -99,21 +119,16 @@ TEST(MailboxRegistration, ExtendedArgsRequireSpaceForEveryRequestFrame) {
     EXPECT_TRUE(all_canary(region.data(), region.data() + region.size()));
     LocalMailboxEndpoint endpoint(0, region.data(), required, -1, grant, true, nullptr, layout);
     EXPECT_EQ(endpoint.caps().mailbox_layout.args_capacity, layout.args_capacity);
-    EXPECT_TRUE(all_canary(region.data() + mailbox_size(grant), region.data() + required));
+    expect_initialized_mailbox(region, grant);
 }
 
-TEST(MailboxRegistration, TheExactRegionAGrantNeedsIsAcceptedAndOnlyTheTableIsCleared) {
+TEST(MailboxRegistration, ExactGrantClearsOnlyTheProgramFatalMarkerAndEntryTable) {
     constexpr uint32_t kGrantedSets = 4;
     std::vector<char> region = canary_region(mailbox_size(kGrantedSets));
     EXPECT_NO_THROW({
         LocalMailboxEndpoint endpoint(0, region.data(), region.size(), /*child_pid=*/-1, kGrantedSets);
     });
-    // The frames are the caller's to initialize and the entry table is the
-    // endpoint's, so the boundary between them is where the canary stops.
-    EXPECT_TRUE(all_canary(region.data(), region.data() + MAILBOX_RUN_ENTRY_TABLE_OFFSET))
-        << "the control and request frames are not the constructor's to clear";
-    const char *table = region.data() + MAILBOX_RUN_ENTRY_TABLE_OFFSET;
-    EXPECT_FALSE(all_canary(table, region.data() + region.size())) << "the entry table was never cleared";
+    expect_initialized_mailbox(region, kGrantedSets);
     for (size_t index = 0; index < mailbox_run_entry_count(kGrantedSets); ++index) {
         const MailboxRunEntry *entry = mailbox_run_entry(region.data(), index);
         EXPECT_EQ(entry->entry_generation, 0u) << "entry " << index << " starts at an odd generation";

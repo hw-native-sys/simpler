@@ -273,12 +273,13 @@ HostRuntimeTimeoutConfig resolve_onboard_timeout_config() {
  * `aclrtQueryEventStatus` reports not-ready as a status rather than an error
  * code, so a pending boundary is never confused with a failed query.
  */
-RunCompletionFence::DeviceEventOps make_acl_event_ops() {
+RunCompletionFence::DeviceEventOps make_acl_event_ops(DeviceRunnerBase &runner) {
     RunCompletionFence::DeviceEventOps ops;
-    ops.create = [](void **out_event) -> int {
+    ops.create = [&runner](void **out_event) -> int {
         aclrtEvent event = nullptr;
         aclError rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
         if (rc != ACL_SUCCESS) {
+            runner.note_program_sdk_error(rc);
             LOG_ERROR("aclrtCreateEventExWithFlag (run completion boundary) failed: %d", static_cast<int>(rc));
             ACL_LOG_ERROR_DETAIL(rc);
             return static_cast<int>(rc);
@@ -286,18 +287,22 @@ RunCompletionFence::DeviceEventOps make_acl_event_ops() {
         *out_event = event;
         return 0;
     };
-    ops.record = [](void *event, void *stream) -> int {
+    ops.record = [&runner](void *event, void *stream) -> int {
         aclError rc = aclrtRecordEvent(static_cast<aclrtEvent>(event), static_cast<aclrtStream>(stream));
         if (rc != ACL_SUCCESS) {
+            runner.note_program_sdk_error(rc);
             LOG_ERROR("aclrtRecordEvent (run completion boundary) failed: %d", static_cast<int>(rc));
             ACL_LOG_ERROR_DETAIL(rc);
             return static_cast<int>(rc);
         }
         return 0;
     };
-    ops.query = [](void *event, bool *complete) -> int {
+    // A proof for a queued wait can fail after both run boundaries completed.
+    // Capture the SDK code before polling coalesces errors or a later query succeeds.
+    ops.query = [&runner](void *event, bool *complete) -> int {
         aclrtEventRecordedStatus status = ACL_EVENT_RECORDED_STATUS_NOT_READY;
         aclError rc = aclrtQueryEventStatus(static_cast<aclrtEvent>(event), &status);
+        if (rc != ACL_SUCCESS) runner.note_program_sdk_error(rc);
         if (rc != ACL_SUCCESS || status == ACL_EVENT_RECORDED_STATUS_COMPLETE) {
             trace_event_return(
                 "chip.run.proof.event_query", event, static_cast<int>(rc), rc == ACL_SUCCESS,
@@ -312,15 +317,33 @@ RunCompletionFence::DeviceEventOps make_acl_event_ops() {
         *complete = status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
         return 0;
     };
-    ops.wait = [](void *event, int timeout_ms) -> int {
+    ops.retire_ready = [&runner](void *event) -> int {
+        if (!runner.uses_program_event_completion()) return 0;
+        // A ready record does not consume SDK task resources. Only its completion
+        // owner retires the same Event, excluding later queued work.
+        STRACE_DETAIL("chip.run.retire_event");
+        const int timeout_ms = runner.stream_sync_timeout_ms();
+        const aclError rc = aclrtSynchronizeEventWithTimeout(static_cast<aclrtEvent>(event), timeout_ms);
+        if (rc != ACL_SUCCESS) runner.note_program_sdk_error(rc);
+        trace_event_return("chip.run.proof.event_retire", event, static_cast<int>(rc), false, 0, timeout_ms);
+        if (rc != ACL_SUCCESS) {
+            LOG_ERROR("aclrtSynchronizeEventWithTimeout (ready Program boundary) failed: %d", static_cast<int>(rc));
+            ACL_LOG_ERROR_DETAIL(rc);
+        }
+        return static_cast<int>(rc);
+    };
+    ops.wait = [&runner](void *event, int timeout_ms) -> int {
         STRACE_DETAIL("chip.run.wait_event");
         aclError rc = aclrtSynchronizeEventWithTimeout(static_cast<aclrtEvent>(event), timeout_ms);
+        if (rc != ACL_SUCCESS) runner.note_program_sdk_error(rc);
         trace_event_return("chip.run.proof.event_wait", event, static_cast<int>(rc), false, 0, timeout_ms);
         return rc == ACL_SUCCESS ? 0 : static_cast<int>(rc);
     };
-    ops.destroy = [](void *event) -> int {
+    ops.destroy = [&runner](void *event) -> int {
         aclError rc = aclrtDestroyEvent(static_cast<aclrtEvent>(event));
         if (rc != ACL_SUCCESS) {
+            // Cleanup returns its first error, which may precede a fatal device error.
+            runner.note_program_sdk_error(rc);
             LOG_ERROR("aclrtDestroyEvent (run completion boundary) failed: %d", static_cast<int>(rc));
             ACL_LOG_ERROR_DETAIL(rc);
             return static_cast<int>(rc);
@@ -355,6 +378,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
         transaction.progress = LaunchProgress::Partial;
     }
     outcome.rc = transaction.rc;
+    if (outcome.rc != 0) note_program_sdk_error(outcome.rc);
     outcome.progress = transaction.progress;
     outcome.receipt = std::move(transaction.receipt);
     if (transaction.progress == LaunchProgress::NotStarted) {
@@ -427,11 +451,14 @@ int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
         return allocate_required_pinned_host(ptr, bytes, aclrtMallocHost);
     });
     if (rc != 0) {
-        if (gate->retire(false) == 0) {
+        note_program_sdk_error(rc);
+        const int retire_rc = gate->retire(false);
+        if (retire_rc == 0) {
             std::lock_guard<std::mutex> lock(execution_gates_mu_);
             execution_gates_.erase(prepared.execution_gate);
             prepared.execution_gate.reset();
         } else {
+            note_program_sdk_error(retire_rc);
             mark_device_unusable(rc);
         }
         return rc;
@@ -503,7 +530,13 @@ int DeviceRunnerBase::release_execution_gate(PreparedExecution &prepared, Execut
     if (!gate || gate->identity() != identity) return PTO_RUNTIME_ERR_INVALID_STATE;
     const uint64_t release_begin = STRACE_NOW_NS();
     int rc = enter_run_thread();
-    if (rc == 0) rc = gate->release(decision);
+    if (rc == 0) {
+        rc = gate->release(decision, [this](int sdk_rc) {
+            note_program_sdk_error(sdk_rc);
+        });
+    } else {
+        note_program_sdk_error(rc);
+    }
     trace_execution_gate(
         decision == ExecutionGateDecision::Go ? "chip.run.gate.go" : "chip.run.gate.cancel", identity, release_begin, rc
     );
@@ -520,6 +553,7 @@ int DeviceRunnerBase::validate_execution_gate(PreparedExecution &prepared) {
     }
     const uint64_t validation_begin = STRACE_NOW_NS();
     const int rc = prepared.execution_gate->validate_completed(aic, aiv);
+    if (rc != 0) note_program_sdk_error(rc);
     trace_execution_gate("chip.run.gate.release_complete", prepared.identity, validation_begin, rc);
     return rc;
 }
@@ -530,6 +564,7 @@ int DeviceRunnerBase::retire_execution_gate(PreparedExecution &prepared, bool co
         return PTO_RUNTIME_ERR_INVALID_STATE;
     const int rc = prepared.execution_gate->retire(complete);
     if (rc != 0) {
+        note_program_sdk_error(rc);
         mark_device_unusable(rc);
         return rc;
     }
@@ -543,7 +578,7 @@ DeviceRunnerBase::DeviceRunnerBase() {
         std::make_shared<ScratchPool>(&arena_alloc_trampoline, &arena_free_trampoline, this, [this](void *raw) {
             on_heap_released(raw);
         });
-    queued_waits_ = std::make_unique<QueuedStreamWaits>(make_acl_event_ops());
+    queued_waits_ = std::make_unique<QueuedStreamWaits>(make_acl_event_ops(*this));
     commit_run_resources(kDefaultRunResourceSets, build_run_resources(kDefaultRunResourceSets));
 }
 
@@ -1569,8 +1604,7 @@ int DeviceRunnerBase::publish_graph_section(
     if (pipeline_slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INTERNAL;
     const int rc = stage_graph_section(submission_storage_[pipeline_slot]->args, bytes, length);
     if (rc != 0) return rc;
-    // No base: the section is the tail of each launched AICPU thread's own copy
-    // of the package, so there is no one address to publish.
+    // AICPU readers resolve the section from their own launch arguments.
     if (source_out != nullptr) *source_out = static_cast<uint32_t>(GraphSectionSource::LaunchEnvelope);
     return 0;
 }
@@ -1612,8 +1646,10 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     if (device_out == nullptr || host_out == nullptr) return -1;
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    auto free_pinned_host = [](void *ptr) {
-        return static_cast<int>(rtFreeHost(ptr));
+    auto free_pinned_host = [this](void *ptr) {
+        const int rc = rtFreeHost(ptr);
+        if (rc != 0) note_program_sdk_error(rc);
+        return rc;
     };
     // Preserve an existing unpinned host buffer across an unpinned->pinned upgrade
     // attempt until device allocation succeeds: optional calendar sample acquisition
@@ -1627,8 +1663,8 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         std::shared_ptr<AlignedImageStorage> &target;
         std::shared_ptr<AlignedImageStorage> &saved;
         std::vector<std::shared_ptr<AlignedImageStorage>> &retired;
-        int (*free_fn)(void *);
-        ~UnpinnedRestoreGuard() noexcept {
+        decltype(free_pinned_host) &free_fn;
+        void restore() noexcept {
             if (!saved) return;
             if (target && target->is_pinned()) {
                 if (target->release_pinned(free_fn) != 0) {
@@ -1638,19 +1674,21 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
             }
             target = std::move(saved);
         }
-    } restore_unpinned{bind.host, saved_unpinned, retired_pinned_host_storage_, +[](void *ptr) {
-                           return static_cast<int>(rtFreeHost(ptr));
-                       }};
+        ~UnpinnedRestoreGuard() noexcept { restore(); }
+    } restore_unpinned{bind.host, saved_unpinned, retired_pinned_host_storage_, free_pinned_host};
     int host_rc = -1;
     bool cleanup_failed = false;
     if (kind == SchedulerStorageKind::Execution && !execution_mode_latch().is_kernel()) {
         host_rc = PreparedRunResources::acquire_pinned_image(
             bind.host, retired_pinned_host_storage_, bytes, alignment,
-            [](void **ptr, size_t raw_bytes) {
-                return static_cast<int>(rtMallocHost(ptr, raw_bytes, 0));
+            [this](void **ptr, size_t raw_bytes) {
+                const int rc = rtMallocHost(ptr, raw_bytes, 0);
+                if (rc != 0) note_program_sdk_error(rc);
+                return rc;
             },
             free_pinned_host, &host, &cleanup_failed
         );
+        if (const int fatal = program_fatal_code()) return fatal;
         if (host_rc != 0 && cleanup_failed) {
             LOG_ERROR(
                 "scheduler-state storage: slot %u failed to free pinned candidate after allocation failure (%d); "
@@ -1681,18 +1719,27 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
             // bookkeeping that follows a successful one cannot fail or throw
             // and leave an untracked block behind.
             MemoryAllocator::Reservation reservation = mem_alloc_.begin_reservation();
-            return reservation.commit_alloc(raw_bytes);
+            int rc = 0;
+            void *allocation = reservation.commit_alloc(raw_bytes, &rc);
+            if (rc != 0) note_program_sdk_error(rc);
+            return rc == 0 ? allocation : nullptr;
         },
         [this](void *ptr) {
-            return mem_alloc_.free(ptr);
+            const int rc = mem_alloc_.free(ptr);
+            if (rc != 0) note_program_sdk_error(rc);
+            return rc;
         },
         device_out
     );
     if (status == RetainedSchedulerStorage::Status::Ok) {
         saved_unpinned.reset();
         if (private_generation) retired_prepared_schedulers_.push_back(storage);
-        if (own_sample) *sample_owner = storage;
         bind.device = storage;
+        if (const int fatal = program_fatal_code()) {
+            *device_out = nullptr;
+            return fatal;
+        }
+        if (own_sample) *sample_owner = storage;
         *host_out = host;
         // A failed free leaves the superseded block tracked until teardown.
         void *held = storage->held_after_failed_release();
@@ -1705,6 +1752,8 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         "scheduler-state storage: slot %u cannot serve %zu bytes (alignment %zu): status %u", pipeline_slot, bytes,
         alignment, static_cast<uint32_t>(status)
     );
+    restore_unpinned.restore();
+    if (const int fatal = program_fatal_code()) return fatal;
     return -1;
 }
 
@@ -1761,10 +1810,16 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (execution_mode_latch().is_kernel() || !accepts_new_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    return allocate_program_transfer(program_input_storage_, bytes, alignment, out);
+}
+
+int DeviceRunnerBase::allocate_program_transfer(
+    ProgramTransferStorage &pool, size_t bytes, size_t alignment, std::shared_ptr<void> &out
+) {
     std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
     const size_t needed = bytes + alignment - 1;
-    auto available = program_input_storage_.end();
-    for (auto it = program_input_storage_.begin(); it != program_input_storage_.end(); ++it) {
+    auto available = pool.end();
+    for (auto it = pool.begin(); it != pool.end(); ++it) {
         if (it->use_count() > 1) continue;
         if (*it && (*it)->pinned_capacity >= needed) {
             void *ptr = nullptr;
@@ -1776,21 +1831,36 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
     }
     // Only a cold allocation needs an attached device thread.
     if (const int rc = enter_run_thread(); rc != 0) return rc;
-    auto &storage = available == program_input_storage_.end() ? program_input_storage_.emplace_back() : *available;
+    auto &storage = available == pool.end() ? pool.emplace_back() : *available;
     void *ptr = nullptr;
     bool cleanup_failed = false;
+    // A failed allocation can still supply storage. Record both operations in
+    // order, even if rollback replaces the return code or retires the old cache.
+    auto allocate = [this](void **base, size_t size) {
+        const int rc = allocate_rt_pinned_host(base, size);
+        if (rc != 0) note_program_sdk_error(rc);
+        return rc;
+    };
+    auto release = [this](void *base) {
+        const int rc = rtFreeHost(base);
+        if (rc != 0) note_program_sdk_error(rc);
+        return rc;
+    };
     auto acquire = [&] {
         return PreparedRunResources::acquire_pinned_image(
-            storage, retired_pinned_host_storage_, bytes, alignment, allocate_rt_pinned_host, rtFreeHost, &ptr,
-            &cleanup_failed
+            storage, retired_pinned_host_storage_, bytes, alignment, allocate, release, &ptr, &cleanup_failed
         );
     };
     int rc = acquire();
     if (rc == ACL_ERROR_RT_MEMORY_ALLOCATION && !cleanup_failed) {
         bool reclaimed = false;
-        if (const int free_rc = reclaim_idle_transfers_locked(reclaimed); free_rc != 0) return free_rc;
+        if (const int free_rc = reclaim_idle_transfers_locked(reclaimed); free_rc != 0) {
+            note_program_sdk_error(free_rc);
+            return free_rc;
+        }
         if (reclaimed) rc = acquire();
     }
+    if (const int fatal = program_fatal_code()) return fatal;
     if (rc == 0) out = std::shared_ptr<void>(storage, ptr);
     return rc;
 }
@@ -1875,8 +1945,10 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
         reclaimed = true;
         return 0;
     };
-    for (auto &storage : program_input_storage_) {
-        if (int rc = reclaim(storage); rc != 0) return rc;
+    for (auto *pool : {&program_input_storage_}) {
+        for (auto &storage : *pool) {
+            if (int rc = reclaim(storage); rc != 0) return rc;
+        }
     }
     // Synchronous copies borrow under checked_out. In-flight DMA retains a shared owner.
     for (auto &slot : host_transfer_staging_) {
@@ -1887,7 +1959,12 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
 }
 
 int DeviceRunnerBase::allocate_required_pinned_host(void **ptr, size_t bytes, int (*allocate)(void **, size_t)) {
-    const int rc = allocate(ptr, bytes);
+    auto attempt = [&] {
+        const int rc = allocate(ptr, bytes);
+        if (rc != 0) note_program_sdk_error(rc);
+        return rc;
+    };
+    const int rc = attempt();
     if (rc != ACL_ERROR_RT_MEMORY_ALLOCATION || *ptr != nullptr) return rc;
     bool reclaimed = false;
     {
@@ -1895,21 +1972,25 @@ int DeviceRunnerBase::allocate_required_pinned_host(void **ptr, size_t bytes, in
         const int free_rc = reclaim_idle_transfers_locked(reclaimed);
         if (free_rc != 0) return free_rc;
     }
-    return reclaimed ? allocate(ptr, bytes) : rc;
+    return reclaimed ? attempt() : rc;
 }
 
 int DeviceRunnerBase::acquire_transfer_storage_locked(
     uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out, bool *out_of_memory
 ) {
     auto &slot = host_transfer_staging_[pipeline_slot];
-    auto free_pinned_host = [](void *ptr) {
-        return static_cast<int>(rtFreeHost(ptr));
+    auto free_pinned_host = [this](void *ptr) {
+        const int rc = rtFreeHost(ptr);
+        if (rc != 0) note_program_sdk_error(rc);
+        return rc;
     };
     bool cleanup_failed = false;
     const int rc = PreparedRunResources::acquire_pinned_image(
         slot.storage, retired_pinned_host_storage_, bytes, alignment,
-        [](void **ptr, size_t raw_bytes) {
-            return static_cast<int>(rtMallocHost(ptr, raw_bytes, 0));
+        [this](void **ptr, size_t raw_bytes) {
+            const int rc = rtMallocHost(ptr, raw_bytes, 0);
+            if (rc != 0) note_program_sdk_error(rc);
+            return rc;
         },
         free_pinned_host, host_out, &cleanup_failed
     );
@@ -1922,9 +2003,13 @@ int DeviceRunnerBase::acquire_transfer_storage_locked(
                 pipeline_slot, rc
             );
         }
-        return rc;
     }
-    return 0;
+    if (const int fatal = program_fatal_code()) {
+        if (host_out != nullptr) *host_out = nullptr;
+        if (out_of_memory != nullptr) *out_of_memory = false;
+        return fatal;
+    }
+    return rc;
 }
 
 namespace {
@@ -2007,7 +2092,7 @@ int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
     return 0;
 }
 
-int DeviceRunnerBase::queue_program_outputs(PreparedExecution &prepared, rtStream_t stream) {
+int DeviceRunnerBase::queue_program_tensors(PreparedExecution &prepared, rtStream_t stream) {
     if (!prepared.output_staging) return 0;
     if (prepared.phase_staging) {
         // The device sets task_timing_tail_used during execution. One fenced DMA covers either outcome.
@@ -2604,6 +2689,7 @@ int DeviceRunnerBase::bind_current_thread(int device_id) {
 }
 
 int DeviceRunnerBase::attach_current_thread(int device_id) {
+    if (terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
     // Device binding and the op-execute watchdog belong to an owned program
     // context. enter_run_thread verifies the caller's device for a borrowed
     // context instead; finalize also skips this binding on a kernel latch.
@@ -2662,7 +2748,11 @@ int DeviceRunnerBase::adopt_borrowed_device(int device_id) {
 }
 
 int DeviceRunnerBase::enter_run_thread() {
-    if (!execution_mode_latch().is_kernel()) return attach_current_thread(device_id_);
+    if (!execution_mode_latch().is_kernel()) {
+        const int rc = attach_current_thread(device_id_);
+        if (rc != 0) note_program_sdk_error(rc);
+        return rc;
+    }
     if (device_id_ < 0) return PTO_RUNTIME_ERR_INVALID_STATE;
     return validate_current_context();
 }
@@ -2825,6 +2915,9 @@ int DeviceRunnerBase::ensure_device_initialized() {
     if (execution_mode_latch().is_kernel()) {
         return validate_kernel_context_ready();
     }
+    // Registration re-enters here before uploading or reusing a callable image.
+    if (terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (uses_program_event_completion() && !can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     return initialize_program_device();
 }
 
@@ -2835,6 +2928,43 @@ int DeviceRunnerBase::validate_kernel_context_ready() {
     // Kernel init already completed the cold control-stream work. Run
     // preparation neither creates program streams nor binds a device.
     return enter_run_thread();
+}
+
+void DeviceRunnerBase::note_program_sdk_error(int rc) {
+    if (!is_program_fatal_sdk_error(rc)) return;
+    if (!uses_program_event_completion()) return;
+    int expected = 0;
+    if (program_fatal_code_.compare_exchange_strong(expected, rc, std::memory_order_acq_rel)) mark_device_unusable(rc);
+}
+
+int DeviceRunnerBase::create_program_stream(rtStream_t *out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    *out = nullptr;
+    rtStream_t stream = nullptr;
+    int rc = rtStreamCreate(&stream, 0);
+    if (rc != 0) {
+        note_program_sdk_error(rc);
+        return rc;
+    }
+    if (uses_program_event_completion()) {
+        rc = aclrtSetStreamFailureMode(stream, ACL_STOP_ON_FAILURE);
+        aclrtStreamAttrValue mode{};
+        if (rc == 0) rc = aclrtGetStreamAttribute(stream, ACL_STREAM_ATTR_FAILURE_MODE, &mode);
+        if (rc == 0 && mode.failureMode != ACL_STOP_ON_FAILURE) rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+        if (rc != 0) {
+            LOG_ERROR("Could not establish STOP on Program stream: %d", rc);
+            note_program_sdk_error(rc);
+            const int destroy_rc = rtStreamDestroy(stream);
+            if (destroy_rc != 0) {
+                LOG_ERROR("Program stream rollback failed: %d", destroy_rc);
+                note_program_sdk_error(destroy_rc);
+                mark_device_unusable(destroy_rc);
+            }
+            return rc;
+        }
+    }
+    *out = stream;
+    return 0;
 }
 
 int DeviceRunnerBase::initialize_program_device() {
@@ -2855,7 +2985,7 @@ int DeviceRunnerBase::initialize_program_device() {
     bool aicpu_created_here = false;
     bool aicore_created_here = false;
     if (stream_aicpu_ == nullptr) {
-        rc = rtStreamCreate(&stream_aicpu_, 0);
+        rc = create_program_stream(&stream_aicpu_);
         if (rc != 0) {
             LOG_ERROR("rtStreamCreate (AICPU) failed: %d", rc);
             ACL_LOG_ERROR_DETAIL(rc);
@@ -2864,7 +2994,7 @@ int DeviceRunnerBase::initialize_program_device() {
         aicpu_created_here = true;
     }
     if (stream_aicore_ == nullptr) {
-        rc = rtStreamCreate(&stream_aicore_, 0);
+        rc = create_program_stream(&stream_aicore_);
         if (rc != 0) {
             LOG_ERROR("rtStreamCreate (AICore) failed: %d", rc);
             ACL_LOG_ERROR_DETAIL(rc);
@@ -3568,41 +3698,32 @@ int DeviceRunnerBase::register_callable_on_device(int32_t callable_id, rtStream_
     rc = launch_aicpu_payload(
         control_stream, &reg_args, sizeof(reg_args), host::KernelNames::RegisterCallableName, /*aicpu_num=*/1
     );
-    if (rc != 0) {
-        // Submission itself failed, so no AICPU task exists and nothing on the
-        // device can be reading the uploaded orchestration SO. The caller may
-        // release the registration.
+    const bool submitted = rc == 0;
+    if (!submitted) {
         LOG_ERROR("register_callable_on_device: launch_aicpu_payload failed: %d", rc);
-        return rc;
-    }
-
-    // Past this point the registration task is enqueued and the AICPU reads the
-    // uploaded orchestration SO out of the callable's device buffer. A failed or
-    // timed-out wait does not establish that it stopped, so admission is
-    // poisoned rather than the buffer released: `accepts_dispatch()` turning
-    // false is how the caller learns it must not unregister this callable.
-    rc = aclrtSynchronizeStreamWithTimeout(control_stream, PLATFORM_STREAM_SYNC_TIMEOUT_MS);
-    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
+    } else {
+        rc = aclrtSynchronizeStreamWithTimeout(control_stream, PLATFORM_STREAM_SYNC_TIMEOUT_MS);
+        if (rc == 0) return commit_device_register(callable_id);
         LOG_ERROR(
-            "register_callable_on_device: stream sync timeout timeout_ms=%d device_id=%d — retaining callable "
-            "ownership, the AICPU may still be reading its image",
-            PLATFORM_STREAM_SYNC_TIMEOUT_MS, device_id_
-        );
-        kernel_exec_state_.poison(rc);
-        return rc;
-    }
-    if (rc != 0) {
-        LOG_ERROR(
-            "register_callable_on_device: aclrtSynchronizeStreamWithTimeout failed: %d — retaining callable "
-            "ownership, completion is not established",
-            rc
+            "register_callable_on_device: stream sync failed: %d timeout_ms=%d device_id=%d, retaining callable "
+            "image until AICPU completion is established",
+            rc, PLATFORM_STREAM_SYNC_TIMEOUT_MS, device_id_
         );
         ACL_LOG_ERROR_DETAIL(rc);
-        kernel_exec_state_.poison(rc);
-        return rc;
     }
 
-    return commit_device_register(callable_id);
+    if (uses_program_event_completion()) {
+        // STOP can also surface an earlier device error at submission. A failed
+        // wait leaves a possible AICPU reader even without a Context abort.
+        note_program_sdk_error(rc);
+        if (submitted && can_accept_run()) mark_device_unusable(rc);
+        // Roll back the unpublished ID, keeping its image in chip_callable_buffers_
+        // until a confirmed reset. No loader cleanup can run on a stopped stream.
+        if (!can_accept_run()) callables_.erase(it);
+    } else if (submitted) {
+        kernel_exec_state_.poison(rc);
+    }
+    return rc;
 }
 
 int DeviceRunnerBase::record_device_orch_callable(
@@ -3705,7 +3826,11 @@ int DeviceRunnerBase::record_host_orch_callable(
 
 int DeviceRunnerBase::unregister_callable(int32_t callable_id) {
     // Native reservation release is not a device-completion proof.
-    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!can_accept_run()) {
+        // A failed Program prewarm already withdrew its ID without freeing the image.
+        if (uses_program_event_completion() && !has_callable(callable_id)) return 0;
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     const int context_rc = validate_current_context();
     if (context_rc != 0) return context_rc;
     auto it = callables_.find(callable_id);
@@ -4091,6 +4216,11 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     if (abandon_device_resources) {
         if (!prepared_resources_can_abandon()) return PTO_RUNTIME_ERR_INVALID_STATE;
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        // An unresolved carrier can outlive close. After a confirmed Program
+        // reset it must not pin the dead generation through its use object.
+        // Independent owners remain visible to prepared_storage_in_use().
+        for (const auto &use : prepared_uses_)
+            use->abandon_after_device_reset();
         prepared_uses_.clear();
     } else if (prepared_storage_in_use()) {
         return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -4110,12 +4240,14 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             unregister_program_pool_ = nullptr;
         }
         // Late destruction of a host lease must never call RTS on a closed context.
-        for (auto &storage : program_input_storage_) {
-            if (!storage) continue;
-            if (abandon_device_resources) storage->abandon_pinned();
-            else if (const int rc = storage->release_pinned(rtFreeHost); rc != 0) return rc;
+        for (auto *pool : {&program_input_storage_}) {
+            for (auto &storage : *pool) {
+                if (!storage) continue;
+                if (abandon_device_resources) storage->abandon_pinned();
+                else if (const int rc = storage->release_pinned(rtFreeHost); rc != 0) return rc;
+            }
+            pool->clear();
         }
-        program_input_storage_.clear();
         for (auto &bind : scheduler_state_storage_) {
             bind.execution.device.reset();
             bind.profiling.device.reset();
@@ -4686,13 +4818,15 @@ int DeviceRunnerBase::request_peer_cancel(const ActiveExecution &active) {
     result->cancel_attempted = true;
     auto *storage = static_cast<NativeInvocationResultStorage *>(result->lease.device_ptr());
     const uint32_t requested = 1;
-    return rtMemcpy(
+    const int rc = rtMemcpy(
         &storage->peer_cancel_requested, sizeof(requested), &requested, sizeof(requested), RT_MEMCPY_HOST_TO_DEVICE
     );
+    if (rc != 0) note_program_sdk_error(rc);
+    return rc;
 }
 
 int DeviceRunnerBase::ensure_device_run_result_region(
-    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx, bool errors_only
+    const NativeRunIdentity &identity, KernelArgsHelper &kernel_args, const DfxRunConfig &dfx
 ) {
     const uint32_t pipeline_slot = identity.pipeline_slot;
     kernel_args.args.run_result_data_base = 0;
@@ -4714,6 +4848,7 @@ int DeviceRunnerBase::ensure_device_run_result_region(
     const int acquire_rc =
         reported_pool_.acquire(pipeline_slot, sizeof(NativeInvocationResultStorage), result->lease, &free_failure);
     if (acquire_rc != 0) {
+        note_program_sdk_error(acquire_rc);
         if (result->lease.device_ptr() == nullptr) {
             outstanding_results_.erase(result);
             result.reset();
@@ -4721,19 +4856,18 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         // Checked frees preserve the platform status in both execution modes.
         return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (errors_only && !dfx.diagnostics_any() && !execution_mode_latch().is_kernel() &&
-        result->lease.follows_success()) {
-        // The previous invocation cannot have left Error. AICPU invalidates Ok on entry.
-        result->errors_only = true;
-        result->lease.mark_initialized();
-    }
     if (!result->lease.initialized()) {
-        // Readers of success need an undecided record even if AICPU never enters.
-        // Only a cold allocation needs its evidence and cancellation lines initialized.
-        const NativeInvocationResultStorage cold{};
-        const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
-        const int rc = rtMemcpy(result->lease.device_ptr(), bytes, &cold, bytes, RT_MEMCPY_HOST_TO_DEVICE);
-        if (rc != 0) return rc;
+        // A successfully completed run can leave its diagnostic prefix in GM.
+        // A live fault probe must never see an earlier invocation's Error.
+        if (!result->lease.previous_success()) {
+            const NativeInvocationResultStorage cold{};
+            const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
+            const int rc = rtMemcpy(result->lease.device_ptr(), bytes, &cold, bytes, RT_MEMCPY_HOST_TO_DEVICE);
+            if (rc != 0) {
+                note_program_sdk_error(rc);
+                return rc;
+            }
+        }
         result->lease.mark_initialized();
     }
     kernel_args.args.run_result_data_base = reinterpret_cast<uint64_t>(result->lease.device_ptr());
@@ -4846,6 +4980,9 @@ int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &resul
     // A recording can replay without host re-entry. Its prefix cannot
     // identify a replay that failed before entry. Read its history at close.
     if (!result->lease.initialized() || result->retain_evidence) return 0;
+    // Before a complete launch, only a newly published failure can be trusted.
+    // A live probe can race submission; a prior success is not this run's diagnostic.
+    if (!failure_only && result->lease.previous_success()) failure_only = true;
     const auto decided = [&] {
         if (result->read == RunRecordRead::NotAttempted) return false;
         // An early SDK observation cannot consume a live notice's retry.
@@ -4864,15 +5001,15 @@ int DeviceRunnerBase::read_device_run_result(const OnboardRunResultHandle &resul
         // copying any payload, regardless of the DMA engine's read order.
         const int rc =
             rtMemcpy(&region.verdict, sizeof(region.verdict), source, sizeof(region.verdict), RT_MEMCPY_DEVICE_TO_HOST);
+        if (rc != 0) note_program_sdk_error(rc);
         if (rc != 0 || region.verdict != static_cast<uint32_t>(DeviceRunVerdict::Error)) return rc;
     }
     const int rc = rtMemcpy(&region, sizeof(region), source, sizeof(region), RT_MEMCPY_DEVICE_TO_HOST);
+    if (rc != 0) note_program_sdk_error(rc);
     if (failure_only && (rc != 0 || device_run_result_terminal(region).state != DeviceRunTerminalState::Failed))
         return rc;
     lock.lock();
     if (decided()) return result->transfer_rc;
-    // A retained Ok cannot distinguish this invocation from one that never entered.
-    if (result->errors_only && rc == 0 && region.verdict != static_cast<uint32_t>(DeviceRunVerdict::Error)) return 0;
     result->region = rc == 0 ? region : DeviceRunResultRegion{};
     result->transfer_rc = rc;
     result->read = rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
@@ -4909,6 +5046,7 @@ int DeviceRunnerBase::read_result_evidence(OnboardRunResult &storage) {
         static_cast<const uint8_t *>(storage.lease.device_ptr()) + offsetof(NativeInvocationResultStorage, evidence);
     const int read_rc = rtMemcpy(&evidence, sizeof(evidence), address, sizeof(evidence), RT_MEMCPY_DEVICE_TO_HOST);
     if (read_rc != 0) {
+        note_program_sdk_error(read_rc);
         LOG_WARN("rtMemcpy(run_result evidence) D2H failed: %d", read_rc);
         ACL_LOG_ERROR_DETAIL(read_rc);
         return read_rc;
@@ -4954,7 +5092,7 @@ int DeviceRunnerBase::finalize_device_run_results() {
 }
 
 int DeviceRunnerBase::release_device_run_result(
-    const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success
+    const OnboardRunResultHandle &result, bool last_use_proved, bool succeeded
 ) {
     if (!last_use_proved || !result) return 0;
     std::lock_guard<std::mutex> lock(run_result_mu_);
@@ -4964,14 +5102,13 @@ int DeviceRunnerBase::release_device_run_result(
     // A poisoned context retains the region until verified reset or quarantine.
     if (!can_accept_run()) return 0;
     const bool reuse = !result->retain_evidence && !result->cancel_attempted;
-    // Never carry a contradictory or unreadable record across calls.
-    const bool success =
-        observed_success && (result->read == RunRecordRead::NotAttempted ||
-                             (result->read == RunRecordRead::Ok &&
-                              device_run_result_terminal(result->region).state == DeviceRunTerminalState::Succeeded));
-    const int rc = reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease, success) :
+    const int rc = reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease, succeeded) :
                            reported_pool_.release(result->lease);
-    if (rc == 0) outstanding_results_.erase(result);
+    if (rc == 0) {
+        outstanding_results_.erase(result);
+    } else {
+        note_program_sdk_error(rc);
+    }
     return rc;
 }
 
@@ -5088,6 +5225,7 @@ int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicor
     {
         STRACE("chip.run.wait_aicpu_stream");
         rc = aclrtSynchronizeStreamWithTimeout(aicpu_stream, timeout_config_.stream_sync_timeout_ms);
+        if (rc != 0) note_program_sdk_error(rc);
     }
     trace_stream_return("AICPU", aicpu_stream, rc, timeout_config_.stream_sync_timeout_ms);
     if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
@@ -5108,6 +5246,7 @@ int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicor
     {
         STRACE("chip.run.wait_aicore_stream");
         rc = aclrtSynchronizeStreamWithTimeout(aicore_stream, timeout_config_.stream_sync_timeout_ms);
+        if (rc != 0) note_program_sdk_error(rc);
     }
     trace_stream_return("AICore", aicore_stream, rc, timeout_config_.stream_sync_timeout_ms);
     if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
@@ -5241,9 +5380,7 @@ int DeviceRunnerBase::queue_program_inputs(const PreparedExecution &prepared, La
     return 0;
 }
 
-int DeviceRunnerBase::queue_run_entry(
-    PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish
-) {
+int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
         int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.sample.base != nullptr) {
@@ -5253,7 +5390,6 @@ int DeviceRunnerBase::queue_run_entry(
                 prepared.sample.base, prepared.sample.bytes, 0, prepared.sample.bytes, prepared.streams.aicpu
             );
         }
-        if (rc == 0 && after_publish) rc = after_publish();
         return rc;
     });
 }
@@ -5700,9 +5836,9 @@ int DeviceRunnerBase::reclaim_prepared_storage() {
 
 std::shared_ptr<PreparedSubmissionStorage> DeviceRunnerBase::make_submission_storage() {
     auto storage = std::make_shared<PreparedSubmissionStorage>();
-    storage->fence = std::make_unique<RunCompletionFence>(make_acl_event_ops());
+    storage->fence = std::make_unique<RunCompletionFence>(make_acl_event_ops(*this));
     storage->caller_order = std::make_unique<RunCallerOrder>(
-        make_acl_event_ops(),
+        make_acl_event_ops(*this),
         [](void *stream, void *event) {
             return static_cast<int>(aclrtStreamWaitEvent(stream, event));
         },
@@ -5888,15 +6024,16 @@ int DeviceRunnerBase::poll_run_fence(PreparedExecution &prepared) {
     prepared.boundary_completion = completion;
     switch (completion) {
     case RunCompletionFence::Completion::Complete:
-        // Own boundaries prove physical last use; explicit observation reads
-        // the stream verdict independently.
+        // This only proves last use. The backend still owns the run verdict.
         return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     case RunCompletionFence::Completion::Pending:
         return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     case RunCompletionFence::Completion::Unfenced:
-        return query_stream_pair_nonblocking(streams.aicpu, streams.aicore);
+        return query_stream_pair_nonblocking(streams.aicpu, streams.aicore, [this](int rc) {
+            note_program_sdk_error(rc);
+        });
     case RunCompletionFence::Completion::Error:
-        break;
+        return SIMPLER_NATIVE_RUN_POLL_ERROR;
     }
     return SIMPLER_NATIVE_RUN_POLL_ERROR;
 }
@@ -5915,6 +6052,8 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
     if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
     const int timeout_ms = timeout_config_.stream_sync_timeout_ms;
     if (!prepared.physical_complete) {
+        // A new wait on an aborted Context cannot replace the first error.
+        if (const int fatal = program_fatal_code()) return fatal;
         using Completion = RunCompletionFence::Completion;
         auto &fence = run_fence(prepared.pipeline_slot);
         const auto rc = cooperative ?
@@ -5925,6 +6064,7 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
             return std::nullopt;
         }
         if (*rc != 0) {
+            note_program_sdk_error(*rc);
             prepared.boundary_completion = fence.fenced(prepared.identity) ? Completion::Error : Completion::Unfenced;
             return *rc;
         }
@@ -5939,14 +6079,62 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
                 prepared.identity, timeout_ms, /*boundaries_complete=*/true,
                 /*allow_stream_sync=*/active.progress == LaunchProgress::Partial
             ));
+    if (caller_rc && *caller_rc != 0) note_program_sdk_error(*caller_rc);
     if (!caller_rc || *caller_rc != 0) return caller_rc;
     const std::optional<int> wait_rc =
         cooperative ?
             queued_waits_->progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
             std::optional<int>(queued_waits_->discharge(prepared.identity, true, timeout_ms));
+    if (wait_rc && *wait_rc != 0) note_program_sdk_error(*wait_rc);
     if (!wait_rc || *wait_rc != 0) return wait_rc;
     if (queued_waits_->holds_reference_to(prepared.identity)) return PTO_RUNTIME_ERR_INTERNAL;
     return 0;
+}
+
+int DeviceRunnerBase::wait_execution_boundary(ActiveExecution &active) {
+    auto &prepared = *active.prepared;
+    if (!uses_program_event_completion()) return wait_run_fence(prepared);
+
+    int rc = program_fatal_code();
+    if (prepared.caller_stream) {
+        // An explicit observer owns the bound streams' primary wait. Keep a
+        // previously observed SDK failure even if this later wait succeeds.
+        const int observed = wait_run_fence(prepared);
+        return rc != 0 ? rc : observed;
+    }
+    if (active.progress != LaunchProgress::Complete && rc == 0) return wait_run_fence(prepared);
+    // Retirement can release and rearm the slot before the result is requested.
+    // Only a live owner can still touch the underlying boundary events.
+    if (prepared.physical_complete) return rc;
+    if (!prepared.resources_owned) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &fence = run_fence(prepared.pipeline_slot);
+    using Role = RunCompletionFence::StreamRole;
+    if (rc == 0 && prepared.boundary_completion == RunCompletionFence::Completion::Error) {
+        rc = fence.boundary_error(prepared.identity, Role::Aicore);
+        if (rc == 0) rc = fence.boundary_error(prepared.identity, Role::Aicpu);
+    }
+    if (rc == 0) rc = fence.wait(prepared.identity, timeout_config_.stream_sync_timeout_ms);
+    if (rc != 0) {
+        prepared.boundary_completion = RunCompletionFence::Completion::Error;
+        note_program_sdk_error(rc);
+        (void)read_device_run_result(prepared.kernel_args.run_result, /*failure_only=*/true);
+        return rc;
+    }
+    prepared.boundary_completion = RunCompletionFence::Completion::Complete;
+    prepared.physical_complete = true;
+    return 0;
+}
+
+int DeviceRunnerBase::program_result(const ActiveExecution &active) {
+    if (!uses_program_event_completion()) return 0;
+    if (const int rc = program_fatal_code(); rc != 0) return rc;
+    const auto &prepared = *active.prepared;
+    if (active.progress != LaunchProgress::Complete ||
+        (prepared.execution_gate && prepared.execution_gate->cancelled()))
+        return 0;
+    // Submission and this invocation's completion proof establish success.
+    // Device diagnostics are consulted only after an SDK failure.
+    return prepared.physical_complete ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
 }
 
 int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
@@ -6016,10 +6204,8 @@ DeviceRunnerBase::note_joined_launch(const NativeRunJoin &join, const NativeRunI
     record.query_rc = predecessor_boundary_unfired(join, &unfired);
     record.observed = record.query_rc == 0;
     record.predecessor_unfired = record.observed && unfired;
-    // A query that could not answer is an anomaly an operator wants to see
-    // without parsing the trace: the successor is correctly ordered either way,
-    // but nothing is known about when. The favourable case is not a warning and
-    // is carried by the span the caller emits.
+    // The event operation has already latched any fatal SDK status. A failed
+    // query leaves the timing unknown even though the wait was enqueued.
     if (!record.observed) {
         LOG_WARN(
             "joined launch: the identified predecessor's whole-operator boundary could not be read: %d "
@@ -6147,6 +6333,9 @@ int DeviceRunnerBase::discharge_boundary_waits(const PreparedExecution &prepared
     // alone.
     const QueuedWaitDischargeOps ops{
         [this, &prepared]() -> int {
+            // A failed consumption proof on a stopped Context must retain
+            // the wait reference rather than starting a second stream wait.
+            if (const int fatal = program_fatal_code()) return fatal;
             // This covers the owner's bound pair. A CPU cross-run wait without
             // its own proof can remain retained on another caller stream.
             LOG_WARN(

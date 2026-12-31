@@ -458,6 +458,8 @@ void ChipWorker::init(
         enable_admission = module->optional<decltype(enable_admission)>("simpler_enable_automatic_admission_ctx");
         admissible_run_resource_sets_fn_ =
             module->optional<SimplerAdmissibleRunResourceSetsFn>("simpler_admissible_run_resource_sets_ctx");
+        program_event_status_fn_ =
+            module->optional<decltype(program_event_status_fn_)>("simpler_program_event_status_ctx");
         abort_run_plan_fn_ = module->optional<SimplerAbortRunPlanFn>("simpler_abort_run_plan_ctx");
         enable_workspace_management_fn_ =
             module->optional<SimplerEnableWorkspaceManagementFn>("simpler_enable_workspace_management_ctx");
@@ -1098,6 +1100,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     workspace_limit_latched_ = false;
     automatic_admission_ = false;
     admissible_run_resource_sets_fn_ = nullptr;
+    program_event_status_fn_ = nullptr;
     abort_run_plan_fn_ = nullptr;
     set_workspace_budget_fn_ = nullptr;
     enable_workspace_management_fn_ = nullptr;
@@ -1871,7 +1874,7 @@ ChipWorker::LeaseStatus ChipWorker::inspect_native_run_locked(const NativeRunEnt
         return LeaseStatus::Stale;
     if (entry->finalize_reserved) return LeaseStatus::Reserved;
     if (entry->op_in_flight) return LeaseStatus::Busy;
-    // Poll observes physical completion. Wait also needs the stream verdict.
+    // Poll observes physical completion. Wait also needs the semantic result.
     if (entry->phase == NativeRunPhase::REAPED && (op == NativeRunOp::Poll || op == NativeRunOp::WaitCompletion))
         return LeaseStatus::AlreadyComplete;
     if (op == NativeRunOp::Wait && entry->result_observed) return LeaseStatus::AlreadyComplete;

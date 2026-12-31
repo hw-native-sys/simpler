@@ -97,8 +97,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         Entry *entry = free_entry(shape, waiter);
         if (entry == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-        void *boundary_event = boundary_fence.boundary_event(boundary_owner, boundary_role);
-        if (boundary_event == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        if (shape == Shape::CrossRun && boundary_role != StreamRole::Aicpu) return PTO_RUNTIME_ERR_INTERNAL;
         if (shape == Shape::CrossRun && entry->proof_release_pending) {
             const int rc = release_proof(*entry);
             if (rc != 0) return rc;
@@ -111,6 +110,12 @@ public:
         }
         int rc = boundary_fence.reserve_wait_reference(boundary_owner, boundary_role, waiter_role, &entry->reference);
         if (rc != 0) return rc;
+        // Pin the generation before taking its completion event.
+        void *boundary_event = boundary_fence.boundary_event(boundary_owner, boundary_role);
+        if (boundary_event == nullptr) {
+            boundary_fence.revoke_wait_reference(entry->reference);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         entry->shape = shape;
         entry->waiter = waiter;
         entry->boundary_owner = boundary_owner;

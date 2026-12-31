@@ -1605,6 +1605,14 @@ class TestRunCapacityBeyondTheOldCeiling(_EarlyEnqueueBase):
         negotiated = worker._chip_run_resource_set_counts[0]  # noqa: SLF001 -- scene-test validation
         assert negotiated >= _WIDE_SETS, f"five runs require at least five granted sets, got {negotiated}"
 
+    def _wide_inputs(self, worker, index):
+        # Keep CPU exports out of the submission frame. A failed first launch
+        # retains that frame through pytest teardown, when the Worker closes.
+        a, x = self._tensor_from_host_buffer(worker, float(2 * index + 2))
+        b, y = self._tensor_from_host_buffer(worker, float(2 * index + 3))
+        out, _ = self._tensor_from_host_buffer(worker, 0.0)
+        return [a, b, out], self._expected(x, y)
+
     def test_five_runs_are_launched_and_accepted_at_once(self, st_platform, st_worker):
         """Five accepted submissions over five sets, each with its own correct result."""
         if st_platform != "a2a3":
@@ -1614,22 +1622,12 @@ class TestRunCapacityBeyondTheOldCeiling(_EarlyEnqueueBase):
             case_runs = _CaseRuns(frames)
             with _OutputPrefix("simpler-wide-capacity-", "wide-capacity window") as prefix:
                 handles: list = []
-                buffers: list = []
-                expectations: list = []
-                tensors = []
-                for index in range(_WIDE_SETS):
-                    for value in (float(2 * index + 2), float(2 * index + 3), 0.0):
-                        buffer, tensor = self._tensor_from_host_buffer(st_worker, value)
-                        buffers.append(buffer)
-                        tensors.append(tensor)
+                inputs = [self._wide_inputs(st_worker, index) for index in range(_WIDE_SETS)]
                 observer = _WideWindowObserver(st_worker, frames, case_runs, _WIDE_SETS)
                 try:
                     # Sampling spans the submission window rather than starting after it.
                     with observer:
-                        for index in range(_WIDE_SETS):
-                            group = buffers[index * 3 : index * 3 + 3]
-                            a, b, out = tensors[index * 3 : index * 3 + 3]
-                            expectations.append((out, self._expected(a, b)))
+                        for index, (group, _) in enumerate(inputs):
                             handles.append(
                                 self._submit_vector(st_worker, group, prefix.path, spin_iters=_DEVICE_SPIN_ITERS)
                             )
@@ -1645,7 +1643,8 @@ class TestRunCapacityBeyondTheOldCeiling(_EarlyEnqueueBase):
                 finally:
                     settle_failures, prefix.quiesced = _settle_runs(st_worker, handles, 0, "wide-capacity window")
                 assert not settle_failures, f"this case did not come to a clean stop: {settle_failures}"
-                for out, expected in expectations:
+                for group, expected in inputs:
+                    out = torch.frombuffer(group[2].shm.buf, dtype=torch.float32, count=_SIZE).clone()
                     torch.testing.assert_close(out, expected)
 
                 assert together is not None, (

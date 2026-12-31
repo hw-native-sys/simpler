@@ -90,7 +90,7 @@ def test_capacity_overflow_is_not_success(st_platform, st_device_ids, tmp_path, 
         evidence = failure_evidence(failure.value, captured, cursor)
         (tmp_path / "overflow.log").write_text(evidence)
         assert "ASYNC_WAIT_OVERFLOW" in evidence, evidence
-        runner.close_after_expected_error()
+        runner.close_after_expected_error(capfd)
         if scenario == Scenario.GRAPH:
             raw = failed_calendar_capture(runner.capture, st_platform, evidence, -102, "ASYNC_WAIT_OVERFLOW")
             if raw is None:

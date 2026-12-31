@@ -14,8 +14,8 @@ state is initialized at the device boundary that excludes its previous writers.
 There is no separate Host-submitted reset task or new AICore launch ABI.
 
 Onboard Program and Kernel normally deliver the runtime descriptor and initial
-image in the AICPU launch. AICPU resolves both sections from checked offsets in
-the RTS-delivered packet. Native admission and image restoration
+image in the AICPU launch. Each AICPU reader resolves checked offsets in its
+own read-only packet view. Native admission and image restoration
 initialize the writable state before schedulers start consuming the image.
 The caller stream also orders any separate scheduler publications.
 A recorded model can run repeatedly or be destroyed before its first execution.
@@ -43,16 +43,16 @@ previous native callbacks to have retired.
 On A5 the writable part of the task image is the 128-byte shared header,
 including the scheduler error state. AICPU restores and flushes it on every
 launch. A nonempty image carries one `HbgImageReference` for
-`tasks.initial_storage`. AICPU patches that field to the actual RTS task
+`tasks.initial_storage`. AICPU patches that field to the actual launch packet's task
 table address. Task records, fan-in lists, tensor descriptors and the scalar
 pool stay read-only in the launch packet.
 
-For up to 65,535 ordinary Tensor pointers per launch, RTS fills the pointer
-slots in the packet's argument vectors. Above that limit AICPU builds
+For up to 65,535 ordinary Tensor pointers per launch, RTS fills the
+pointer slots when it copies the arguments. Above that limit AICPU builds
 the vectors in GM before START. This fallback and Graph shells require
 `CalendarTaskBinding` slots indexed by task ID. On relocated launches without
 `args_dump`, each Graph invocation's materialization owner initializes its
-writable shell slot from the RTS packet record before localizing the instance.
+writable shell slot from the launch packet record before localizing the instance.
 Fallback and `args_dump` launches bind shells eagerly before START. The Graph
 materializer binds child arguments in invocation storage. A fully relocated
 image without Graph shells needs only the shared header in its task workspace.
@@ -94,7 +94,7 @@ recovery stops execution.
 | ------ | --------------------- | ------------------- |
 | Graph/task descriptions | Task topology, arguments, tensor/scalar bindings, shape, attributes and initial task kind | Scheduling progress and temporary execution links |
 | A2/A3 shared task table | Used task count and prepared initial state for each task | Completion bytes, block claims, wake/early-dispatch lists and payload progress |
-| A5 task arguments | Packed vectors and descriptors or source pools | RTS pointer relocation, fallback GM bindings and Graph shell state |
+| A5 task arguments | Packed vectors and descriptors or source pools | RTS pointer relocation from Host-computed offsets, fallback GM bindings and Graph shell state |
 | A5 Calendar | Bound rows and completion targets | GM control, topology, progress and Graph execution rows |
 | Shared header | Layout and prepared bindings | Scheduler error bitmap, code and reporting thread |
 | Runtime entry | Callable/code owners and prepared resources | Completion gate, initialization/classification counters and readiness flags |
@@ -163,8 +163,11 @@ A zero private result address leaves callback completion unchanged.
 Missing required terminal contributions, invalid handoff state and signed
 execution errors remain functional errors without optional diagnostic detail.
 
-Preparation initializes cold storage or clears the verdict in a reused lease
-before recording. An initialization failure prevents submission.
+Preparation initializes cold storage and storage without a proved previous
+success. A Program lease reused after successful completion needs no per-run
+Host verdict reset or result-prefix copy. After both kernels and queued output
+copies, the original AICPU completion Event also orders a successor's shared
+storage reuse. There is no separate result-copy handoff Event.
 Device entry invalidates a requested result publication before new production;
 recorded initialization never erases its evidence tail on each replay.
 
@@ -176,8 +179,12 @@ Execute/Skip latch: a later independent invocation does not consult it to decide
 whether to run. Real execution dependencies, device health and unproved prior users
 still constrain subsequent use.
 
-Ordinary eager progress and successful result observation require no private
-result D2H. A failed run may request optional structured detail after the required
+Program observation uses the original completion boundaries and preserves
+SDK failures. The final AICPU callback returns functional and required
+publication failures to the SDK; a diagnostic record alone cannot report
+execution success or failure to the Host. Normal completion adds no result D2H.
+Ordinary Kernel eager progress needs no result D2H. A failed Kernel
+run may request optional structured detail after the required
 observation. Requested retained recording backing reads replay evidence during external
 resource cleanup; a failed read keeps the owner for retry. None of these reads
 establishes physical completion or replaces the RTS execution error.
@@ -202,7 +209,7 @@ For onboard HBG runs, staging reserves the complete launch packet using the
 staged Graph section length, descriptor layout, image length, required image
 alignment and reference count. For a referenced image, Simpler aligns the
 image data to a 64-byte offset and pads the packet to at least 4 KiB + 64 bytes.
-This selects a cache-line-aligned RTS allocation on ARM, where small packets
+For RTS copies this selects a cache-line-aligned allocation on ARM, where small packets
 can otherwise have only 8-byte alignment. AICPU checks the actual image address
 before binding references. The runtime compacts directly into the aligned image range.
 Successful metadata staging seals the owned image; no caller may rewrite its
@@ -210,7 +217,7 @@ const prepared source before submission. A later prepare reacquires writable
 staging. Ordinary caller-owned metadata is still snapshotted by copying.
 Publication fills the prefix, descriptor, binding and reference table and keeps
 the Host allocation alive in `KernelArgsHelper` until the run view is released.
-On A5 the Host translates Tensor relocations to packet-relative offsets for RTS.
+On A5 the Host translates Tensor relocations to packet-relative offsets.
 
 The internal HostApi staging request carries the actual reference count. WSE
 and simulator paths retain their ordinary staging behavior.

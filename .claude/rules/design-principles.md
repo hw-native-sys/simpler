@@ -34,3 +34,17 @@ and follow the affected interface's contract.
 9. **Keep diagnostics optional.** Required ordering, error propagation and
    resource retirement must work [with DFX disabled](../../docs/execution-model.md#errors-and-cancellation).
    Keep scheduler selection independent of diagnostic flags.
+10. **Keep upper-layer behavior independent of the platform.** Define one
+    contract per execution mode, Program or Kernel, across all platforms.
+    This applies to public APIs, Worker and run handles, and every L3+
+    scheduler and transport. Admission, completion, result delivery, error
+    ownership, cancellation, teardown and recovery must follow the mode,
+    ownership and explicit resource state. Never branch on a platform name,
+    chip generation or runtime alias to select these semantics.
+
+    Keep device operations and hardware workarounds in the backend. A
+    backend can report a concrete capability, limit or completion proof.
+    A capability must describe what the caller can rely on, independently
+    of which platform provides it. If a required guarantee is unavailable,
+    reject the operation explicitly. Test the same observable contract on
+    each supported backend, including failure and cleanup.

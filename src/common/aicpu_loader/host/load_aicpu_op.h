@@ -212,7 +212,7 @@ private:
 
     bool GenerateAicpuOpJson(const std::string &json_path, const std::string &kernel_so);
     int AicpuKernelLaunch(
-        rtFuncHandle func_handle, rtStream_t stream, void *args, size_t args_size, int aicpu_num,
+        const std::string &func_name, rtStream_t stream, void *args, size_t args_size, int aicpu_num,
         const std::vector<rtHostInputInfo_t> &relocations
     );
 };

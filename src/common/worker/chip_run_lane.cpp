@@ -1096,7 +1096,8 @@ struct ChipRunLaneState {
 
     bool progress(
         const std::shared_ptr<ChipRunState> &target, bool observation_requested = false,
-        bool waiting_for_target = false, bool allow_predecessor_cleanup = true, bool launch_published = true
+        bool waiting_for_target = false, bool allow_predecessor_cleanup = true,
+        const ChipRun::MailboxItem *mailbox = nullptr
     ) {
         if (target->owner == ChipRunOwner::FrameworkObserver && target->error != nullptr)
             std::rethrow_exception(target->error);
@@ -1139,7 +1140,7 @@ struct ChipRunLaneState {
             return true;
         }
         // The mailbox must publish launch even when a new kernel completes immediately.
-        if (target->phase != ChipRunState::Phase::LAUNCHED || !launch_published) return false;
+        if (target->phase != ChipRunState::Phase::LAUNCHED || (mailbox && !mailbox->launch_published)) return false;
 
         target->observation_started = target->observation_started || observation_requested;
         try {
@@ -1157,7 +1158,9 @@ struct ChipRunLaneState {
                 target->poll_cleanup_pending = true;
                 return false;
             }
-            if (target->observation_started) {
+            // A STOP error is latched by the runner. Its finalizer can also
+            // supply the device's committed orchestration diagnostic.
+            if (target->observation_started && worker->program_event_status() <= 0) {
                 // Observation failure is not a last-use proof. Preserve the runtime verdict through cleanup.
                 if (target->error == nullptr) target->error = poll_error;
                 poison_with(target, target->error);
@@ -1179,6 +1182,9 @@ struct ChipRunLaneState {
             return true;
         }
         retire_execution(target, waiting_for_target);
+        // Validate the original call before launching a replacement. Its
+        // completed events and retained SDK status are independent of successors.
+        if (mailbox && worker->program_event_status() >= 0) finish(target, {}, ChipWorker::FinalizeMode::ExplicitWait);
         launch_ready_prefix();
         return true;
     }
@@ -1450,7 +1456,8 @@ void ChipRun::progress_mailbox(std::vector<MailboxItem> &batch) {
         if (item.handle.run_ != front) continue;
         const bool observe = item.observation_requested || i < observe_through;
         if (front->poll_cleanup_pending && !observe) break;
-        if (!lane->progress(front, observe, false, true, item.launch_published)) break;
+        if (!lane->progress(front, observe, false, true, &item)) break;
+        if (lane->poison) break;
         front = lane->execution_at(0);
     }
     for (auto &item : batch) {
@@ -1459,6 +1466,9 @@ void ChipRun::progress_mailbox(std::vector<MailboxItem> &batch) {
         item.launched = run.crossed_launch_fence;
         item.ended = run.phase == ChipRunState::Phase::ENDED;
         item.terminal = run.phase == ChipRunState::Phase::TERMINAL;
+        item.completed_capacity.reset();
+        if (item.terminal && item.launched && !run.error && !lane->closed && lane->worker->program_event_status() == 0)
+            item.completed_capacity = lane->worker->admissible_run_resource_sets();
     }
 }
 

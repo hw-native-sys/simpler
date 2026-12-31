@@ -343,10 +343,13 @@ def _finish_refill_wave(indices, tensors, expected, publish, outcome):
     for index in indices[:-1]:
         tensors[index][2].fill_(expected(index))
         publish(index, worker_mod._TASK_ENDED)
-    if outcome in ("complete", "released"):
+    if outcome in ("complete", "released", "reused"):
         tensors[last][2].fill_(expected(last))
         if outcome == "released":
             publish(last, support._IDLE, entry_generation=4)
+        elif outcome == "reused":
+            # An inline result can be consumed and its mailbox reused between samples.
+            publish(last, support._TASK_LAUNCHED, run_id=999, lease_generation=3, entry_generation=5)
         else:
             publish(last, worker_mod._TASK_ENDED)
     elif outcome == "stale":
@@ -362,10 +365,11 @@ def _finish_refill_wave(indices, tensors, expected, publish, outcome):
 
 
 @pytest.mark.parametrize(
-    "completion", ["complete", "released", "withheld", "stale", "stale_entry", "foreign", "odd_idle", "failed"]
+    "completion",
+    ["complete", "released", "reused", "withheld", "stale", "stale_entry", "foreign", "odd_idle", "failed"],
 )
 def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, completion):
-    """Real sampler and mailbox words; no SDK error or fake completion query."""
+    """Hold the wave until its own mailbox or handle publishes completion."""
     case = object.__new__(support.AutomaticAdmissionScene)
     case._st_runtime = "tensormap_and_ringbuffer"
     wave_size = support._ROUNDS // 2
@@ -386,7 +390,7 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
     phase = {"barrier_failed": False}
     original_until = support.until
     original_error = RuntimeError("controlled original failed call")
-    label = "this refill wave physically completed before stream observation"
+    label = "completion of the accepted refill wave before waiting for results"
 
     def entry(index):
         return address + support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * support.MAILBOX_RUN_ENTRY_STRIDE
@@ -423,6 +427,8 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
         worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_STATE, state)
 
     class Handle:
+        done = False
+
         def __init__(self, index):
             self._run_id = index + 1
 
@@ -431,15 +437,13 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
             waits.append((self._run_id, phase["barrier_failed"]))
             if not phase["barrier_failed"]:
                 last_completion = completion if len(handles) == support._ROUNDS else "complete"
-                expected = (
-                    worker_mod._TASK_FAILED
-                    if last_completion == "failed"
-                    else support._IDLE
-                    if last_completion == "released"
-                    else worker_mod._TASK_ENDED
-                )
+                expected = {
+                    "failed": worker_mod._TASK_FAILED,
+                    "released": support._IDLE,
+                    "reused": support._TASK_LAUNCHED,
+                }.get(last_completion, worker_mod._TASK_ENDED)
                 assert worker_mod._mailbox_load_i32(entry(wave_size - 1)) == expected, (
-                    "strong observation started while its queued suffix was still pending"
+                    "wait started while the queued suffix was still pending"
                 )
             if completion == "failed" and self._run_id == support._ROUNDS:
                 raise original_error
@@ -483,6 +487,10 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
                 # Faults target reused slots after the first wave retired.
                 outcome = completion if wave == 1 else "complete"
                 _finish_refill_wave(range(start, last + 1), tensors, case.expected, publish, outcome)
+                if outcome == "reused":
+                    handles[last].done = True
+                elif outcome == "foreign":
+                    handles[start].done = True
         except BaseException as error:  # noqa: BLE001 -- returned after checked shutdown
             producer_errors.append(error)
 
@@ -496,7 +504,7 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
     producer.start()
     try:
         first_waits = [(run, False) for run in range(1, wave_size + 1)]
-        if completion in ("complete", "released"):
+        if completion in ("complete", "released", "reused"):
             case.refill(worker)
             assert waits == first_waits + [(run, False) for run in range(1, support._ROUNDS + 1)] * 2
         elif completion == "failed":

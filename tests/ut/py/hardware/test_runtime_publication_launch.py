@@ -37,25 +37,25 @@ _CASES = [
 def test_onboard_execution_contract(arch: str, runtime: str, probe: str, tmp_path: Path):
     binary = probe_for_test(arch, runtime, probe, tmp_path)
     if probe == "run_observer":
-        modes = (0, 1, 2, 3, 5) if (arch, runtime) == ("a5", "host_build_graph") else (0,)
+        calendar = (arch, runtime) == ("a5", "host_build_graph")
+        modes = (0, 1, 2, 3, 5) if calendar else (0,)
         for mode in modes:
-            for scenario in (
-                "success-record-error",
-                "failed-record-success",
-                "missing-record-success",
-                "stale-record-success",
-                "malformed-record-success",
-                "copy-error-success",
-                "error-record-error",
-                "retired-error-record",
-                "copy-error-error",
-                "core-error",
+            scenarios = (
+                "completed-before-later-stream-error",
+                "event-error",
+                "event-error-with-diagnostic",
+                "diagnostic-copy-error",
                 "program-output",
                 "output-copy-error",
+                "output-copy-error-with-failed-drain",
+                "reuse",
                 "kernel-no-copy",
                 "unknown-stop",
                 "late-stream-error",
-            ) + (("clock-export",) if runtime == "host_build_graph" else ()):
+            )
+            if runtime == "host_build_graph":
+                scenarios += ("clock-export",)
+            for scenario in scenarios:
                 observed = subprocess.run(
                     [str(binary), "--observer", scenario, str(mode)],
                     capture_output=True,
@@ -99,7 +99,10 @@ def _check_close_failure_cases(binary: Path):
     for scenario in (
         "reset-failure",
         "probe-failure",
+        "probe-release-failure",
+        "probe-and-release-failure",
         "acl-finalize-retry",
+        "probe-acl-finalize-retry",
         "borrowed",
         "held-borrowed",
         "unused",
@@ -115,14 +118,14 @@ def _check_close_failure_cases(binary: Path):
             assert "standalone collector held-borrowed: readers retained" in failed_reset.stderr
             continue
         expected = (
-            "standalone collector acl-finalize-retry: confirmed reset reused; original error="
-            if scenario == "acl-finalize-retry"
+            f"standalone collector {scenario}: confirmed reset reused; original error="
+            if scenario in ("acl-finalize-retry", "probe-acl-finalize-retry")
             else "standalone collector borrowed: context retained, no reset"
             if scenario == "borrowed"
             else f"standalone collector {scenario}: unconfirmed context retained"
         )
         assert expected in failed_reset.stderr
-        if scenario in ("reset-failure", "probe-failure"):
+        if scenario in ("reset-failure", "probe-failure", "probe-release-failure", "probe-and-release-failure"):
             assert (
                 f"standalone collector {scenario}: same-runner retry confirmed; original error=-739"
                 in failed_reset.stderr

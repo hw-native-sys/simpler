@@ -53,4 +53,4 @@ def test_never_satisfied_condition_cannot_report_success(st_platform, st_device_
         assert "SCHEDULER_TIMEOUT" in evidence, evidence
         consumer = runner.slots
         assert int(runner.records[consumer, 0]) == 0, "consumer executed despite an unsatisfied condition"
-        runner.close_after_expected_error()
+        runner.close_after_expected_error(capfd)

@@ -66,7 +66,7 @@ def test_supervisor_bounds_returned_kernel_with_uncompleted_dependency(
         )
         (tmp_path / "pending_completion_timeout.log").write_text(evidence)
         assert expected_error in evidence, evidence
-        runner.close_after_expected_error()
+        runner.close_after_expected_error(capfd)
         capture = failed_calendar_capture(runner.capture, st_platform, host_evidence, expected_code, expected_error)
         if capture is None:
             return

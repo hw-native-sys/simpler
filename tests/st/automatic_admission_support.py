@@ -395,7 +395,7 @@ class AutomaticAdmissionScene(SceneTestCase):
 
     def refill(self, worker):
         handles, keepalive = [], []
-        submitted = set()
+        submitted = {}
         with entries(worker) as views, Observe(worker, views) as observer:
             try:
                 for index in range(_ROUNDS):
@@ -417,7 +417,8 @@ class AutomaticAdmissionScene(SceneTestCase):
                         "owned HOST inputs after native acceptance",
                     )
                     generation = accepted[3]
-                    submitted.add((tuple(accepted[0]), generation if generation % 2 else generation - 1))
+                    lease = (tuple(accepted[0]), generation if generation % 2 else generation - 1)
+                    submitted[lease] = handles[-1]
                     # submit returns after Python graph construction. Accepted LAUNCHED
                     # proves native materialization and input copy have completed.
                     tensors[0].fill_(-999)
@@ -425,13 +426,19 @@ class AutomaticAdmissionScene(SceneTestCase):
                     # Drain each half before reusing its slots. A cold grant can
                     # accommodate this entire workload without a single reuse.
                     if index + 1 in (_ROUNDS // 2, _ROUNDS):
+                        # Program can publish DONE inline and the parent can reuse
+                        # the entry between samples. The original L3 handle retains
+                        # that run's terminal status. wait() still checks the result.
                         until(
-                            lambda: submitted <= observer.completed_identities
-                            or bool(submitted & observer.failed_identities),
-                            "this refill wave physically completed before stream observation",
+                            lambda: not observer.failed_identities.isdisjoint(submitted)
+                            or all(
+                                key in observer.completed_identities or handle.done for key, handle in submitted.items()
+                            ),
+                            "completion of the accepted refill wave before waiting for results",
                         )
                         for handle in handles:
                             handle.wait(_TIMEOUT)
+                        submitted.clear()
                 for index, (_, tensors) in enumerate(keepalive):
                     expected = self.expected(index)
                     torch.testing.assert_close(tensors[2].clone(), torch.full_like(tensors[2], expected))
@@ -556,8 +563,8 @@ class AutomaticAdmissionScene(SceneTestCase):
                     identities = {r[0].run_id: mailbox._run_key(r[0]) for r in rows}
                     pair = (identities[good_id], identities[failure_id])
                     records = []
-                    # A strong wait may observe a queued successor's fault. Only
-                    # this pair's owned observation can anchor propagated failure.
+                    # A stopped Context can fail a peer. Tie any propagated
+                    # error to this pair's original SDK failure.
                     good_outcome = (None, None, good_error)
                     if good_error is None:
                         good_outcome = (tensors[2].clone(), torch.full_like(tensors[2], self.expected(19.0)), None)

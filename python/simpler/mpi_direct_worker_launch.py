@@ -303,7 +303,7 @@ class _WorkerMpiLaunch:
                 self._failure.close()
             # Artifact installation can fail before MPI admission. Let the supervisor drain the other ranks.
             if (self._admission_started or self._deployment.get("startup_artifacts")) and proc.poll() is None:
-                if not self._admission_started or self.topology.has_a2a3_devices:
+                if not self._admission_started or self.topology.device_cleanup_timeout_s is not None:
                     # Disconnect can itself trigger the drain.
                     deadline = time.monotonic() + self._failure_timeout_s + SUPERVISOR_EXIT_GRACE_S
                 try:

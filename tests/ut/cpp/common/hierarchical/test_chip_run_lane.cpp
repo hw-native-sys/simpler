@@ -944,6 +944,48 @@ TEST(ChipRunLaneTest, MailboxPollsEachExecutingHeadOncePerPass) {
     worker.finalize();
 }
 
+TEST(ChipRunLaneTest, MailboxReturnsProgramVerdictBeforeRefillingTheLane) {
+    for (const int status : {0, -200201}) {
+        SCOPED_TRACE(status);
+        ChipWorker worker;
+        prime_worker(worker);
+        worker.program_event_status_fn_ = [](void *) {
+            return 0;
+        };
+        ChipRunLane lane(worker);
+        ChipRun first = submit(lane, 101, 0);
+        ChipRun second = submit(lane, 102, 1);
+        std::vector<ChipRun::MailboxItem> batch{{first, false, false}, {second, false, false}};
+        ChipRun::progress_mailbox(batch);
+        ASSERT_TRUE(batch[0].launched);
+        ASSERT_FALSE(batch[0].terminal);
+        batch[0].launch_published = true;
+        g_wait_rc[0] = status;
+        g_complete[0] = true;
+        ChipRun::progress_mailbox(batch);
+        EXPECT_TRUE(batch[0].terminal);
+        EXPECT_EQ(batch[0].completed_capacity.has_value(), status == 0);
+        EXPECT_EQ(batch[1].launched, status == 0);
+        EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+        if (status) {
+            EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+            EXPECT_THROW(lane.close(), std::runtime_error);
+        } else {
+            batch[1].launch_published = true;
+            batch[1].observation_requested = true;
+            g_complete[1] = true;
+            ChipRun::progress_mailbox(batch);
+            EXPECT_TRUE(batch[1].completed_capacity.has_value());
+            EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "finalize0"), 1);
+            lane.close();
+            ChipRun::progress_mailbox(batch);
+            EXPECT_TRUE(batch[1].terminal);
+            EXPECT_FALSE(batch[1].completed_capacity.has_value());
+        }
+        worker.finalize();
+    }
+}
+
 TEST(ChipRunLaneTest, CooperativeObservationOnlyAdvancesTheExecutingHead) {
     ChipWorker worker;
     prime_worker(worker);

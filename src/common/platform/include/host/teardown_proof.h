@@ -38,6 +38,8 @@ enum class TeardownProof : std::uint32_t {
     Proven,
     /** A teardown ran without proving it completed, or an initialization failed. */
     Unresolved,
+    /** A confirmed Program reset and close retired the device. Only a new owner can use it. */
+    RetiredAfterReset,
 };
 
 /**
@@ -52,6 +54,7 @@ enum class TeardownProof : std::uint32_t {
  *
  * `runs_outstanding` refuses ahead of everything else it would otherwise walk
  * into: a prepared or launched run still holds slots, bindings and blocks.
+ * RetiredAfterReset permits a successor Worker, never initialization of this handle.
  *
  * @param proof            what the last teardown proved
  * @param runs_outstanding whether a native run of this context is still live

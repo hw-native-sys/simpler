@@ -41,10 +41,11 @@ struct Download {
     bool complete{false};
 };
 struct StreamEvent {
-    enum class Op { Record, Wait, Upload, AicoreLaunch, AicpuLaunch };
+    enum class Op { Record, Wait, Upload, AicoreLaunch, AicpuLaunch, Memset };
     Op op;
     void *stream;
     void *event;
+    size_t bytes{0};
 };
 struct alignas(32) CntNotifySlot {
     uint32_t value{0};
@@ -89,6 +90,7 @@ struct Control {
     size_t op_timeout_calls{0};
     int copy_rc{0};
     uint64_t copy_error_bytes{0};
+    std::function<int(const void *)> download_hook;
     bool defer_async_copies{false};
     void *failed_async_destination{nullptr};
     int async_copy_rc{0};
@@ -160,8 +162,16 @@ struct Control {
     size_t live_events{0};
     size_t fail_event_create{0};
     int event_destroy_rc{0};
+    std::function<int(void *)> event_destroy_hook;
+    int event_record_rc{0};
     int capture_info_rc{0};
     uint64_t failure_mode{1};
+    int set_failure_mode_rc{0};
+    std::vector<void *> stop_streams;
+    int query_event_rc{0};
+    int device_waits{0};
+    std::function<int(int32_t)> device_wait_hook;
+    std::function<int()> force_reset_hook;
     int failure_mode_rc{0};
     size_t capture_queries{0};
     void *recording_stream{nullptr};
@@ -182,6 +192,7 @@ struct Control {
     size_t fail_async_memset{0};
     uint32_t sdma_channels{2};
     int sdma_query_rc{0};
+    std::function<int(void *)> stream_query_hook;
     int stream_sync_rc{0};
     std::function<void()> stream_sync_hook;
     std::vector<void *> observed_streams;
@@ -193,6 +204,7 @@ struct Control {
     size_t reader_capture_mode_exchanges{0};
     size_t fail_capture_mode_exchange{0};
     int event_wait_rc{0};
+    std::function<int(void *, int32_t)> event_wait_hook;
     std::vector<std::pair<void *, const void *>> uploads;
 };
 Control &control();

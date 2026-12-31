@@ -175,6 +175,7 @@ def l3(monkeypatch):
         local_args=local_args,
         handle=handle,
         successor_handle=successor_handle,
+        unconfirmed_domain=None,
     )
     yield state
     for chip, child in zip(chips, children, strict=True):
@@ -185,7 +186,12 @@ def l3(monkeypatch):
     if worker._host_group_mappings is not None:
         worker._host_group_mappings._uses.clear()
     worker._ordered_cleanup_error = None
-    worker.close()
+    if state.unconfirmed_domain is None:
+        worker.close()
+    else:
+        with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
+            worker.close()
+        assert not state.unconfirmed_domain.freed
     for registry in imports:
         registry.close()
 
@@ -959,6 +965,215 @@ def test_close_recovers_unknown_child_submission_before_releasing_backing(l3, tr
     assert chip.finalize.call_count == int(needs_owner_recovery)
     if transfer == TensorTransfer.MAP:
         assert l3.events.index(("quiesce", 0)) < l3.events.index(("unmap", 0))
+
+
+def _retain_failed_domain(worker, monkeypatch):
+    domain = worker_module.CommDomainHandle(
+        name="rejected", workers=(), contexts={}, allocation_id=7, _release_fn=lambda _handle: None
+    )
+    domain._released = True
+    release = Mock(side_effect=RuntimeError("communication cleanup unconfirmed"))
+    monkeypatch.setattr(worker, "_release_domain_claimed", release)
+    with pytest.raises(RuntimeError, match="communication cleanup unconfirmed"):
+        worker._free_domain_after_fence(domain)
+    return domain, release
+
+
+def _submit_domain_without_execution_proof(l3, transfer, *, retained):
+    worker = l3.worker
+    domains = []
+
+    def allocate(rank, _request, reply):
+        shm = SharedMemory(name=reply)
+        try:
+            base = (rank + 1) * 0x10000
+            assert shm.buf is not None
+            worker_module._DOMAIN_REPLY_HEADER.pack_into(shm.buf, 0, 1, base + 4096, base, 4096, 0)
+        finally:
+            shm.close()
+
+    def submit(orch, _outer, config):
+        domain = orch.allocate_domain(name="local", members=[0, 1], window_size=4096, retain_after_run=retained)
+        domains.append(domain)
+        args = TaskArgs()
+        args.add_tensor(l3.native, transfer=transfer)
+        orch.submit_next_level_group(l3.handle, [args, args], config, workers=[0, 1])
+        if not retained:
+            domain.release()
+
+    l3.transport.control_alloc_domain.side_effect = allocate
+    l3.native_orch._wait_run.side_effect = RuntimeError("execution unconfirmed")
+    l3.native_orch._run_cancel_cleanup_failed.return_value = True
+    pending = worker.submit(worker.register(submit, kind="orch"), TaskArgs())
+    return pending, domains[0]
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_unconfirmed_execution_keeps_domain_debt_and_staging_until_reap(l3, retained, monkeypatch):
+    worker = l3.worker
+    pending, domain = _submit_domain_without_execution_proof(l3, TensorTransfer.H2D, retained=retained)
+    key = ("domain-retirement", f"True:{domain.allocation_id}")
+    mappings = worker._l3_host_mappings()
+    l3.transport.close.side_effect = None
+    reaped = []
+
+    def reap(_deadline):
+        if not worker._chip_shms:
+            return
+        assert worker._worker is None and mappings.holds_resources
+        assert not l3.table.closed and not domain.freed
+        assert bool(domain._run_uses) is retained
+        for child, registry in zip(l3.children, l3.imports, strict=True):
+            (use,) = child._uses
+            child.release(use)
+            registry.close()
+        worker._chip_shms.clear()
+        reaped.append(True)
+        worker._cleanup_journal.child_exit_errors.append("rank exited with code 1")
+        raise RuntimeError("child teardown: rank exited with code 1")
+
+    with pytest.raises(RuntimeError, match="execution unconfirmed"):
+        pending.wait()
+    assert key in worker._cleanup_journal
+    l3.unconfirmed_domain = domain
+    assert worker._domain_free_results[domain.allocation_id] is not None
+    assert domain.released and not domain.freed
+    assert bool(domain._run_uses) is retained
+    assert mappings.holds_resources and not l3.table.closed
+    monkeypatch.setattr(worker, "_reclaim_child_groups", reap)
+    for attempt in range(2):
+        with pytest.raises(RuntimeError, match="window reclamation is unconfirmed") as error:
+            worker.close()
+        if attempt == 0:
+            assert "rank exited with code 1" in str(error.value)
+        assert reaped == [True]
+        assert not mappings.holds_resources and l3.table.closed and l3.table.unlinked
+        assert not domain._run_uses and not domain.freed
+        assert len(worker._cleanup_journal) == 1 and key in worker._cleanup_journal
+    l3.transport.control_release_domain.assert_not_called()
+    l3.transport.control_payload.assert_not_called()
+    l3.native_orch._release_run.assert_not_called()
+
+
+def test_unconfirmed_execution_with_domain_still_requires_map_recovery(l3):
+    worker = l3.worker
+    pending, domain = _submit_domain_without_execution_proof(l3, TensorTransfer.MAP, retained=False)
+    chip = l3.chips[0]
+    try:
+        with pytest.raises(RuntimeError, match="execution unconfirmed"):
+            pending.wait()
+        l3.unconfirmed_domain = domain
+        chip._quiesce_host_uses.side_effect = RuntimeError("live communication session")
+        with pytest.raises(RuntimeError, match="RECOVER failed"):
+            worker.close()
+        assert not domain.freed and not l3.table.closed
+        l3.transport.close.assert_not_called()
+        chip._unmap_host_ddr.assert_not_called()
+        chip._quiesce_host_uses.side_effect = None
+        with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
+            worker.close()
+        for member in l3.chips:
+            member._unmap_host_ddr.assert_called_once()
+        assert not domain.freed and l3.table.closed
+        l3.transport.control_release_domain.assert_not_called()
+    finally:
+        chip._quiesce_host_uses.side_effect = None
+
+
+@pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_unconfirmed_domain_keeps_staging_until_child_exit(l3, transfer, delayed, monkeypatch):
+    worker = l3.worker
+    mappings = worker._l3_host_mappings()
+    args = TaskArgs()
+    args.add_tensor(l3.native, transfer=transfer)
+    mappings.acquire(1, args, 0)
+    l3.children[0].acquire(1, args)
+    mappings.release(1)
+    domain, release = _retain_failed_domain(worker, monkeypatch)
+    chip = l3.chips[0]
+    chip._quiesce_host_uses.side_effect = RuntimeError("live communication session")
+    l3.transport.close.side_effect = None
+    reaped = not delayed
+
+    def retire_child():
+        assert worker._worker is None
+        assert mappings.holds_resources and not l3.table.closed
+        if not reaped:
+            raise RuntimeError("rank is still alive")
+        l3.children[0].release(1)
+        l3.imports[0].close()
+
+    def reap(_deadline):
+        if not worker._chip_shms:
+            return
+        worker._chip_shms.clear()
+        if delayed:
+            worker._cleanup_journal.add("child", "rank", retire_child)
+            return
+        retire_child()
+        worker._cleanup_journal.child_exit_errors.append("rank exited with code 1")
+        raise RuntimeError("child teardown: rank exited with code 1")
+
+    monkeypatch.setattr(worker, "_reclaim_child_groups", reap)
+    try:
+        if delayed:
+            with pytest.raises(RuntimeError, match="rank is still alive"):
+                worker.close()
+            assert mappings.holds_resources and not l3.table.closed
+            reaped = True
+        for attempt in range(2):
+            with pytest.raises(RuntimeError, match="window reclamation is unconfirmed") as error:
+                worker.close()
+            if not delayed and attempt == 0:
+                assert "rank exited with code 1" in str(error.value)
+            assert not domain.freed and not mappings.holds_resources
+            assert l3.table.closed and l3.table.unlinked
+            assert len(worker._cleanup_journal) == 1
+        chip._quiesce_host_uses.assert_not_called()
+        release.assert_called_once_with(domain)
+    finally:
+        chip._quiesce_host_uses.side_effect = None
+        worker._cleanup_journal.discard("child", "rank")
+        worker._cleanup_journal.child_exit_errors.clear()
+        worker._domain_free_results[7] = None
+
+
+@pytest.mark.parametrize("failed_map", [False, True])
+def test_unconfirmed_domain_still_requires_recovery_after_map_attempt(l3, failed_map, monkeypatch):
+    worker = l3.worker
+    mappings = worker._l3_host_mappings()
+    ordinary = TaskArgs()
+    ordinary.add_tensor(l3.native, transfer=TensorTransfer.H2D)
+    mappings.acquire(1, ordinary, 0)
+    mappings.release(1)
+    args = _args(l3.native)
+    mappings.acquire(2, args, 0)
+    chip = l3.chips[0]
+    if failed_map:
+        chip._map_host_ddr.side_effect = RuntimeError("MAP failed")
+        with pytest.raises(RuntimeError, match="MAP failed"):
+            l3.children[0].acquire(2, args)
+    else:
+        l3.children[0].acquire(2, args)
+    mappings.release(2)
+    domain, release = _retain_failed_domain(worker, monkeypatch)
+    chip._quiesce_host_uses.side_effect = RuntimeError("device last use unknown")
+    try:
+        with pytest.raises(RuntimeError, match="RECOVER failed"):
+            worker.close()
+        assert mappings.holds_resources and not l3.table.closed
+        l3.transport.close.assert_not_called()
+        chip._unmap_host_ddr.assert_not_called()
+        chip._quiesce_host_uses.side_effect = None
+        with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
+            worker.close()
+        chip._unmap_host_ddr.assert_called_once()
+        assert not domain.freed and l3.table.closed
+        release.assert_called_once_with(domain)
+    finally:
+        chip._quiesce_host_uses.side_effect = None
+        worker._domain_free_results[7] = None
 
 
 def test_idle_cache_does_not_block_unrelated_cleanup_recovery(l3):

@@ -125,7 +125,8 @@ public:
         return complete ? Completion::Complete : Completion::Pending;
     }
 
-    // Consume only first-hand physical proof; never wait or synchronize.
+    // Never wait for pending device work. A ready tail may retire SDK resources
+    // before its first-hand completion proof releases the caller's reference.
     int poll_discharge(const NativeRunIdentity &id, bool boundaries_complete) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
@@ -208,7 +209,7 @@ private:
         return first;
     }
 
-    // No timeout means query-only: never wait, arm a budget or synchronize.
+    // No timeout means no pending wait or budget; ready SDK retirement is allowed.
     // A supplied timeout with now selects cooperative rather than blocking wait.
     std::optional<int> discharge_locked(
         const NativeRunIdentity &id, std::optional<int> timeout_ms, bool boundaries_complete, bool allow_stream_sync,
@@ -222,7 +223,7 @@ private:
             } else if (tail_recorded_) {
                 bool complete = false;
                 if (now || !timeout_ms) {
-                    const int rc = ops_.query(events_[Tail], &complete);
+                    const int rc = ops_.query_and_retire_ready(events_[Tail], &complete);
                     if (rc != 0) return rc;
                 }
                 if (!complete) {

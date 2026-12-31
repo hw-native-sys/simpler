@@ -653,6 +653,15 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
         domain = domains[0]
         assert domain.released and not domain.freed
         assert not worker._cleanup_journal.empty
+        # The physical release requires a run fence. A child may instead
+        # report unknown execution and keep all ranks' windows until reap.
+        unconfirmed = any(
+            not run._resources.domains_fenced and domain in run._resources.pending_release_domains
+            for run in worker._abandoned_run_handles
+        )
+        if unconfirmed:
+            assert domain.allocation_id in worker._domain_free_results
+            assert not release_calls
         for _ in range(2):
             with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
                 worker.close()
@@ -669,7 +678,7 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
             for name in mailboxes:
                 with pytest.raises(FileNotFoundError):
                     SharedMemory(name=name)
-        assert release_calls == [domain]
+        assert release_calls == ([] if unconfirmed else [domain])
     finally:
         try:
             if worker._cleanup_journal.empty:

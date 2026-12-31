@@ -18,13 +18,15 @@ import logging
 import os
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 import torch
 from simpler import WorkerSpec
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
+from simpler.teardown_report import TeardownPath, TeardownResetStage
 from simpler.worker import Worker
 
 from simpler_setup import TaskArgsBuilder, TensorArg
@@ -69,6 +71,8 @@ def _prepare_fault_kernels(platform):
 def _check_prefetch(worker, handle):
     # Failed prefetch leaves the uploaded sentinel untouched, even on reused device memory.
     src, out = torch.load(PREFETCH_INPUTS, weights_only=True)
+    assert src.shape == out.shape == (128,)
+    assert src.dtype == out.dtype == torch.float32
     tensors = TaskArgsBuilder(TensorArg("src", src), TensorArg("out", out))
     args, _ = _build_l2_ref_args(tensors, [D.IN, D.INOUT], worker)
     worker.run(handle, args, CallConfig())
@@ -90,6 +94,7 @@ def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_p
             raise init_error from close_error
         raise
 
+    evidence = f"{fault=} {run_prefetch=}"
     try:
         if run_prefetch:
             _check_prefetch(worker, prefetch_handle)
@@ -101,28 +106,37 @@ def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_p
         config.output_prefix = str(tmp_path)
 
         t0 = time.monotonic()
-        # Stream synchronization can return an ACL timeout (507046), AICPU exception
-        # (507018) or runtime error (507000) even when the scheduler published its own timeout.
-        scheduler_timeout = -200201 if st_platform == "a2a3" else -100
-        native_run_error = rf"finalize_native_run failed with code ({scheduler_timeout}|507(046|018|000))\b"
-        with pytest.raises(RuntimeError, match=native_run_error):
+        with pytest.raises(RuntimeError) as error:
             worker.run(handle, None, config)
         elapsed = time.monotonic() - t0
-
-        # CI-tight env keeps the timeout chain short; default local values are
-        # intentionally larger for production workloads.
-        # If this fires, the timeout chain is broken (or absent).
-        assert elapsed < 15, f"run() took {elapsed:.1f}s — timeout chain did not fire"
+        evidence += f" run={elapsed:.3f}s error={error.value}"
     finally:
         close_t0 = time.monotonic()
-        worker.close()
+        try:
+            worker.close()
+        except BaseException:
+            print(f"{evidence} close failed after {time.monotonic() - close_t0:.3f}s", flush=True)
+            raise
         close_elapsed = time.monotonic() - close_t0
 
+    return error.value, elapsed, close_elapsed
+
+
+def _check_aicore_fault(platform, fault, result, log=""):
+    error, elapsed, close_elapsed = result
+    evidence = f"{fault=} run={elapsed:.3f}s close={close_elapsed:.3f}s error={error}\n{log}"
+    print(evidence.splitlines()[0], flush=True)
+    # A STOP stream can expose the failure at the Event or at finalization.
+    match = re.search(r"\b(?:wait_native_run_completion|finalize_native_run) failed with code (-?\d+)\b", str(error))
+    assert match is not None, evidence
+    scheduler_timeout = -200201 if platform == "a2a3" else -100
+    device_fault = 507015 if fault == "trap" else 507014
+    assert int(match[1]) in {scheduler_timeout, device_fault, 507046, 507018, 507000}, evidence
+    assert elapsed < 15, evidence
     # Allow the slower A5 reset path, while catching the 150/300 s stalls of #1425.
-    close_limit = 60 if st_platform == "a5" else 30
-    assert close_elapsed < close_limit, (
-        f"Worker.close() took {close_elapsed:.1f}s after {fault} with run_prefetch={run_prefetch}"
-    )
+    close_limit = 60 if platform == "a5" else 30
+    assert close_elapsed < close_limit, evidence
+    return evidence
 
 
 @pytest.mark.manual(["a5"])
@@ -133,7 +147,8 @@ def _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, *, fault, run_p
 @pytest.mark.precompile(prepare=_prepare_fault_kernels)
 @pytest.mark.usefixtures("st_fault_timeouts")
 def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids, tmp_path):
-    _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, fault="hang", run_prefetch=False)
+    result = _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, fault="hang", run_prefetch=False)
+    _check_aicore_fault(st_platform, "hang", result)
 
 
 @pytest.mark.sdma
@@ -149,19 +164,79 @@ def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids,
 def test_sdma_worker_aicore_fault_teardown_is_bounded(
     st_platform, st_device_ids, tmp_path, fault, run_prefetch, capfd, caplog, drain_host_log
 ):
-    """Bound cleanup for an idle SDMA workspace and after a completed transfer."""
+    """Bound cleanup with idle or used SDMA, then verify a new L2 Worker on the same card."""
     with caplog.at_level(logging.WARNING, logger="simpler"):
-        _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, fault=fault, run_prefetch=run_prefetch)
-    # The final run error can describe the scheduler or AICPU, even for an AICore fault.
+        result = _exercise_aicore_fault(st_platform, st_device_ids, tmp_path, fault=fault, run_prefetch=run_prefetch)
+    # STOP can report the device fault directly at the Event. For a hang
+    # the scheduler can detect the stalled core before the device watchdog.
     log = drain_host_log(capfd)
+    evidence = _check_aicore_fault(st_platform, fault, result, log)
     expected = {"hang": 507014, "trap": 507015}[fault]
     notice = rf"device fault reported: device_id={st_device_ids[0]} .*?error_code={expected}\b"
-    drain = rf"bounded device drain failed: {expected}\b"
-    assert re.search(notice, log) or re.search(drain, log), log
+    event = rf"Run device failure: device={st_device_ids[0]} .*?rc={expected}\b"
+    stalled = fault == "hang" and "scheduler timeout sub_class=S1:running-stalled" in log
+    assert re.search(notice, log) or re.search(event, log) or stalled, evidence
 
     # This runtime does not publish teardown reports. Count calls separately
     # from successful probes so a failed first reset cannot go unnoticed.
     reset = f"aclrtResetDeviceForce({st_device_ids[0]})"
-    assert log.count(f"force_reset_device: calling {reset}") == 1, log
-    assert f"{reset} established a usable device generation (probe confirmed)" in log, log
-    assert "DeviceRunner finalized after fatal device failure" in log, log
+    assert log.count(f"force_reset_device: calling {reset}") == 1, evidence
+    assert f"{reset} established a usable device generation (probe confirmed)" in log, evidence
+    assert "DeviceRunner finalized after fatal device failure" in log, evidence
+
+    try:
+        spec = WorkerSpec(2, device_id=int(st_device_ids[0]))
+        with Worker(spec, platform=st_platform, runtime=RUNTIME) as fresh:
+            probe = fresh.register(_prefetch(st_platform, cache_only=True))
+            fresh.init()
+            _check_prefetch(fresh, probe)
+    except BaseException:
+        print(evidence, flush=True)
+        raise
+
+
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.device_count(1)
+@pytest.mark.runtime(RUNTIME)
+@pytest.mark.timeout(85)
+@pytest.mark.precompile(prepare=_prepare_fault_kernels)
+@pytest.mark.usefixtures("st_fault_timeouts")
+def test_isolated_program_rebuild_after_aicore_trap(st_platform, st_device_ids):
+    """The application must be able to replace the entire failed tree on the same device."""
+    device = int(st_device_ids[0])
+
+    @contextmanager
+    def start(chip):
+        spec = WorkerSpec(3, children=[WorkerSpec(2, device_id=device)])
+        with Worker(spec, platform=st_platform, runtime=RUNTIME, transport="mailbox") as worker:
+            target = worker.register(chip)
+
+            def graph(orch, args, cfg):
+                orch.submit_next_level(target, args, cfg, worker=0)
+
+            handle = worker.register(graph, kind="orch")
+            worker.init()
+            yield worker, handle
+
+    prefetch = _prefetch(st_platform, cache_only=True)
+    src, out = torch.load(PREFETCH_INPUTS, weights_only=True)
+    with start(_fault_kernel(st_platform, "trap", cache_only=True)) as (old, fault):
+        pid = old._chip_pids[0]
+        with pytest.raises(RuntimeError, match=r"code=507015\b"):
+            old.submit(fault, TaskArgs()).wait(20)
+    report = old.teardown_reports()[pid]
+    assert report.committed and report.path == TeardownPath.FATAL and report.teardown_rc == 507015
+    assert report.reset_stage == TeardownResetStage.NOT_ATTEMPTED and not report.reset_api_invoked
+    assert old._cleanup_journal.empty
+
+    with start(prefetch) as (fresh, probe):
+        assert fresh._chip_pids[0] != pid
+        args = TaskArgs()
+        source, result = fresh.create_buffer(src.nbytes), fresh.create_buffer(out.nbytes)
+        source.shm.buf[: src.nbytes] = src.numpy().tobytes()
+        result.shm.buf[: out.nbytes] = out.numpy().tobytes()
+        args.add_tensor(source.tensor(tuple(src.shape), DataType.FLOAT32), TensorArgType.INPUT)
+        args.add_tensor(result.tensor(tuple(out.shape), DataType.FLOAT32), TensorArgType.INOUT)
+        fresh.submit(probe, args).wait(20)
+        assert result.shm.buf[: out.nbytes] == src.numpy().tobytes()

@@ -66,8 +66,7 @@ def launch_chip(worker, index, device_id, log_level, deadline) -> int:
         log_level=log_level,
         host_log_directory=_bind_host_log_session_directory(),
         chip_rank=index,
-        collect_across_runs=bool(worker._config.get("collect_across_runs", False)),
-        automatic_admission=worker._automatic_admission_requested,
+        options=worker._chip_process_options(),
         shared_heap_files=worker._shared_heap_files,
         parent_pid=os.getpid(),
         group_leader=worker._is_startup_root,
@@ -142,11 +141,10 @@ def _main(bootstrap_fd: int, tracker_fd: int, startup_fd: int) -> None:
             runtime=data["runtime"],
             runtime_env=unpack_runtime_env(data["runtime_env"]),
             chip_rank=data["chip_rank"],
-            collect_across_runs=data["collect_across_runs"],
-            automatic_admission=data["automatic_admission"],
             fork_inherited=False,
             expected_parent_pid=data["parent_pid"],
             shared_heap_files=data["shared_heap_files"],
+            **data["options"],
         )
     except BaseException as exc:
         import traceback  # noqa: PLC0415

@@ -229,7 +229,9 @@ void Worker::init() {
                 const auto run = allocator_.slot_state(completion.task_slot)->run_id;
                 scheduler_.stop_dispatch_from_progress();
                 orchestrator_.abandon_from_progress(
-                    run, std::make_exception_ptr(std::runtime_error(completion.error_message))
+                    run, std::make_exception_ptr(ParentCancelCleanupFailed(
+                             completion.error_message + " (execution unconfirmed, close worker)"
+                         ))
                 );
                 manager_.request_peer_cancel(run);
                 return;

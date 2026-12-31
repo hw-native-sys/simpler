@@ -26,7 +26,7 @@ import torch
 
 from simpler_setup.tools.hbg.task_id import TaskId
 from tests.st.a5.host_build_graph.async_completion import test_condition_boundaries as boundaries
-from tests.st.a5.host_build_graph.async_completion.helpers import Scenario, failed_calendar_capture
+from tests.st.a5.host_build_graph.async_completion.helpers import CounterRunner, Scenario, failed_calendar_capture
 
 
 @pytest.fixture(scope="module")
@@ -67,6 +67,36 @@ def test_missing_swimlane_requires_matching_hardware_abort(tmp_path, monkeypatch
         failed_calendar_capture(tmp_path, "a5sim", receipt, -102, "ASYNC_WAIT_OVERFLOW")
 
 
+def test_unready_graph_gate_requires_its_own_stopped_run(tmp_path, request):
+    request.config.addinivalue_line("markers", "scheduler_mode(kind): required scheduler selection")
+    gate = importlib.import_module("tests.st.a5.host_build_graph.graph_execution.test_graph_execution")
+    evidence = (
+        "finalize_native_run failed with code 507018 (run_id=4 slot=1 generation=2 dispatch_id=5)\n"
+        "Observed runtime status: -101 (shared scheduler header not read) error=ASYNC_COMPLETION_INVALID\n"
+        "name=chip.run.borrow_release ts=38 dur=0 gen=2 disp=5 slot=1 run=4 proof=0 keep=1\n"
+    )
+    gate._check_failed_graph_gate(tmp_path, "a5", evidence)
+    for log in (
+        evidence.replace("507018", "507046"),
+        evidence.replace("-101", "-100"),
+        evidence.replace("ASYNC_COMPLETION_INVALID", "INVALID_ARGUMENTS"),
+        evidence.replace("generation=2", "generation=3"),
+        evidence.replace("proof=0 keep=1", "proof=1 keep=0"),
+    ):
+        with pytest.raises(AssertionError):
+            gate._check_failed_graph_gate(tmp_path, "a5", log)
+    with pytest.raises(AssertionError):
+        gate._check_failed_graph_gate(tmp_path, "a5sim", evidence)
+
+    capture = {
+        "metadata": {"collection": {"execution_end": {"status": -101}}},
+        "calendar_task_events": {"records": [], "boundary_records": [{"kind": "sync_all_issued"}]},
+    }
+    (tmp_path / "chip_swimlane_records.json").write_text(json.dumps(capture))
+    with pytest.raises(AssertionError):
+        gate._check_failed_graph_gate(tmp_path, "a5", evidence)
+
+
 def test_overflow_after_success_without_diagnostics(tmp_path, monkeypatch, capfd):
     runner = MagicMock()
     runner.submit.return_value.wait.side_effect = RuntimeError("ASYNC_WAIT_OVERFLOW")
@@ -77,7 +107,36 @@ def test_overflow_after_success_without_diagnostics(tmp_path, monkeypatch, capfd
 
     assert factory.call_args.kwargs == {"profiling_level": 0, "disable_pgo": True}
     runner.assert_has_calls([call.require_support(), call.submit()])
-    runner.close_after_expected_error.assert_called_once_with()
+    runner.close_after_expected_error.assert_called_once_with(capfd)
+
+
+@pytest.mark.parametrize("evidence", ["matched", "wrong_pid", "missing_reason", "live_child"])
+def test_failed_window_close_requires_reaped_owner_evidence(tmp_path, capfd, evidence):
+    worker = MagicMock(_chip_pids=[123], _chip_shms=[])
+    worker.teardown_reports.return_value = {123: object()}
+    worker.create_buffer.side_effect = RuntimeError("Worker.create_buffer: requires an initialized (READY) worker")
+    runner = object.__new__(CounterRunner)
+    runner.worker = worker
+    runner.domain = SimpleNamespace(name="signals", released=True, freed=False)
+    runner.directory = tmp_path
+
+    def close():
+        if evidence != "live_child":
+            worker._chip_pids.clear()
+        if evidence != "missing_reason":
+            print("RuntimeError: communication cleanup is unconfirmed; keeping communication owners", file=sys.stderr)
+        pid = 321 if evidence == "wrong_pid" else 123
+        cause = RuntimeError(f"child teardown: pid {pid} exited with code 1")
+        raise RuntimeError(f"domain 'signals': window reclamation is unconfirmed; {cause}") from cause
+
+    worker.close.side_effect = close
+    if evidence == "matched":
+        runner.close_after_expected_error(capfd)
+        assert runner.closed
+    else:
+        with pytest.raises(AssertionError):
+            runner.close_after_expected_error(capfd)
+        assert not (tmp_path / "error_close.log").exists()
 
 
 @pytest.mark.parametrize("stream", ["aicore", "calendar"])

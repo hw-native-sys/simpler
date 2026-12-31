@@ -129,6 +129,9 @@ void check_cancel_cleanup(const RunState &run) {
     constexpr const char *reason = "parent cancellation cleanup failed";
     try {
         if (run.first_error) std::rethrow_exception(run.first_error);
+    } catch (const ParentCancelCleanupFailed &) {
+        // Lost execution proof already carries its own teardown instruction.
+        throw;
     } catch (const std::exception &exc) {
         throw ParentCancelCleanupFailed(std::string(exc.what()) + ": " + reason);
     } catch (...) {

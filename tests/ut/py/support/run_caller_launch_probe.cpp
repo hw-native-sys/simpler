@@ -111,8 +111,10 @@ static uint32_t last_task_id;
 static const void *calendar_record;
 static std::promise<void> calendar_read;
 extern "C" void simpler_bind_device_fault_monitor(void *);
+extern "C" int simpler_execution_environment_releasable_ctx(DeviceContextHandle);
 static void *observation_record, *observation_output_host, *observation_core_stream;
 static int private_copy_error, output_copy_error, private_reads, output_reads;
+static int private_enqueues, clear_enqueues;
 static int output_enqueues;
 static size_t output_position;
 static void *output_stream;
@@ -443,11 +445,26 @@ static void check_proof_identity_widths() {
     std::fprintf(stderr, "proof maximum_width_formatter_records=4 untruncated=1 SDK_calls=0\n");
 }
 static DeviceRunResultRegion observation_region;
+static bool publish_success;
+// The fake AICPU executes inline. Capture its bytes at enqueue, then publish
+// the copy to Host only when the covering event or stream completes.
+struct ResultDownload {
+    DeviceRunResultRegion snapshot{};
+    void *destination{};
+    aclrtStream stream{};
+    aclrtEvent event{};
+    void complete() {
+        assert(destination);
+        std::memcpy(destination, &snapshot, sizeof(snapshot));
+        destination = nullptr;
+    }
+};
+static ResultDownload download;
 static bool capture_kernel_packet;
 static bool owned_close_active, completion_events_ready = true;
 static int force_resets, stale_resource_calls, normal_reset_calls;
-static bool fail_force_reset, fail_reset_probe;
-static bool fail_acl_finalize_once;
+static bool fail_force_reset, fail_reset_probe, fail_probe_release;
+static bool fail_acl_finalize_once, fail_acl_reference_once;
 static uint64_t acl_init_refs;
 static int acl_deinit_calls;
 static std::vector<void *> reset_allocations, reset_streams, reset_events;
@@ -587,6 +604,15 @@ extern "C" rtError_t rtStreamCreate(rtStream_t *out, int32_t) {
     *out = &tokens[next_stream++];
     return 0;
 }
+extern "C" aclError aclrtSetStreamFailureMode(aclrtStream stream, uint64_t mode) {
+    assert(stream != caller && mode == ACL_STOP_ON_FAILURE);
+    return 0;
+}
+extern "C" aclError aclrtGetStreamAttribute(aclrtStream stream, aclrtStreamAttr attr, aclrtStreamAttrValue *result) {
+    assert(stream != caller && attr == ACL_STREAM_ATTR_FAILURE_MODE);
+    result->failureMode = ACL_STOP_ON_FAILURE;
+    return 0;
+}
 extern "C" rtError_t rtStreamDestroy(rtStream_t stream) {
     if (destroy_stream_error != 0) return destroy_stream_error;
     if (std::find(reset_streams.begin(), reset_streams.end(), stream) != reset_streams.end()) {
@@ -618,7 +644,9 @@ extern "C" aclError aclrtRecordEvent(aclrtEvent event, aclrtStream stream) {
         ++stale_resource_calls;
         return -983;
     }
-    return step("record", stream, event);
+    const int rc = step("record", stream, event);
+    if (rc == 0 && download.destination && download.stream == stream && !download.event) download.event = event;
+    return rc;
 }
 extern "C" aclError aclrtStreamWaitEvent(aclrtStream stream, aclrtEvent event) {
     if (stale_event(event) || stale_stream(stream)) {
@@ -635,6 +663,11 @@ extern "C" aclError aclrtStreamGetId(aclrtStream stream, int32_t *out) {
     *out = static_cast<int32_t>(reinterpret_cast<uintptr_t>(stream) & INT32_MAX);
     return 0;
 }
+extern "C" rtError_t rtStreamQuery(rtStream_t stream) {
+    // A failed enqueue leaves no AICPU event for the partial-launch drain.
+    assert(observation_probe && output_copy_error && sync_error && stream && !stale_stream(stream));
+    return sync_error;
+}
 extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t) {
     if (stale_stream(stream)) {
         ++stale_resource_calls;
@@ -644,13 +677,16 @@ extern "C" aclError aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_
     ++syncs;
     if (observation_probe) observation_steps.emplace_back("stream-observer");
     if (sync_error != 0 && (sync_error_stream == nullptr || sync_error_stream == stream)) return sync_error;
-    return stream == observation_core_stream ? aicore_sync_error : 0;
+    const int rc = stream == observation_core_stream ? aicore_sync_error : 0;
+    if (rc == 0 && download.destination && download.stream == stream) download.complete();
+    return rc;
 }
 extern "C" aclError aclrtSynchronizeEventWithTimeout(aclrtEvent event, int32_t) {
     if (stale_event(event)) {
         ++stale_resource_calls;
         return -983;
     }
+    if (sync_error == 0 && download.destination && download.event == event) download.complete();
     return sync_error;
 }
 extern "C" aclError aclrtQueryEventStatus(aclrtEvent event, aclrtEventRecordedStatus *status) {
@@ -660,6 +696,7 @@ extern "C" aclError aclrtQueryEventStatus(aclrtEvent event, aclrtEventRecordedSt
         return -983;
     }
     if (event_query_error != 0 && event == event_query_error_event) return event_query_error;
+    if (completion_events_ready && download.destination && download.event == event) download.complete();
     *status = completion_events_ready ? ACL_EVENT_RECORDED_STATUS_COMPLETE : ACL_EVENT_RECORDED_STATUS_NOT_READY;
     return 0;
 }
@@ -713,6 +750,11 @@ extern "C" aclError aclFinalize() {
 extern "C" aclError aclFinalizeReference(uint64_t *ref_count) {
     assert(owned_close_active);
     assert(acl_init_refs != 0);
+    if (fail_acl_reference_once) {
+        fail_acl_reference_once = false;
+        ++acl_deinit_calls;
+        return -982;
+    }
     if (acl_init_refs == 1) {
         const int rc = aclFinalize();
         if (rc != 0) return rc;
@@ -733,8 +775,13 @@ extern "C" aclError aclrtSetCurrentContext(aclrtContext context) {
     current_rts_context = context;
     return 0;
 }
-extern "C" aclError aclrtMemsetAsync(void *dst, size_t capacity, int32_t value, size_t bytes, aclrtStream) {
+extern "C" aclError aclrtMemsetAsync(void *dst, size_t capacity, int32_t value, size_t bytes, aclrtStream stream) {
     if (bytes > capacity) return -1;
+    if (observation_probe && dst == observation_record) {
+        assert(bytes == sizeof(observation_region.verdict) && value == 0);
+        assert(stream && !stale_stream(stream));
+        ++clear_enqueues;
+    }
     std::memset(dst, value, bytes);
     return 0;
 }
@@ -745,6 +792,18 @@ aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t bytes, aclr
     assert(stream != nullptr && !stale_stream(stream));
     assert(bytes > 0 && bytes <= capacity);
     if (kind == ACL_MEMCPY_DEVICE_TO_HOST) {
+        if (observation_probe && src == observation_record) {
+            assert(bytes == sizeof(download.snapshot) && !download.destination);
+            assert(dst != observation_output_host && dst != src);
+            ++private_enqueues;
+            if (private_copy_error != 0) return private_copy_error;
+            std::memcpy(&download.snapshot, src, bytes);
+            download.destination = dst;
+            download.stream = stream;
+            download.event = nullptr;
+            std::memset(dst, 0xa5, bytes);
+            return 0;
+        }
         if (observation_probe) {
             assert(observation_outputs.size() == 1 && src == observation_outputs.front().first);
             assert(bytes == observation_outputs.front().second && dst != observation_output_host);
@@ -765,6 +824,7 @@ aclrtMemcpyAsync(void *dst, size_t capacity, const void *src, size_t bytes, aclr
 extern "C" aclError aclrtResetDevice(int32_t) {
     assert(owned_close_active);
     ++normal_reset_calls;
+    if (fail_probe_release) return -983;
     current_rts_context = nullptr;
     return 0;
 }
@@ -811,11 +871,7 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     if (observation_probe) observation_core_stream = stream;
     return step("core", stream);
 }
-int host::LoadAicpuOp::LaunchBuiltInOp(
-    rtStream_t stream, void *args, size_t bytes, int, const std::string &name,
-    const std::vector<rtHostInputInfo_t> &relocations
-) {
-    assert(relocations.empty() || name == host::KernelNames::RunName);
+static int run_fake_aicpu(rtStream_t stream, void *args, size_t bytes, const std::string &name) {
     if (name == host::KernelNames::InitInstanceName) {
         assert(args && bytes > 0);
         return 0;
@@ -829,12 +885,29 @@ int host::LoadAicpuOp::LaunchBuiltInOp(
         assert(view.entry_args().tensor_count == 1 && view.entry_args().scalar_count == 0);
     }
     const int rc = step("cpu", stream);
-    if (rc == 0 && observation_probe) {
+    if (rc == 0 && name == host::KernelNames::RunName && (publish_success || observation_probe)) {
+        assert(bytes >= sizeof(KernelArgs));
+        const auto &header = *static_cast<const KernelArgs *>(args);
+        if (publish_success) {
+            auto *record = reinterpret_cast<DeviceRunResultRegion *>(header.run_result_data_base);
+            assert(record != nullptr);
+            record->verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
+            publish_success = false;
+            return 0;
+        }
+        assert(header.run_result_data_base == reinterpret_cast<uint64_t>(observation_record));
         for (const auto &[address, bytes] : observation_outputs)
             std::memset(address, 0x42, bytes);
         std::memcpy(observation_record, &observation_region, sizeof(observation_region));
     }
     return rc;
+}
+int host::LoadAicpuOp::LaunchBuiltInOp(
+    rtStream_t stream, void *args, size_t bytes, int, const std::string &name,
+    const std::vector<rtHostInputInfo_t> &relocations
+) {
+    assert(relocations.empty() || name == host::KernelNames::RunName);
+    return run_fake_aicpu(stream, args, bytes, name);
 }
 static void latch_test_kernel(DeviceRunnerBase &runner) {
     assert(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL) == 0);
@@ -929,9 +1002,10 @@ public:
     void initialize(bool borrowed = true) {
         device_id_ = 0;
         if (!borrowed) {
+            timeout_configuration_rc_ = 0;
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
-            assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
-            assert(rtStreamCreate(&stream_aicore_, 0) == 0);
+            assert(create_program_stream(&stream_aicpu_) == 0);
+            assert(create_program_stream(&stream_aicore_) == 0);
             return;
         }
         latch_test_kernel(*this);
@@ -1184,8 +1258,8 @@ public:
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
             // Program initialization owns the bootstrap streams.
-            assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
-            assert(rtStreamCreate(&stream_aicore_, 0) == 0);
+            assert(create_program_stream(&stream_aicpu_) == 0);
+            assert(create_program_stream(&stream_aicore_) == 0);
         }
         assert(install_staged_workspace() == 0);
         assert(set_run_resource_grant(2));
@@ -1239,7 +1313,8 @@ public:
                 observation_outputs.emplace_back(output.data_as<void>(), output.nbytes());
             }
         }
-        return rc == 0 ? prepare_test_packet((*out)->kernel_args, runtime, mem_alloc_, slot_persistent_args(slot)) : rc;
+        if (rc == 0) rc = prepare_test_packet((*out)->kernel_args, runtime, mem_alloc_, slot_persistent_args(slot));
+        return rc;
     }
 };
 
@@ -1264,13 +1339,23 @@ static void check_original_core_observation(
     uint32_t mode = 0, bool stream_fails = false, bool borrowed = true, bool joinable = false
 );
 
+// A2/A3 TMR excludes trailing header padding from its published payload.
+template <class Header>
+static constexpr auto diagnostic_tail_end(int) -> decltype(sizeof(Header::orch_error_detail)) {
+    return offsetof(Header, orch_error_detail) + sizeof(Header::orch_error_detail);
+}
+template <class Header>
+static constexpr size_t diagnostic_tail_end(long) {
+    return sizeof(Header);
+}
+
 template <class Header>
 static auto write_diagnostic_error_tail(DeviceRunResultRegion &region, int)
     -> decltype(&Header::orch_error_code, void()) {
     Header header{};
     header.sched_error_code.store(100, std::memory_order_relaxed);
     constexpr size_t offset = offsetof(Header, orch_error_code);
-    constexpr size_t bytes = sizeof(Header) - offset;
+    constexpr size_t bytes = diagnostic_tail_end<Header>(0) - offset;
     static_assert(bytes <= sizeof(region.payload));
     region.payload_bytes = bytes;
     std::memcpy(region.payload, reinterpret_cast<const uint8_t *>(&header) + offset, bytes);
@@ -1283,6 +1368,7 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     bind_runtime_log(directory.string());
     observation_probe = true;
     observation_mode = mode;
+    observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
     owned_close_active = true;
     ObservationRunner runner;
     runner.initialize(false);
@@ -1364,10 +1450,55 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     std::puts("PASS: original clock export follows root span and survives slot reuse");
 }
 
+// Reuse one result allocation without any normal-path status DMA.
+static void check_reused_result(uint32_t mode) {
+    observation_probe = owned_close_active = true;
+    observation_mode = mode;
+    ObservationRunner runner;
+    runner.initialize(false);
+    auto *storage = std::aligned_alloc(get_runtime_alignment(), get_runtime_size());
+    assert(storage);
+    std::memset(storage, 0, get_runtime_size());
+    uint8_t data[16]{};
+    const uint32_t shape[]{sizeof(data)};
+    ChipTensor tensor;
+    tensor.init_external(data, sizeof(data), shape, 1, DataType::UINT8, AddressSpace::DEVICE);
+    tensor.tag = TensorArgType::INOUT;
+    ChipStorageTaskArgs args;
+    args.add_tensor(tensor);
+    CallConfig config;
+    NativeRunDescriptor descriptor{0, 0, 1, 1, 1};
+    assert(simpler_prepare_run(&runner, storage, 1, &args, &config, &descriptor) == 0);
+    auto *record = static_cast<DeviceRunResultRegion *>(observation_record);
+    observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
+    assert(simpler_launch_run(&runner, storage) == 0);
+    assert(simpler_finalize_run(&runner, storage) == 0);
+    assert(private_enqueues == 0 && !download.destination && private_reads == 0 && clear_enqueues == 0);
+
+    descriptor.run_id = descriptor.dispatch_id = 2;
+    const int before_syncs = syncs;
+    assert(simpler_prepare_run(&runner, storage, 1, &args, &config, &descriptor) == 0);
+    assert(record == observation_record && record->verdict == static_cast<uint32_t>(DeviceRunVerdict::Ok));
+    assert(simpler_launch_run(&runner, storage) == 0);
+    assert(clear_enqueues == 0 && private_enqueues == 0 && syncs == before_syncs);
+    assert(simpler_poll_run(&runner, storage) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    assert(simpler_wait_run(&runner, storage) == 0);
+    assert(simpler_finalize_run(&runner, storage) == 0);
+    assert(!download.destination && private_reads == 0 && syncs == before_syncs);
+    assert(!runner.native_runs_outstanding());
+    assert(finalize_device(&runner) == 0);
+    std::free(storage);
+    std::puts("PASS: hot reuse succeeds without a status upload or readback");
+}
+
 // Each observer case runs in a fresh process. RTS leaves model transfer and
 // stream status; prepare, bind, progress, wait, output delivery and finalize
 // execute through the real host runtime.
 static void check_observation(const std::string &scenario, uint32_t mode) {
+    if (scenario == "reuse") {
+        check_reused_result(mode);
+        return;
+    }
     if (scenario == "late-stream-error") {
         for (bool borrowed : {true, false}) {
             check_original_core_observation(mode, false, borrowed);
@@ -1384,9 +1515,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     observation_probe = true;
     observation_mode = mode;
     const bool borrowed = scenario == "kernel-no-copy";
-    const bool retired_error = scenario == "retired-error-record";
+    const bool event_failure = scenario == "event-error" || scenario == "event-error-with-diagnostic" ||
+                               scenario == "diagnostic-copy-error" || scenario == "unknown-stop";
     owned_close_active = true;
-    completion_events_ready = scenario != "unknown-stop";
+    completion_events_ready = !event_failure;
     auto *runner = new ObservationRunner;
     runner->initialize(borrowed);
     void *storage = std::aligned_alloc(get_runtime_alignment(), get_runtime_size());
@@ -1398,7 +1530,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     ChipTensor tensor;
     tensor.init_external(
         host_output.data(), host_output.size(), shape, 1, DataType::UINT8,
-        borrowed || retired_error ? AddressSpace::DEVICE : AddressSpace::HOST
+        borrowed ? AddressSpace::DEVICE : AddressSpace::HOST
     );
     tensor.tag = TensorArgType::INOUT;
     ChipStorageTaskArgs args;
@@ -1411,44 +1543,43 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     // Cold private-worker initialization may synchronize before preparation
     // completes. Only launch and observation must leave streams asynchronous.
     const int prepared_syncs = syncs;
+    observation_steps.clear();
     const auto *prepared_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
     const uint64_t trace_inv = prepared_state->trace_inv;
     const uint64_t trace_hid = prepared_state->trace_hid;
     assert(trace_inv != 0);
     observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
-    if (scenario == "failed-record-success" || scenario == "error-record-error" || retired_error) {
+    if (scenario == "event-error-with-diagnostic" || scenario == "diagnostic-copy-error") {
         observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Error);
         observation_region.completion_code = -100;
         observation_region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
         write_diagnostic_error_tail<SharedMemoryHeader>(observation_region, 0);
-    } else if (scenario == "missing-record-success" || scenario == "program-output" || scenario == "unknown-stop") {
-        observation_region = DeviceRunResultRegion{};
-    } else if (scenario == "stale-record-success") {
-        observation_region.verdict = static_cast<uint32_t>(DeviceRunVerdict::None);
-        observation_region.completion_code = -100;
-        observation_region.code_source = static_cast<uint32_t>(DeviceRunCodeSource::Header);
-        write_diagnostic_error_tail<SharedMemoryHeader>(observation_region, 0);
-    } else if (scenario == "malformed-record-success") {
-        observation_region.completion_code = -100;
-    }
-    const bool program_output = !borrowed && !retired_error;
-    output_copy_error = scenario == "output-copy-error" ? -788 : 0;
+    } else if (event_failure) observation_region = {};
+    const bool program_output = !borrowed;
+    private_copy_error = scenario == "diagnostic-copy-error" ? -777 : 0;
+    output_copy_error = scenario == "output-copy-error" || scenario == "output-copy-error-with-failed-drain" ? -788 : 0;
     const int launch_rc =
         borrowed ? simpler_launch_run_on_stream(runner, storage, caller, nullptr) : simpler_launch_run(runner, storage);
     assert(launch_rc == output_copy_error);
+    assert(private_enqueues == 0);
     assert(output_enqueues == (program_output ? 1 : 0));
-    if (output_copy_error != 0) {
+    if (launch_rc != 0) {
         assert(prepared_state->active_execution->progress == LaunchProgress::Partial);
         assert(!prepared_state->bindings_released && !prepared_state->physical_complete);
         assert(syncs == prepared_syncs && output_reads == 0);
-        assert(simpler_finalize_run(runner, storage) == output_copy_error);
-        assert(!runner->native_runs_outstanding());
+        // A failed drain cannot overwrite the first enqueue error or release live DMA owners.
+        const bool drain_fails = scenario == "output-copy-error-with-failed-drain";
+        sync_error = drain_fails ? 507018 : 0;
+        assert(simpler_finalize_run(runner, storage) == launch_rc);
+        assert(runner->native_runs_outstanding() == drain_fails);
         assert(output_enqueues == 1 && output_reads == 0);
+        assert(private_enqueues == 0 && !download.destination);
         std::puts("PASS: failed Program download enqueue is a partial launch");
         return;
     }
     const auto original_streams = prepared_state->active_execution->prepared->streams;
     const NativeRunIdentity original_identity{descriptor.generation, descriptor.dispatch_id, descriptor.pipeline_slot};
+    assert(!download.destination);
     if (program_output) {
         assert(host_output == std::vector<uint8_t>(host_output.size(), 0x71));
         assert(output_stream == original_streams.aicpu);
@@ -1465,9 +1596,10 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     }
     assert(syncs == prepared_syncs && private_reads == 0 && output_reads == 0);
     if (completion_events_ready) {
-        const bool waited = scenario == "missing-record-success";
+        const bool waited = scenario == "program-output";
         if (waited) assert(simpler_wait_run_completion(runner, storage) == 0);
         else assert(simpler_poll_run(runner, storage) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        assert(!download.destination);
         check_completion_proof_records(
             original_identity, trace_inv, trace_hid, original_streams.aicore, original_streams.aicpu, waited
         );
@@ -1484,6 +1616,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         const auto pending_size = runtime_diagnostics.size();
         for (int poll = 0; poll != 64; ++poll)
             assert(simpler_poll_run(runner, storage) == SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+        assert(!download.destination && private_reads == 0);
         assert(runtime_diagnostics.size() == pending_size);
         for (const auto &record : runtime_diagnostics) {
             const auto row = proof_fields(record);
@@ -1510,42 +1643,36 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         ));
         std::fprintf(stderr, "proof pending_polls=64 added_records=0 cached_error_queries=0\n");
     }
-    const bool stream_fails = scenario == "success-record-error" || scenario == "error-record-error" ||
-                              scenario == "copy-error-error" || scenario == "unknown-stop" || retired_error;
-    sync_error = stream_fails ? 507018 : 0;
-    aicore_sync_error = scenario == "core-error" ? 507018 : 0;
-    private_copy_error = (scenario == "copy-error-success" || scenario == "copy-error-error") ? -777 : 0;
-    const int expected = stream_fails || aicore_sync_error != 0 ? 507018 : 0;
+    sync_error = event_failure || scenario == "completed-before-later-stream-error" ? 507018 : 0;
+    const int expected = event_failure ? 507018 : 0;
     const int wait_rc = simpler_wait_run(runner, storage);
     std::fprintf(
         stderr, "observer case=%s mode=%u wait=%d expected=%d private_reads=%d syncs=%d\n", scenario.c_str(), mode,
         wait_rc, expected, private_reads, syncs
     );
     assert(wait_rc == expected);
-    check_stream_proof(
-        original_identity, original_streams.aicore, original_streams.aicpu, expected, completion_events_ready
-    );
-    if (completion_events_ready) assert(syncs == prepared_syncs + (sync_error != 0 ? 1 : 2));
-    else assert(syncs >= prepared_syncs + 1);  // Unknown-stop cleanup can attempt additional drains.
-    assert(private_reads == (expected != 0 ? 1 : 0));
-    assert(output_reads == 0);
-    assert(!observation_steps.empty() && observation_steps.front() == "stream-observer");
-    assert(simpler_wait_run(runner, storage) == expected);
-    if (retired_error) {
-        assert(prepared_state->runtime == nullptr && prepared_state->bindings_released);
-        assert(copyback_calls == 0);
+    if (!borrowed) {
+        if (completion_events_ready) {
+            assert(private_reads == 0 && syncs == prepared_syncs);
+        } else {
+            assert(!download.destination && private_reads >= 1 && observation_steps.front() == "private-read");
+        }
+        assert(runner->program_fatal_code() == (completion_events_ready ? 0 : 507018));
+    } else {
+        check_stream_proof(
+            original_identity, original_streams.aicore, original_streams.aicpu, expected, completion_events_ready
+        );
+        if (completion_events_ready) assert(syncs == prepared_syncs + (sync_error != 0 ? 1 : 2));
+        else assert(syncs >= prepared_syncs + 1);  // Unknown-stop cleanup can attempt additional drains.
+        assert(private_reads == (expected != 0 ? 1 : 0));
+        assert(!observation_steps.empty() && observation_steps.front() == "stream-observer");
     }
+    assert(output_reads == 0);
+    assert(simpler_wait_run(runner, storage) == expected);
     const int syncs_before_finalize = syncs;
     const int final_rc = simpler_finalize_run(runner, storage);
     std::fprintf(stderr, "observer finalize=%d expected=%d output_reads=%d\n", final_rc, expected, output_reads);
     assert(final_rc == expected);
-    if (retired_error) {
-        assert(copyback_calls == 1 && output_reads == 0);
-        assert(std::any_of(runtime_diagnostics.begin(), runtime_diagnostics.end(), [](const auto &message) {
-            return message.find("Observed runtime status: -100") != std::string::npos ||
-                   message.find("sched_error_code=") != std::string::npos;
-        }));
-    }
     assert(syncs == syncs_before_finalize);
     if (completion_events_ready) {
         check_claim_release(trace_inv, trace_hid);
@@ -1555,7 +1682,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
         );
     }
     if (std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0) {
-        if (scenario == "error-record-error") {
+        if (scenario == "event-error-with-diagnostic") {
             assert(std::any_of(runtime_diagnostics.begin(), runtime_diagnostics.end(), [](const auto &message) {
                 return message.find("Observed runtime status: -100 (shared scheduler header not read)") !=
                        std::string::npos;
@@ -1574,24 +1701,27 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     }
     assert(output_enqueues == (program_output ? 1 : 0));
     assert(output_reads == 0);
-    if (scenario == "unknown-stop") {
+    if (!borrowed && completion_events_ready) assert(private_enqueues == 0 && private_reads == 0);
+    if (event_failure) {
         assert(runner->native_runs_outstanding());
         assert(host_output == std::vector<uint8_t>(host_output.size(), 0x71));
     } else if (program_output && expected == 0) {
         assert(host_output == std::vector<uint8_t>(host_output.size(), 0x42));
     }
-    if (scenario == "success-record-error" && mode == 0) check_proof_identity_widths();
+    if (scenario == "completed-before-later-stream-error" && mode == 0) check_proof_identity_widths();
     std::puts("PASS: real runtime observer and Program delivery contract");
 }
 
 static void check_owned_unknown_close(const std::string &scenario) {
     const bool borrowed = scenario == "borrowed";
     fail_force_reset = scenario == "reset-failure";
-    fail_reset_probe = scenario == "probe-failure";
-    const bool confirmed = !borrowed && !fail_force_reset && !fail_reset_probe;
-    const bool retry_acl_close = scenario == "acl-finalize-retry";
+    fail_reset_probe = scenario == "probe-failure" || scenario == "probe-and-release-failure";
+    fail_probe_release = scenario == "probe-release-failure" || scenario == "probe-and-release-failure";
+    const bool confirmed = !borrowed && !fail_force_reset && !fail_reset_probe && !fail_probe_release;
+    const bool retry_acl_close = scenario == "acl-finalize-retry" || scenario == "probe-acl-finalize-retry";
     acl_init_refs = 0;
-    fail_acl_finalize_once = retry_acl_close;
+    fail_acl_reference_once = scenario == "probe-acl-finalize-retry" && std::strcmp(get_platform(), "a5") == 0;
+    fail_acl_finalize_once = retry_acl_close && !fail_acl_reference_once;
     acl_deinit_calls = 0;
     owned_close_active = true;
     completion_events_ready = false;
@@ -1604,7 +1734,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
     // Unknown-stop carrier bytes are deliberately retained, never destroyed.
     auto *runner = new OwnedCloseRunner;
     runner->initialize(borrowed);
-    if (retry_acl_close) assert(runner->ensure_acl_ready(0) == 0);
+    if (scenario == "acl-finalize-retry") assert(runner->ensure_acl_ready(0) == 0);
     runner->initialize_scope_stats();
     void *storage = std::aligned_alloc(get_runtime_alignment(), get_runtime_size());
     assert(storage != nullptr);
@@ -1637,10 +1767,20 @@ static void check_owned_unknown_close(const std::string &scenario) {
     assert(runner->native_runs_outstanding());
     const uint64_t generation_before = runner->device_health().generation();
     const auto allocations_before_close = live_allocations;
+    const int resets_before_close = normal_reset_calls;
     int close_rc = finalize_device(runner);
+    if (fail_probe_release) {
+        assert(close_rc == (fail_reset_probe ? -981 : -983));
+        assert(normal_reset_calls - resets_before_close == force_resets);
+        assert(!runner->can_accept_run());
+        assert(simpler_wait_run(runner, storage) == original_error);
+    }
     if (!confirmed) assert(live_allocations == allocations_before_close);
     if (retry_acl_close) {
         assert(close_rc == -982 && runner->device_id() == 0);
+        assert(simpler_execution_environment_releasable_ctx(runner) == 0);
+        assert(runner->ensure_acl_ready(0) == PTO_RUNTIME_ERR_INVALID_STATE);
+        assert(runner->attach_current_thread(0) == PTO_RUNTIME_ERR_INVALID_STATE);
         assert(runner->device_health().generation() != generation_before);
         assert(force_resets == 1 && acl_deinit_calls == 1 && acl_init_refs != 0);
         const uint64_t reset_generation = runner->device_health().generation();
@@ -1650,7 +1790,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
         assert(runner->device_health().generation() == reset_generation);
         assert(operations == std::make_tuple(submits, syncs, copies, stale_resource_calls));
         std::fprintf(
-            stderr, "standalone collector acl-finalize-retry: confirmed reset reused; original error=%d\n",
+            stderr, "standalone collector %s: confirmed reset reused; original error=%d\n", scenario.c_str(),
             original_error
         );
     }
@@ -1676,7 +1816,7 @@ static void check_owned_unknown_close(const std::string &scenario) {
         std::fprintf(stderr, "standalone collector %s: unconfirmed context retained\n", scenario.c_str());
         const int failed_reset_count = force_resets;
         const auto before_retry = std::make_tuple(submits, syncs, copies, stale_resource_calls);
-        fail_force_reset = fail_reset_probe = false;
+        fail_force_reset = fail_reset_probe = fail_probe_release = false;
         assert(finalize_device(runner) == 0);
         assert(force_resets == failed_reset_count + 1);
         assert(runner->device_health().generation() != generation_before);
@@ -1689,6 +1829,9 @@ static void check_owned_unknown_close(const std::string &scenario) {
         );
     }
     const auto operations_after_close = std::make_tuple(submits, syncs, copies, stale_resource_calls);
+    assert(simpler_execution_environment_releasable_ctx(runner) == 1);
+    assert(runner->ensure_acl_ready(0) == PTO_RUNTIME_ERR_INVALID_STATE);
+    assert(runner->device_id() == -1);
     assert(simpler_poll_run(runner, storage) < 0);
     assert(simpler_wait_run(runner, storage) != 0);
     assert(simpler_finalize_run(runner, storage) != 0);
@@ -1738,7 +1881,6 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     first_runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&first_runtime.host_shared_state_);
     second_runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&second_runtime.host_shared_state_);
     const NativeRunIdentity first_id{1, 1, 0}, second_id{1, 2, 1};
-    void *first_record = nullptr;
     auto launch = [&](Runtime &runtime, const NativeRunIdentity &identity) {
         auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(
             identity, runtime, CallConfig{}, identity.pipeline_slot
@@ -1747,13 +1889,13 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         prepared->resources_owned = true;
         prepared->joinable_boundary = joinable;
         prepared->scheduler_runtime_mode = mode;
-        if ((identity == first_id && stream_fails) || (check_calendar && identity == second_id)) {
+        if (!borrowed || (identity == first_id && stream_fails)) {
             assert(
                 runner.ensure_device_run_result_region(identity, prepared->kernel_args, requested_native_result()) == 0
             );
             auto *record = reinterpret_cast<void *>(prepared->kernel_args.args.run_result_data_base);
-            if (identity == first_id) first_record = record;
-            else calendar_record = record;
+            if (check_calendar && identity == second_id) calendar_record = record;
+            publish_success = true;
         }
         assert(
             prepare_test_packet(
@@ -1766,11 +1908,6 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     assert(first.rc == 0 && first.active != nullptr);
     if (joinable) assert(runner.run_stream_set_create_count() == 1);
     if (check_calendar) assert(first.active->prepared->aicpu_fault_watch);
-    if (stream_fails) {
-        DeviceRunResultRegion region{};
-        region.verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
-        std::memcpy(first_record, &region, sizeof(region));
-    }
     const auto original = first.active->prepared->streams;
     const int reads_after_launch = copies;
     assert(runner.retire_completed_execution(*first.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
@@ -1826,8 +1963,11 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     }
     sync_error = stream_fails ? 507018 : 0;
     sync_error_stream = stream_fails ? original.aicore : nullptr;
-    assert(runner.drain_execution(*first.active).combined() == sync_error);
-    if (stream_fails) {
+    assert(runner.drain_execution(*first.active).combined() == (borrowed ? sync_error : 0));
+    if (!borrowed) {
+        assert(observed_streams.empty() && runner.can_accept_run());
+        assert(runner.recovery_calls == 0 && runner.program_fatal_code() == 0);
+    } else if (stream_fails) {
         std::fprintf(
             stderr, "LATE_HEALTH borrowed=%d rc=%d recovery_calls=%d admission=%d phase=%d successor_owned=%d\n",
             borrowed ? 1 : 0, sync_error, runner.recovery_calls, runner.can_accept_run() ? 1 : 0,
@@ -1836,18 +1976,11 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert(runner.recovery_calls == 1 && runner.recovery_rc == sync_error);
         assert(!runner.can_accept_run());
         assert(!runner.accepts_new_run());
-        if (borrowed) assert(runner.kernel_execution_state().phase() == KernelContextPhase::Poisoned);
-        assert(device_drains == drains_before_observation + (borrowed ? 0 : 1));
-        assert(force_resets == resets_before_observation);
-        assert(second.active->prepared.get() == successor_owner);
-        assert(second.active->prepared->resources_owned && !second.active->prepared->physical_complete);
-        assert(second.active->prepared->kernel_args.shared_state() == successor_args);
-        assert(live_allocations == successor_allocations);
+        assert(runner.kernel_execution_state().phase() == KernelContextPhase::Poisoned);
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
         // Each successor publishes its own explicit test metadata, with no descriptor DMA.
         const int publications = 2;
-        const int record_initializations = check_calendar ? 1 : 0;
-        assert(copies == reads_after_launch + publications + record_initializations + 1);
+        assert(copies == reads_after_launch + publications + 1);
         const auto own_proof = current_proof_records();
         assert(std::any_of(own_proof.begin(), own_proof.end(), [](const auto &line) {
             const auto row = proof_fields(line);
@@ -1876,6 +2009,12 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
         assert(copies == reads_after_launch + 1);  // Only the second run's metadata publication.
     }
+    assert(device_drains == drains_before_observation && force_resets == resets_before_observation);
+    assert(second.active->prepared.get() == successor_owner);
+    assert(second.active->prepared->kernel_args.shared_state() == successor_args);
+    assert(live_allocations == successor_allocations);
+    if (stream_fails || joinable)
+        assert(second.active->prepared->resources_owned && !second.active->prepared->physical_complete);
     sync_error = 0;
     sync_error_stream = nullptr;
     completion_events_ready = true;
@@ -1891,8 +2030,8 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     if (stream_fails || joinable)
         assert(runner.retire_completed_execution(*second.active) == SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     assert(runner.drain_execution(*second.active).combined() == 0);
-    assert(runner.recovery_calls == (stream_fails ? 1 : 0));
-    if (stream_fails) assert(!runner.can_accept_run());
+    assert(runner.recovery_calls == (stream_fails && borrowed ? 1 : 0));
+    if (stream_fails && borrowed) assert(!runner.can_accept_run());
     first.active.reset();
     second.active.reset();
     runner.finish();
@@ -2340,8 +2479,8 @@ public:
         if (!borrowed) {
             assert(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM) == 0);
             // Program owns its bootstrap streams.
-            assert(rtStreamCreate(&stream_aicpu_, 0) == 0);
-            assert(rtStreamCreate(&stream_aicore_, 0) == 0);
+            assert(create_program_stream(&stream_aicpu_) == 0);
+            assert(create_program_stream(&stream_aicore_) == 0);
         }
         assert(install_staged_workspace() == 0);
         assert(set_run_resource_grant(2));
@@ -2402,7 +2541,9 @@ public:
         (*out)->resources_owned = true;
         if ((*out)->dfx.chip_swimlane_enabled()) (*out)->num_aicore = runtime.get_worker_count();
         int rc = ensure_device_run_result_region(identity, (*out)->kernel_args, (*out)->dfx);
-        return rc == 0 ? init_runtime_args_with_metadata(runtime, (*out)->kernel_args, slot_persistent_args(slot)) : rc;
+        if (rc == 0) rc = init_runtime_args_with_metadata(runtime, (*out)->kernel_args, slot_persistent_args(slot));
+        (*out)->scheduler_runtime_mode = last_scheduler_runtime_mode();
+        return rc;
     }
 };
 
@@ -2580,6 +2721,9 @@ static void check_standalone_collector_close(const std::string &scenario) {
     if (!confirmed) assert(live_allocations == allocations_before_close);
     if (retry_acl_close) {
         assert(rc == -982 && runner->device_id() == 0);
+        assert(simpler_execution_environment_releasable_ctx(runner) == 0);
+        assert(runner->ensure_acl_ready(0) == PTO_RUNTIME_ERR_INVALID_STATE);
+        assert(runner->attach_current_thread(0) == PTO_RUNTIME_ERR_INVALID_STATE);
         assert(runner->device_health().generation() != before);
         assert(force_resets == 1 && acl_deinit_calls == 1 && acl_init_refs != 0);
         const uint64_t reset_generation = runner->device_health().generation();
@@ -2624,6 +2768,9 @@ static void check_standalone_collector_close(const std::string &scenario) {
             original_error
         );
     }
+    assert(runner->ensure_acl_ready(0) == PTO_RUNTIME_ERR_INVALID_STATE);
+    assert(runner->device_id() == -1);
+    assert(simpler_execution_environment_releasable_ctx(runner) == 1);
     // Only this CPU fixture destroys the old host carrier after confirmed
     // provider reset; no old-generation RTS operation is issued.
     static_cast<NativeRunContext<DeviceRunnerBase> *>(storage)->~NativeRunContext();
@@ -2891,7 +3038,9 @@ static int check_capture_submission(bool borrowed, int fault) {
         assert(!state->runner_claimed);
         assert(state->prepared_execution->caller_stream == original_caller);
         capture = false;
+        publish_success = true;
         assert(simpler_launch_run(&runner, storage) == 0);
+        assert(!publish_success);
         assert(simpler_finalize_run(&runner, storage) == 0);
         assert(finalize_device(&runner) == 0);
         if (a6) host_effect_target = nullptr;

@@ -17,7 +17,7 @@ from itertools import groupby
 from typing import Any
 
 from ._comm_profiles import FABRIC_PROFILE_BY_PLATFORM, GLOBAL_DOMAIN_PROFILE_SIM
-from ._runtime_env import RuntimeEnvFields, a2a3_cleanup_timeout_s, unpack_runtime_env
+from ._runtime_env import RuntimeEnvFields, chip_capabilities, device_cleanup_timeout_s, unpack_runtime_env
 from ._worker_tree import WorkerPlan, validate_heap_ring_size
 from .remote_l3_limits import MAX_FRAME_BYTES
 from .worker_spec import WorkerTopology
@@ -213,6 +213,10 @@ class MpiDirectExecutorSpec:
         return "SUB" if self.level == 0 else f"L{self.level}"
 
     @property
+    def device_cleanup_timeout_s(self) -> float | None:
+        return device_cleanup_timeout_s(self.platform) if self.device_ids else None
+
+    @property
     def public_worker_id(self) -> int:
         """Use the declared ID in diagnostics and the dense worker_id for transport."""
         key = self.subworker_id if self.level == 0 else self.logical_id
@@ -255,14 +259,17 @@ class MpiDirectTopology:
         return self.session_timeout_s if self.health_timeout_s is None else self.health_timeout_s
 
     @property
-    def has_a2a3_devices(self) -> bool:
-        return any(spec.platform == "a2a3" and spec.device_ids for spec in self.executors)
+    def device_cleanup_timeout_s(self) -> float | None:
+        # Ranks clean up concurrently. The slowest device owner sets the budget.
+        return max(
+            (timeout for spec in self.executors if (timeout := spec.device_cleanup_timeout_s) is not None),
+            default=None,
+        )
 
     @property
     def failure_cleanup_timeout_s(self) -> float:
-        if self.has_a2a3_devices:
-            return max(self.session_timeout_s, a2a3_cleanup_timeout_s())
-        return self.session_timeout_s
+        timeout = self.device_cleanup_timeout_s
+        return self.session_timeout_s if timeout is None else max(self.session_timeout_s, timeout)
 
     @property
     def world_size(self) -> int:
@@ -286,8 +293,7 @@ class MpiDirectTopology:
     def supports_host_map(self, spec: MpiDirectExecutorSpec) -> bool:
         return (
             spec.level == 2
-            and spec.platform in ("a2a3", "a5")
-            and spec.runtime == "tensormap_and_ringbuffer"
+            and chip_capabilities(spec.platform, spec.runtime).local_host_mappings
             and self.deployment_host(spec.rank) == self.deployment_host(spec.parent_rank)
         )
 

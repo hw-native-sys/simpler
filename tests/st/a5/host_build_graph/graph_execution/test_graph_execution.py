@@ -11,6 +11,7 @@
 
 import ctypes
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -268,7 +269,7 @@ def _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error):
         spec, platform, "host_build_graph", (__name__, "lane_error_retire", platform)
     )
     worker = Worker(WorkerSpec(2, device_id=int(device)), platform=platform, runtime="host_build_graph")
-    bufs, raised = [], False
+    bufs = []
     try:
         handle = worker.register(callable_obj)
         worker.init()
@@ -287,18 +288,23 @@ def _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error):
         cfg = CallConfig()
         cfg.enable_chip_swimlane = 2
         cfg.output_prefix = str(workdir / ("err_cap" if inject_error else "ok_cap"))
-        try:
-            worker.run(handle, args, cfg)
-        except Exception:
-            raised = True
-            raise
+        if inject_error:
+            with pytest.raises(RuntimeError) as failure:
+                worker.run(handle, args, cfg)
+            print(failure.value)
+            if "failed with code 507018 " in str(failure.value):
+                before = worker.scheduler_mode_publish_count
+                with pytest.raises(RuntimeError, match="poisoned|a prior run's ordered cleanup failed"):
+                    worker.run(handle, args, cfg)
+                assert worker.scheduler_mode_publish_count == before
+            return
+        worker.run(handle, args, cfg)
         out = torch.zeros((256,), dtype=torch.int32)
         worker.copy_from(out, bufs[1])
         assert int(out[0].item()) == 10 + 1 + 4 * 4
+        for b in reversed(bufs):
+            mem.free(b)
     finally:
-        if not raised:
-            for b in reversed(bufs):
-                mem.free(b)
         worker.close()
 
 
@@ -308,9 +314,7 @@ def _run_graph_gate_test_process(platform, device, workdir, hold_library=None):
         return
 
     ctypes.CDLL(hold_library, mode=ctypes.RTLD_GLOBAL)
-    with pytest.raises(RuntimeError) as exc_info:
-        _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error=1)
-    print(exc_info.value)
+    _run_graph_wait_lane_error_pass(platform, device, workdir, inject_error=1)
     for log in _bound_host_logs():
         print(log.read_text(errors="replace"))
 
@@ -328,6 +332,33 @@ def _run_graph_gate_test(platform, device, workdir, hold_library=None):
     evidence = result.stdout + result.stderr
     assert result.returncode == 0, evidence
     return evidence
+
+
+def _check_failed_graph_gate(directory, platform, host_logs):
+    captures = list(directory.rglob("chip_swimlane_records.json"))
+    if not captures:
+        # STOP can leave the writer unretired. The predecessor emits -101 only
+        # after a waiter has observed the held gate and published_step is zero.
+        assert platform == "a5", host_logs
+        error = re.search(
+            r"(?:finalize_native_run|wait_native_run_completion) failed with code 507018 "
+            r"\(run_id=(\d+) slot=(\d+) generation=(\d+) dispatch_id=(\d+)\)",
+            host_logs,
+        )
+        assert error, host_logs
+        assert re.search(r"Observed runtime status: -101 .* error=ASYNC_COMPLETION_INVALID\b", host_logs), host_logs
+        run, slot, generation, dispatch = error.groups()
+        release = f"gen={generation} disp={dispatch} slot={slot} run={run} proof=0 keep=1"
+        assert re.search(rf"name=chip.run.borrow_release .* {release}\b", host_logs), host_logs
+        return
+
+    assert len(captures) == 1, captures
+    capture = json.loads(captures[0].read_text(encoding="utf-8"))
+    assert capture["metadata"]["collection"]["execution_end"]["status"] == -101  # ASYNC_COMPLETION_INVALID
+    events = capture["calendar_task_events"]
+    ended = {int(r["task_id"]) for r in events["records"] if r["kind"] == "kernel_end"}
+    assert ended <= {0}
+    assert not any(r["kind"] in {"sync_all_issued", "sync_all_received"} for r in events["boundary_records"])
 
 
 @pytest.mark.platforms(["a5sim", "a5"])
@@ -356,14 +387,7 @@ def test_predecessor_lane_error_aborts_unready_graph_gate_and_recovers(
     assert "ASYNC_COMPLETION_INVALID" in evidence, evidence
     assert "did not confirm exit" not in evidence and "cores did not prove retirement" not in evidence, evidence
 
-    captures = sorted((tmp_path / "err_cap").rglob("chip_swimlane_records.json"))
-    assert captures
-    capture = json.loads(captures[-1].read_text(encoding="utf-8"))
-    assert capture["metadata"]["collection"]["execution_end"]["status"] == -101  # ASYNC_COMPLETION_INVALID
-    events = capture["calendar_task_events"]
-    ended = {int(r["task_id"]) for r in events["records"] if r["kind"] == "kernel_end"}
-    assert ended <= {0}
-    assert not any(r["kind"] in {"sync_all_issued", "sync_all_received"} for r in events["boundary_records"])
+    _check_failed_graph_gate(tmp_path / "err_cap", st_platform, host_logs)
     _run_graph_gate_test(st_platform, device, tmp_path)
 
 

@@ -184,6 +184,7 @@ int DeviceRunner::ensure_host_mapping_acl() {
 
 int DeviceRunner::ensure_acl_ready(int device_id) {
     std::lock_guard<std::mutex> lock(acl_init_mutex_);
+    if (terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (device_id < 0 || (device_id_ >= 0 && device_id_ != device_id)) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     // This entry can run before simpler_init, so claim program mode before ACL.
@@ -840,7 +841,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                 if (wait_rc != 0) return wait_rc;
                 whole_operator = true;
             }
-            const int output_rc = queue_program_outputs(prepared, streams.aicpu);
+            const int output_rc = queue_program_tensors(prepared, streams.aicpu);
             if (output_rc != 0) return output_rc;
             const int boundary_rc =
                 record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, stream_id, whole_operator);

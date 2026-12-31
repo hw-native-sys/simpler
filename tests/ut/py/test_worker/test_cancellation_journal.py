@@ -282,6 +282,28 @@ class TestJournalInAbortHierarchical:
         def unlink(self):
             self.unlink_count += 1
 
+    @pytest.mark.parametrize(
+        ("late_status", "sibling_status", "reason"),
+        [(7 << 8, 0, "exited with code 7"), (9, 0, "killed by signal 9"), (0, 7 << 8, "exited with code 7")],
+    )
+    def test_close_retry_preserves_abnormal_child_exit(self, monkeypatch, late_status, sibling_status, reason):
+        worker = Worker(WorkerSpec(3))
+        late, sibling = self._FakeShm(), self._FakeShm()
+        worker._chip_pids = [111, 222]
+        worker._chip_shms = [late, sibling]
+        monkeypatch.setattr(worker_mod, "_CLOSE_CHILD_REAP_TIMEOUT_S", -1)
+        monkeypatch.setattr(os, "waitpid", lambda pid, _flags: (0, 0) if pid == 111 else (pid, sibling_status))
+        with pytest.raises(TimeoutError):
+            worker.close()
+        assert late.close_count == 0
+        assert sibling.close_count == 1
+        monkeypatch.setattr(os, "waitpid", lambda pid, _flags: (pid, late_status))
+        with pytest.raises(RuntimeError, match=reason):
+            worker.close()
+        assert worker._cleanup_journal.empty
+        assert late.close_count == late.unlink_count == 1
+        assert sibling.close_count == sibling.unlink_count == 1
+
     def test_unreaped_sigkill_survivor_is_journaled_with_live_shm(self, monkeypatch):
         """Signal delivery is not reap: abort must retain the pid/shm pair."""
         w = Worker(WorkerSpec(3))

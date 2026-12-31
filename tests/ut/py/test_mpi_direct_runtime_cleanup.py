@@ -517,9 +517,10 @@ def test_subworker_releases_chunk_before_next_receive(monkeypatch):
     assert channel.replies == 2
 
 
-def test_a2a3_fatal_run_notifies_controller_before_device_close(monkeypatch):
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_fatal_run_notifies_controller_before_device_close(monkeypatch, platform):
     host = "127.0.0.1"
-    topology = _topology(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), "a2a3")
+    topology = _topology(WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]), platform)
     ledger = MpiDirectCleanupLedger(topology, "job", 42)
     digest = bytes(32)
     handle = CallableHandle("sha256:" + digest.hex(), "CHIP_CALLABLE", "LOCAL_CHIP")

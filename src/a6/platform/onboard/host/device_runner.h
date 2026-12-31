@@ -111,6 +111,8 @@ public:
     std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
+    // This backend verifies explicit results through the bound stream pair.
+    bool uses_program_event_completion() const override { return false; }
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
 
     /**

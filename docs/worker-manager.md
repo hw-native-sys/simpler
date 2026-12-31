@@ -392,9 +392,10 @@ control frame.
 | Request trailer | Entry index, entry generation, frame generation | Same | Unused |
 
 The base frame also carries the 40-byte `SimplerTeardownReport` at
-`MAILBOX_OFF_TEARDOWN_REPORT` and the sticky shutdown word at
-`MAILBOX_OFF_SHUTDOWN`. All frames reserve these positions and a fixed-size,
-NUL-terminated error message at the tail.
+`MAILBOX_OFF_TEARDOWN_REPORT`, the sticky shutdown word at
+`MAILBOX_OFF_SHUTDOWN` and the fatal Program marker at
+`MAILBOX_OFF_PROGRAM_FATAL`. All frames reserve these positions and a
+fixed-size, NUL-terminated error message at the tail.
 
 The run-state entry holds four 32-bit status words, the entry generation
 and the frame consumption acknowledgement. Its seven 64-bit identity
@@ -419,7 +420,8 @@ registration will reject.
 (`MAILBOX_SIZE` is still exported as the size a caller gets when it does not size
 the region itself, which in practice is a fixture standing in for the facade.)
 The inline argument area of `MAILBOX_ARGS_CAPACITY` bytes ends before the
-teardown record, shutdown word, request-frame trailer and error message.
+teardown record, shutdown word, fatal Program marker, request-frame
+trailer and error message.
 `_chip_mailbox_layout(granted_sets, platform)` returns the entire region
 size, argument capacity and per-request argument offsets. Both peers use
 the child's actual grant for offsets even when startup reserved a larger
@@ -440,27 +442,28 @@ settles that release, including a marker cleanup error after reclamation.
 Other control requests report the observed child exit, so a pending
 `CTRL_MALLOC` fails before the caller can register the address as a buffer.
 
-`MAILBOX_OFF_TEARDOWN_REPORT` carries the chip child's observation of its own
-device teardown, published once on the control base frame after the child's
-`ChipWorker::finalize()` returns or raises. It is a record rather than a state
-word because its fields only mean anything together: which reset entry ran,
-what that call returned, what the recovery wrapper and its post-reset probe
-returned, and what the teardown returned, each kept separate so a single error
-code cannot conflate "no reset ran", "the reset failed" and "the reset
-returned 0 but nothing confirmed it". `schema` at offset 0 is the commit
-marker — the child fills the payload first and releases `schema` last, so a
-parent that acquire-loads it has the whole record and a parent that finds
-anything else has none of it. The parent copies it out in its child-reap loop,
-after the child is reaped and before the shared memory is closed, and exposes
-it through `Worker.teardown_reports()`.
+An [isolated Program child](design/run-completion-fence.md#isolated-program-worker-recovery)
+can exit on a fatal SDK error without calling `ChipWorker::finalize()`. It
+writes the original entry's error and commits a teardown report with zero
+reset calls. After its last access to the run table, the child stores the
+entry index plus one at `MAILBOX_OFF_PROGRAM_FATAL`. Zero means no such
+publication. The endpoint stops dispatch and checks the entry identity for
+the diagnostic. It delivers matching `TASK_DONE` and `TASK_FAILED` entries
+first, then reports unconfirmed execution for the remaining work. The
+parent retains staging storage until it reaps the child.
 
-It is observation only: no field asserts that device work has stopped, and a
-confirmed reset invalidates that device generation's allocations rather than
-making an old device pointer reusable. The onboard platform runner is shared
-by every runtime built on it, so publishing is gated on the runtime's own
-`teardown_report_supported_impl` — a2a3 `host_build_graph` opts in, and every
-other runtime answers "no observation", which reads back as an uncommitted
-record. Remote endpoints have no local mailbox and produce no entry at all.
+On ordinary shutdown the child publishes a report after `ChipWorker::finalize()`
+returns or raises if the runtime supplies one through
+`teardown_report_supported_impl`. This report keeps the reset entry, reset
+status, recovery status, post-reset probe and teardown status separate.
+Remote endpoints have no local mailbox and produce no entry.
+
+Both paths commit `MAILBOX_OFF_TEARDOWN_REPORT` by writing the payload
+before releasing `schema` at offset zero. The parent checks the commit
+marker with an acquire load after reaping the child and copies the record
+before closing shared memory. `Worker.teardown_reports()` exposes the
+observation. A report alone cannot establish last use. A confirmed reset
+invalidates the old generation's device allocations.
 
 A chip child that outlives the close deadline is handed to the cleanup
 journal, and its record is read there instead: inside the same retry closure,

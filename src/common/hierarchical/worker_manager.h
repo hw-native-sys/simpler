@@ -330,6 +330,11 @@ static constexpr ptrdiff_t MAILBOX_OFF_FRAME_GENERATION = MAILBOX_OFF_ERROR_MSG 
 // matter what state word a concurrent control command leaves behind.
 static constexpr ptrdiff_t MAILBOX_OFF_SHUTDOWN = MAILBOX_OFF_ERROR_MSG - 80;
 static constexpr int32_t MAILBOX_SHUTDOWN_REQUESTED = 1;
+// A single-chip Program child that abandons the device generation releases
+// this one-based run-entry index after writing the first error. All entries
+// pass back to the parent together, without a physical END for unfinished work.
+static constexpr ptrdiff_t MAILBOX_OFF_PROGRAM_FATAL = MAILBOX_OFF_SHUTDOWN + 8;
+static_assert(MAILBOX_OFF_PROGRAM_FATAL % 8 == 0 && MAILBOX_OFF_PROGRAM_FATAL + 8 <= MAILBOX_OFF_FRAME_ENTRY_INDEX);
 // Python reserves the preceding 32-bit word (MAILBOX_OFF_SHUTDOWN - 4) for
 // the parent to publish that all CCU peers have stopped.
 // The chip child's teardown observation, published once on the control frame
@@ -748,8 +753,8 @@ protected:
 class LocalMailboxEndpoint : public WorkerEndpoint {
 public:
     // `mailbox_bytes` is how much of the region at `mailbox` the caller actually
-    // mapped. The constructor writes the whole entry table `granted_sets`
-    // implies, so it is checked against that extent before the first write;
+    // mapped. The constructor clears the Program fatal index and each run
+    // entry. It checks the full extent implied by the grant before any write;
     // nothing here can derive it from the grant, since the grant is the claim
     // being checked.
     //
@@ -837,6 +842,7 @@ private:
     // frames, of which there are always `MAILBOX_REQUEST_FRAMES`.
     uint32_t granted_sets_{1};
     bool endpoint_poisoned_{false};
+    bool program_abandoned_{false};
     // Only child-exit poison permits consumption of independently published task results.
     bool preserve_terminal_results_on_exit_{false};
     std::string endpoint_poison_reason_;
@@ -943,6 +949,7 @@ private:
     bool entry_identity_matches(const EntryRecord &record, const MailboxRunEntry *entry) const;
     bool try_publish_activation(EntryRecord &record, MailboxRunEntry *entry);
     void poison_progress(const std::string &reason);
+    void observe_program_exit();
     bool poisoned_progress_quiesced();
     WorkerCompletion poisoned_completion(const EntryRecord &record) const;
     WorkerCompletion

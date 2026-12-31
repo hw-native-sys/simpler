@@ -939,7 +939,7 @@ class _FakeChipRun:
             complete = (not run.launched or published) and (run.observe() if observe else run.done())
             ended = complete and run.execution_ended
             prepared = run._disposition == worker_mod._NATIVE_PREPARED
-            progress.append((prepared, run.launched, ended, complete and not ended))
+            progress.append((prepared, run.launched, ended, complete and not ended, None))
         return progress
 
     def observe(self) -> bool:
@@ -1272,6 +1272,140 @@ class _FakeTwoFrameChipWorker(_FakeNativeRunImpl):
         self.unregister_called.set()
         if self.unregister_error is not None:
             raise self.unregister_error
+
+
+@pytest.mark.parametrize(
+    ("runtime", "fatal_code", "shared_resource"),
+    [
+        ("host_build_graph", 507015, None),
+        ("tensormap_and_ringbuffer", 507015, None),
+        ("tensormap_and_ringbuffer", 507015, "mapping"),
+        ("host_build_graph", 507015, "domain"),
+        ("host_build_graph", 0, None),
+    ],
+)
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_isolated_program_reaps_failed_child_before_rebuilding(
+    monkeypatch, platform, runtime, fatal_code, shared_resource
+):
+    """Run the real scheduler, fork, mailbox, parent wait and teardown with a device double."""
+    from simpler.task_interface import ArgDirection, TensorTransfer
+
+    from simpler_setup import runtime_builder
+
+    # The device double must be inherited by fork, even after an unrelated direct L2 test.
+    monkeypatch.setattr(worker_mod, "_initialized_chip_backends", set())
+    direct_exit = fatal_code != 0 and shared_resource is None
+    mapped = shared_resource == "mapping"
+
+    class Chip(_FakeTwoFrameChipWorker):
+        _run_slot_grant = 1
+        automatic_admission = True
+        _admissible_run_resource_sets = 1
+        _host_ddr_mapping_supported = True
+        fail = True
+
+        def __init__(self):
+            super().__init__(granted_sets=1)
+
+        def init(self, *args):
+            pass
+
+        def _validate_execution_context(self):
+            pass
+
+        def _map_host_ddr(self, addr, size):
+            self.mapped = addr
+            return addr
+
+        def _quiesce_host_uses(self):
+            return True
+
+        def _unmap_host_ddr(self, addr):
+            assert self.mapped == addr
+            self.mapped = None
+
+        def _poll_native_run(self, token):
+            if self.fail and token.generation == 2:
+                raise RuntimeError("failure from the first Event (507015)")
+            return True
+
+        def _register_program_input_pool(self, address, size):
+            return True
+
+        def _program_fatal_code(self):
+            return fatal_code if self._lane_poisoned else 0
+
+        def finalize(self):
+            assert not (self.fail and direct_exit), "fatal exit must skip finalize"
+            if mapped and self.fail:
+                assert self.mapped is None
+            if shared_resource == "domain" and self.fail:
+                assert self.domain_imports[1] == "borrowed"
+
+    def allocate_domain(cw, buf, *, base_comm_handle, domain_imports):
+        domain_imports[1] = "borrowed"
+        cw.domain_imports = domain_imports
+
+    bins = SimpleNamespace(host_path="host.so", aicpu_path="aicpu.so", aicore_path="aicore.bin")
+    builder = SimpleNamespace(get_binaries=lambda name: bins)
+    monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda platform: builder)
+    monkeypatch.setattr(worker_mod, "_ChipWorker", Chip)
+    monkeypatch.setattr(worker_mod, "_handle_ctrl_alloc_domain", allocate_domain)
+
+    def start():
+        worker = Worker(
+            WorkerSpec(3, children=[WorkerSpec(2, device_id=0)]),
+            transport="mailbox",
+            platform=platform,
+            runtime=runtime,
+        )
+        target = worker.register(
+            ChipCallable.build(signature=[ArgDirection.IN], func_name="read", binary=b"x", children=[])
+        )
+        graph = worker.register(
+            lambda orch, args, cfg: orch.submit_next_level(target, args, cfg, worker=0), kind="orch"
+        )
+        worker.init()
+        return worker, graph
+
+    def inputs(worker, *, use_mapping=False):
+        storage = worker.create_buffer(16)
+        args = TaskArgs()
+        transfer = TensorTransfer.MAP if use_mapping else TensorTransfer.H2D
+        args.add_tensor(storage.tensor((4,), DataType.FLOAT32), TensorArgType.INPUT, transfer=transfer)
+        return storage, args
+
+    worker, graph = start()
+    with worker:
+        pid = worker._chip_pids[0]
+        name = worker._chip_shms[0].name
+        before, args = inputs(worker)
+        worker.submit(graph, args).wait(5)
+        before.close()
+        if shared_resource == "domain":
+            assert worker._worker is not None
+            worker._worker.control_alloc_domain(0, "request", "reply")
+        retained, args = inputs(worker, use_mapping=mapped)
+        expected = "code=507015" if direct_exit else "code=1"
+        with pytest.raises(RuntimeError, match=expected + ".*failure from the first Event"):
+            worker.submit(graph, args).wait(5)
+        assert not retained.closed
+        if direct_exit:
+            with pytest.raises(RuntimeError):
+                worker.submit(graph, args)
+    assert retained.closed
+    assert worker._cleanup_journal.empty
+    assert worker.teardown_reports()[pid].teardown_rc == (fatal_code if direct_exit else 0)
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=name)
+    Chip.fail = False
+    fresh, graph = start()
+    with fresh:
+        assert fresh._chip_pids[0] != pid
+        after, args = inputs(fresh)
+        fresh.submit(graph, args).wait(5)
+        after.close()
 
 
 class _TwoFrameLoopHarness:
@@ -1912,11 +2046,11 @@ def test_chip_dispatch_marks_only_a5_core_swimlane_for_close(platform, runtime, 
     harness = _TwoFrameLoopHarness(chip_platform=platform, chip_runtime=runtime)
     harness.cw._validate_execution_context = lambda: None
     try:
-        assert not worker_mod._child_used_a5_core_swimlane(harness.shm)
+        assert not worker_mod._child_used_core_swimlane(harness.shm)
         harness.publish(0, 1, state=worker_mod._PREPARE_READY, core_swimlane=core_swimlane)
         harness.start()
         harness.wait_state(0, worker_mod._FRAME_STAGED)
-        assert worker_mod._child_used_a5_core_swimlane(harness.shm) is expected
+        assert worker_mod._child_used_core_swimlane(harness.shm) is expected
         _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
         assert harness.cw.launched[0].wait(5.0)
         harness.cw.completed[0].set()
@@ -1925,7 +2059,7 @@ def test_chip_dispatch_marks_only_a5_core_swimlane_for_close(platform, runtime, 
         assert harness.cw.launched[1].wait(5.0)
         harness.cw.completed[1].set()
         harness.wait_state(1, worker_mod._TASK_DONE)
-        assert worker_mod._child_used_a5_core_swimlane(harness.shm) is expected
+        assert worker_mod._child_used_core_swimlane(harness.shm) is expected
     finally:
         harness.close()
 
@@ -1997,6 +2131,175 @@ def test_two_frame_success_uses_parent_defaults_unless_hook_provides_a_result(co
         assert bytes(harness.buf[text : text + len(message) + 1]) == message.encode() + b"\x00"
     finally:
         harness.close()
+
+
+@pytest.mark.parametrize("hook_code", [0, 7])
+def test_mailbox_completed_program_publishes_once_without_another_native_wait(monkeypatch, hook_code):
+    hooks = []
+
+    def hook():
+        hooks.append(True)
+        return hook_code, ""
+
+    harness = _TwoFrameLoopHarness(on_task_done_success=hook, reports_admissible_sets=True)
+    progress = _FakeChipRun._progress_mailbox
+
+    def inline_progress(requests):
+        return [
+            (prepared, launched, False, ended or terminal, 2 if ended or terminal else None)
+            for prepared, launched, ended, terminal, _ in progress(requests)
+        ]
+
+    def redundant_wait(run):
+        raise AssertionError("program already finalized during mailbox progress")
+
+    monkeypatch.setattr(_FakeChipRun, "_progress_mailbox", staticmethod(inline_progress))
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", redundant_wait)
+    try:
+        harness.cw.completed[0].set()
+        harness.publish(0, 1)
+        harness.start()
+        harness.wait_state(0, worker_mod._TASK_FAILED if hook_code else worker_mod._TASK_DONE)
+        assert hooks == [True]
+        assert harness.admissible_sets(0) == 2
+    finally:
+        harness.close()
+
+
+def _completed_program_mailbox(monkeypatch, capacity):
+    from unittest.mock import Mock
+
+    progress = _FakeChipRun._progress_mailbox
+
+    def inline(requests):
+        return [
+            (prepared, launched, False, ended or terminal, capacity if ended or terminal else None)
+            for prepared, launched, ended, terminal, _ in progress(requests)
+        ]
+
+    observer = Mock(side_effect=AssertionError("already completed in native progress"))
+    monkeypatch.setattr(_FakeChipRun, "_progress_mailbox", staticmethod(inline))
+    monkeypatch.setattr(_FakeChipRun, "_raise_if_failed", observer)
+    return observer
+
+
+@pytest.mark.parametrize("capacity", [0, 2])
+def test_no_hook_inline_end_precedes_python_tail_without_entry_reuse(monkeypatch, capacity):
+    observer = _completed_program_mailbox(monkeypatch, capacity)
+    entered, release = threading.Event(), threading.Event()
+    imports = worker_mod.ImportRegistry
+
+    def finish_use(_identity):
+        entered.set()
+        assert release.wait(5)
+
+    def with_mapping(context):
+        registry = imports(context)
+        registry.host_mappings = SimpleNamespace(
+            acquire=lambda *_: None, release=finish_use, require_closed=lambda: None
+        )
+        return registry
+
+    monkeypatch.setattr(worker_mod, "ImportRegistry", with_mapping)
+    harness = _TwoFrameLoopHarness(reports_admissible_sets=True)
+    try:
+        harness.publish(0, 1)
+        generation_addr = harness.state_addr(0) - worker_mod._OFF_ENTRY_STATE + worker_mod._OFF_ENTRY_GENERATION
+        generation = worker_mod._mailbox_load_u64(generation_addr)
+        harness.cw.completed[0].set()
+        harness.start()
+        assert entered.wait(5)
+        assert worker_mod._mailbox_load_i32(harness.state_addr(0)) == worker_mod._TASK_ENDED
+        assert worker_mod._mailbox_load_u64(generation_addr) == generation
+        assert harness.run_id(0) == 5
+        assert harness.admissible_sets(0) == capacity
+        assert observer.call_count == 0
+        release.set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        assert observer.call_count == 0
+    finally:
+        release.set()
+        harness.close()
+
+
+@pytest.mark.parametrize(("fail_ccu", "hook_raises"), [(False, False), (False, True), (True, False)])
+def test_ccu_proof_precedes_end_and_hook_with_no_native_reobservation(
+    monkeypatch, ccu_run_frames, fail_ccu, hook_raises
+):
+    observer = _completed_program_mailbox(monkeypatch, 2)
+    harness = ccu_run_frames
+    from unittest.mock import Mock
+
+    harness.cw.reclaim_stopped_ccu_owners = Mock()
+    entered, release, hooked, hook_release = (threading.Event() for _ in range(4))
+    calls, ended_states, uses = [], [], set()
+    imports = worker_mod.ImportRegistry
+
+    def with_mapping(context):
+        registry = imports(context)
+        registry.host_mappings = SimpleNamespace(
+            acquire=lambda identity, _: uses.add(identity), release=uses.discard, require_closed=lambda: None
+        )
+        return registry
+
+    monkeypatch.setattr(worker_mod, "ImportRegistry", with_mapping)
+    store = worker_mod._mailbox_store_i32
+
+    def observe(address, state):
+        if address == harness.state_addr(0):
+            ended_states.append(state)
+        store(address, state)
+
+    monkeypatch.setattr(worker_mod, "_mailbox_store_i32", observe)
+
+    def control(_communicator, _run, operation):
+        calls.append(operation)
+        if operation == 3:
+            entered.set()
+            assert release.wait(5)
+            if fail_ccu:
+                raise RuntimeError("test stop unconfirmed")
+        return 0
+
+    harness.cw.control_ccu_run_set.side_effect = control
+
+    def hook():
+        hooked.set()
+        assert hook_release.wait(5)
+        if hook_raises:
+            raise RuntimeError("late hook failure")
+        return 7, "late hook failure"
+
+    harness.thread._kwargs["on_task_done_success"] = hook
+    harness.publish(0, 1)
+    harness.cw.completed[0].set()
+    try:
+        harness.start()
+        assert entered.wait(5)
+        assert worker_mod._TASK_ENDED not in ended_states
+        assert not hooked.is_set()
+        assert observer.call_count == 0
+        release.set()
+        if fail_ccu:
+            harness.wait_state(0, worker_mod._TASK_FAILED)
+            assert worker_mod._TASK_ENDED not in ended_states
+            assert not hooked.is_set()
+            assert uses, "unconfirmed CCU owner must retain its Host use"
+            assert 7 not in calls
+        else:
+            assert hooked.wait(5)
+            assert worker_mod._mailbox_load_i32(harness.state_addr(0)) == worker_mod._TASK_ENDED
+            assert calls.count(3) == calls.count(7) == 1
+            assert not uses
+            hook_release.set()
+            harness.wait_state(0, worker_mod._TASK_FAILED)
+            assert harness.error_code(0) == (1 if hook_raises else 7)
+        assert observer.call_count == 0
+    finally:
+        release.set()
+        hook_release.set()
+        worker_mod._mailbox_store_i32(harness.mailbox_addr + worker_mod._OFF_CCU_PEERS_STOPPED, 1)
+        harness.stop()
 
 
 def test_two_frame_publishes_launch_before_polling_immediate_completion():
@@ -2439,7 +2742,7 @@ def test_two_frame_result_delivery_capacity_reads(
             measuring = True
             for run, _, _ in requests[:ended]:
                 harness.cw._finish(run)
-        return [(True, True, measuring and i < ended, False) for i in range(len(requests))]
+        return [(True, True, measuring and i < ended, False, None) for i in range(len(requests))]
 
     observe = _FakeChipRun._raise_if_failed
 
@@ -6227,6 +6530,7 @@ class TestRunHandle:
             _release_retained_inputs = None
 
             def __init__(self):
+                self._resources = worker_mod._RunResources()
                 self.value = object()
                 self.interrupted = False
 

@@ -1379,6 +1379,7 @@ inline void bind_worker(nb::module_ &m) {
     // The teardown record's placement and size, so the Python producer and
     // consumer cannot drift from the C++ trailer layout.
     m.attr("MAILBOX_OFF_TEARDOWN_REPORT") = static_cast<int>(MAILBOX_OFF_TEARDOWN_REPORT);
+    m.attr("MAILBOX_OFF_PROGRAM_FATAL") = static_cast<int>(MAILBOX_OFF_PROGRAM_FATAL);
     m.attr("SIMPLER_TEARDOWN_REPORT_BYTES") = static_cast<int>(SIMPLER_TEARDOWN_REPORT_BYTES);
     m.attr("TEARDOWN_REPORT_SCHEMA") = static_cast<int>(TEARDOWN_REPORT_SCHEMA);
     m.attr("MAILBOX_ARGS_CAPACITY") = static_cast<int>(MAILBOX_ARGS_CAPACITY);

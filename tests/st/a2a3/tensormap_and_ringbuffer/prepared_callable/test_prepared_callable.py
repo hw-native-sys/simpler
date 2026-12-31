@@ -376,6 +376,18 @@ class TestPreparedCallableRegistrationFailure(_PreparedCallableMixin, SceneTestC
 
         chip_worker.unregister_callable(_SLOT_PRIMARY)
 
+        # A failed prewarm can stop the context. Close the old owner, then
+        # prove a fresh Worker in this process can execute on the same device.
+        device = st_worker._st_device_id
+        st_worker.close()
+        with self._create_worker(st_platform, device) as successor:
+            chip = self._chip_worker(successor)
+            chip.register_callable(_SLOT_PRIMARY, self.build_callable(st_platform))
+            try:
+                self._run_one(successor, _SLOT_PRIMARY, config, case)
+            finally:
+                chip.unregister_callable(_SLOT_PRIMARY)
+
 
 if __name__ == "__main__":
     SceneTestCase.run_module(__name__)

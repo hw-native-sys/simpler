@@ -167,9 +167,11 @@ extern "C" rtError_t
 rtsLaunchCpuKernel(rtFuncHandle function, uint32_t, rtStream_t, const rtKernelLaunchCfg_t *, rtCpuKernelArgs_t *args) {
     ++transport->launches;
     if (transport->launch_error != 0 && !transport->execute_on_launch_error) return transport->launch_error;
-    transport->launch_payload.resize(args->baseArgs.argsSize);
     const auto &base = args->baseArgs;
     EXPECT_EQ(base.hostInputInfoNum == 0, base.hostInputInfoPtr == nullptr);
+    EXPECT_FALSE(base.isNoNeedH2DCopy);
+    if (base.isNoNeedH2DCopy) return -1;
+    transport->launch_payload.resize(base.argsSize);
     for (size_t i = 0; i < base.hostInputInfoNum; ++i) {
         const auto &rel = base.hostInputInfoPtr[i];
         if (base.argsSize < sizeof(uint64_t) || rel.addrOffset > base.argsSize - sizeof(uint64_t) ||

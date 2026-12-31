@@ -55,6 +55,7 @@ def test_spawn_preserves_only_the_requested_descriptors(tmp_path):
 
 def test_exec_child_uses_parent_import_order(monkeypatch, tmp_path):
     real_spawn = os.posix_spawn
+    dump = Mock(wraps=chip_process.pickle.dump)
 
     def launch_without_site(*args):
         def spawn(path, command, env, **kwargs):
@@ -63,6 +64,7 @@ def test_exec_child_uses_parent_import_order(monkeypatch, tmp_path):
 
         with monkeypatch.context() as scoped:
             scoped.setattr(chip_process.os, "posix_spawn", spawn)
+            scoped.setattr(chip_process.pickle, "dump", dump)
             return launch_chip(*args)
 
     shadow = tmp_path / "simpler"
@@ -82,6 +84,10 @@ def test_exec_child_uses_parent_import_order(monkeypatch, tmp_path):
     )
     try:
         worker.init()
+        options = dump.call_args.args[0]["options"]
+        assert options["chip_count"] == 1
+        assert options["isolated_program"]
+        assert options == worker._chip_process_options()
     finally:
         worker.close()
 
@@ -250,9 +256,9 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
     import simpler.worker as worker_module  # noqa: PLC0415
 
     worker._is_startup_root = True
-    monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
+    monkeypatch.setattr(worker_module, "_initialized_chip_backends", set())
     assert not worker._uses_exec_chip()
-    monkeypatch.setattr(worker_module, "_a5_l2_initialized", True)
+    monkeypatch.setattr(worker_module, "_initialized_chip_backends", {platform})
     worker._exec_chip = worker._uses_exec_chip()
     assert worker._exec_chip is exec_chip
     assert worker._launch_chip_process(0, 0, 25, monotonic() + 30) == (123 if exec_chip else 456)
@@ -263,7 +269,7 @@ def test_default_chip_launcher_scope(monkeypatch, platform, runtime, exec_chip):
 def test_invalid_direct_a5_device_keeps_l3_fork(monkeypatch):
     import simpler.worker as worker_module  # noqa: PLC0415
 
-    monkeypatch.setattr(worker_module, "_a5_l2_initialized", False)
+    monkeypatch.setattr(worker_module, "_initialized_chip_backends", set())
     with pytest.raises(ValueError, match="device_id"):
         WorkerSpec(2, device_id=-1)
 

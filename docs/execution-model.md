@@ -1,9 +1,23 @@
 # Execution model
 
+## Platform-independent behavior
+
+Each execution mode has one contract across platforms. Public APIs, Workers,
+run handles and every L3+ scheduler and transport use the execution mode,
+resource ownership and explicit backend guarantees to decide admission,
+completion, result delivery, error handling, cancellation, teardown and recovery.
+They must never select these behaviors by platform name, chip generation
+or runtime alias. Device operations and hardware workarounds belong in the
+backend. Reject an operation if the backend cannot provide a required guarantee.
+
 For a **Program**, Simpler manages the device environment and the necessary
-I/O allocations and transfers. Program has no capture mode. A **Kernel**
-borrows the caller's context, stream and tensor storage. The caller keeps
-them valid through their last use. See the [Worker API](user/reference/python-api.md#execution).
+I/O allocations and transfers. It validates the run before reporting success
+and owns cleanup of the device context. Program has no capture mode.
+
+A **Kernel** borrows the caller's context, stream and tensor storage.
+The caller keeps them valid through their last use and owns context
+recovery. For an asynchronous operator, the framework also owns error
+observation. See the [Worker API](user/reference/python-api.md#execution).
 
 Where supported, Kernel eager execution and framework capture share
 native preparation, launch and completion handling. The framework owns
@@ -75,10 +89,20 @@ The runtime orders internal AICore work back onto that stream. It retains
 owners until device access ends. The framework checks asynchronous errors at
 its own boundaries. Once the call's Events prove completion, cleanup and
 close reuse that proof even if resource transfer fails. A partial launch
-can still require a drain when it failed to record a boundary. Program
-results and explicit tickets retain their stream error checks. A captured
+can still require a drain when it failed to record a boundary. Explicit
+Kernel tickets retain their stream error checks. A captured
 graph keeps its invocation until the model has been destroyed and its last
 use is confirmed.
+
+For Program calls, the local mailbox can return a checked result and
+execution credit together. On A2/A3 and A5, the backend sets and verifies
+`ACL_STOP_ON_FAILURE` on owned streams. A full launch requires both completion
+Events and no SDK failure. Ready Program Events are consumed at their original
+boundaries to retire SDK task resources, using the configured synchronization
+budget without waiting for successor work. The AICPU completion callback returns runtime
+errors, including failed or missing terminal publication, to CANN. Normal
+completion needs no separate result-record transfer or stream drain. See
+[Program completion and recovery](design/run-completion-fence.md#program-completion).
 
 For a hierarchical submission, the Host callback finishes before
 `submit()` returns. A successful return alone does not establish device

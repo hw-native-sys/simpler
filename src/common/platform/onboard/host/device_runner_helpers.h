@@ -56,10 +56,12 @@ using OnboardRunResultHandle = std::shared_ptr<OnboardRunResult>;
  * Query both streams that form one onboard run without waiting.
  *
  * Completion is reported only after rtStreamQuery reports both the AICPU and
- * AICore streams complete. The return value is one of the
- * SIMPLER_NATIVE_RUN_POLL_* constants.
+ * AICore streams complete. Report each SDK failure to the owner before
+ * combining the two queries into a SIMPLER_NATIVE_RUN_POLL_* status.
  */
-int query_stream_pair_nonblocking(rtStream_t aicpu_stream, rtStream_t aicore_stream);
+int query_stream_pair_nonblocking(
+    rtStream_t aicpu_stream, rtStream_t aicore_stream, const std::function<void(int)> &on_error
+);
 
 /**
  * The error either stream of one onboard run is already holding, or 0 for none.
@@ -79,6 +81,12 @@ int query_stream_pair_nonblocking(rtStream_t aicpu_stream, rtStream_t aicore_str
  */
 int query_stream_pair_error(rtStream_t aicpu_stream, rtStream_t aicore_stream);
 
+// Only SDK device aborts, execution timeouts and exceptions terminate a Program.
+// Host deadlines, cancellation and signed runtime errors have separate owners.
+inline bool is_program_fatal_sdk_error(int rc) {
+    return rc == 107022 || rc == 507014 || rc == 507015 || rc == 507017 || rc == 507018;
+}
+
 using PinnedHostAllocator = std::function<int(void **, size_t)>;
 inline int allocate_rt_pinned_host(void **ptr, size_t bytes) { return static_cast<int>(rtMallocHost(ptr, bytes, 0)); }
 
@@ -91,7 +99,7 @@ struct SlotPersistentArgs {
     uint64_t runtime_upload_bytes{0};
     // A failed free during pinned growth stays reachable for checked retry.
     void *pending_upload_release{nullptr};
-    // Each prepared run keeps its own immutable source for D2D publication.
+    // A Kernel snapshot retained for D2D publication through its last use.
     void *device_snapshot{nullptr};
     size_t snapshot_capacity{0};
 
@@ -103,15 +111,11 @@ struct SlotPersistentArgs {
     // Initialization precedes use and never overwrites a live core report.
     bool workers_initialized{false};
     bool private_initialization_pending{false};
-    // Host-only staging. RTS copies the valid extent at launch.
+    // Host staging for the valid extent of the launch packet.
     std::vector<std::byte> launch_package;
 
-    // Length of the recorded Graph section this slot's current bind staged
-    // into `launch_package`, or 0 when it staged none. Consumed by the
-    // publication that stamps it onto the run's `KernelArgs`, which is what
-    // keeps a value staged for one run from reaching the next: the bytes stay
-    // in the grow-only package, but nothing names them until a bind stages
-    // again.
+    // Packet assembly consumes the recorded Graph length once. The bytes may
+    // remain in the grow-only package until another bind stages a section.
     uint32_t graph_section_bytes{0};
 };
 
@@ -123,11 +127,9 @@ inline uint64_t next_shared_state_generation() {
 /**
  * Take one run's packed recorded Graph section into its slot's launch package.
  *
- * Host copy only: the section becomes the tail of the AICPU launch arguments,
- * which RTS copies with the launch, so no device block is allocated, uploaded or
- * freed for it. The length is recorded on the slot and consumed by
- * `KernelArgsHelper::publish_runtime_args`, which stamps the offset and length
- * into the runtime descriptor.
+ * The section travels in the AICPU launch packet and needs no separate
+ * device allocation. Packet assembly consumes the length recorded on the
+ * slot and stamps the offset and length into the runtime descriptor.
  *
  * Called from the bind, which is why it takes the slot rather than the per-run
  * helper: the package is the slot's, and the bind runs before the run's
@@ -200,11 +202,12 @@ struct KernelArgsHelper {
     int prepare_entry_args(const simpler::tmr::EntryCallableIdentity &identity);
 
     /**
-     * Assemble the RTS packet from the prepare snapshot. Normally the packet
-     * carries the complete execution image and the stream copies prerequisites
-     * from pinned host storage. A staged A5 HBG snapshot copies prerequisites
-     * D2D. Only a full reset follows them with a D2D body copy and leaves the
-     * header alone in the packet. A referenced image stays in the packet.
+     * Publish shared prerequisites and assemble the launch packet if needed.
+     * The packet normally carries the complete execution image and the stream
+     * copies prerequisites from pinned host storage. A staged A5 HBG snapshot
+     * copies prerequisites D2D. Only a full reset follows them with a D2D body
+     * copy and leaves the header alone in the packet. A referenced image stays
+     * in the packet.
      *
      * The submission generation retains the sources through recorded and
      * in-flight uses. The sink records each attempt before the RTS call.
@@ -219,31 +222,23 @@ struct KernelArgsHelper {
         return runtime_args_state_ == RuntimeArgsState::Published && slot_ != nullptr && slot_->shared_state != nullptr;
     }
 
-    // Whether this run holds a snapshot that has yet to be published. A launch
-    // entry admits this as well as Published, because publication is what the
-    // launch does first; only a kernel submission requires Published.
+    // Prepared metadata has not started shared publication.
     bool runtime_args_prepared() const {
         return runtime_args_state_ == RuntimeArgsState::Prepared && slot_ != nullptr && slot_->shared_state != nullptr;
     }
 
-    // What a launch entry admits: a run that has published, or one that still
-    // can. Both arches gate on this, so the two cannot disagree about which
-    // states reach a launch.
     bool launchable() const { return runtime_args_prepared() || runtime_args_published(); }
     bool uses_rts_runtime_args() const { return args.runtime_descriptor_bytes != 0; }
 
     /**
      * The AICPU launch payload and its length for this run.
      *
-     * The header, control prefix, and runtime arguments. Meaningful only once
-     * `publish_runtime_args` has returned success.
+     * RTS copies the header, control prefix and runtime arguments at launch.
+     * Kernel submission requires successful publication of shared prerequisites.
      *
-     * Call it at the submission, not before: it re-copies the header from
-     * `args` as it now stands, so fields armed after publication — the wall
-     * buffer, the collector bases, this run's terminal bank — are the ones RTS
-     * copies. That is the same point the AICore launch reads `args` from, and
-     * it costs no second device copy. The entry region is untouched: those
-     * bytes came from the prepare snapshot and stay that run's.
+     * Refresh the header after arming and before the RTS argument copy.
+     * AICPU and AICore see the same wall buffer, collector bases and
+     * terminal bank. The entry bytes keep their prepare snapshot.
      */
     void *launch_payload();
     size_t launch_payload_bytes() const { return launch_payload_bytes_; }
@@ -253,6 +248,7 @@ struct KernelArgsHelper {
     // both buffers protected until drain and invalidates this run's launch.
     using SnapshotUpload = std::function<int(void *, const void *, size_t, bool &)>;
     int prepare_device_snapshot(const SnapshotUpload &upload);
+
     bool read_aicore_descriptor(unsigned char (&out)[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]) const {
         if (runtime_launch_image_.size() == sizeof(out)) {
             std::memcpy(out, runtime_launch_image_.data(), sizeof(out));
@@ -312,6 +308,7 @@ struct KernelArgsHelper {
 
 private:
     enum class RuntimeArgsState : uint8_t { Empty, Prepared, Published };
+    int assemble_launch_payload();
 
     RuntimeLaunchImage runtime_image_;
     RuntimeLaunchMetadata launch_metadata_;

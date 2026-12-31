@@ -68,6 +68,7 @@ class _ParentRecord:
     buffer: object
     descriptor: object
     attempted: set[int] = field(default_factory=set)
+    map_attempted: bool = False
     closing: bool = False
 
 
@@ -143,6 +144,7 @@ class ParentHostMappings:
                 record = selected[identity] = _ParentRecord(buffer, tensor.buffer)
             elif record.descriptor != tensor.buffer:
                 raise ValueError("Host arguments have conflicting backing descriptors")
+            record.map_attempted |= mapped
             if worker_id is not None:
                 record.attempted.add(worker_id)
 
@@ -199,6 +201,7 @@ class ParentHostMappings:
                     else:
                         # Native publication can succeed even when submit raises.
                         record.attempted.update(pending.attempted)
+                        record.map_attempted |= pending.map_attempted
 
     def release(self, run_id):
         self._check_pid()
@@ -231,6 +234,29 @@ class ParentHostMappings:
             record = self._records.get(identity)
             if record is not None:
                 self._close_record(record)
+
+    def staging_only(self, retained_runs):
+        """Only ordinary imports can outlive the transport without a device unmap."""
+        self._check_pid()
+        with self._lock:
+            if not self._records or any(record.map_attempted for record in self._records.values()):
+                return False
+            for identity in self._records:
+                self.check_unused(identity, retained_runs=retained_runs)
+            return True
+
+    def retire_after_child_exit(self, retained_runs, *, isolated):
+        """Drop ordinary imports after all owners exited. An isolated child attests to its own MAP state."""
+        self._check_pid()
+        with self._lock:
+            if isolated and len(self._members) != 1:
+                raise RuntimeError("Host imports still have multiple child owners")
+            if not isolated and any(record.map_attempted for record in self._records.values()):
+                raise RuntimeError("Host mapping still requires coordinated cleanup")
+            for identity in self._records:
+                self.check_unused(identity, retained_runs=retained_runs)
+            self._records.clear()
+            _live_parent_mappings.discard(self)
 
     def close_all(self, *, terminal=False, retained_runs=()):
         if retained_runs and not terminal:

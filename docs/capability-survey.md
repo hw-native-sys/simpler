@@ -163,11 +163,11 @@ env-overridable with ordering validation
 and **CI runs at 2 s / 3 s / 4 s** (the `SIMPLER_*_TIMEOUT_*` env block on each self-hosted job in `.github/workflows/ci.yml`). Triage
 a CI timeout against the CI values, not the header constants.
 
-Every failed launch runs a recovery path that is easy to miss:
-`recover_device_or_mark_unusable` does a bounded
-`aclrtSynchronizeDeviceWithTimeout`, and `force_reset_device()` calls
-`aclrtResetDeviceForce` followed by a post-reset stream poison probe
-(`src/a5/platform/onboard/host/device_runner.cpp:465-497`, `:567-620`).
+Recovery follows [context ownership](design/run-completion-fence.md#isolated-program-worker-recovery).
+An isolated Program child can exit on a confirmed fatal SDK error without
+resetting the device. In-process Program recovery can require a bounded
+`aclrtSynchronizeDeviceWithTimeout` or `aclrtResetDeviceForce` followed by
+a post-reset probe. The caller owns recovery of a borrowed Kernel context.
 
 ### Not used here
 

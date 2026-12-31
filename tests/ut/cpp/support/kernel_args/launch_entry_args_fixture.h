@@ -28,6 +28,7 @@ struct RtsState {
         void *target;
         const void *source;
         size_t bytes;
+        rtStream_t stream;
     };
     std::vector<ReplayCopy> device_copies;
     bool allow_sync_initialization = true;

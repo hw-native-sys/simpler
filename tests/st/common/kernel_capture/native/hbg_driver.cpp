@@ -133,6 +133,7 @@ static void check_program_packet(
             static_cast<unsigned long long>(launch.image_bytes), static_cast<unsigned long long>(launch.references)
         );
     require(record.cpu_launches.size() == 1 && direct_task_image(record.cpu_launches.front()), "program-inline-packet");
+    require(!record.cpu_launches.front().device_packet, "program-transport");
     for (int i = 0; i < 16; ++i)
         require(output[i] == i + 10, "program-output");
     check(simpler_unregister_callable(ctx, 0), "program-unregister");
