@@ -200,6 +200,16 @@ On a Worker with dynamic device memory, select the target chip with
 `worker.copy_from`, then call `memory.free(buffer)` after all uses retire.
 The same API works when the L2 runs on a Direct MPI rank.
 
+On the same host, Direct MPI reuses the selected L2's existing mapping of
+a Host Buffer, including a mapping created for a task argument. When a
+single copy exceeds 1 MiB, the L2 can import the Buffer's memfd on demand.
+Smaller transfers without a mapping, remote transfers and transfers without
+FD sharing use ordered chunks of at most 1 MiB.
+
+A failed readback can leave partial writes. If a shared copy has no confirmed
+outcome, leave the backing and its aliases untouched until Worker shutdown
+confirms that the peer has drained. Retry close if the peer is still active.
+
 Create the Host buffer and allocate device memory through the same Worker.
 Two live Workers can both have a chip 0 and a buffer 1. Passing either
 handle to the other Worker's Direct MPI copy raises `ValueError` before

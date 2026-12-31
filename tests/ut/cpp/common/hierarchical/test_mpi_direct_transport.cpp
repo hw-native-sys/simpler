@@ -228,6 +228,37 @@ TEST(MpiDirectTransportHub, DeepPipelineGrantAndReceiptsArePerToken) {
     EXPECT_EQ(transport.poll_staging_reply(12), 0);
 }
 
+TEST(MpiDirectTransportHub, CopyImportPublishesOnlyWithPacketAndCommandCredit) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 0.05, true);
+    const auto request = make_frame(remote_l3::FrameType::CONTROL, 1);
+    EXPECT_THROW(
+        transport.submit_control_import(
+            request,
+            [] {
+                throw std::runtime_error("send failed");
+            }
+        ),
+        std::runtime_error
+    );
+    EXPECT_FALSE(hub->poll_outbound(0.0));
+    transport.submit_frame(
+        make_frame(remote_l3::FrameType::TASK, 2, std::vector<uint8_t>(remote_l3::MAX_FRAME_PAYLOAD_BYTES))
+    );
+    int packets = 0;
+    EXPECT_THROW(
+        transport.submit_control_import(
+            request,
+            [&] {
+                ++packets;
+            }
+        ),
+        std::runtime_error
+    );
+    EXPECT_EQ(packets, 0);
+}
+
 TEST(MpiDirectTransportHub, FdPacketRequiresCreditAndImportReceipt) {
     using Type = remote_l3::FrameType;
     auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
@@ -396,6 +427,29 @@ void reply_to_lease(
             remote_l3::encode_control_reply(reply)
         )
     );
+}
+
+TEST(MpiDirectTransport, PublishedCopyTimeoutDoesNotReturnOwnership) {
+    auto hub = ready_hub();
+    auto transport = std::make_unique<MpiDirectTransport>(hub, WORKER_ID, 1.0, 0.2);
+    transport->expect_hello_ready();
+    RemoteL3Endpoint endpoint(
+        WORKER_ID, SESSION_ID, "direct", std::move(transport), WorkerEndpointKind::REMOTE_L2, false, false, true
+    );
+    auto lost = std::async(std::launch::async, [&] {
+        return endpoint.control_remote_domain(remote_l3::ControlName::COPY_HOST_FD, {});
+    });
+    auto request = take_lease_request(hub);
+    EXPECT_EQ(request.header.worker_id, WORKER_ID);
+    // The receiver holds the command but has not finished accessing shared storage.
+    EXPECT_THROW((void)lost.get(), HostCopyUnconfirmed);
+    // A terminal route rejects a new request before publication.
+    try {
+        endpoint.control_remote_domain(remote_l3::ControlName::COPY_HOST_FD, {});
+        FAIL() << "a terminal route accepted a second copy";
+    } catch (const HostCopyUnconfirmed &) {
+        FAIL() << "a rejected request acquired shared storage";
+    } catch (const std::runtime_error &) {}
 }
 
 TEST(MpiDirectTransport, ForwardedRetirementProgressesOnAnotherRouteAndRetriesTheOriginalIdentity) {

@@ -358,6 +358,7 @@ inline void bind_worker(nb::module_ &m) {
     nb::exception<DeviceLeaseControlNotSent>(m, "_DeviceLeaseControlNotSent", PyExc_RuntimeError);
     nb::exception<DeviceLeaseReplyPending>(m, "_DeviceLeaseReplyPending", PyExc_RuntimeError);
     nb::exception<DeviceLeaseRejected>(m, "_DeviceLeaseRejected", PyExc_RuntimeError);
+    nb::exception<HostCopyUnconfirmed>(m, "_HostCopyUnconfirmed", PyExc_RuntimeError);
     m.attr("_REMOTE_DEVICE_LEASE_RETRY") = remote_l3::DEVICE_LEASE_RETRY;
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;
@@ -1148,6 +1149,7 @@ inline void bind_worker(nb::module_ &m) {
             "Send a Global CommDomain or delegated Region control to a Direct MPI endpoint."
         )
         .def("set_sub_host_socket", &Worker::set_sub_host_socket)
+        .def("import_copy_host_fd", &Worker::import_copy_host_fd, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "local_host_control",
             [](Worker &self, int worker_id, uint32_t name, nb::bytes command, bool sub) {

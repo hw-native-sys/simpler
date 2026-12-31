@@ -229,6 +229,9 @@ WorkerEndpoint::control_remote_export(const RemoteBufferHandle &, uint64_t, uint
 RemoteBufferHandle WorkerEndpoint::control_remote_import(int32_t, const RemoteBufferExport &, uint32_t) {
     throw_unsupported_control("control_remote_import");
 }
+bool WorkerEndpoint::control_import_host_fd(const HostCopySource &) {
+    throw_unsupported_control("control_import_host_fd");
+}
 void WorkerEndpoint::control_remote_release_import(const RemoteBufferHandle &) {
     throw_unsupported_control("control_remote_release_import");
 }
@@ -2810,6 +2813,11 @@ RemoteBufferHandle WorkerThread::control_remote_import(
     return endpoint_->control_remote_import(importer_worker_id, export_desc, requested_access_flags);
 }
 
+bool WorkerThread::control_import_host_fd(const HostCopySource &host) {
+    if (!endpoint_) throw std::runtime_error("control_import_host_fd: null endpoint");
+    return endpoint_->control_import_host_fd(host);
+}
+
 void WorkerThread::control_remote_release_import(const RemoteBufferHandle &handle) {
     if (!endpoint_) throw std::runtime_error("control_remote_release_import: null endpoint");
     endpoint_->control_remote_release_import(handle);
@@ -3209,6 +3217,7 @@ std::vector<uint8_t> WorkerManager::control_remote_l2_memory(
     switch (control_name) {
     case remote_l3::ControlName::ALLOC_L2_DEVICE_BUFFER:
     case remote_l3::ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
+    case remote_l3::ControlName::COPY_HOST_FD:
     case remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER:
     case remote_l3::ControlName::FREE_REMOTE_BUFFER:
     case remote_l3::ControlName::COPY_TO_REMOTE:

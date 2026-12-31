@@ -29,6 +29,9 @@ class RemoteL3Transport {
 public:
     virtual ~RemoteL3Transport() = default;
     virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
+    virtual void submit_control_import(const std::vector<uint8_t> &, const std::function<void()> &) {
+        throw std::logic_error("Host FD control requires Direct MPI");
+    }
     virtual bool try_submit_lease_frame(const std::vector<uint8_t> &frame) {
         submit_frame(frame);
         return true;
@@ -73,6 +76,12 @@ public:
 };
 
 class DeviceLeaseReplyPending : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// The receiver may still be accessing the caller's shared mapping.
+class HostCopyUnconfirmed : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
@@ -139,6 +148,7 @@ public:
     RemoteBufferHandle control_remote_import(
         int32_t importer_worker_id, const RemoteBufferExport &export_desc, uint32_t requested_access_flags
     ) override;
+    bool control_import_host_fd(const HostCopySource &host) override;
     void control_remote_release_import(const RemoteBufferHandle &handle) override;
     std::vector<uint8_t>
     control_remote_domain(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes) override;
@@ -238,7 +248,8 @@ private:
 
         std::vector<uint8_t> metadata() const;
     };
-    std::unordered_set<std::string> host_imports_;  // guarded by command_mu_, scoped to this child
+    std::unordered_set<std::string> host_imports_;         // guarded by command_mu_, scoped to this child
+    std::unordered_set<std::string> unconfirmed_imports_;  // same lock, retired by RELEASE_HOST_FD
     enum class StagePhase { IMPORT, OPEN, UPLOAD, TASK, DOWNLOAD, RELEASE, FINISHED };
     enum class StageOwnership { NONE, UNCONFIRMED, ADOPTED };
     struct HostStage {
@@ -336,7 +347,9 @@ private:
     bool try_post_pending_task();
     void try_stage_imports(StagedTask &staged);
     bool progress_staged_task(WorkerEndpointProgress &progress);
+    bool has_host_import_locked(const std::string &key) const;
     remote_l3::ControlReplyPayload run_control(
-        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, double timeout_s = -1.0
+        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, double timeout_s = -1.0,
+        const HostImport *host_import = nullptr
     );
 };

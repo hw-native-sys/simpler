@@ -1085,6 +1085,13 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
     if (pending_lease_reply_) {
         throw TaskPublicationRefused(kPendingLeaseTaskError);
     }
+    // Building the payload does not hold command_mu_. Check identities here,
+    // before either the staged or the immediate lane owns the frame.
+    for (const auto &mapping : stage.imports) {
+        if (unconfirmed_imports_.count(mapping.key)) {
+            throw TaskPublicationRefused("Host FD import unconfirmed; release the Buffer");
+        }
+    }
     if (dispatch.prepare_only) {
         if (!caps_.supports_frame_staging || staged_tasks_.size() >= caps_.max_inflight_tasks - 1) {
             throw std::runtime_error("RemoteL3Endpoint: prepared lane is occupied or unavailable");
@@ -1653,8 +1660,29 @@ bool RemoteL3Endpoint::report_submission_error(const WorkerDispatch &dispatch, c
     }
 }
 
+bool RemoteL3Endpoint::has_host_import_locked(const std::string &key) const {
+    if (host_imports_.count(key)) return true;
+    if (unconfirmed_imports_.count(key))
+        throw std::runtime_error("unconfirmed Host FD import; release the Buffer first");
+    return false;
+}
+
+bool RemoteL3Endpoint::control_import_host_fd(const HostCopySource &host) {
+    if (!caps_.local_host || caps_.kind != WorkerEndpointKind::REMOTE_L2 || !caps_.supports_host_stage_barrier)
+        throw std::invalid_argument("Host FD copy requires a local Direct MPI L2");
+    HostImport mapping{host.socket, host.fd, host_import_key(host.identity), host.size, host.access};
+    if (!host.allow_import) {
+        // Only ordinary Buffers share the endpoint's TaskArgs import cache.
+        std::lock_guard<std::mutex> lock(command_mu_);
+        return has_host_import_locked(mapping.key);
+    }
+    run_control(remote_l3::ControlName::IMPORT_HOST_FD, mapping.metadata(), -1.0, &mapping);
+    return true;
+}
+
 remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
-    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, double timeout_s
+    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, double timeout_s,
+    const HostImport *host_import
 ) {
     const auto sub_deadline =
         caps_.kind == WorkerEndpointKind::MPI_SUB ?
@@ -1676,20 +1704,26 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_
         );
     }
-    // Domain imports use the same ordered socket and acknowledgement as task
-    // imports. Strip the two process-local descriptors before encoding CONTROL.
-    const bool importing = control_name == remote_l3::ControlName::IMPORT_HOST_FD;
-    constexpr size_t key_size = 20;
-    int32_t local_fds[2]{};
-    std::string import_key;
-    if (importing) {
+    const bool cache_import = control_name == remote_l3::ControlName::IMPORT_HOST_FD;
+    const bool domain_import = cache_import && !host_import;
+    HostImport domain{};
+    if (domain_import) {
+        // Only the local domain adapter prefixes the wire metadata with its descriptor pair.
+        constexpr size_t key_size = 20;
+        int32_t local_fds[2]{};
         if (!caps_.local_host || command_bytes.size() != sizeof(local_fds) + key_size + 9)
             throw std::invalid_argument("invalid local Host FD control");
         std::memcpy(local_fds, command_bytes.data(), sizeof(local_fds));
-        import_key.assign(
+        domain.socket = local_fds[0];
+        domain.fd = local_fds[1];
+        domain.key.assign(
             command_bytes.begin() + sizeof(local_fds), command_bytes.begin() + sizeof(local_fds) + key_size
         );
-        if (host_imports_.count(import_key)) throw std::invalid_argument("duplicate Host domain import");
+        host_import = &domain;
+    }
+    if (cache_import && has_host_import_locked(host_import->key)) {
+        if (domain_import) throw std::invalid_argument("duplicate Host domain import");
+        return {};
     }
     const bool lease = control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
     const bool send_command = !pending_lease_reply_;
@@ -1700,6 +1734,11 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
     }
     uint64_t sequence = 0;
     bool wait_again = false;
+    bool published = false;
+    bool copy_outstanding = false;
+    // Reserve ownership before sending the FD. A failure after publication must
+    // not allocate in the exception handler or displace another pending key.
+    if (cache_import) unconfirmed_imports_.insert(host_import->key);
     try {
         std::vector<uint8_t> request;
         if (send_command) {
@@ -1709,7 +1748,7 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             control.control_name = control_name;
             control.control_version = 1;
             control.command_bytes.assign(
-                command_bytes.begin() + (importing ? sizeof(local_fds) : 0), command_bytes.end()
+                command_bytes.begin() + (domain_import ? 2 * sizeof(int32_t) : 0), command_bytes.end()
             );
             remote_l3::FrameHeader header;
             header.frame_type = remote_l3::FrameType::CONTROL;
@@ -1717,11 +1756,6 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             header.worker_id = caps_.worker_id;
             header.sequence = sequence;
             request = remote_l3::encode_frame(header, remote_l3::encode_control(control));
-            if (importing) {
-                // RELEASE must reach L2 even if its import acknowledgement is lost.
-                host_imports_.insert(import_key);
-                send_host_fd(local_fds[0], local_fds[1], import_key);
-            }
         } else {
             sequence = pending_lease_reply_->sequence;
         }
@@ -1730,12 +1764,19 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             command_lk.unlock();
         }
         if (send_command) {
-            if (lease) {
+            if (host_import) {
+                // The hub invokes this callback only after reserving command credit.
+                transport_->submit_control_import(request, [&] {
+                    send_host_fd(host_import->socket, host_import->fd, host_import->key);
+                    published = true;
+                });
+            } else if (lease) {
                 if (!transport_->try_submit_lease_frame(request)) {
                     throw DeviceLeaseControlNotSent("RemoteL3Endpoint: no send capacity for device lease control");
                 }
             } else {
                 transport_->submit_frame(request);
+                copy_outstanding = control_name == remote_l3::ControlName::COPY_HOST_FD;
             }
         }
         std::optional<std::vector<uint8_t>> reply_bytes =
@@ -1755,6 +1796,16 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         }
         auto decoded =
             remote_l3::decode_control_reply(reply.payload.data(), reply.payload.size(), sequence, control_name, 1);
+        // A validated error reply also means the receiver has stopped accessing the span.
+        copy_outstanding = false;
+        if (host_import) {
+            if (!decoded.error_code) {
+                if (!decoded.result_bytes.empty()) throw std::runtime_error("unexpected Host FD import reply");
+                if (cache_import) host_imports_.insert(host_import->key);
+            }
+            if (cache_import) unconfirmed_imports_.erase(host_import->key);
+            published = false;
+        }
         command_lane_.finish_reply(sequence);
         sequence = 0;
         control_active_ = false;
@@ -1774,11 +1825,15 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         if (!command_lk.owns_lock()) command_lk.lock();
         control_active_ = false;
         command_cv_.notify_all();
+        if (cache_import && !published) unconfirmed_imports_.erase(host_import->key);
         if (!wait_again) pending_lease_reply_.reset();
         if (!wait_again && sequence != 0 && command_lane_.in_flight()) {
             try {
                 command_lane_.finish_reply(sequence);
             } catch (...) {}
+        }
+        if (copy_outstanding) {
+            throw HostCopyUnconfirmed("Host copy completion unconfirmed; do not reuse storage before Worker teardown");
         }
         throw;
     }
@@ -2042,11 +2097,12 @@ std::vector<uint8_t> RemoteL3Endpoint::control_remote_domain(
         const std::string key(command_bytes.begin(), command_bytes.end());
         {
             std::lock_guard<std::mutex> lock(command_mu_);
-            if (!host_imports_.count(key)) return {};
+            if (!host_imports_.count(key) && !unconfirmed_imports_.count(key)) return {};
         }
         run_control(control_name, command_bytes);
         std::lock_guard<std::mutex> lock(command_mu_);
         host_imports_.erase(key);
+        unconfirmed_imports_.erase(key);
         return {};
     }
     return run_control(control_name, command_bytes).result_bytes;

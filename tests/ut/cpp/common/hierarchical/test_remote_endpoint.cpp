@@ -82,6 +82,10 @@ public:
     CallableKind last_callable_kind{CallableKind::PYTHON_IMPORT};
     int shutdown_calls{0};
 
+    void submit_control_import(const std::vector<uint8_t> &frame, const std::function<void()> &send_fd) override {
+        send_fd();
+        submit_frame(frame);
+    }
     void submit_frame(const std::vector<uint8_t> &frame) override {
         if (shutdown_calls != 0) throw std::runtime_error("FakeRemoteTransport: submit after shutdown");
         last_frame = frame;
@@ -623,6 +627,127 @@ TEST(RemoteEndpoint, FirstFdReceiptGatesStagingPromotionAndCancellation) {
     }
 }
 
+TEST(RemoteEndpoint, SynchronousCopySharesTaskHostImportUntilRelease) {
+    using Name = remote_l3::ControlName;
+    struct Transport final : FakeRemoteTransport {
+        std::promise<void> arrived, resume;
+        bool pause_release = false;
+        std::vector<uint8_t> wait_for_reply(remote_l3::FrameType type, uint64_t sequence, double timeout) override {
+            if (pause_release) {
+                arrived.set_value();
+                EXPECT_EQ(resume.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+            }
+            return FakeRemoteTransport::wait_for_reply(type, sequence, timeout);
+        }
+    };
+    int sockets[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets), 0);
+    auto *transport = new Transport();
+    transport->deferred = true;
+    RemoteL3Endpoint endpoint(
+        3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::REMOTE_L2, false, false, true
+    );
+    std::vector<uint8_t> storage(8);
+    TaskArgs args;
+    args.add_tensor(staged_tensor(storage), TensorArgType::INOUT, TensorTransfer::H2D);
+    RemoteTaskArgsSidecar sidecar;
+    sidecar.host_fds = {sockets[0]};
+    const auto &desc = args.tensor(0).buffer;
+    auto ensure_mapping = [&](bool allow_import = true) {
+        return endpoint.control_import_host_fd(
+            {sockets[0], sockets[0], desc.identity, desc.nbytes, desc.access, allow_import}
+        );
+    };
+    std::vector<uint8_t> key(20);
+    auto receive = [&] {
+        return recv(sockets[1], key.data(), key.size(), MSG_DONTWAIT);
+    };
+
+    // Domain windows supply a local descriptor pair. Neither FD belongs in the wire frame.
+    std::vector<uint8_t> domain;
+    append_i32(domain, sockets[0]);
+    append_i32(domain, sockets[0]);
+    domain.insert(domain.end(), 20, 0x78);
+    append_u64(domain, storage.size());
+    domain.push_back(desc.access);
+    endpoint.control_remote_domain(Name::IMPORT_HOST_FD, domain);
+    auto frame = remote_l3::decode_frame(transport->last_frame);
+    auto request = remote_l3::decode_control(frame.payload.data(), frame.payload.size());
+    EXPECT_EQ(request.command_bytes, std::vector<uint8_t>(domain.begin() + 8, domain.end()));
+    ASSERT_EQ(receive(), 20);
+    EXPECT_EQ(key, std::vector<uint8_t>(20, 0x78));
+    EXPECT_THROW(endpoint.control_remote_domain(Name::IMPORT_HOST_FD, domain), std::invalid_argument);
+    EXPECT_EQ(receive(), -1);
+    endpoint.control_remote_domain(Name::RELEASE_HOST_FD, key);
+
+    EXPECT_FALSE(ensure_mapping(false));
+    EXPECT_EQ(receive(), -1);
+    transport->next_error_code = 1;
+    EXPECT_THROW(ensure_mapping(), std::runtime_error);
+    EXPECT_EQ(receive(), 20);
+    EXPECT_FALSE(endpoint.group_host_ready(args, sidecar));
+    transport->next_error_code = 0;
+    ensure_mapping();
+    EXPECT_EQ(receive(), 20);
+    EXPECT_TRUE(endpoint.group_host_ready(args, sidecar));
+    EXPECT_TRUE(ensure_mapping(false));
+    EXPECT_TRUE(ensure_mapping());
+    EXPECT_EQ(receive(), -1);
+    EXPECT_EQ(errno, EAGAIN);
+    endpoint.control_remote_domain(remote_l3::ControlName::RELEASE_HOST_FD, key);
+    EXPECT_FALSE(endpoint.group_host_ready(args, sidecar));
+    EXPECT_FALSE(ensure_mapping(false));
+
+    transport->next_control_result_bytes = {1};
+    EXPECT_THROW(ensure_mapping(), std::runtime_error);
+    EXPECT_EQ(receive(), 20);
+    EXPECT_FALSE(endpoint.group_host_ready(args, sidecar));
+    EXPECT_THROW(ensure_mapping(), std::runtime_error);
+    EXPECT_THROW(ensure_mapping(false), std::runtime_error);
+    auto other = desc.identity;
+    ++other.buffer_id;
+    // A lost receipt belongs to one identity, not to this endpoint's other Buffers.
+    EXPECT_FALSE(endpoint.control_import_host_fd({sockets[0], sockets[0], other, desc.nbytes, desc.access, false}));
+    EXPECT_EQ(receive(), -1);
+    Ring ring;
+    ring.init(1ULL << 20);
+    const auto slot = make_slot(ring, args);
+    auto &pending = ring.slot_state(slot)->remote_sidecar;
+    pending.host_socket = sockets[0];
+    pending.host_fds = {sockets[0]};
+    WorkerDispatch dispatch{slot, 0};
+    dispatch.prepare_only = true;
+    EXPECT_THROW(endpoint.submit_progress(&ring, dispatch), TaskPublicationRefused);
+
+    // Two independent lost receipts must not overwrite each other.
+    EXPECT_THROW(
+        endpoint.control_import_host_fd({sockets[0], sockets[0], other, desc.nbytes, desc.access, true}),
+        std::runtime_error
+    );
+    auto first = key;
+    ASSERT_EQ(receive(), 20);
+    EXPECT_NE(first, key);
+    transport->next_control_result_bytes.clear();
+    transport->pause_release = true;
+    auto arrived = transport->arrived.get_future();
+    auto retiring = std::async(std::launch::async, [&] {
+        endpoint.control_remote_domain(remote_l3::ControlName::RELEASE_HOST_FD, key);
+    });
+    EXPECT_EQ(arrived.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    EXPECT_EQ(retiring.wait_for(std::chrono::milliseconds(0)), std::future_status::timeout);
+    EXPECT_THROW(endpoint.submit_progress(&ring, dispatch), TaskPublicationRefused);
+    transport->resume.set_value();
+    retiring.get();
+    transport->pause_release = false;
+    EXPECT_THROW(ensure_mapping(false), std::runtime_error);
+    endpoint.control_remote_domain(remote_l3::ControlName::RELEASE_HOST_FD, first);
+    EXPECT_FALSE(ensure_mapping(false));
+    EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::RELEASE_HOST_FD);
+    ring.shutdown();
+    close(sockets[0]);
+    close(sockets[1]);
+}
+
 TEST(RemoteEndpoint, HostFdImportRequiresAckAndReusesTheAcceptedIdentity) {
     int sockets[2];
     ASSERT_EQ(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sockets), 0);
@@ -652,6 +777,12 @@ TEST(RemoteEndpoint, HostFdImportRequiresAckAndReusesTheAcceptedIdentity) {
     );
     for (int attempt = 0; attempt < 3; ++attempt) {
         EXPECT_EQ(endpoint.group_host_ready(args, sidecar), attempt == 2);
+        if (attempt == 2) {
+            const auto &desc = args.tensor(0).buffer;
+            EXPECT_TRUE(endpoint.control_import_host_fd(
+                {sockets[0], sockets[0], desc.identity, desc.nbytes, desc.access, false}
+            ));
+        }
         transport->next_error_code = attempt == 0 ? 1 : 0;
         WorkerDispatch dispatch{slot, 0};
         dispatch.prepare_only = attempt != 0;

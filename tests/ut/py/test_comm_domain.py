@@ -312,6 +312,30 @@ def _retained(worker, members):
     return saved[0]
 
 
+@pytest.mark.parametrize("writing", [True, False])
+def test_unconfirmed_domain_copy_preserves_error_and_staging_until_close(monkeypatch, writing):
+    from _task_interface import _HostCopyUnconfirmed  # noqa: PLC0415
+
+    with _domain_worker(3) as (worker, members):
+        domain = _retained(worker, members)
+        orch = worker._orch
+        assert orch is not None
+        retained = []
+
+        def lose_reply(dst, src, **_kwargs):
+            retained.append(src if writing else dst)
+            raise _HostCopyUnconfirmed("missing copy reply")
+
+        monkeypatch.setattr(orch, "copy_to" if writing else "copy_from", lose_reply)
+        with pytest.raises(_HostCopyUnconfirmed, match="missing copy reply"):
+            if writing:
+                orch.copy_to_domain(domain, 0, b"original", buffer="payload")
+            else:
+                orch.copy_from_domain(domain, 0, 8, buffer="payload")
+        assert not retained[0].closed
+    assert retained[0].closed
+
+
 def test_local_and_global_domains_share_one_reference_sequence():
     with _domain_worker(3) as (worker, members):
         node = worker._local_domain_node_id()
