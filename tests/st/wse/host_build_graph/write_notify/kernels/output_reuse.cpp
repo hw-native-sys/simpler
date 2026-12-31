@@ -51,4 +51,14 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         // A later writer on PE 0 can reuse the source after PE 3 returns.
         previous_send = rt_submit_wse_task(1, forward, {.placement = {{6, {i == 1 ? 3u : 0u}}}}).task_id();
     }
+    if (mode == -2) {
+        // Longer receiver paths prioritize send 3 before writer 2, then send 4 before writer 5.
+        for (int i = 0; i < 4; ++i) {
+            const auto &dst = args.tensor(i < 3 ? 3 : 4).ref();
+            CoreTaskArgs read;
+            read.add_input(dst);
+            read.add_output(dst);
+            rt_submit_wse_task(1, read, {.placement = {{1}}});
+        }
+    }
 }

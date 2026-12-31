@@ -102,6 +102,7 @@ struct WseStoragePlan {
     uint32_t id, core;
     uint64_t address, bytes, offset, reserved, peak;
     uint32_t first_task, last_task;
+    uint32_t first_access, last_access;  // Host ordering of scheduled Blocks, including reordered Tasks.
     int32_t version;
     uint32_t landing;
 };

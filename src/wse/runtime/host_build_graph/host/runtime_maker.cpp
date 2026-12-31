@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <unordered_map>
@@ -501,7 +502,7 @@ bool allocate_group_slots(
     std::array<bool, WSE_GROUP_COUNT> reserved{};
     std::vector<bool> shared(plans.size());
     for (auto index : order) {
-        if (users[index].size() > 1 && (!records.tensor_waits.empty() || !records.local_order.empty()))
+        if (users[index].size() > 1 && !records.pools.empty())
             collect_group_uses(records.device_id, definitions[index], users[index], launches, uses);
         const auto &members = definitions[index].members;
         shared[index] = std::any_of(members.begin(), members.end(), [&](const auto &member) {
@@ -597,7 +598,7 @@ pack_tensor_waits(const std::vector<WseTensorWait> &waits, const std::vector<wse
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const sm_layout::SegmentOffsets &device_segments, NativeGraphHostPlan &native_plan,
-    const WseLaunchRecords &launch_records, const std::vector<WseKernelMode> &registered_modes
+    WseLaunchRecords &launch_records, const std::vector<WseKernelMode> &registered_modes
 ) {
     runtime->publish_scheduler_bootstrap(0, 0);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) return false;
@@ -640,8 +641,6 @@ bool create_scheduler_state(
     const auto &tensor_waits = launch_records.tensor_waits;
     const auto notify_offset = reserve(notifications.size() * sizeof(WseTensorNotify), alignof(WseTensorNotify));
     const auto pool_offset = reserve(launch_records.pools.size() * sizeof(WsePoolPlan), alignof(WsePoolPlan));
-    const auto storage_offset =
-        reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
     std::vector<WseGroupPlan> group_plans;
     group_plans.reserve(launch_records.groups.size());
     for (const auto &[id, members] : launch_records.groups) {
@@ -833,13 +832,20 @@ bool create_scheduler_state(
     wse::CalendarGroupUses uses;
     if (!group_plans.empty() && !allocate_group_slots(tasks, launches, launch_records, group_plans, uses)) return false;
     wse::CoreCalendar calendar;
-    if (!wse::build_core_calendar(
-            tasks, core_count, calendar, notifications, tensor_waits, uses, launch_records.local_order
-        ) ||
-        !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
-        LOG_ERROR("WSE failed to plan the Core calendar");
-        return false;
-    }
+    do {
+        if (!wse::build_core_calendar(
+                tasks, core_count, calendar, notifications, tensor_waits, uses, launch_records.local_order
+            ) ||
+            !wse::validate_core_calendar(calendar, tasks, block_plans, core_count)) {
+            LOG_ERROR("WSE failed to plan the Core calendar");
+            return false;
+        }
+        if (launch_records.pools.empty() ||
+            launch_records.layout.place(*host_sm_handle.header, launch_records, tasks, calendar))
+            break;
+    } while (true);
+    const auto storage_offset =
+        reserve(launch_records.storage.size() * sizeof(WseStoragePlan), alignof(WseStoragePlan));
     const auto packed_waits = pack_tensor_waits(tensor_waits, tasks);
     const auto tensor_waits_offset = reserve(packed_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
     const auto peers_offset =
@@ -1016,10 +1022,16 @@ int32_t commit_host_plan(
     // The copied zone carries no host address by construction: the orchestrator and
     // the ops table live on the host-side OrchContext, which never enters this image.
     std::memcpy(upload_base, static_cast<const char *>(host_arena.base()) + layout.off_copied_begin, copied_bytes);
-    const uint64_t compacted = sm_layout::compact_live_image(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base + copied_bytes
-    );
-    always_assert(compacted == image_bytes);
+    const auto compact = [&] {
+        const uint64_t compacted = sm_layout::compact_live_image(
+            static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base + copied_bytes
+        );
+        always_assert(compacted == image_bytes);
+    };
+    // Native graphs use the compacted boundary image. Managed SRAM forbids
+    // graph capture and needs the calendar to bind logical addresses first.
+    const bool managed = !plan.launches.pools.empty();
+    if (!managed) compact();
 
     const sm_layout::SegmentOffsets device_segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
     for (auto &instance : plan.native_graph.instances) {
@@ -1040,12 +1052,19 @@ int32_t commit_host_plan(
         if (recorded_graph.required_heap > UINT64_MAX - instance.heap_base) return PTO_RUNTIME_ERR_INTERNAL;
         instance.args_base = instance.heap_base + recorded_graph.required_heap;
     }
-    if (!create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, device_segments, plan.native_graph, plan.launches,
-            registered_modes
-        )) {
-        return PTO_RUNTIME_ERR_INTERNAL;
+    try {
+        if (!create_scheduler_state(
+                runtime, api, host_sm_handle, total_tasks, task_capacity, device_segments, plan.native_graph,
+                plan.launches, registered_modes
+            ))
+            return PTO_RUNTIME_ERR_INTERNAL;
+    } catch (const std::logic_error &e) {
+        if (!managed) throw;
+        std::fprintf(stderr, "WSE SRAM binding failed: %s\n", e.what());
+        return runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS);
     }
+
+    if (managed) compact();
 
     // Prepared, not published: `publish_run_image_impl` performs this write, and
     // records the BindArenaH2d segment that measures it. The pool counters travel
@@ -1247,7 +1266,7 @@ int32_t run_host_orchestration(
     }
     if (launch_state.sram.active()) {
         try {
-            launch_state.sram.finalize(orchestrator, launch_state.launches, total_tasks);
+            launch_state.sram.prepare(orchestrator, launch_state.launches, total_tasks);
         } catch (const std::exception &e) {
             std::fprintf(stderr, "WSE SRAM binding failed: %s\n", e.what());
             return runtime_status_from_error_code(SIMPLER_ERROR_INVALID_ARGS);

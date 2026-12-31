@@ -742,7 +742,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
             bool first_alias = true;
             for (uint64_t j = 0; j < descriptor->storage_count; ++j) {
                 const auto &other = storage[j];
-                if (other.core != v.core || other.last_task >= v.first_task ||
+                if (other.core != v.core || other.last_access >= v.first_access ||
                     other.offset + other.reserved <= v.offset || v.offset + v.reserved <= other.offset)
                     continue;
                 memory << (first_alias ? "" : ",") << other.id;

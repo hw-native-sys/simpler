@@ -29,14 +29,14 @@ TASK_DONE, THREAD_BEGIN = 6, 16
 
 
 def build_overlap(platform):
-    # Core 6 holds Y, U and the reverse input at 1 KiB boundaries.
+    # Y and U share one slot after the synchronous send. The reverse input stays live.
     return scenes.build_callable(
         platform,
         Path(__file__).parent / "kernels",
         "orchestration.cpp",
         [D.IN] * 3 + [D.OUT] * 4,
         [("gemm.cpp", [D.IN, D.OUT]), ("../../kernels/copy.cpp", [D.IN, D.OUT])],
-        pools=((6, 2 * 1024 + 256 + 4), (2, 4096), (36, 4096), (72, 4096)),
+        pools=((6, 1024 + 256), (2, 4096), (36, 4096), (72, 4096)),
     )
 
 
@@ -57,8 +57,10 @@ def _check_events(output):
     report = json.loads((output / "wse_sram.json").read_text())
     slots = {r["first_task"]: r for r in report["intermediates"] if r["core"] == 6}
     assert set(slots) == {stage, local, b}
-    assert all(r["reserved"] == 256 and r["peak"] == 2304 for r in slots.values())
-    assert sorted(r["offset"] for r in slots.values()) == [0, 1024, 2048]
+    assert all(r["reserved"] == 256 and r["peak"] == 1280 for r in slots.values())
+    assert slots[stage]["address"] == slots[local]["address"] != slots[b]["address"]
+    assert slots[local]["reused_from"] == [slots[stage]["storage_id"]]
+    assert slots[b]["landing"] and not slots[b]["reused_from"]
 
     _, *events = map(json.loads, (output / "wse_events.jsonl").read_text().splitlines())
 

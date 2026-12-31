@@ -21,6 +21,8 @@ struct WseLaunchRecords;
 
 namespace wse {
 struct SramView;
+struct CalendarTask;
+struct CoreCalendar;
 // A logical root is identified by a bind-local key, never by its eventual SRAM slot.
 class AutoSram {
 public:
@@ -40,7 +42,7 @@ public:
         const CoreTaskArgs &args, int32_t task, uint32_t block_id, bool sync_start, std::vector<TaskId> &deps,
         WseLaunchRecords &records
     );
-    void finalize(OrchestratorState &orch, WseLaunchRecords &records, int32_t count);
+    void prepare(OrchestratorState &orch, WseLaunchRecords &records, int32_t count);
 
 private:
     struct CoreCounters {
@@ -59,7 +61,18 @@ private:
     };
     struct Use {
         uint32_t task, block;
-        bool write;
+        bool write, read{};
+
+        template <class Visit>
+        void for_blocks(size_t count, Visit visit) const {
+            if (block != WseTensorWait::ALL_BLOCKS) return visit(block);
+            for (uint32_t b = 0; b < count; ++b)
+                visit(b);
+        }
+    };
+    struct Round {
+        std::vector<uint32_t> writers;  // Notification indices in byte order.
+        size_t users_end;
     };
     struct Root {
         uint32_t core;
@@ -72,6 +85,8 @@ private:
         uint64_t offset{};
         int32_t version{};
         bool landing{};
+        int32_t first{}, last{};
+        std::vector<Round> rounds{};
     };
     struct Access {
         uint64_t begin, end;
@@ -92,10 +107,21 @@ private:
     std::map<uint64_t, Root> roots_;
     std::map<uint64_t, std::vector<Access>> history_;
     std::vector<OrderCheck> order_checks_;
+    static void bind_rounds(Root &root, std::vector<uint64_t> &labels, uint64_t base, std::vector<uint32_t> &previous);
     void bind_counters(WseLaunchRecords &records);
     SramView resolve_pool(const simpler::hbg::Tensor &tensor) const;
     bool external_input(uint64_t start, uint64_t bytes, bool write) const;
     void track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records);
     void access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps);
+
+public:
+    // Only owned logical storage survives orchestration and resource retries.
+    struct Layout {
+        std::map<uint64_t, Root> roots;
+        bool place(
+            SharedMemoryHeader &sm, WseLaunchRecords &records, const std::vector<CalendarTask> &tasks,
+            const CoreCalendar &calendar
+        );
+    };
 };
 }  // namespace wse

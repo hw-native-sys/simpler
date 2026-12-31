@@ -19,6 +19,47 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const auto &src = args.tensor(0).ref();
     const auto &out = args.tensor(1).ref();
     const auto mode = args.scalar<unsigned>(0);
+    if (mode == 9 || mode == 10) {
+        // Both writers run on Core 2. Only the second mode waits for the reader on Core 0.
+        TaskId consumed{};
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto packet = rt_wse_tensor(0, info, DepMode::DATA_DRIVEN);
+            const auto input = src.slice(0, i * 512, (i + 1) * 512);
+            const auto output = out.slice(0, i * 512, (i + 1) * 512);
+            CoreTaskArgs send, read;
+            send.add_input(input);
+            send.add_output(packet);
+            send.add_scalar(0, 0);
+            if (i && mode == 10) send.set_dependencies(&consumed, 1);
+            rt_submit_wse_task(0, send, {.placement = {{2}}});
+            read.add_input(packet);
+            read.add_output(output);
+            consumed = rt_submit_wse_task(1, read, {.placement = {{0}}}).task_id();
+        }
+        return;
+    }
+    if (mode == 7 || mode == 8) {
+        // Only the left half has a Ready reader. The right half stays live until the writer exits.
+        const uint32_t full[]{1024};
+        const TensorCreateInfo both(full, 1, DataType::UINT8);
+        const auto packet = rt_wse_tensor(0, both, DepMode::DATA_DRIVEN);
+        const auto left = packet.slice(0, 0, 512), right = packet.slice(0, 512, 1024);
+        CoreTaskArgs publish, read, replace;
+        publish.add_input(src);
+        publish.add_output(left, right);
+        publish.add_scalar(0, 11);
+        const auto writer = rt_submit_wse_task(2, publish, {.placement = {{2}}}).task_id();
+        read.add_input(left);
+        read.add_output(out);
+        rt_submit_wse_task(1, read, {.placement = {{0}}});
+        const auto tmp = rt_wse_tensor(0, both);
+        const auto tail = tmp.slice(0, 512, 1024);
+        replace.add_input(out);
+        replace.add_output(tail);
+        if (mode == 8) replace.set_dependencies(&writer, 1);
+        rt_submit_wse_task(1, replace, {.placement = {{0}}});
+        return;
+    }
     const auto a = rt_wse_tensor(0, info);
     const auto b = rt_wse_tensor(0, info);
 
