@@ -115,8 +115,6 @@ struct GraphPlanInput {
 struct ExternalAddresses {
     uint64_t graph_storage{0};
     uint64_t graph_storage_count{0};
-    uint64_t callable_table{0};
-    uint64_t callable_count{0};
 };
 
 inline bool plan_layout(
@@ -661,8 +659,6 @@ inline bool build_tables(
     control->graph_prepare_offset = layout.graph_prepare_offset;
     control->graph_storage_address = external.graph_storage;
     control->graph_storage_count = external.graph_storage_count;
-    control->callable_addresses_address = external.callable_table;
-    control->callable_addresses_count = external.callable_count;
     control->lane_errors_offset = layout.lane_errors_offset;
     control->scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
     control->profiling_level = layout.profiling_level;

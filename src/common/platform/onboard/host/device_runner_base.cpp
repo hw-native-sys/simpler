@@ -3204,13 +3204,6 @@ void DeviceRunnerBase::print_handshake_results(const KernelArgsHelper &kernel_ar
 // Group D — chip-callable upload + per-callable_id registration
 // =============================================================================
 
-// Whether this runtime's device scheduler dispatches from resolved kernel-entry
-// addresses rather than resolving each entry out of the CoreCallable object it
-// is handed. Defined by every runtime's runtime_maker.cpp, so adding a runtime
-// cannot leave the answer implicit, and true only where a device consumer reads
-// the entry view.
-extern "C" bool runtime_uses_callable_entry_table_impl();
-
 uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *callable) {
     if (callable == nullptr) {
         return 0;
@@ -3260,26 +3253,15 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
         return it->second.chip_dev;
     }
 
-    // Sizing, before anything is allocated, so an unaddressable func_id refuses
-    // the registration rather than leaving a block behind. Each table starts on
-    // a CALLABLE_ALIGN boundary past the code, which is also the alignment the
-    // block's own base carries, so a table entry's address is the base plus a
-    // known constant on every callable.
-    //
-    // The arithmetic is 64-bit over sources the ChipCallable wire ABI caps at
-    // 32 bits: `layout.total_size` is the header plus a `storage_used` bounded
-    // by one `uint32_t` binary size plus one `uint32_t` child offset plus a
-    // CoreCallable header, the tables add at most `CHIP_MAX_FUNC_ID`
-    // eight-byte entries each, and each alignment step adds less than one line.
-    // The static_assert states that bound, so no checked addition is needed
-    // here.
+    // Only a device consumer needs a table after the aligned callable.
+    // The two 32-bit image extents and the bounded table fit in size_t.
     static_assert(sizeof(size_t) >= 8, "the chip-callable tail sizing below assumes a 64-bit size_t");
     static_assert(
         static_cast<uint64_t>(offsetof(ChipCallable, storage_)) + UINT32_MAX + UINT32_MAX +
-                CoreCallable::binary_data_offset() + 2 * CALLABLE_ALIGN + CALLABLE_MAX_BINARY_ALIGN +
-                2 * static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
+                CoreCallable::binary_data_offset() + CALLABLE_ALIGN + CALLABLE_MAX_BINARY_ALIGN +
+                static_cast<uint64_t>(CHIP_MAX_FUNC_ID) * sizeof(uint64_t) <
             static_cast<uint64_t>(SIZE_MAX),
-        "a ChipCallable plus alignment headroom and both function tables must not overflow size_t"
+        "a ChipCallable plus alignment headroom and its object table must not overflow size_t"
     );
     if (!is_valid_callable_binary_align(layout.max_code_align)) {
         LOG_ERROR("Chip callable declares unsupported code alignment=%u", layout.max_code_align);
@@ -3291,14 +3273,11 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
         LOG_ERROR("Chip callable declares func_id=%d outside [0, %d)", bad_func_id, CHIP_MAX_FUNC_ID);
         return 0;
     }
-    const bool want_entry_table = table_len != 0 && runtime_uses_callable_entry_table_impl();
     const size_t table_bytes = static_cast<size_t>(table_len) * sizeof(uint64_t);
-    const auto align_up = [](size_t bytes) {
-        return (bytes + CALLABLE_ALIGN - 1) & ~(static_cast<size_t>(CALLABLE_ALIGN) - 1);
-    };
-    const size_t object_table_off = align_up(layout.total_size);
-    const size_t entry_table_off = align_up(object_table_off + table_bytes);
-    const size_t payload_size = want_entry_table ? entry_table_off + table_bytes : object_table_off + table_bytes;
+    constexpr size_t mask = CALLABLE_ALIGN - 1;
+    const size_t object_table_off = (layout.total_size + mask) & ~mask;
+    const size_t payload_size =
+        Runtime::USES_DEVICE_CALLABLE_TABLE ? object_table_off + table_bytes : layout.total_size;
     const AlignedChipCallableAlloc alloc_plan =
         compute_aligned_chip_callable_alloc(payload_size, layout.max_code_align);
 
@@ -3308,9 +3287,13 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     // scratch fill, the patch, the table fill and the copy — allocates nothing.
     std::vector<uint8_t> scratch(payload_size);
     std::vector<uint64_t> object_table(table_len, 0);
+    std::vector<ArgsDumpSignature> dump_signatures;
+    if constexpr (!Runtime::USES_DEVICE_CALLABLE_TABLE) {
+        dump_signatures.resize(table_len);
+        for (int32_t i = 0; i < callable->child_count(); ++i)
+            dump_signatures[callable->child_func_id(i)] = ArgsDumpSignature::encode(callable->child(i));
+    }
     auto input_cache_proofs = chip_callable_input_cache_proofs(callable, table_len);
-    std::vector<uint64_t> entry_table;
-    if (want_entry_table) entry_table.assign(table_len, 0);
 
     void *gm_addr = mem_alloc_.alloc(alloc_plan.alloc_bytes);
     if (gm_addr == nullptr) {
@@ -3359,17 +3342,9 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
         return 0;
     }
 
-    // The function tables go in the alignment-padded tail of that same scratch,
-    // so the one copy below delivers them alongside the code their entries
-    // name.
-    chip_callable_fill_tables(
-        callable, layout, scratch.data(), chip_dev, table_len, object_table.data(),
-        want_entry_table ? entry_table.data() : nullptr
-    );
-    if (table_len != 0) {
+    chip_callable_fill_object_table(callable, layout, chip_dev, table_len, object_table.data());
+    if (Runtime::USES_DEVICE_CALLABLE_TABLE && table_len)
         std::memcpy(scratch.data() + object_table_off, object_table.data(), table_bytes);
-        if (want_entry_table) std::memcpy(scratch.data() + entry_table_off, entry_table.data(), table_bytes);
-    }
 
     int rc = rtMemcpy(
         reinterpret_cast<void *>(chip_dev), payload_size, scratch.data(), payload_size, RT_MEMCPY_HOST_TO_DEVICE
@@ -3407,12 +3382,10 @@ uint64_t DeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *calla
     // caller can reach a published entry whose tables are missing.
     ChipCallableBuffer retained{chip_dev, gm_addr, alloc_plan.alloc_bytes, 1};
     retained.table_len = table_len;
-    if (table_len != 0) {
-        retained.object_table_dev = chip_dev + object_table_off;
-        if (want_entry_table) retained.entry_table_dev = chip_dev + entry_table_off;
-    }
+    if (Runtime::USES_DEVICE_CALLABLE_TABLE && table_len) retained.object_table_dev = chip_dev + object_table_off;
     auto inserted = chip_callable_buffers_.emplace(layout.content_hash, std::move(retained));
     inserted.first->second.object_table = std::move(object_table);
+    inserted.first->second.dump_signatures = std::move(dump_signatures);
     inserted.first->second.input_cache_proofs = std::move(input_cache_proofs);
     published = true;
     LOG_DEBUG(
@@ -3954,10 +3927,14 @@ int DeviceRunnerBase::validate_caller_submission_args(int32_t callable_id, const
     return 0;
 }
 
-template <class RuntimeType>
-static void bind_runtime_input_cache_proofs(RuntimeType &runtime, const std::vector<CoreInputCacheProof> &proofs) {
-    if constexpr (std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph") {
-        bind_registered_input_cache_proofs(runtime, proofs);
+template <class RuntimeType, class Tables>
+static void bind_runtime_callable_tables(RuntimeType &runtime, const Tables &tables) {
+    const auto *objects = tables.object_table.empty() ? nullptr : tables.object_table.data();
+    if constexpr (RuntimeType::USES_DEVICE_CALLABLE_TABLE) {
+        runtime.set_callable_tables(objects, tables.object_table_dev, 0, tables.table_len);
+    } else {
+        runtime.set_host_callable_table(objects, tables.table_len, tables.dump_signatures.data());
+        bind_registered_input_cache_proofs(runtime, tables.input_cache_proofs);
     }
 }
 
@@ -3990,14 +3967,10 @@ int DeviceRunnerBase::bind_callable_to_runtime(
     // binds the same complete view. A callable with no children publishes no
     // table and every lookup against it reads 0.
     const ChipCallableBuffer &tables = block->second;
-    runtime.set_callable_tables(
-        tables.object_table.empty() ? nullptr : tables.object_table.data(), tables.object_table_dev,
-        tables.entry_table_dev, tables.table_len
-    );
     // Tell the AICPU which orch_so_table_ slot this run dispatches. The orch SO
     // descriptor itself was delivered at register time via RegisterCallableArgs.
     runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
-    bind_runtime_input_cache_proofs(runtime, tables.input_cache_proofs);
+    bind_runtime_callable_tables(runtime, tables);
 
     return bind_callable_to_runtime_impl(&runtime, api, args, state.host_orch_func_ptr, worker_layout_.get());
 }

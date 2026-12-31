@@ -52,6 +52,7 @@
 #include <cctype>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <utility>
@@ -59,6 +60,8 @@
 #include <vector>
 
 #include "assert_compat.h"
+#include "aicpu/args_dump_aicpu.h"
+#include "host_build_graph/host/callable_entry.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/graph_execution.h"
@@ -88,6 +91,8 @@
 #include "host_log.h"
 #include "host/raii_scope_guard.h"
 #include "host/kernel_pipeline_contract.h"
+#include "host/platform_compile_info.h"
+#include "kernel_binding.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
 #include "utils/temp_buffer_plan.h"
@@ -403,6 +408,24 @@ struct HostOrchEntryPoints {
 // many of them the recorders could not build in the block, so that this pass had to
 // copy them in. The object count is smaller than the run's Graph task count, which exceeds it
 // by the replay factor — one Graph serves every task with its key.
+// A retry obtains fresh registration and staging addresses from the slot. Keep
+// only the ranges of referenced templates, in the order of their bindings.
+struct HostPreparePlan : RetainedHostPreparePlan<RuntimeArenaLayout> {
+    struct GraphTasks {
+        size_t offset;
+        int32_t count;
+    };
+    std::vector<GraphTasks> graph_tasks;
+    uint64_t graph_binding_bytes{0};
+    uint64_t signature_count{0};
+};
+
+template <class Args>
+bool needs_dump_signature(DumpArgsLevel level, LaneMask mask, const Args &args) {
+    return !mask.is_empty() && (args.tensor_count || args.scalar_count) &&
+           dump_args_task_selected(level, args.dump_metadata.dump_arg_mask);
+}
+
 struct GraphImageUploads {
     size_t count;
     uint64_t bytes;
@@ -417,7 +440,7 @@ struct GraphImageUploads {
 // replaces each task's graph_context with an execution constructed in its own heap.
 bool bind_recorded_graphs(
     Runtime *runtime, const HostApi *api, GraphHostState &graph_state, GraphImageUploads *uploads,
-    ReadyQueuePopulations *ready_queue_populations
+    ReadyQueuePopulations *ready_queue_populations, HostPreparePlan &plan
 ) {
     *uploads = GraphImageUploads{};
     const size_t count = graph_host_upload_count(graph_state);
@@ -431,6 +454,7 @@ bool bind_recorded_graphs(
         const std::byte *copy;  // the image to copy in, or nullptr when built in place
         ReadyQueuePopulations ready_queue_populations;
         bool populations_ready{false};
+        uint32_t binding_offset{0};
     };
     std::unordered_map<uint64_t, PackedGraphImage> packed;
     // Objects the recorders built already occupy the arena's used prefix at the
@@ -514,6 +538,8 @@ bool bind_recorded_graphs(
         record_bind_phase(HostPhaseKind::BindGraphPack, pack_phase, attrs, block_bytes);
     }
 
+    plan.graph_tasks.reserve(packed.size());
+    const auto level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     for (size_t index = 0; index < count; ++index) {
         std::optional<GraphHostUpload> upload = graph_host_upload(graph_state, index);
         if (!upload.has_value() || upload->outer_slot == nullptr || upload->outer_slot->task_kind != TaskKind::GRAPH) {
@@ -568,18 +594,25 @@ bool bind_recorded_graphs(
                 LOG_ERROR("host-orch: invalid recorded Graph sub-task array");
                 return false;
             }
+            packed_graph.binding_offset = static_cast<uint32_t>(plan.graph_binding_bytes);
+            plan.graph_binding_bytes += recorded_graph->task_count * sizeof(GraphKernelBinding);
+            if (plan.graph_binding_bytes > INT32_MAX) return false;
+            const size_t offset = reinterpret_cast<const std::byte *>(tasks) - staging;
+            plan.graph_tasks.push_back({offset, recorded_graph->task_count});
             for (int32_t i = 0; i < recorded_graph->task_count; ++i) {
                 // Sizing takes the kind materialize will give this task. add_task
                 // singles out GRAPH and routes everything else by shape, and a Graph
                 // body member is never the shell, so the shape decides. Derived here
                 // the same way the device derives it, so the two cannot drift.
                 const LaneMask mask(tasks[i].active_mask);
+                if (level != DumpArgsLevel::OFF && needs_dump_signature(level, mask, tasks[i])) ++plan.signature_count;
                 packed_graph.ready_queue_populations.add_task(
                     mask, TaskAttrs(tasks[i].task_attrs), mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL
                 );
             }
             packed_graph.populations_ready = true;
         }
+        upload->outer_slot->to_payload().graph_bindings_offset = packed_graph.binding_offset;
         ready_queue_populations->add(packed_graph.ready_queue_populations);
         // The Graph is named by its position in this run's section, not by an
         // address: the bytes reach the device as the tail of each AICPU thread's
@@ -602,7 +635,71 @@ struct GraphHostStateBinding {
     OrchestratorState &orchestrator;
 };
 
-using HostPreparePlan = RetainedHostPreparePlan<RuntimeArenaLayout>;
+// The initial task records, Graph child entries and selected signatures move
+// together. Each offset is measured from the record that owns it.
+bool bind_kernel_entries(
+    const Runtime &runtime, const HostApi &api, const HostPreparePlan &plan, const sm_layout::SegmentOffsets &segments,
+    char *image
+) {
+    static_assert(CHIP_ALIGN_SIZE % alignof(GraphKernelBinding) == 0);
+    static_assert(sizeof(GraphKernelBinding) % alignof(ArgsDumpSignature) == 0);
+    const bool simulated = std::strcmp(get_platform(), "a2a3sim") == 0;
+    const auto space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
+    const auto level = static_cast<DumpArgsLevel>(runtime.dev.dump_args_level);
+    char *rows = image + segments.end;
+    char *signatures = rows + plan.graph_binding_bytes;
+    uint64_t written = 0;
+    const auto bind = [&](const int32_t *ids, LaneMask mask, const auto &args, auto &binding) {
+        if (!mask.is_valid()) return false;
+        for (int32_t role = 0; role < SUBTASK_SLOT_COUNT; ++role) {
+            if (!mask.has(static_cast<SubtaskSlot>(role))) continue;
+            const uint64_t entry = scheduler_resolve_callable_entry(runtime.get_function_bin_addr(ids[role]), space);
+            if (entry == 0) {
+                LOG_ERROR("host-orch: unresolved kernel id %d for role %d", ids[role], role);
+                return false;
+            }
+            binding.kernel_entries[role] = entry;
+        }
+        if (level != DumpArgsLevel::OFF && needs_dump_signature(level, mask, args)) {
+            if (written >= plan.signature_count) return false;
+            auto *signature = new (signatures) ArgsDumpSignature{};
+            if (!scheduler_resolve_dump_signature(runtime, space, ids, mask.raw(), *signature)) return false;
+            binding.dump_signature_offset = static_cast<uint32_t>(signatures - reinterpret_cast<char *>(&binding));
+            signatures += sizeof(ArgsDumpSignature);
+            ++written;
+        }
+        return true;
+    };
+    auto *storage = reinterpret_cast<ChipTaskStorage *>(image + segments.storage);
+    for (int32_t i = 0; i < plan.total_tasks; ++i) {
+        auto &record = storage[i];
+        auto &payload = record.payload;
+        std::fill_n(payload.kernel_entries, SUBTASK_SLOT_COUNT, uint64_t{0});
+        payload.dump_signature_offset = 0;
+        if (record.slot.task_kind == TaskKind::GRAPH) {
+            payload.graph_bindings_offset += static_cast<uint32_t>(rows - reinterpret_cast<char *>(&payload));
+            continue;
+        }
+        payload.graph_bindings_offset = 0;
+        if (!bind(record.task.kernel_id, record.slot.active_mask, payload, payload)) return false;
+    }
+    if (!plan.graph_tasks.empty()) {
+        void *staging = nullptr;
+        size_t bytes = 0;
+        api.get_graph_staging(&staging, &bytes);
+        for (const auto &group : plan.graph_tasks) {
+            if (!staging || group.offset > bytes || group.count * sizeof(GraphSubTask) > bytes - group.offset)
+                return false;
+            const auto *tasks = reinterpret_cast<const GraphSubTask *>(static_cast<char *>(staging) + group.offset);
+            for (int32_t i = 0; i < group.count; ++i) {
+                auto *row = new (rows) GraphKernelBinding{};
+                if (!bind(tasks[i].kernel_id, tasks[i].active_mask, tasks[i], *row)) return false;
+                rows += sizeof(GraphKernelBinding);
+            }
+        }
+    }
+    return written == plan.signature_count;
+}
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
     const auto &layout = plan.layout;
@@ -707,7 +804,9 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t compacted = sm_layout::compact_live_image(
         static_cast<const char *>(host_sm), task_capacity, bind_usage, heap_rebase, upload_base + copied_bytes
     );
-    always_assert(compacted == image_bytes);
+    always_assert(compacted == segments.end);
+    if (!bind_kernel_entries(*runtime, *api, plan, segments, upload_base + copied_bytes))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
 
     // Prepared, not published: `publish_run_image_impl` stages this write for
     // the launch-owned upload and records its host staging cost. The pool counters travel
@@ -930,7 +1029,7 @@ int32_t run_host_orchestration(
     // Bind Graph tasks to retained Graph addresses. The slot holds the
     // prepared source until synchronous publication consumes it.
     GraphImageUploads graph_uploads{};
-    if (!bind_recorded_graphs(runtime, api, *graph_state, &graph_uploads, &ready_queue_populations)) {
+    if (!bind_recorded_graphs(runtime, api, *graph_state, &graph_uploads, &ready_queue_populations, plan)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
@@ -992,7 +1091,22 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.tensor_pool_cursor),
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
-    const uint64_t image_bytes = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage)).end;
+    // Ordinary tasks need no side storage when dumping is disabled. The
+    // regular image and its optional tail share one aligned staging allocation.
+    const auto level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
+    if (level != DumpArgsLevel::OFF) {
+        for (int32_t id = 0; id < total_tasks; ++id) {
+            const auto &task = host_sm_handle.header->tasks.storage_at(id);
+            if (task.slot.task_kind == TaskKind::KERNEL &&
+                needs_dump_signature(level, task.slot.active_mask, task.payload))
+                ++plan.signature_count;
+        }
+    }
+    const auto segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
+    const uint64_t image_bytes = CHIP_ALIGN_UP(
+        segments.end + plan.graph_binding_bytes + plan.signature_count * sizeof(ArgsDumpSignature), CHIP_ALIGN_SIZE
+    );
+    if (image_bytes > INT32_MAX) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     runtime->dev.sm_image_bytes = image_bytes;
 
     // Orchestration determines the required span. Bind checks it against the
@@ -1193,13 +1307,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     LOG_INFO("Orchestration SO: %zu bytes uploaded", orch_so_size);
     return 0;
 }
-
-/**
- * This runtime resolves a kernel entry from the CoreCallable object the
- * dispatch path is handed, so its registration blocks carry the object table
- * alone and no resolved-entry view is built for them.
- */
-extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 
 extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *args) {
     return plan_host_staging(args).retained_bytes;
@@ -1587,11 +1694,6 @@ extern "C" int release_run_bindings_impl(Runtime *runtime, const HostApi *api) {
     runtime->clear_pending_publication();
     runtime->clear_prepared_publication();
     runtime->clear_host_args();
-    // The dispatch table is owned by bind_callable_to_runtime, which clears it
-    // before replaying the active callable's addresses. The chip-callable device
-    // buffer behind those addresses is pool-managed by DeviceRunner (keyed by
-    // content hash) and bulk-freed in DeviceRunner::finalize(), so re-running the
-    // same callable repeatedly does not re-upload.
     return 0;
 }
 

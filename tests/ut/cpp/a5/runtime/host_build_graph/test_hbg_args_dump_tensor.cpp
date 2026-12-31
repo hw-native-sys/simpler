@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 #include "scheduler/scheduler_args_dump_tensor.h"
 
 namespace {

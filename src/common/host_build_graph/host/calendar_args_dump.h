@@ -15,12 +15,13 @@
 #include <vector>
 
 #include "aicpu/args_dump_aicpu.h"
-#include "graph_image_view.h"
+#include "callable_entry.h"
+#include "host_build_graph/graph_image_view.h"
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/shared_memory.h"
 #include "image/image_pack.h"
 #include "region_plan.h"
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 
 namespace simpler::percounter {
 
@@ -30,23 +31,33 @@ struct CalendarArgsDumpPlan {
 };
 
 inline bool append_calendar_args_dump_task(
-    CalendarArgsDumpPlan &plan, DumpArgsLevel level, SchedulerArgsDumpTask &task, int32_t tensors, int32_t scalars
+    CalendarArgsDumpPlan &plan, const Runtime &runtime, SchedulerCallableAddressSpace space, DumpArgsLevel level,
+    SchedulerArgsDumpTask &task, int32_t tensors, int32_t scalars
 ) {
-    if (tensors < 0 || tensors > CORE_MAX_TENSOR_ARGS || scalars < 0 || scalars > CORE_MAX_SCALAR_ARGS ||
-        tensors + scalars > SPMD_LOCAL_CONTEXT_INDEX)
+    if (tensors < 0 || tensors > CORE_MAX_TENSOR_ARGS || scalars < 0 || scalars > CORE_MAX_SCALAR_ARGS) return false;
+    const auto mask = task.dump_metadata.dump_arg_mask;
+    if (!(tensors || scalars) || !dump_args_task_selected(level, mask)) return true;
+
+    if (!scheduler_resolve_dump_signature(runtime, space, task.kernel_id, task.active_mask, task.signature))
         return false;
-    if ((tensors != 0 || scalars != 0) && dump_args_task_selected(level, task.dump_metadata.dump_arg_mask)) {
-        task.tensor_count = static_cast<uint16_t>(tensors);
-        task.scalar_count = static_cast<uint16_t>(scalars);
-        plan.tasks.push_back(task);
+    task.tensor_count = static_cast<uint16_t>(tensors);
+    task.scalar_count = static_cast<uint16_t>(scalars);
+    task.output_tensor_mask = 0;
+    for (int32_t i = 0; i < tensors && i < task.signature.count; ++i) {
+        const auto direction = task.signature.sig(i);
+        if (direction == ArgDirection::OUT || direction == ArgDirection::INOUT)
+            task.output_tensor_mask |= UINT64_C(1) << i;
     }
+    if (level != DumpArgsLevel::FULL) task.output_tensor_mask &= mask;
+    plan.tasks.push_back(task);
     return true;
 }
 
 inline bool plan_calendar_args_dump(
     Runtime *runtime, const SharedMemoryHandle &host_sm, const void *uploaded_sm,
     const sm_layout::SegmentOffsets &segments, const std::vector<SchedulerTaskMetadata> &metadata,
-    const GraphPlanInput &graph, const GraphImageView &view, CalendarArgsDumpPlan *plan
+    const GraphPlanInput &graph, const GraphImageView &view, SchedulerCallableAddressSpace space,
+    CalendarArgsDumpPlan *plan
 ) {
     const auto level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     if (level == DumpArgsLevel::OFF) return true;
@@ -73,7 +84,9 @@ inline bool plan_calendar_args_dump(
         task.argument_region_bytes = runtime->dev.sm_image_bytes;
         if (payload.tensor_count > 0) task.tensors_address = image_address(payload.tensor_data());
         if (payload.scalar_count > 0) task.scalars_address = image_address(payload.scalar_data());
-        if (!append_calendar_args_dump_task(*plan, level, task, payload.tensor_count, payload.scalar_count))
+        if (!append_calendar_args_dump_task(
+                *plan, *runtime, space, level, task, payload.tensor_count, payload.scalar_count
+            ))
             return false;
     }
 
@@ -101,7 +114,9 @@ inline bool plan_calendar_args_dump(
             for (uint32_t role = 0; role < SUBTASK_SLOT_COUNT; ++role)
                 task.kernel_id[role] = child.kernel_id[role];
             // The materializer binds the arguments before its calendar watermark.
-            if (!append_calendar_args_dump_task(*plan, level, task, child.tensor_count, child.scalar_count))
+            if (!append_calendar_args_dump_task(
+                    *plan, *runtime, space, level, task, child.tensor_count, child.scalar_count
+                ))
                 return false;
         }
         body_base += recorded_graph.task_count;

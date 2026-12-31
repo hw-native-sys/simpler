@@ -74,6 +74,37 @@ protected:
     }
 };
 
+TEST_F(HbgGraphRecordingBoundsTest, KernelVectorsRoundEachTaskIndependently) {
+    std::array<uint32_t, 16> storage{};
+    uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
+    auto boundary = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
+    orch.begin_scope();
+    GraphTaskArgs boundary_args;
+    boundary_args.add_input(boundary);
+    const auto graph = orch.graph_begin(0x6B0D5A23, boundary_args);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary_args));
+
+    for (int words : {0, 8, 9, 48}) {
+        CoreTaskArgs args;
+        const int tensors = std::min(words, MAX_TENSOR_ARGS);
+        for (int i = 0; i < tensors; ++i)
+            args.add_input(graph.params->tensor(0).ref());
+        for (int i = tensors; i < words; ++i)
+            args.add_scalar(uint64_t{17});
+        ASSERT_TRUE(orch.submit_dummy_task(args).task_id().is_valid());
+    }
+    ASSERT_TRUE(orch.graph_end());
+    const auto images = graph_host_images(*graph_state);
+    ASSERT_EQ(images.size(), 1U);
+    const auto *recorded =
+        reinterpret_cast<const Graph *>(graph_staging.data() + images.front().object_offset + sizeof(GraphImageHeader));
+    EXPECT_EQ(recorded->kernel_argument_words, 8 + 8 + 16 + 48);
+    GraphExecutionStorageLayout layout{};
+    ASSERT_TRUE(graph_kernel_execution_layout(*recorded, &layout));
+    EXPECT_EQ(layout.fanin_offsets_offset - layout.arguments_offset, 64 + 64 + 128 + 384);
+}
+
 TEST_F(HbgGraphRecordingBoundsTest, PackedImageIsIndependentOfPreviousBufferContents) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};

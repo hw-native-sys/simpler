@@ -184,6 +184,7 @@ std::vector<std::byte> make_test_graph_image(
     recorded_graph.boundary_scalar_count = boundary_scalar_count;
     recorded_graph.tensor_arg_count = 2;
     recorded_graph.scalar_arg_count = 2;
+    recorded_graph.kernel_argument_words = 2 * 8;
     recorded_graph.off_fanin_offsets = append_section(image, fanin_offsets);
     recorded_graph.off_fanin_indices = append_section(image, fanin_indices);
     recorded_graph.off_fanout_offsets = append_section(image, fanout_offsets);
@@ -303,10 +304,7 @@ public:
         size_t execution_bytes = recorded_graph->execution_storage_bytes;
         if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
             GraphExecutionStorageLayout layout{};
-            always_assert(graph_execution_storage_layout(
-                recorded_graph->task_count, recorded_graph->tensor_arg_count, recorded_graph->scalar_arg_count,
-                recorded_graph->edge_count, &layout, argument_storage
-            ));
+            always_assert(graph_kernel_execution_layout(*recorded_graph, &layout));
             execution_bytes = layout.total_bytes;
         }
         storage_ = std::make_unique<AlignedStorage>(heap_bytes_ + execution_bytes, fill);

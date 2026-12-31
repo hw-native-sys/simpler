@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <utility>
 #include <vector>
 
@@ -57,19 +58,22 @@ struct TemplateResult {
 
 // A hit needs the current task dimensions and argument sizes. Its
 // dependency protocol has already been encoded in the selected Graph plan.
+template <typename ReadShape>
 inline TemplateResult
-build_graph_tasks(const BodyTaskShape *shapes, int32_t task_count, uint64_t worker_count, HostGraphTemplate *out) {
+build_graph_tasks(int32_t task_count, uint64_t worker_count, HostGraphTemplate *out, ReadShape read) {
     const auto fail = [](TemplateStatus status, const char *reason, int32_t index) {
         return TemplateResult{status, reason, index};
     };
-    if (!out || !shapes || task_count <= 0) return fail(TemplateStatus::MALFORMED, "empty or null body", -1);
+    if (!out || task_count <= 0) return fail(TemplateStatus::MALFORMED, "empty or null body", -1);
     if (worker_count == 0 || worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0)
         return fail(TemplateStatus::MALFORMED, "invalid worker topology", -1);
 
     HostGraphTemplate next{};
     next.tasks.resize(task_count);
     for (int32_t i = 0; i < task_count; ++i) {
-        const BodyTaskShape &shape = shapes[i];
+        BodyTaskShape shape{};
+        const auto result = read(i, shape);
+        if (result.status != TemplateStatus::OK) return result;
         // A dependency-only task publishes one completion credit on an AIV lane.
         const bool dummy = shape.active_mask == 0;
         uint8_t core_type = 1;
@@ -104,11 +108,12 @@ build_graph_tasks(const BodyTaskShape *shapes, int32_t task_count, uint64_t work
         task.may_defer = shape.may_defer;
         task.phase_anchor = shape.phase_anchor;
         task.kernel_ids = shape.kernel_ids;
+        if (!dummy) next.entry_count += subtasks;
         task.prefetch = shape.prefetch;
         if (!dummy && task.prefetch.argument_bytes) {
             const auto tensors = task.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor);
             if (tensors > MAX_TENSOR_ARGS) return fail(TemplateStatus::MALFORMED, "too many tensor arguments", i);
-            const auto bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
+            const auto bytes = calendar_argument_copy_region_bytes(task.prefetch);
             if (bytes > UINT64_MAX - next.argument_bytes)
                 return fail(TemplateStatus::MALFORMED, "argument copy size overflow", i);
             next.argument_bytes += bytes;
@@ -148,10 +153,13 @@ inline TemplateResult build_graph_template(
     const BodyTaskShape *shapes, int32_t task_count, const int32_t *fanin_offsets, const int32_t *fanin_indices,
     int32_t edge_count, uint64_t worker_count, HostGraphTemplate *out
 ) {
-    if (!out || !fanin_offsets || edge_count < 0 || (edge_count && !fanin_indices))
+    if (!out || !shapes || !fanin_offsets || edge_count < 0 || (edge_count && !fanin_indices))
         return {TemplateStatus::MALFORMED, "empty or null body", -1};
     HostGraphTemplate body;
-    const auto tasks = build_graph_tasks(shapes, task_count, worker_count, &body);
+    const auto tasks = build_graph_tasks(task_count, worker_count, &body, [&](int32_t i, BodyTaskShape &shape) {
+        shape = shapes[i];
+        return TemplateResult{};
+    });
     if (tasks.status != TemplateStatus::OK) return tasks;
     body.fanin_offsets.assign(fanin_offsets, fanin_offsets + task_count + 1);
     if (edge_count) body.fanin_indices.assign(fanin_indices, fanin_indices + edge_count);
@@ -160,18 +168,26 @@ inline TemplateResult build_graph_template(
     return result;
 }
 
+// Validate the entire array against both the Graph and the enclosing section.
+// The section can be unaligned. Copy each record into a local before using it.
+inline const std::byte *graph_subtask_bytes(const GraphImageView &view, const GraphImageValue &object) {
+    const auto &graph = object.graph;
+    if (graph.task_count <= 0 || graph.task_count > SUB_TASK_MAX_NUM) return nullptr;
+    static_assert(SUB_TASK_MAX_NUM <= UINT32_MAX / sizeof(GraphSubTask));
+    const uint32_t bytes = graph.task_count * sizeof(GraphSubTask);
+    uint32_t offset = 0;
+    if (!object.absolute(view, graph.off_sub_tasks, bytes, &offset)) return nullptr;
+    return view.section + offset;
+}
+
 inline TemplateResult read_graph_tasks(
     const GraphImageView &view, const GraphImageValue &object, uint64_t worker_count, HostGraphTemplate *out
 ) {
     const Graph &recorded_graph = object.graph;
     GraphExecutionStorageLayout layout{};
-    if (!graph_execution_storage_layout(
-            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
-        ))
+    if (!graph_kernel_execution_layout(recorded_graph, &layout))
         return TemplateResult{TemplateStatus::MALFORMED, "the Graph's counts are out of range", -1};
 
-    const size_t n = static_cast<size_t>(recorded_graph.task_count);
     if (recorded_graph.tensor_arg_count > 0) {
         const auto bytes = static_cast<uint64_t>(recorded_graph.tensor_arg_count) * sizeof(simpler::hbg::TensorData);
         uint32_t absolute = 0;
@@ -179,15 +195,13 @@ inline TemplateResult read_graph_tasks(
             !object.absolute(view, recorded_graph.off_tensors, static_cast<uint32_t>(bytes), &absolute))
             return TemplateResult{TemplateStatus::MALFORMED, "the body tensor array is out of range", -1};
     }
-    std::vector<BodyTaskShape> shapes(n);
-    for (int32_t i = 0; i < recorded_graph.task_count; ++i) {
+    const auto *subtasks = graph_subtask_bytes(view, object);
+    if (!subtasks) return TemplateResult{TemplateStatus::MALFORMED, "the body task array is out of range", -1};
+    KernelArgumentPool arguments{static_cast<uint64_t>(recorded_graph.kernel_argument_words)};
+    const auto read = [&](int32_t i, BodyTaskShape &shape) {
         GraphSubTask source{};
-        if (!graph_image_load_element<GraphSubTask>(
-                view, object, recorded_graph.off_sub_tasks, recorded_graph.task_count, i, &source
-            ))
-            return TemplateResult{TemplateStatus::MALFORMED, "a body task does not decode", i};
+        std::memcpy(&source, subtasks + i * sizeof(source), sizeof(source));
         const TaskAttrs attrs(source.task_attrs);
-        auto &shape = shapes[static_cast<size_t>(i)];
         shape = BodyTaskShape{source.active_mask.raw(), attrs.requires_sync_start(),    attrs.has_predicate(),
                               source.logical_block_num, source.total_required_subtasks, {},
                               attrs.timing_slot()};
@@ -198,15 +212,17 @@ inline TemplateResult read_graph_tasks(
             source.tensor_offset > recorded_graph.tensor_arg_count ||
             source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset)
             return TemplateResult{TemplateStatus::MALFORMED, "a body task has invalid argument spans", i};
-        const size_t arguments_offset =
-            layout.arguments_offset + static_cast<size_t>(i) * GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t);
         const size_t tensor_offset =
             layout.tensors_offset + static_cast<size_t>(source.tensor_offset) * sizeof(simpler::hbg::Tensor);
-        const size_t distance = source.tensor_count == 0 ? 0 : arguments_offset - tensor_offset;
+        const size_t argument_offset = layout.arguments_offset + arguments.used * sizeof(uint64_t);
+        const size_t distance = source.tensor_count == 0 ? 0 : argument_offset - tensor_offset;
         if (distance > UINT32_MAX)
             return TemplateResult{TemplateStatus::MALFORMED, "a body task's argument span is too large", i};
         shape.prefetch =
             calendar_argument_prefetch(source.tensor_count, source.scalar_count, static_cast<uint32_t>(distance));
+        if (!arguments.reserve(source.tensor_count, source.scalar_count) ||
+            (i + 1 == recorded_graph.task_count && !arguments.full()))
+            return TemplateResult{TemplateStatus::MALFORMED, "the Graph's argument pool size is inconsistent", i};
         std::copy_n(source.kernel_id, shape.kernel_ids.size(), shape.kernel_ids.begin());
         if (source.predicate_slot != 0) {
             if (source.predicate_slot > recorded_graph.predicate_count)
@@ -218,8 +234,9 @@ inline TemplateResult read_graph_tasks(
                 ))
                 return TemplateResult{TemplateStatus::MALFORMED, "a body predicate does not decode", i};
         }
-    }
-    return build_graph_tasks(shapes.data(), recorded_graph.task_count, worker_count, out);
+        return TemplateResult{};
+    };
+    return build_graph_tasks(recorded_graph.task_count, worker_count, out, read);
 }
 
 inline TemplateResult

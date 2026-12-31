@@ -31,6 +31,7 @@
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
+#include "kernel_binding.h"
 #include "runtime.h"
 #include "spin_hint.h"
 
@@ -377,15 +378,8 @@ int32_t SchedulerContext::handle_timeout_exit(
                 [this, &tracker](int32_t index) {
                     return core_exec_states_[tracker.core_ids()[index]].running_slot_state;
                 },
-                [this, thread_idx](const ChipTaskSlotState &slot_state) {
-                    dump_args_for_task<SUBTASK_SLOT_COUNT>(
-                        thread_idx, slot_state.to_descriptor(), slot_state.to_payload(), slot_state.active_mask,
-                        ArgsDumpStage::AFTER_COMPLETION,
-                        [this](int32_t func_id) {
-                            return get_function_bin_addr(func_id);
-                        },
-                        &slot_state.to_payload().dump_metadata
-                    );
+                [thread_idx](const ChipTaskSlotState &slot_state) {
+                    dump_task_arguments(thread_idx, slot_state, ArgsDumpStage::AFTER_COMPLETION);
                 }
             );
         }
@@ -1058,9 +1052,6 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
         }
     }
 
-    func_id_to_addr_ = reinterpret_cast<uint64_t *>(runtime->dev.callable_table_addr_);
-    func_id_to_addr_count_ = runtime->dev.callable_table_len_;
-
     publish_all_retirement_cores(runtime);
     return 0;
 }
@@ -1118,8 +1109,6 @@ void SchedulerContext::deinit() {
     regs_ = 0;
     sched_ = nullptr;
     rt_ = nullptr;
-    func_id_to_addr_ = nullptr;
-    func_id_to_addr_count_ = 0;
 }
 
 void SchedulerContext::bind_runtime(RuntimeContext *rt) {

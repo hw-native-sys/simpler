@@ -206,7 +206,10 @@ struct Graph {
     uint32_t off_scalars;
     uint32_t off_scalar_inheritance;
     uint32_t off_predicates;
+    // Aligned Tensor pointer and Scalar spans in one materialized invocation.
+    int32_t kernel_argument_words;
 };
+static_assert(sizeof(Graph) == 104);
 
 static_assert(std::is_trivially_copyable_v<GraphScalarInheritance>);
 static_assert(std::is_standard_layout_v<GraphScalarInheritance>);

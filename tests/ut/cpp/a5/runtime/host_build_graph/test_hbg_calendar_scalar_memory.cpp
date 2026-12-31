@@ -276,9 +276,7 @@ TEST(PercounterScalarMemory, IdlePollPrecedesLocalRetirementAndObservesExit) {
         cfg.task_event_capacity = events.size();
         cfg.profile_level = 3;
 
-        DispatchPayload payload{};
-        payload.args[0] = reinterpret_cast<uint64_t>(&cfg);
-        payload.args[1] = queues.addr();
+        alignas(64) uint64_t arguments[]{reinterpret_cast<uint64_t>(&cfg), queues.addr()};
         const PercounterKernelFunc send = [](int64_t *args) {
             auto &lane = *reinterpret_cast<LaneConfig *>(args[0]);
             *lane.async_entries = {(uint64_t{4} << 32) | 1, static_cast<uint64_t>(args[1]),    1,
@@ -289,7 +287,7 @@ TEST(PercounterScalarMemory, IdlePollPrecedesLocalRetirementAndObservesExit) {
         program.row.block_count = 1;
         program.row.dispatch_and_barriers = offsetof(Program, dispatch);
         program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(send);
-        program.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(arguments);
         program.dispatch.done_add_cmd = percounter_soc_sram_add_address(counter.completion_notify_address);
         program.dispatch.extra_offset = offsetof(Program, extra);
         program.extra.may_defer = CALENDAR_MAY_DEFER | CALENDAR_MAY_DEFER_EXCLUSIVE_URMA_ROW;

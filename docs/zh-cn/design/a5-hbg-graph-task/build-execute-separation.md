@@ -329,9 +329,9 @@ percounter 的实现位于 `src/a5/runtime/percounter/host/region_plan.h::build_
 
 沿用 `scheduler_prepare_host_calls()` 和既有 metadata/H2D/launch 发布链。函数入口使用注册时的 resolved entry，不能把 CoreCallable 对象地址当函数地址。固定字段只检查一次；执行者仍需通过正确的接收协议读取它们。
 
-入口解析限定在 A5 HBG 的 Host Call 准备路径，复用原四参数 `set_callable_tables()` 提供的对象地址表。
-A5 真机按注册器的既有布局取 `CoreCallable::binary_data_offset()` 对应的代码地址，不解引用设备对象；
-A5 模拟器读取 Host 对象中的 `resolved_addr()`。A2/A3、TMR 和公共 Runtime 的绑定接口保持原样。
+HBG 的 Host 通过 `set_host_callable_table()` 绑定本次注册的对象地址，每次绑定都重新解析入口。
+真机按 `CoreCallable::binary_data_offset()` 计算代码地址，模拟器读取 Host 对象中的 `resolved_addr()`。
+设备只接收与本次任务关联的入口。开启参数转储时，Host 为选中的任务提供签名。TMR 仍使用独立的设备对象表。
 
 静态字段前移和取消 cache 维护必须分开论证。既有 [Binding 发布调查](../../investigations/2026-11-a5-prepared-binding-publication.md) 没有建立“Host 初始化后可省掉 Binding 接收”的依据；本方案保留所需 Binding 定向观察，并为其可写字段规定唯一 writer。不能仅因移除重复 Device store，就顺带删除保护其他字段可见性的 DCCI/DSB。
 

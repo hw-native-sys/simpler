@@ -385,6 +385,13 @@ struct TaskPayload {
     // record that travels with the pools. Its distance from this slot is unbounded.
     const TaskPayload *image_arguments{nullptr};
 
+    // The A2/A3 scheduler reads entries resolved at bind time. Nonzero offsets
+    // name Graph child bindings or a selected dump signature relative to this
+    // payload in the launch image. The fields occupy the rest of line zero.
+    uint64_t kernel_entries[SUBTASK_SLOT_COUNT]{};
+    uint32_t graph_bindings_offset{0};
+    uint32_t dump_signature_offset{0};
+
     // === Cache line 1 — early-dispatch metadata (AICPU-side only) ===
     // Ordered by descending alignment (8B mask, 4B fanin, then 2B/1B counters and
     // flags) so the block packs with no internal padding. On its own line rather
@@ -563,8 +570,8 @@ struct TaskPayload {
 // second, and the AICPU-only predicate + dump metadata own the third.
 static_assert(offsetof(TaskPayload, tensors) == 12, "region deltas must follow the three counts");
 static_assert(
-    offsetof(TaskPayload, fanin) + sizeof(simpler::hbg::SelfRelativePtr<int32_t>) <= 64,
-    "counts + region deltas must fit the first cache line"
+    offsetof(TaskPayload, dump_signature_offset) + sizeof(uint32_t) <= 64,
+    "argument regions and bound entries must fit the first cache line"
 );
 static_assert(
     offsetof(TaskPayload, staged_core_mask) == 64,

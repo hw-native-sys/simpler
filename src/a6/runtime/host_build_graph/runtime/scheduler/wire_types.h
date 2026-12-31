@@ -239,8 +239,6 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error;
     uint64_t graph_storage_address;
     uint64_t graph_storage_count;
-    uint64_t callable_addresses_address;
-    uint64_t callable_addresses_count;
     uint64_t calendar_offset;
     uint64_t args_dump_offset;
     uint64_t image_bytes;

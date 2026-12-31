@@ -701,8 +701,12 @@ The recorder constructs the sub-tasks, their dependency rows and the packed argu
 layout before publishing the Graph. A2/A3 and A5 consume that topology directly.
 Their image readers check the frame and bound reads to the selected image.
 Each invocation binds the recorded tensor and scalar references to its own boundary
-arguments and checks its execution storage. A5 Calendar also resolves the callable's
-registered kernels and checks the task shapes supported by its scheduler.
+arguments and checks its execution storage. At bind time the Host resolves
+kernel IDs against the current registration. A2/A3 share the resulting child
+entries across invocations of the same template in one launch. A5 binds
+entries to the launch template and checks the task shapes supported by
+Calendar. Reusing a recorded Graph does not preserve kernel addresses from
+an earlier bind.
 
 There is no cache schema version. The cache is per run and starts empty, so a
 persistent-format version would currently have no effect.
@@ -729,21 +733,26 @@ device materialization reads the boundary from it directly.
 
 Sub-tasks consume no task-table slots. One execution storage range holds their
 descriptors, payloads, slot state, argument pools, fanin rows and completion states:
-`[GraphExecution][ChipTaskStorage...][tensor pool][scalar pool][fanin rows][fanin indices][task_states]`.
+`[GraphExecution][ChipTaskStorage...][tensor pool][argument pool][fanin rows][fanin indices][task_states]`.
 The state array is last because a byte needs no alignment, so appending it moves no other
 region. A2/A3 places this storage in the shell's heap block, after `required_heap`
 bytes of packed outputs. A5 Calendar uses a separate address in the shell for
 execution storage and gives each serial Graph the same packed output address.
 
-A sub-task's payload holds no argument array of its own — it names each region by
-a delta, like any other payload. Its pools are the tensor and scalar regions of the
-execution storage, sized by the Graph's `tensor_arg_count` / `scalar_arg_count` and
-indexed by the task's own `tensor_offset` / `scalar_offset`, so its arguments occupy the
-same span in the pool as in the Graph's arg table. The payload still carries no
-fanin region: sub-task dependencies come from the fanin CSR, so such a task's
-`fanin_count` stays 0 and its fanin delta unbound. That CSR is the execution's own
-private copy of the recorded Graph's fanin CSR. The materializer copies `task_count + 1` row offsets and `edge_count` indices from its launch arguments
-into the two regions after the scalar pool so other threads can read them.
+Each invocation has independent pools. A sub-task uses `tensor_offset` to
+locate its descriptors. The argument layout depends on the scheduler.
+
+- A2/A3 allocates `scalar_arg_count` words and uses each task's `scalar_offset`.
+- A5 Calendar reserves `kernel_argument_words` words. Each child gets a
+  64-byte-aligned vector of Tensor descriptor addresses followed by Scalar
+  values, with a minimum of one line. A child with one Tensor and no Scalars
+  still consumes 64 bytes. The materializer advances by each aligned span and
+  binds the payload's Scalar reference to the tail of the same vector.
+  The recorded `scalar_offset` indexes the constants and inheritance records.
+
+The materializer copies the Graph's fanin CSR into the two regions following
+the argument pool. Other threads use that invocation's private copy. A child
+keeps `fanin_count` at zero and leaves its fanin delta unbound.
 
 The Host computes the execution-storage size before allocating it. It records
 the Graph image's position in the run's section as the outer

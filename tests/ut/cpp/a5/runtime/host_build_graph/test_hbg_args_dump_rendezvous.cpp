@@ -13,7 +13,7 @@
 
 #include <array>
 
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 
 namespace {
 SchedulerArgsDumpAck sealed(const SchedulerArgsDumpTask &task, ArgsDumpStage stage) {

@@ -26,7 +26,6 @@
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
 #include "common/memory_barrier.h"
-#include "dispatch_payload.h"
 #include "runtime.h"
 #include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
@@ -213,12 +212,12 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
     }
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    alignas(64) uint64_t execution_count{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
     calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
-    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&execution_count);
     calendar.dispatch.extra_offset = offsetof(Calendar, extra);
 
     auto runtime = std::make_unique<Runtime>();
@@ -253,7 +252,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
             std::_Exit(21);
         if (assigned && !wait_until(
                             [&] {
-                                return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                                return __atomic_load_n(&execution_count, __ATOMIC_ACQUIRE) == 1;
                             },
                             std::chrono::seconds(2)
                         ))
@@ -274,7 +273,7 @@ void check_calendar_worker(int worker_id, CoreType type, bool assigned, bool exi
         worker_report.retired_lifecycle != (2U | AICORE_LIFECYCLE_EXIT_BIT))
         std::_Exit(24);
     const bool executed = assigned && !exit_before_admission;
-    if (control.lane_error != 0 || arguments.args[0] != static_cast<uint64_t>(executed) ||
+    if (control.lane_error != 0 || execution_count != static_cast<uint64_t>(executed) ||
         (ssbuf_lookups > 0) != executed)
         std::_Exit(25);
     std::_Exit(0);
@@ -316,12 +315,12 @@ void check_calendar_handshake_exit(
     }
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    alignas(64) uint64_t execution_count{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
     calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
-    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&execution_count);
     calendar.dispatch.extra_offset = offsetof(Calendar, extra);
 
     auto runtime = std::make_unique<Runtime>();
@@ -386,7 +385,7 @@ void check_calendar_handshake_exit(
         std::_Exit(36);
     if (assigned && !wait_until(
                         [&] {
-                            return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                            return __atomic_load_n(&execution_count, __ATOMIC_ACQUIRE) == 1;
                         },
                         std::chrono::seconds(2)
                     ))
@@ -436,12 +435,12 @@ void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_
     calendar.lanes[worker_id].business_end = 1;
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    alignas(64) uint64_t execution_count{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
     calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
-    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&execution_count);
     calendar.dispatch.extra_offset = offsetof(Calendar, extra);
 
     auto runtime = std::make_unique<Runtime>();
@@ -458,7 +457,7 @@ void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_
     worker_report.retired_lifecycle = kExitSignal;
 
     for (int round = 0; round < 2; ++round) {
-        __atomic_store_n(&arguments.args[0], INT64_C(0), __ATOMIC_RELEASE);
+        __atomic_store_n(&execution_count, INT64_C(0), __ATOMIC_RELEASE);
         control.lane_error = 0;
         write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
         std::memset(&gate, 0, sizeof(gate));
@@ -498,7 +497,7 @@ void check_replay_and_release_wait(int worker_id, CoreType type, bool pre_start_
                 std::_Exit(46 + round);
             if (!wait_until(
                     [&] {
-                        return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                        return __atomic_load_n(&execution_count, __ATOMIC_ACQUIRE) == 1;
                     },
                     std::chrono::seconds(2)
                 ))
@@ -589,12 +588,12 @@ void check_calendar_oneshot_exit(int worker_id, CoreType type, bool assigned) {
     }
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    alignas(64) uint64_t execution_count{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
     calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
-    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&execution_count);
     calendar.dispatch.extra_offset = offsetof(Calendar, extra);
 
     auto runtime = std::make_unique<Runtime>();
@@ -657,7 +656,7 @@ void check_calendar_oneshot_exit(int worker_id, CoreType type, bool assigned) {
             worker_report.aicore_done != 0U || worker_report.aicpu_ready != 0U)
             std::_Exit(45);
         if ((__atomic_load_n(&lifecycle, __ATOMIC_ACQUIRE) & AICORE_LIFECYCLE_EXIT_BIT) != 0U) std::_Exit(46);
-        if (__atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) != static_cast<uint64_t>(assigned ? replay + 1 : 0))
+        if (__atomic_load_n(&execution_count, __ATOMIC_ACQUIRE) != static_cast<uint64_t>(assigned ? replay + 1 : 0))
             std::_Exit(47);
     }
     std::_Exit(0);
@@ -695,12 +694,12 @@ void check_monotonic_replay_without_gate_clear(int worker_id, CoreType type) {
     calendar.lanes[worker_id].business_end = 1;
     calendar.row.dispatch_and_barriers = offsetof(Calendar, dispatch);
     calendar.row.block_count = 1;
-    DispatchPayload arguments{};
+    alignas(64) uint64_t execution_count{};
     auto kernel = +[](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
     };
     calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
-    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&execution_count);
     calendar.dispatch.extra_offset = offsetof(Calendar, extra);
 
     auto runtime = std::make_unique<Runtime>();
@@ -718,7 +717,7 @@ void check_monotonic_replay_without_gate_clear(int worker_id, CoreType type) {
     for (int round = 0; round < 2; ++round) {
         const uint32_t start_word = static_cast<uint32_t>(2 * (round + 1));
         const uint32_t exit_signal = start_word | AICORE_LIFECYCLE_EXIT_BIT;
-        __atomic_store_n(&arguments.args[0], INT64_C(0), __ATOMIC_RELEASE);
+        __atomic_store_n(&execution_count, INT64_C(0), __ATOMIC_RELEASE);
         control.lane_error = 0;
         write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
 
@@ -740,7 +739,7 @@ void check_monotonic_replay_without_gate_clear(int worker_id, CoreType type) {
         publish_aicore_lifecycle_word(&lifecycle, start_word);
         if (!wait_until(
                 [&] {
-                    return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                    return __atomic_load_n(&execution_count, __ATOMIC_ACQUIRE) == 1;
                 },
                 std::chrono::seconds(2)
             ))

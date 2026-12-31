@@ -43,6 +43,10 @@
 namespace {
 using namespace simpler::percounter;
 
+struct alignas(64) TestKernelArgs {
+    uint64_t args[5];
+};
+
 bool execute_profiled_lane(const LaneConfig &cfg, const uint8_t *image, size_t bytes, const CalendarLane &lane) {
     CalendarSyncState boundaries{};
     return percounter_calendar_execute_lane<true, true>(cfg, image, bytes, lane, boundaries);
@@ -267,7 +271,9 @@ TEST(CalendarSdma, SiblingLanesRegisterIndependentPostRecordsAndRetainFirstError
     void *image = storage.data();
     auto storage_size = storage.size();
     ASSERT_NE(std::align(alignof(PercounterControl), layout.total_size, image, storage_size), nullptr);
-    ASSERT_TRUE(build_tables({}, layout, image, {}, {}));
+    ASSERT_TRUE(build_tables({}, layout, image, {}, {}, [](int32_t) {
+        return 0;
+    }));
     auto *control = region_at<PercounterControl>(image, layout.control_offset);
     control->cluster_count = cluster_count;
     const auto init_lane = [&](uint32_t lane) {
@@ -496,7 +502,9 @@ TEST_F(CalendarDeferTest, BitmapAndListUseDisjointSlotsAcrossFreshPublications) 
     };
 
     for (int replay = 0; replay < 2; ++replay) {
-        ASSERT_TRUE(build_tables({}, plan, base, {}, {}));
+        ASSERT_TRUE(build_tables({}, plan, base, {}, {}, [](int32_t) {
+            return 0;
+        }));
         ASSERT_EQ(run->async_list_cursor, 0U);
         ASSERT_EQ(run->async_slot_rows, 0U);
         for (auto id : layout.kernel_tasks) {
@@ -789,7 +797,7 @@ struct CalendarIdleLaneTest : CalendarUrmaPollTest {
         CalendarExecutionExtra extra[2];
         CalendarWait exit;
     } program{};
-    DispatchPayload args{};
+    TestKernelArgs args{};
     alignas(32) uint32_t computed{0};
     PercounterCounter counters[2]{};
 
@@ -2065,7 +2073,7 @@ TEST_F(CalendarDeferTest, PacketGraphReadsLaneDescriptorsFromSourceAndExecutesIn
     image.rows[0] = {0, 1, 0, 0, 0, CALENDAR_EXEC_SYNC_ALL};
     image.rows[1] = {offsetof(Execution, replicas), 0, 0, 1, 0, 0};
     image.diagnostics[1].sample_offset = offsetof(Sample, timing);
-    DispatchPayload args{};
+    TestKernelArgs args{};
     const PercounterKernelFunc increment = [](int64_t *words) {
         ++words[0];
     };
@@ -2176,7 +2184,7 @@ TEST_F(CalendarDeferTest, SyncAllPublishesOnlyAfterDeferredCompletion) {
         *reinterpret_cast<int64_t *>(args[0]) = 23;
     };
     int64_t output = 17;
-    DispatchPayload args{};
+    TestKernelArgs args{};
     args.args[0] = reinterpret_cast<int64_t>(&output);
     program.dispatch = {
         reinterpret_cast<uint64_t>(overwrite), reinterpret_cast<uint64_t>(&args), 0, 0, offsetof(Program, extra)
@@ -2242,7 +2250,7 @@ TEST_F(CalendarDeferTest, PacedWaitSeparatesExitCancellationFromInvalidMetadata)
         CalendarWait waits[2];
         CalendarExecutionExtra extra;
     } program{};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *args) {
         ++args[0];
     };
@@ -2388,7 +2396,7 @@ TEST_F(CalendarDeferTest, KernelValidationStopsTheLaneBeforeCompletionAndTheCons
     const PercounterKernelFunc consume = [](int64_t *args) {
         ++args[4];
     };
-    DispatchPayload payload{};
+    TestKernelArgs payload{};
     for (uint32_t i = 0; i < 2; ++i) {
         auto &dispatch = program.dispatches[i];
         program.rows[i].dispatch_and_barriers = offsetof(Program, dispatches) + i * sizeof(CalendarDispatch);
@@ -2473,7 +2481,7 @@ TEST_F(CalendarDeferTest, PlainRowWaitsForTheCounterSelectedByItsInlineHint) {
         CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
         CalendarWait external;
     } program{};
-    DispatchPayload args{};
+    TestKernelArgs args{};
     const PercounterKernelFunc increment = [](int64_t *args) {
         ++args[0];
     };
@@ -2527,7 +2535,7 @@ TEST_F(CalendarDeferTest, SharedPredicateRetiresEveryRoleOnRunAndSkip) {
     program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
     program.extra.shared_predicate = 1;
 
-    DispatchPayload args{};
+    TestKernelArgs args{};
     const PercounterKernelFunc increment = [](int64_t *arguments) {
         ++arguments[0];
     };
@@ -2645,7 +2653,7 @@ TEST_F(CalendarDeferTest, SharedPredicateFollowerWakesOnPublishedPassAndFail) {
     program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
     program.extra.shared_predicate = 1;
 
-    DispatchPayload args{};
+    TestKernelArgs args{};
     const PercounterKernelFunc increment = [](int64_t *arguments) {
         ++arguments[0];
     };
@@ -2716,7 +2724,7 @@ TEST_F(CalendarDeferTest, SharedPredicateDownstreamWaitsForLastParticipantOnRunA
     program.producer_extra.shared_predicate = 1;
     program.consumer_extra.task_id = 0;
 
-    DispatchPayload producer_args{}, consumer_args{};
+    TestKernelArgs producer_args{}, consumer_args{};
     const PercounterKernelFunc increment = [](int64_t *arguments) {
         ++arguments[0];
     };
@@ -3004,14 +3012,14 @@ TEST_F(CalendarDeferTest, SharedPredicateHostImageEmitsFlagAndExecutesAlignedOut
     SchedulerDispatchPredicate pred0 = make_gt_zero_predicate(gate0);
     SchedulerDispatchPredicate pred1 = make_gt_zero_predicate(gate1);
     SchedulerDispatchPredicate pred2 = make_gt_zero_predicate(gate2);
-    DispatchPayload payload0{}, payload1{}, payload2{};
+    TestKernelArgs payload0{}, payload1{}, payload2{};
     const PercounterKernelFunc count_launch = [](int64_t *arguments) {
         __atomic_fetch_add(&arguments[0], INT64_C(1), __ATOMIC_ACQ_REL);
     };
     const std::array<uint64_t, 3> preds{
         reinterpret_cast<uint64_t>(&pred0), reinterpret_cast<uint64_t>(&pred1), reinterpret_cast<uint64_t>(&pred2)
     };
-    const std::array<DispatchPayload *, 3> payloads{&payload0, &payload1, &payload2};
+    const std::array<TestKernelArgs *, 3> payloads{&payload0, &payload1, &payload2};
     for (uint32_t t = 0; t < 3; ++t) {
         tables.counters[t].predicate_address = preds[t];
         tables.counters[t].arguments_address = reinterpret_cast<uint64_t>(payloads[t]);
@@ -3160,13 +3168,13 @@ TEST_F(CalendarDeferTest, SharedPredicateGraphInstancesIsolateAndReplaySnapshot)
     alignas(32) int32_t gate1 = 0;
     SchedulerDispatchPredicate pred0 = make_gt_zero_predicate(gate0);
     SchedulerDispatchPredicate pred1 = make_gt_zero_predicate(gate1);
-    DispatchPayload payload0{}, payload0_cons{}, payload1{}, payload1_cons{};
+    TestKernelArgs payload0{}, payload0_cons{}, payload1{}, payload1_cons{};
     const PercounterKernelFunc count_launch = [](int64_t *arguments) {
         __atomic_fetch_add(&arguments[0], INT64_C(1), __ATOMIC_ACQ_REL);
     };
     uint32_t cursor = 0;
     const auto write_body = [&](uint32_t rank, uint32_t start, SchedulerDispatchPredicate &predicate,
-                                DispatchPayload &mix, DispatchPayload &consumer) {
+                                TestKernelArgs &mix, TestKernelArgs &consumer) {
         ASSERT_TRUE(relocate_calendar_completion(
             exec_header, tables.counters.data(), tables.counters.size(), 0, cursor, rank, rank + 1
         ));
@@ -3327,7 +3335,7 @@ TEST_F(CalendarDeferTest, SuccessorHintsPreserveContinuousLaneOrderAcrossSyncAll
         CalendarExecutionExtra extra;
         CalendarWait boundary_wait;
     } program{};
-    DispatchPayload args{};
+    TestKernelArgs args{};
     const PercounterKernelFunc first = [](int64_t *args) {
         args[0] = args[0] * 10 + 1;
     };
@@ -3381,7 +3389,7 @@ TEST_F(CalendarDeferTest, PlainMixUsesPerLaneOrdinalsForArrivalsAndRelease) {
         CalendarLocalJoin join;
         CalendarDispatch dispatch;
     } program{};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *) {};
     program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
     program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
@@ -3494,7 +3502,7 @@ TEST_F(CalendarDeferTest, GraphEntrySyncAllWaitsForLocalClusterSectorAndLateRepl
             CalendarExecutionExtra extra;
         } program{};
 
-        DispatchPayload first_args{}, second_args{};
+        TestKernelArgs first_args{}, second_args{};
         second_args.args[0] = 41;
         const PercounterKernelFunc add_one = [](int64_t *values) {
             values[0] += 1;
@@ -3584,7 +3592,7 @@ TEST_F(CalendarDeferTest, GraphPrepareFailureAndPredecessorAbortStopWaitingLanes
             CalendarExecutionExtra extra;
         } program{};
 
-        DispatchPayload args{};
+        TestKernelArgs args{};
         const PercounterKernelFunc kernel = [](int64_t *values) {
             values[0] += 7;
         };
@@ -3643,7 +3651,7 @@ TEST_F(CalendarDeferTest, SharedInputUsesTheOwnerOrdinalInContinuousPhases) {
         CalendarExecutionExtra extra;
     } program{};
     const PercounterKernelFunc kernel = [](int64_t *) {};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
     program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
     program.dispatch.waits_offset = offsetof(Program, wait);
@@ -3696,7 +3704,7 @@ TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExit) {
         CalendarDispatch dispatch;
         CalendarExecutionExtra extra;
     } program{};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *) {};
     for (auto &row : program.rows)
         row.block_count = 1;
@@ -3754,7 +3762,7 @@ TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelAllowsReadyRowsToPublishTiming
         CalendarDispatch dispatch;
         CalendarExecutionExtra extra;
     } program{};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     arguments.args[0] = reinterpret_cast<int64_t>(&lifecycle);
     const PercounterKernelFunc kernel = [](int64_t *args) {
         *reinterpret_cast<uint32_t *>(args[0]) = AICORE_LIFECYCLE_EXIT_BIT;
@@ -3805,7 +3813,7 @@ TEST_F(CalendarDeferTest, ExitDuringPmuCollectionAllowsTaskCredit) {
     pmu_regs[REG_MMIO_PMU_CNT0_OFFSET / sizeof(uint32_t)] = AICORE_LIFECYCLE_EXIT_BIT;
     producer.pmu_reg_base = reinterpret_cast<uint64_t>(pmu_regs.data());
     producer.lifecycle_notify = &program.pmu.counters[0];
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *) {};
     program.row.block_count = 1;
     program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
@@ -3837,7 +3845,7 @@ TEST_F(CalendarDeferTest, PacedWaitRequiresItsBoundCompletion) {
         CalendarExecutionExtra extra;
     } program{};
     program.row = {0, 0, 0, 1, 1, CALENDAR_EXEC_PACED_WAIT};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *args) {
         ++args[0];
     };
@@ -3925,7 +3933,7 @@ TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedI
     program.rows[0][1] = {offsetof(Program, binding), owner_ordinal, 0, 2, 1, 1 | CALENDAR_EXEC_INPUT_OWNER};
     program.rows[1][1] = {offsetof(Program, binding), owner_ordinal, 1, 2, 0, 1 | CALENDAR_EXEC_INPUT_FOLLOWER};
     program.wait = wait;
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELAXED);
     };
@@ -4102,7 +4110,7 @@ TEST_F(CalendarDeferTest, ASharedFusedOwnerKeepsItsOwnDeferredHelperAndRangeOrdi
     };
     program.waits[0] = {address | CALENDAR_WAIT_FUSED_FANIN, (uint64_t{2} << 32) | 2};
     program.waits[2] = {address | CALENDAR_WAIT_DEFER, (uint64_t{25} << 24) | 2};
-    DispatchPayload arguments{};
+    TestKernelArgs arguments{};
     const PercounterKernelFunc kernel = [](int64_t *args) {
         __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELAXED);
     };

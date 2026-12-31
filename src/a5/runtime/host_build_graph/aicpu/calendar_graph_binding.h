@@ -14,7 +14,6 @@
 #include "aicpu/cache_maintenance.h"
 #include "calendar_relocate.h"
 #include "scheduler/argument_metadata.h"
-#include "scheduler/argument_replicas.h"
 
 namespace simpler::percounter {
 
@@ -198,14 +197,18 @@ struct CalendarGraphWriter {
         if (!init_counter(t, local) || !calendar_span<CalendarExecutionExtra>(t.extra, 1, graph.auxiliary_bytes) ||
             uint64_t{t.first_wait} + t.wait_count + t.barrier_count > graph.wait_count)
             return false;
-        CalendarWait inlined{};
+        CalendarDispatch dispatch{};
         if (t.inline_wait) {
             if (t.wait_count != 1 ||
                 !resolve_wait(
-                    reinterpret_cast<const CalendarGraphWait *>(source() + graph.waits)[t.first_wait], local, inlined
+                    reinterpret_cast<const CalendarGraphWait *>(source() + graph.waits)[t.first_wait], local,
+                    dispatch.inline_wait
                 ))
                 return false;
-        } else if (!write_waits(local, t.first_wait, t.wait_count, t.waits)) return false;
+        } else if (t.wait_count) {
+            if (!write_waits(local, t.first_wait, t.wait_count, t.waits)) return false;
+            dispatch.waits_offset = graph.auxiliary + t.waits;
+        }
         if (!write_waits(local, t.first_wait + t.wait_count, t.barrier_count, t.barrier_waits)) return false;
         const uint32_t id = task_base + local;
         const uint32_t extra_offset = graph.auxiliary + t.extra;
@@ -220,34 +223,23 @@ struct CalendarGraphWriter {
             t.predicate == 2
         };
         const auto &counter = counters[local];
-        const auto done =
+        dispatch.done_add_cmd =
             counter.completion_notify_address ? a5_soc_sram_add_address(counter.completion_notify_address) : 0;
-        const auto word = calendar_argument_prefetch_word(prefetch);
-        const uint64_t copy_bytes = prefetch.tensor_bytes + sizeof(DispatchPayload);
-        prefetch.tensor_distance = prefetch.tensor_bytes;
-        const auto copy_word = calendar_argument_prefetch_word(prefetch);
+        dispatch.extra_offset = extra_offset;
+        dispatch.profile_task_id = id;
         for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
             const auto index = t.bindings[role];
+            // An active role consumes its template entry even if the schedule folded its row.
+            if (index == UINT32_MAX && !(t.mask & (1u << role))) continue;
+            if (!resolve(role, dispatch.kernel_id, dispatch.kernel_entry)) return false;
             if (index == UINT32_MAX) continue;
             if (index >= graph.binding_count) return false;
-            uint32_t kernel = 0;
-            uint64_t entry = 0;
-            if (!resolve(role, kernel, entry)) return false;
             const uint32_t binding = graph.bindings + index * sizeof(CalendarDispatch);
-            for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
-                const uint32_t offset = binding + r * header.replica_stride;
-                auto *out = reinterpret_cast<CalendarDispatch *>(execution + offset);
-                out->kernel_entry = entry;
-                out->args_address = r && copies ? copies + (r - 1) * copy_bytes : original;
-                out->done_add_cmd = done;
-                out->waits_offset = t.inline_wait ? offset + offsetof(CalendarDispatch, inline_wait) :
-                                                    (t.wait_count ? graph.auxiliary + t.waits : 0);
-                out->extra_offset = extra_offset;
-                out->prefetch_word = r && copies ? copy_word : word;
-                out->profile_task_id = id;
-                out->kernel_id = kernel;
-                out->inline_wait = inlined;
-            }
+            dispatch.args_address = original;
+            emit_calendar_dispatches(
+                execution + binding, header.replica_stride, binding, header.replica_stride, dispatch, t.inline_wait,
+                prefetch, copies
+            );
         }
         return true;
     }

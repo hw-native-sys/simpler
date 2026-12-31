@@ -310,13 +310,6 @@ extern "C" int runtime_create_sim_instance(const void *args, size_t bytes) {
     return runtime_create_instance(*static_cast<const RuntimeInstanceArgs *>(args));
 }
 
-/**
- * This runtime resolves a kernel entry from the CoreCallable object the
- * dispatch path is handed, so its registration blocks carry the object table
- * alone and no resolved-entry view is built for them.
- */
-extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
-
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *layout

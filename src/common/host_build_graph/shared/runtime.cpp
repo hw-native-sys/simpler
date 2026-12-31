@@ -52,13 +52,9 @@ Runtime::Runtime() {
     dev.prebuilt_arena_base_ = nullptr;
     dev.prebuilt_runtime_offset_ = 0;
 
-    dev.callable_table_addr_ = 0;
-    dev.callable_table_len_ = 0;
-
     host_.active_callable_id_ = -1;
     host_.pending_publication_ = {};
     host_.callable_table_host_ = nullptr;
-    host_.callable_entry_table_addr_ = 0;
 }
 
 // =============================================================================
@@ -90,14 +86,6 @@ void Runtime::set_active_callable_id(int32_t callable_id, uint64_t content_hash)
 
 int32_t Runtime::get_active_callable_id() const { return host_.active_callable_id_; }
 
-uint64_t Runtime::get_function_bin_addr(int func_id) const {
-    if (host_.callable_table_host_ == nullptr || func_id < 0 ||
-        static_cast<uint32_t>(func_id) >= dev.callable_table_len_) {
-        return 0;
-    }
-    return host_.callable_table_host_[func_id];
-}
-
 void bind_registered_input_cache_proofs(Runtime &runtime, const std::vector<CoreInputCacheProof> &proofs) {
     runtime.host_.callable_input_cache_proofs_ =
         !proofs.empty() && proofs.size() == runtime.callable_table_len() ? proofs.data() : nullptr;
@@ -109,31 +97,22 @@ const CoreInputCacheProof *Runtime::get_function_input_cache_proof(int func_id) 
     return proof.mode == CoreInputCacheMode::UNKNOWN ? nullptr : &proof;
 }
 
-void Runtime::set_callable_tables(
-    const uint64_t *host_view, uint64_t object_table_addr, uint64_t entry_table_addr, uint32_t len
-) {
-    if (host_view == nullptr || object_table_addr == 0 || len == 0) {
-        clear_callable_tables();
-        return;
-    }
-    host_.callable_table_host_ = host_view;
-    host_.callable_input_cache_proofs_ = nullptr;
-    host_.callable_entry_table_addr_ = entry_table_addr;
-    dev.callable_table_addr_ = object_table_addr;
-    dev.callable_table_len_ = len;
+void Runtime::set_host_callable_table(const uint64_t *objects, uint32_t length, const ArgsDumpSignature *signatures) {
+    clear_callable_tables();
+    if (objects == nullptr || length == 0) return;
+    host_.callable_table_host_ = objects;
+    host_.callable_table_len_ = length;
+    host_.callable_signatures_ = signatures;
 }
 
 void Runtime::clear_callable_tables() {
     host_.callable_table_host_ = nullptr;
+    host_.callable_table_len_ = 0;
+    host_.callable_signatures_ = nullptr;
     host_.callable_input_cache_proofs_ = nullptr;
-    host_.callable_entry_table_addr_ = 0;
-    dev.callable_table_addr_ = 0;
-    dev.callable_table_len_ = 0;
 }
 
-uint64_t Runtime::callable_entry_table_addr() const { return host_.callable_entry_table_addr_; }
-
-uint32_t Runtime::callable_table_len() const { return dev.callable_table_len_; }
+uint32_t Runtime::callable_table_len() const { return host_.callable_table_len_; }
 
 // Shared worker state is initialized independently of the descriptor.
 size_t runtime_device_initialized_prefix_size(const Runtime &) { return Runtime::device_initialized_prefix_bytes(); }

@@ -28,11 +28,6 @@ bool same_phase(const SchedulerArgsDumpRequest &a, const SchedulerArgsDumpReques
            a.publisher == b.publisher && a.arg_index == b.arg_index;
 }
 
-struct DumpDescriptorView {
-    TaskId task_id{};
-    int32_t kernel_id[SUBTASK_SLOT_COUNT]{};
-};
-
 struct DumpPayloadView {
     int32_t tensor_count{0};
     int32_t scalar_count{0};
@@ -42,12 +37,12 @@ struct DumpPayloadView {
     const uint64_t *scalar_data() const { return scalars; }
 };
 
-bool observe_graph_arguments(
-    const SchedulerArgsDumpTask &task, DumpDescriptorView *descriptor, DumpPayloadView *payload
-) {
+bool observe_graph_arguments(const SchedulerArgsDumpTask &task, DumpPayloadView *payload) {
+    if (task.signature.count < 0 || task.signature.count > CORE_MAX_TENSOR_ARGS || !task.active_mask ||
+        (task.active_mask & ~UINT64_C(7)))
+        return false;
     if (task.tensor_count > CORE_MAX_TENSOR_ARGS || task.scalar_count > CORE_MAX_SCALAR_ARGS ||
-        task.tensor_count + task.scalar_count > SPMD_LOCAL_CONTEXT_INDEX || task.argument_region_base == 0 ||
-        task.argument_region_bytes > UINT64_MAX - task.argument_region_base)
+        task.argument_region_base == 0 || task.argument_region_bytes > UINT64_MAX - task.argument_region_base)
         return false;
     const auto valid_region = [&](uint64_t address, uint64_t bytes, uint64_t alignment) {
         return address % alignment == 0 && address >= task.argument_region_base &&
@@ -63,9 +58,6 @@ bool observe_graph_arguments(
     payload->scalar_count = task.scalar_count;
     payload->tensors = reinterpret_cast<const simpler::hbg::Tensor *>(task.tensors_address);
     payload->scalars = reinterpret_cast<const uint64_t *>(task.scalars_address);
-    TaskId::assign(descriptor->task_id, task.task_id);
-    for (uint32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot)
-        descriptor->kernel_id[slot] = task.kernel_id[slot];
     // The materializer publishes child arguments before a request.
     // Both complete source regions are bounded before either cache observation.
     if (tensor_bytes != 0) cache_invalidate_range(payload->tensors, tensor_bytes);
@@ -74,55 +66,15 @@ bool observe_graph_arguments(
     return true;
 }
 
-uint64_t callable_object(uint64_t objects, uint64_t count, int32_t function_id) {
-    if (objects == 0 || function_id < 0 || static_cast<uint64_t>(function_id) >= count) return 0;
-    const auto *table = reinterpret_cast<const uint64_t *>(objects);
-    return table[function_id];
-}
 }  // namespace
 
-bool initialize_resident_args_dump_outputs(void *base, uint64_t objects, uint64_t count) {
+bool bind_args_dump_recording(void *base) {
     if (base == nullptr) return true;
     auto *image = static_cast<SchedulerArgsDumpHeader *>(base);
     cache_invalidate_range(image, sizeof(*image));
     rmb();
-    cache_invalidate_range(image, image->total_size);
-    rmb();
     const uint64_t recording_key = simpler::dfx::device_execution::recording_key();
     if (image->initialized_count != image->selected_count || recording_key == 0) return false;
-    auto *tasks = image_array<SchedulerArgsDumpTask>(image, image->tasks_offset);
-    for (uint64_t index = 0; index < image->selected_count; ++index) {
-        auto &task = tasks[index];
-        if (task.task_ref >= image->task_count || task.tensor_count > CORE_MAX_TENSOR_ARGS ||
-            task.scalar_count > CORE_MAX_SCALAR_ARGS ||
-            task.tensor_count + task.scalar_count > SPMD_LOCAL_CONTEXT_INDEX)
-            return false;
-        const CoreCallable *signature = nullptr;
-        for (uint32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot) {
-            if ((task.active_mask & (UINT64_C(1) << slot)) == 0) continue;
-            const uint64_t address = callable_object(objects, count, task.kernel_id[slot]);
-            if (address == 0) return false;
-            cache_invalidate_range(reinterpret_cast<void *>(address), sizeof(CoreCallable));
-            rmb();
-            const auto *candidate = reinterpret_cast<const CoreCallable *>(address);
-            if (candidate->sig_count() < 0 || candidate->sig_count() > CORE_MAX_TENSOR_ARGS) return false;
-            if (signature == nullptr || candidate->sig_count() > signature->sig_count()) signature = candidate;
-        }
-        if (signature == nullptr) return false;
-        task.output_tensor_mask = 0;
-        for (int32_t arg = 0; arg < signature->sig_count() && arg < task.tensor_count; ++arg) {
-            ArgsDumpRole role;
-            if (get_dump_arg_role_from_direction(signature->sig(arg), &role) &&
-                should_dump_arg_at_stage(role, ArgsDumpStage::AFTER_COMPLETION) &&
-                should_dump_arg(task.dump_metadata.dump_arg_mask, arg) &&
-                (image->dump_level != static_cast<uint64_t>(DumpArgsLevel::HYBRID) ||
-                 has_dump_arg_flag(task.dump_metadata.dump_arg_mask, arg)))
-                task.output_tensor_mask |= UINT64_C(1) << arg;
-        }
-        // Child tensor values are not needed to determine the output mask.
-        // The mask lies outside the mutable GM-atomic state cache line.
-        cache_flush_range(&task.task_id, sizeof(task) - offsetof(SchedulerArgsDumpTask, task_id));
-    }
     // The leader publishes the device binding before releasing the AICore START gate.
     image->recording_key = recording_key;
     cache_flush_range(&image->recording_key, sizeof(image->recording_key));
@@ -158,22 +110,17 @@ bool bind_calendar_args_dump_child(
     return true;
 }
 
-bool ResidentArgsDumpService::initialize(
-    void *base, uint64_t objects, uint64_t count, int32_t thread, int32_t threads
-) {
+bool ResidentArgsDumpService::initialize(void *base, int32_t thread, int32_t threads) {
     if (image_ != nullptr || reservation_.open()) return false;
     if (base == nullptr) return true;
     if (thread < 0 || threads <= 0 || thread >= threads || threads > PLATFORM_MAX_AICPU_THREADS) return false;
     auto *image = static_cast<SchedulerArgsDumpHeader *>(base);
     cache_invalidate_range(image, sizeof(*image));
     rmb();
-    if (image->worker_count == 0 || image->worker_count > SCHEDULER_WORKER_CAPACITY || objects == 0 || count == 0)
-        return false;
+    if (image->worker_count == 0 || image->worker_count > SCHEDULER_WORKER_CAPACITY) return false;
     cache_invalidate_range(image, image->total_size);
     rmb();
     image_ = image;
-    callable_objects_ = objects;
-    callable_count_ = count;
     thread_ = thread;
     lo_ = static_cast<uint32_t>(thread * image->worker_count / threads);
     hi_ = static_cast<uint32_t>((thread + 1) * image->worker_count / threads);
@@ -181,10 +128,6 @@ bool ResidentArgsDumpService::initialize(
     pending_ = 0;
     owner_ = UINT32_MAX;
     return true;
-}
-
-uint64_t ResidentArgsDumpService::callable(int32_t id) const {
-    return callable_object(callable_objects_, callable_count_, id);
 }
 
 void ResidentArgsDumpService::acknowledge(
@@ -256,9 +199,8 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
             acknowledge(worker, request, SchedulerArgsDumpStatus::Aborted, request.arg_index, request.byte_cursor);
             return false;
         }
-        DumpDescriptorView descriptor{};
         DumpPayloadView payload{};
-        if (!observe_graph_arguments(*task, &descriptor, &payload)) {
+        if (!observe_graph_arguments(*task, &payload)) {
             acknowledge(worker, request, SchedulerArgsDumpStatus::Aborted, request.arg_index, 0);
             return false;
         }
@@ -268,11 +210,7 @@ bool ResidentArgsDumpService::service(uint32_t worker, const SchedulerArgsDumpRe
         uint32_t cursor = static_cast<uint32_t>(request.arg_index);
         ArgsDumpInfo info{};
         if (!next_dump_arg_for_task<SUBTASK_SLOT_COUNT>(
-                thread_, descriptor, payload, lanes, stage,
-                [this](int32_t id) {
-                    return callable(id);
-                },
-                &cursor, &info, &task->dump_metadata
+                thread_, *task, payload, lanes, stage, task->signature, &cursor, &info, &task->dump_metadata
             )) {
             const auto flushed = dump_args_try_flush(thread_);
             acknowledge(

@@ -26,14 +26,6 @@ constexpr const char *kernel_mode_error(WseKernelMode mode, bool sync_start, boo
     }
     return nullptr;
 }
-
-// One address per function ID followed by one mode per ID, owned by the same callable.
-constexpr uint64_t callable_entry_words(uint64_t count) { return 2 * count; }
-
-template <typename Word>
-constexpr Word *kernel_modes(Word *entries, uint64_t count) {
-    return entries + count;
-}
 }  // namespace wse
 
 inline const char *wse_kernel_mode_name(WseKernelMode mode) {

@@ -76,7 +76,7 @@ struct alignas(128) PercounterCounter {
     uint32_t calendar_defer_bit;
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
-    uint64_t argument_replica_base;
+    uint64_t first_argument_copy_address;  // Device address of the first copied vector, past its descriptors.
     uint64_t predicate_address;
     CalendarArgumentPrefetch prefetch;
     uint64_t calendar_barrier_defer_pending;
@@ -118,9 +118,16 @@ inline bool percounter_sync_widths_fit(const uint64_t *widths, uint64_t clusters
     return widths[0] <= clusters && widths[1] <= clusters * aivs_per_cluster && widths[2] <= clusters;
 }
 
-struct alignas(64) PercounterGraphTemplate {
-    uint64_t task_count;
+// The header is followed by one entry address per active role in task and
+// AIC/AIV0/AIV1 order. Invocations of the same template share this slice.
+struct alignas(uint64_t) PercounterGraphTemplate {
+    uint32_t task_count;
+    uint32_t entry_count;
 };
+static_assert(sizeof(PercounterGraphTemplate) == sizeof(uint64_t));
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphTemplate> && std::is_standard_layout_v<PercounterGraphTemplate>
+);
 
 enum : uint32_t {
     PERCOUNTER_GRAPH_PREP_PENDING = 0,
@@ -263,7 +270,7 @@ struct alignas(64) CalendarLaunch {
     uint64_t workspace_bytes;
     uint64_t async_groups_offset;
     uint64_t async_entries_offset;
-    uint64_t reserved;
+    uint64_t fallback_argument_words;  // Writable argument words for launches exceeding the RTS relocation table.
     uint64_t argument_base_field;
     uint64_t max_sync_blocks[3];
     uint64_t mix_task_count;
@@ -306,15 +313,15 @@ struct alignas(128) PercounterControl {
     uint64_t lane_error;
     uint64_t graph_storage_address;
     uint64_t graph_storage_count;
-    uint64_t callable_addresses_address;
-    uint64_t callable_addresses_count;
+    uint64_t graph_templates_offset;
+    uint64_t graph_templates_bytes;
     uint64_t calendar_offset;
     uint64_t args_dump_offset;
     uint64_t image_bytes;
     // One registration scratch per physical lane. The device binds it to the current START.
     uint64_t async_groups_offset;
     uint64_t async_entries_offset;
-    uint64_t reserved;
+    uint64_t fallback_argument_words;  // Writable argument words for launches exceeding the RTS relocation table.
     uint64_t async_completions_offset;
     uint64_t async_completion_capacity;
     uint64_t profiling_level;

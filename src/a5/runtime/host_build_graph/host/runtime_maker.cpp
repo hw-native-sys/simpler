@@ -71,7 +71,7 @@
 #include "image_pack.h"
 #include "graph_image_view.h"
 #include "scheduler/scheduler_graph.h"
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 #include "scheduler/scheduler_types.h"
 #include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/host_tensor_access.h"
@@ -525,14 +525,14 @@ bool bind_recorded_graphs(
         }
         const Graph &recorded_graph = record.graph;
         if (!task_image::graph_storage_bytes(recorded_graph, &object.execution_bytes)) return false;
+        const auto *subtasks = simpler::percounter::graph_subtask_bytes(view, record);
+        if (!subtasks) {
+            LOG_ERROR("host-orch: child task array is outside its Graph");
+            return false;
+        }
         for (int32_t task = 0; task < recorded_graph.task_count; ++task) {
             GraphSubTask child{};
-            if (!graph_image_load_element(
-                    view, record, recorded_graph.off_sub_tasks, recorded_graph.task_count, task, &child
-                )) {
-                LOG_ERROR("host-orch: Graph child %d is outside its Graph", task);
-                return false;
-            }
+            std::memcpy(&child, subtasks + task * sizeof(child), sizeof(child));
             for (uint8_t lane = 0; lane < SUBTASK_SLOT_COUNT; ++lane) {
                 if (child.active_mask.has(static_cast<SubtaskSlot>(lane)) &&
                     runtime->get_function_bin_addr(child.kernel_id[lane]) == 0) {
@@ -772,10 +772,11 @@ int create_scheduler_state(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (!plan.launch_image && !inline_dispatch_task && (payload.tensor_count || payload.scalar_count)) {
-            const auto tensors = static_cast<uint32_t>(payload.tensor_count);
-            if (tensors > MAX_TENSOR_ARGS) return PTO_RUNTIME_ERR_INTERNAL;
-            const auto bytes = (simpler::percounter::CALENDAR_DISPATCH_REPLICAS - 1) *
-                               simpler::percounter::calendar_argument_copy_bytes(tensors);
+            if (!kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count))
+                return PTO_RUNTIME_ERR_INTERNAL;
+            const auto prefetch =
+                simpler::percounter::calendar_argument_prefetch(payload.tensor_count, payload.scalar_count, 0);
+            const auto bytes = simpler::percounter::calendar_argument_copy_region_bytes(prefetch);
             if (bytes > UINT64_MAX - lookup.argument_bytes) return PTO_RUNTIME_ERR_INTERNAL;
             lookup.argument_bytes += bytes;
         }
@@ -804,9 +805,11 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
-    // Graph shells remain indexed by their original task id.
-    const uint64_t slots = plan.packet_arguments() && !plan.packet.has_graph ? 0 : total_tasks;
-    const uint64_t working_bytes = plan.launch_image ? simpler::percounter::calendar_working_bytes(slots) : image_bytes;
+    // Only Graph invocations need a writable shell in a packet launch.
+    const uint64_t working_bytes =
+        plan.launch_image ?
+            simpler::percounter::calendar_working_bytes(plan.packet.graph_count, plan.packet.fallback_argument_words) :
+            image_bytes;
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     SharedMemoryHandle host_sm_handle;
@@ -1138,10 +1141,8 @@ int32_t run_host_orchestration(
         static_cast<uint64_t>(orch_state.scalar_pool_cursor),
     };
     plan.launch_image = nt != 0 && api->launch_owns_execution_image();
-    plan.device_segments = task_image::layout(
-        static_cast<const char *>(host_sm), task_capacity, bind_usage, plan.launch_image ? &plan.packet : nullptr
-    );
-    const uint64_t image_bytes = plan.device_segments.end;
+    plan.packet = task_image::layout(static_cast<const char *>(host_sm), task_capacity, bind_usage, plan.launch_image);
+    const uint64_t image_bytes = plan.packet.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
     // Orchestration determines the required span. Bind checks it against the
@@ -1354,13 +1355,6 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
     LOG_INFO("Orchestration SO: %zu bytes uploaded", orch_so_size);
     return 0;
 }
-
-/**
- * The A5 host_build_graph AICore scheduler dispatches from resolved kernel-entry
- * addresses it reads out of the registration-owned entry table, so registration
- * builds that view alongside the object one.
- */
-extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 
 /**
  * Per-run binding: build device-side argument storage (tensor copy-out, GM

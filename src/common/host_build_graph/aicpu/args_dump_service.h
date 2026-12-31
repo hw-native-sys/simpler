@@ -12,7 +12,7 @@
 #pragma once
 
 #include "aicpu/args_dump_aicpu.h"
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 
 struct ChipTaskStorage;
 
@@ -23,7 +23,7 @@ public:
     ResidentArgsDumpService() = default;
     ResidentArgsDumpService(const ResidentArgsDumpService &) = delete;
     ResidentArgsDumpService &operator=(const ResidentArgsDumpService &) = delete;
-    bool initialize(void *image, uint64_t callable_objects, uint64_t callable_count, int32_t thread, int32_t threads);
+    bool initialize(void *image, int32_t thread, int32_t threads);
     // At most one 64 KiB copy, including strided gather. True means actual
     // publication/copy progress, never an observation or a WouldBlock retry.
     bool step();
@@ -39,10 +39,7 @@ private:
         uint64_t bytes
     );
     bool service(uint32_t worker, const SchedulerArgsDumpRequest &request);
-    uint64_t callable(int32_t function_id) const;
     SchedulerArgsDumpHeader *image_{nullptr};
-    uint64_t callable_objects_{0};
-    uint64_t callable_count_{0};
     uint32_t lo_{0};
     uint32_t hi_{0};
     uint32_t head_{0};
@@ -53,9 +50,8 @@ private:
     DumpArgReservation reservation_{};
 };
 
-// Runs once on the init leader before any context/READY publication. Only this
-// initialization sets the output mask. Runtime phase words use GM atomics.
-bool initialize_resident_args_dump_outputs(void *image, uint64_t callable_objects, uint64_t callable_count);
+// Bind the current recording key before READY. Host has sealed the task metadata.
+bool bind_args_dump_recording(void *image);
 
 // The materializer binds selected child arguments before advancing the Graph calendar watermark.
 bool bind_calendar_args_dump_child(

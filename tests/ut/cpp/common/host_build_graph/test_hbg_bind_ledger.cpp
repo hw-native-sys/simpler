@@ -63,15 +63,17 @@
 #include "worker/runtime_c_api.h"
 #include "worker/native_run_context.h"
 #if __has_include("scheduler/wire_types.h")
-#include "dispatch_payload.h"
+#include "aicpu/graph_prepare.h"
+#include "aicpu/hbg_execution_image.h"
 #include "scheduler/argument_replicas.h"
 #include "scheduler/calendar_wire.h"
-#include "scheduler/scheduler_args_dump.h"
+#include "host_build_graph/scheduler_args_dump.h"
 #include "scheduler/wire_types.h"
 #include "scheduler/launch_arguments.h"
 #include "calendar_cache.h"
 #include "calendar_costs.h"
 #include "calendar_image.h"
+#include "state.h"
 #include "../../a5/runtime/host_build_graph/calendar_test_builder.h"
 
 namespace {
@@ -89,6 +91,8 @@ const simpler::percounter::PercounterControl *calendar_control(const Runtime &ru
     return nullptr;
 }
 }  // namespace
+#else
+#include "kernel_binding.h"
 #endif
 
 extern "C" int bind_callable_to_runtime_impl(
@@ -551,7 +555,7 @@ void scalar_dump_orch_entry(const ChipTaskArgs &) {
     args.add_scalar(uint32_t{37});
     args.launch_spec.set_block_num(5);
     MixedKernels kernels{};
-    kernels.aiv0_kernel_id = 0;
+    kernels.aiv0_kernel_id = 1;
     ASSERT_TRUE(g_orch_runtime->orchestrator->submit_task(kernels, args).task_id().is_valid());
 }
 
@@ -566,7 +570,7 @@ void native_scalar_dump_orch_entry(const ChipTaskArgs &) {
     child.add_scalar(graph.params->scalar(0));
     child.launch_spec.set_block_num(3);
     MixedKernels kernels{};
-    kernels.aic_kernel_id = kernels.aiv0_kernel_id = kernels.aiv1_kernel_id = 0;
+    kernels.aic_kernel_id = kernels.aiv0_kernel_id = kernels.aiv1_kernel_id = 1;
     ASSERT_TRUE(orch.submit_task(kernels, child).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
     orch.graph_commit();
@@ -950,7 +954,20 @@ protected:
         return rc != 0 ? rc : release_rc;
     }
 
+    void install_callable_tables(Runtime &rt, size_t count = 1) {
+        ASSERT_LE(count, callables_.size());
+        for (size_t i = 0; i < count; ++i) {
+            callables_[i] = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+            reinterpret_cast<CoreCallable *>(callables_[i].data())->set_resolved_addr(0x1000 * (i + 1));
+            object_table_[i] = reinterpret_cast<uint64_t>(callables_[i].data());
+        }
+        rt.set_host_callable_table(object_table_, count, nullptr);
+    }
+
     void check_coalesced_transfer(bool retry);
+
+    std::array<std::vector<uint8_t>, 2> callables_;
+    uint64_t object_table_[2]{};
 
     FakeHostApi fake_;
     HostApi api_{nullptr, 0, 0, &fake_ops()};
@@ -1041,16 +1058,7 @@ TEST_F(HbgBindLedgerTest, CalendarResourceEdgesAreCopiedAndNeverBecomeDeviceWait
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    // The one-entry function tables a registration would own for this callable:
-    // the object view addresses the CoreCallable, the entry view carries the
-    // address the a5 AICore scheduler dispatches through.
-    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entry_table[] = {0x1000};
-    runtime.set_callable_tables(
-        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
-    );
+    install_callable_tables(runtime);
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(runtime, args, /*task_window=*/128), 0);
 }
@@ -1393,6 +1401,7 @@ TEST_F(HbgBindLedgerTest, HeapBudgetAccountsForTheAlignedGraphExecutionTail) {
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
         ChipStorageTaskArgs args;
+        install_callable_tables(runtime);
         const int rc = bind(runtime, args, /*task_window=*/8192, capacity);
         if (capacity < packed) {
             EXPECT_EQ(rc, PTO_RUNTIME_ERR_INVALID_ARGUMENT);
@@ -1433,13 +1442,7 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
         Runtime runtime;
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
-        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-        reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-        const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
-        const uint64_t entries[] = {0x1000};
-        runtime.set_callable_tables(
-            objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1
-        );
+        install_callable_tables(runtime);
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args), 0);
         const auto &publication = runtime.pending_publication();
@@ -1477,6 +1480,21 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
         if (!resident) {
             const auto *header = static_cast<const SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
             EXPECT_EQ(header->tasks.total_tasks, runtime.dev.host_total_tasks);
+            if (entry != empty_orch_entry) {
+                ASSERT_EQ(header->tasks.total_tasks, 1);
+                const auto *slot =
+                    reinterpret_cast<const ChipTaskStorage *>(sm + sm_layout::segment_offsets(1).storage);
+                const auto &payload = slot->payload;
+                EXPECT_EQ(payload.dump_signature_offset, 0U);
+                if (entry == ordinary_orch_entry) {
+                    EXPECT_EQ(payload.kernel_entries[static_cast<int>(SubtaskSlot::AIV0)], 0x1000U);
+                    EXPECT_EQ(payload.graph_bindings_offset, 0U);
+                } else {
+                    EXPECT_NE(payload.graph_bindings_offset, 0U);
+                    const auto offset = reinterpret_cast<const char *>(&payload) - sm;
+                    EXPECT_LT(offset + payload.graph_bindings_offset, runtime.dev.sm_image_bytes);
+                }
+            }
         }
     }
 }
@@ -1831,11 +1849,7 @@ TEST_F(HbgBindLedgerTest, AllMetadataSourcesSurviveBindAndPublishInOrder) {
 TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
     Runtime runtime;
     init_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entries[] = {0x1000};
-    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
+    install_callable_tables(runtime);
     eps_ = {delayed_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(runtime, args), 0);
@@ -1863,11 +1877,7 @@ TEST_F(HbgBindLedgerTest, DelayedGraphRecordingKeepsItsOwningSubmitIndex) {
 TEST_F(HbgBindLedgerTest, ConcurrentGraphRecordingsKeepTheirOwnSubmitIndices) {
     Runtime runtime;
     init_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entries[] = {0x1000};
-    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
+    install_callable_tables(runtime);
     eps_ = {concurrent_graph_recording_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(runtime, args, 32), 0);
@@ -1911,16 +1921,7 @@ TEST_F(HbgBindLedgerTest, SchedulerModeChangesPublishOnlyThisRunsSources) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    // The one-entry function tables a registration would own for this callable:
-    // the object view addresses the CoreCallable, the entry view carries the
-    // address the a5 AICore scheduler dispatches through.
-    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entry_table[] = {0x1000};
-    runtime.set_callable_tables(
-        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
-    );
+    install_callable_tables(runtime);
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     uint32_t resident_mode = 0;
     // A5 publishes a calendar control for ordinary, MIX and Graph tasks.
@@ -1988,16 +1989,7 @@ TEST_F(HbgBindLedgerTest, SchedulerPublicationFailureAllowsFreshModeSelection) {
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    // The one-entry function tables a registration would own for this callable:
-    // the object view addresses the CoreCallable, the entry view carries the
-    // address the a5 AICore scheduler dispatches through.
-    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entry_table[] = {0x1000};
-    runtime.set_callable_tables(
-        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
-    );
+    install_callable_tables(runtime);
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
     for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, mixed_orch_entry}) {
         SCOPED_TRACE(entry == recording_orch_entry ? "graph" : entry == mixed_orch_entry ? "mixed" : "ordinary");
@@ -2416,13 +2408,7 @@ TEST_F(HbgHostAccessContractTest, DisjointDeviceWriterDoesNotGrantHostAccess) {
         auto runtime_cleanup = cleanup_runtime(runtime);
         // a5sim resolves the callable metadata while constructing its scheduler
         // image, even though this memory backend never launches the kernel.
-        auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-        reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-        const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
-        const uint64_t entry_table[] = {0x1000};
-        runtime.set_callable_tables(
-            object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
-        );
+        install_callable_tables(runtime);
         std::vector<uint8_t> input(4, 0x17);
         ChipStorageTaskArgs args;
         args.add_tensor(host_tensor(input));
@@ -2446,19 +2432,6 @@ protected:
         if (std::strcmp(get_platform(), "a5sim") != 0) {
             GTEST_SKIP() << "only a5 host_build_graph publishes a calendar region";
         }
-    }
-
-    void install_callable_tables(Runtime &rt, size_t count = 1) {
-        ASSERT_LE(count, callables_.size());
-        for (size_t i = 0; i < count; ++i) {
-            callables_[i] = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-            entry_table_[i] = 0x1000 * (i + 1);
-            reinterpret_cast<CoreCallable *>(callables_[i].data())->set_resolved_addr(entry_table_[i]);
-            object_table_[i] = reinterpret_cast<uint64_t>(callables_[i].data());
-        }
-        rt.set_callable_tables(
-            object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), count
-        );
     }
 
     const FakeHostApi::SchedulerStateSlot &slot(uint32_t index) const { return fake_.scheduler_slots[index]; }
@@ -2511,9 +2484,7 @@ protected:
         first.runtime->dev.chip_swimlane_level = static_cast<uint32_t>(before.enable_chip_swimlane);
         second.runtime->dev.chip_swimlane_level = static_cast<uint32_t>(after.enable_chip_swimlane);
         install_callable_tables(*first.runtime);
-        second.runtime->set_callable_tables(
-            object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1
-        );
+        second.runtime->set_host_callable_table(object_table_, 1, nullptr);
         eps_ = {ordinary_orch_entry, capture_orch_bind};
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(*first.runtime, args, 8, 0, &first.host_api), 0);
@@ -2541,10 +2512,6 @@ protected:
         EXPECT_EQ(runner.level, static_cast<uint32_t>(before_level));
         EXPECT_EQ(runner.queries, 0);
     }
-
-    std::array<std::vector<uint8_t>, 2> callables_;
-    uint64_t object_table_[2]{};
-    uint64_t entry_table_[2]{};
 };
 
 TEST_F(HbgCalendarStorageTest, PreparedSuccessorEnablesPmuWithoutChangingPredecessor) {
@@ -2597,6 +2564,31 @@ TEST_F(HbgCalendarStorageTest, ASameSizedRunReusesItsSlotStorageAndAllocatesNoth
 
 #if __has_include("scheduler/wire_types.h")
 #if __has_include("calendar_cache.h") || __has_include("host/calendar_cache.h")
+TEST_F(HbgCalendarStorageTest, KernelEntriesUseTheActiveRegistrationAndAddressSpace) {
+    using simpler::percounter::resolve_kernel_entry;
+    using Space = SchedulerCallableAddressSpace;
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime, 2);
+    object_table_[0] = 0;
+    for (const auto space : {Space::HOST, Space::DEVICE}) {
+        EXPECT_EQ(resolve_kernel_entry(runtime, -1, space), 0U);
+        EXPECT_EQ(resolve_kernel_entry(runtime, 0, space), 0U);
+        EXPECT_EQ(resolve_kernel_entry(runtime, 2, space), 0U);
+    }
+    EXPECT_EQ(resolve_kernel_entry(runtime, 1, Space::HOST), 0x2000U);
+    EXPECT_EQ(resolve_kernel_entry(runtime, 1, Space::DEVICE), object_table_[1] + CoreCallable::binary_data_offset());
+    object_table_[0] = UINT64_MAX - alignof(CoreCallable) + 1;
+    EXPECT_EQ(resolve_kernel_entry(runtime, 0, Space::DEVICE), 0U);
+    object_table_[0] = 0;
+    reinterpret_cast<CoreCallable *>(callables_[1].data())->set_resolved_addr(0);
+    eps_ = {native_scalar_dump_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+    EXPECT_EQ(bind(runtime, args), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runtime.pending_publication().bytes, 0U);
+}
+
 namespace {
 struct CalendarProbe {
     std::shared_ptr<void> cache;
@@ -3028,6 +3020,7 @@ TEST_F(HbgCalendarStorageTest, WarmCalendarPublishesCurrentHostSelectedViews) {
                 std::memcpy(&dispatch, calendar + patch.offset + replica * image->dispatch_stride, sizeof(dispatch));
                 ASSERT_EQ(dispatch.kernel_id, patch.global_task);
                 ASSERT_LT(dispatch.kernel_id, 2u);
+                EXPECT_EQ(dispatch.kernel_entry, 0x1000U * (dispatch.kernel_id + 1));
                 arguments[dispatch.kernel_id] = reinterpret_cast<const uint64_t *>(dispatch.args_address);
             }
             ASSERT_NE(arguments[0], nullptr);
@@ -4157,7 +4150,7 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
     Runtime runtime;
     init_runtime(runtime, 4);
     auto cleanup = cleanup_runtime(runtime);
-    install_callable_tables(runtime);
+    install_callable_tables(runtime, 2);
     eps_ = {parameterized_graph_two_task_orch_entry, capture_orch_bind};
 
     // The execution image uses separate Host staging and Device storage.
@@ -4213,11 +4206,14 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
     ));
     const auto *reference_image = &reference;
     constexpr uint64_t kCalendarAlignment = 128;
-    constexpr uint64_t kSingleTensorReplicaBytes =
-        (simpler::percounter::CALENDAR_DISPATCH_REPLICAS - 1) * simpler::percounter::calendar_argument_copy_bytes(1);
+    constexpr uint64_t copy_bytes = sizeof(simpler::hbg::Tensor) + 64;
+    constexpr uint64_t kSingleTensorReplicaBytes = (simpler::percounter::CALENDAR_DISPATCH_REPLICAS - 1) * copy_bytes;
     for (int round = 0; round < 2; ++round) {
         probe.storage_slot = static_cast<uint32_t>(round + 2);
         probe.notify_base = round == 0 ? 0x60000000ULL : 0x70000000ULL;
+        // Both registrations expose kernel id 0 to the same cached Graph plan.
+        const auto *objects = object_table_ + round;
+        runtime.set_host_callable_table(objects, 1, nullptr);
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args), 0);
         ASSERT_NE(probe.last_device_base, nullptr);
@@ -4270,6 +4266,10 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
         ASSERT_GE(instance.bindings, h.source_bytes);
         ASSERT_GE(instance.auxiliary, h.source_bytes);
         auto *dev_control = reinterpret_cast<PercounterControl *>(snap.device_base + control_offset);
+        ASSERT_EQ(dev_control->graph_templates_bytes, sizeof(PercounterGraphTemplate) + 2 * sizeof(uint64_t));
+        const auto *record = region_at<PercounterGraphTemplate>(dev_control, dev_control->graph_templates_offset);
+        ASSERT_EQ(record->entry_count, 2U);
+        const auto *entries = reinterpret_cast<const uint64_t *>(record + 1);
         auto *counters = reinterpret_cast<PercounterCounter *>(
             reinterpret_cast<uint8_t *>(dev_control) + dev_control->counters_offset
         );
@@ -4280,7 +4280,8 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
             auto replica = instance.argument_base + local * kSingleTensorReplicaBytes;
             ASSERT_TRUE(writer.write_task(
                 local, 0, 0, replica + sizeof(simpler::hbg::Tensor), {0, 64, sizeof(simpler::hbg::Tensor)},
-                [](uint32_t, uint32_t &, uint64_t &) {
+                [&](uint32_t, uint32_t &, uint64_t &entry) {
+                    entry = entries[local];
                     return true;
                 }
             ));
@@ -4289,12 +4290,11 @@ TEST_F(HbgCalendarStorageTest, ParameterizedGraphCalendarRebindsDeviceBaseAndNot
                 if (index == UINT32_MAX) continue;
                 auto off = instance.bindings + index * sizeof(CalendarDispatch);
                 const auto &dispatch = *reinterpret_cast<const CalendarDispatch *>(base + off);
+                EXPECT_EQ(dispatch.kernel_entry, round == 0 ? 0x1000U : 0x2000U);
                 for (uint32_t rep = 1; rep < CALENDAR_DISPATCH_REPLICAS; ++rep) {
                     const auto &copy = *reinterpret_cast<const CalendarDispatch *>(base + off + rep * h.replica_stride);
-                    EXPECT_EQ(
-                        copy.args_address,
-                        replica + (rep - 1) * calendar_argument_copy_bytes(1) + sizeof(simpler::hbg::Tensor)
-                    );
+                    EXPECT_EQ(copy.kernel_entry, dispatch.kernel_entry);
+                    EXPECT_EQ(copy.args_address, replica + (rep - 1) * copy_bytes + sizeof(simpler::hbg::Tensor));
                     if (rep == 1) snap.replica_bases.push_back(copy.args_address - sizeof(simpler::hbg::Tensor));
                     if (task.inline_wait) EXPECT_EQ(copy.waits_offset, dispatch.waits_offset + rep * h.replica_stride);
                 }
@@ -5069,15 +5069,11 @@ void overlap_orch_entry(const ChipTaskArgs &) {
 struct CallableTableSet {
     std::vector<uint8_t> callable;
     uint64_t object_table[1]{};
-    uint64_t entry_table[1]{};
     void install(Runtime &rt, uint64_t entry_addr) {
         callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-        entry_table[0] = entry_addr;
-        reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(entry_table[0]);
+        reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(entry_addr);
         object_table[0] = reinterpret_cast<uint64_t>(callable.data());
-        rt.set_callable_tables(
-            object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
-        );
+        rt.set_host_callable_table(object_table, 1, nullptr);
     }
 };
 
@@ -5412,7 +5408,7 @@ void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
             vec.launch_spec.set_block_num(4);
             vec.launch_spec.set_require_sync_start(true);
             MixedKernels vec_kernels{};
-            vec_kernels.aiv0_kernel_id = 0;
+            vec_kernels.aiv0_kernel_id = 1;
             const auto vec_out = orch.submit_task(vec_kernels, vec);
             ASSERT_TRUE(vec_out.task_id().is_valid());
 
@@ -5424,7 +5420,7 @@ void two_mix_graphs_timing_orch_entry(const ChipTaskArgs &args) {
             if (timed) mix.set_task_timing_slot(NUM_TASK_TIMING_SLOTS - 1);
             MixedKernels mix_kernels{};
             mix_kernels.aic_kernel_id = 0;
-            mix_kernels.aiv0_kernel_id = 0;
+            mix_kernels.aiv0_kernel_id = 1;
             mix_kernels.aiv1_kernel_id = 0;
             ASSERT_TRUE(orch.submit_task(mix_kernels, mix).task_id().is_valid());
 
@@ -5444,7 +5440,7 @@ TEST_F(HbgCalendarStorageTest, StaticGraphRowsAreSharedOnlyWithinTheSameTemplate
         Runtime runtime;
         init_runtime(runtime, 2);
         auto cleanup = cleanup_runtime(runtime);
-        install_callable_tables(runtime);
+        install_callable_tables(runtime, 2);
         eps_ = {two_mix_graphs_timing_orch_entry, capture_orch_bind};
         ChipStorageTaskArgs args;
         args.add_scalar(timed_mask);
@@ -5452,6 +5448,22 @@ TEST_F(HbgCalendarStorageTest, StaticGraphRowsAreSharedOnlyWithinTheSameTemplate
         ASSERT_EQ(bind(runtime, args), 0);
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
+        constexpr uint64_t entries[]{0x1000, 0x2000, 0x1000, 0x2000, 0x1000};
+        constexpr size_t template_bytes = sizeof(PercounterGraphTemplate) + sizeof(entries);
+        ASSERT_EQ(control->graph_invocation_count, 2U);
+        ASSERT_EQ(control->graph_templates_bytes, (timed_mask ? 2 : 1) * template_bytes);
+        ASSERT_LE(control->graph_templates_offset + control->graph_templates_bytes, control->counters_offset);
+        const auto *base = reinterpret_cast<const uint8_t *>(control);
+        const auto *invocations =
+            reinterpret_cast<const PercounterGraphInvocation *>(base + control->graph_invocations_offset);
+        for (uint32_t rank = 0; rank < 2; ++rank) {
+            const auto offset = control->graph_templates_offset + (timed_mask ? rank * template_bytes : 0);
+            ASSERT_EQ(invocations[rank].template_offset, offset);
+            const auto *body = reinterpret_cast<const PercounterGraphTemplate *>(base + offset);
+            EXPECT_EQ(body->task_count, 3U);
+            ASSERT_EQ(body->entry_count, 5U);
+            EXPECT_EQ(std::memcmp(body + 1, entries, sizeof(entries)), 0);
+        }
         EXPECT_EQ(control->calendar_sample_base, 0U);
         EXPECT_FALSE(runtime.pending_publication().on_execution_complete);
         const auto *image = calendar_image_bytes(runtime, control);
@@ -5484,7 +5496,7 @@ TEST_F(HbgCalendarStorageTest, MixedTimingGraphsPreserveUntimedEntryBarriersInBo
     Runtime runtime;
     init_runtime(runtime, clusters);
     auto cleanup = cleanup_runtime(runtime);
-    install_callable_tables(runtime);
+    install_callable_tables(runtime, 2);
     eps_ = {two_mix_graphs_timing_orch_entry, capture_orch_bind};
 
     // 1. Train both Graph templates (untimed and timed) once via Synchronous feedback
@@ -5770,12 +5782,12 @@ TEST_F(HbgCalendarStorageTest, IndependentOuterAndGraphMissesAndUnseenHitCombina
         const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
         const auto *counters =
             reinterpret_cast<const simpler::percounter::PercounterCounter *>(base + control->counters_offset);
-        const auto *published = reinterpret_cast<const DispatchPayload *>(counters[0].arguments_address);
+        const auto *published = reinterpret_cast<const uint64_t *>(counters[0].arguments_address);
         ASSERT_NE(published, nullptr);
-        const auto *tensor = reinterpret_cast<const simpler::hbg::Tensor *>(published->args[0]);
+        const auto *tensor = reinterpret_cast<const simpler::hbg::Tensor *>(published[0]);
         ASSERT_NE(tensor, nullptr);
         EXPECT_EQ(tensor->buffer.addr, reinterpret_cast<uint64_t>(fresh_buffer.data()));
-        EXPECT_EQ(published->args[1], 10000 + i * 777);
+        EXPECT_EQ(published[1], 10000 + i * 777);
         if (expect_any_sample) {
             const auto sampled_ranges = complete_calendar_sample(runtime, 80, 60);
             EXPECT_GT(sampled_ranges, 0U);
@@ -6845,9 +6857,7 @@ TEST_F(HbgCalendarStorageTest, TwoPipelineSlotsHoldDistinctStorage) {
     init_runtime(second);
     auto cleanup_first = cleanup_runtime(first);
     install_callable_tables(first);
-    second.set_callable_tables(
-        object_table_, reinterpret_cast<uint64_t>(object_table_), reinterpret_cast<uint64_t>(entry_table_), 1
-    );
+    second.set_host_callable_table(object_table_, 1, nullptr);
     eps_ = {ordinary_orch_entry, capture_orch_bind};
     ChipStorageTaskArgs args;
     HostApi other_slot{nullptr, 1, 1, &fake_ops()};
@@ -7067,15 +7077,9 @@ TEST_F(HbgBindLedgerTest, AnOrdinaryRunAfterAGraphRunNamesNoSection) {
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
     // The ordinary run below selects a5's AICore scheduler, which resolves every
-    // task's callable at bind, so this run needs the tables a registration would
+    // task's callable at bind, so this run needs the Host view a registration would
     // have installed.
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entry_table[] = {0x1000};
-    runtime.set_callable_tables(
-        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
-    );
+    install_callable_tables(runtime);
     ChipStorageTaskArgs args;
 
     eps_ = {recording_orch_entry, capture_orch_bind};
@@ -7630,11 +7634,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
     Runtime runtime;
     init_runtime(runtime);
     auto cleanup = cleanup_runtime(runtime);
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entries[] = {0x1000};
-    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
+    install_callable_tables(runtime);
     struct Captured {
         void *target;
         std::vector<uint8_t> bytes;
@@ -7666,14 +7666,21 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         return 0;
     };
     api_ = HostApi(&staging, 0, 0, &ops);
-    for (TestOrchEntryFunc entry : {ordinary_orch_entry, recording_orch_entry, empty_orch_entry, ordinary_orch_entry}) {
+    const auto mixed = +[](const ChipTaskArgs &args) {
+        ordinary_orch_entry(args);
+        recording_orch_entry(args);
+    };
+    for (TestOrchEntryFunc entry :
+         {ordinary_orch_entry, recording_orch_entry, mixed, empty_orch_entry, ordinary_orch_entry}) {
+        if (entry == mixed && !a5) continue;
+        const bool graph = entry == recording_orch_entry || entry == mixed;
         SCOPED_TRACE(entry == empty_orch_entry ? "empty" : entry == ordinary_orch_entry ? "resident" : "graph");
         eps_ = {entry, capture_orch_bind};
         ChipStorageTaskArgs args;
         ASSERT_EQ(bind(runtime, args), 0);
         const auto &pending = runtime.pending_publication();
         const size_t count = pending.prerequisites.size();
-        ASSERT_EQ(count, a5 && entry != recording_orch_entry ? 2u : 0u);
+        ASSERT_EQ(count, a5 && !graph ? 2u : 0u);
         std::vector<Captured> expected;
         for (const auto &region : pending.prerequisites) {
             const auto *source = static_cast<const uint8_t *>(region.source);
@@ -7687,16 +7694,13 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         if (a5) {
 #if __has_include("scheduler/wire_types.h")
             const auto tasks = runtime.dev.host_total_tasks;
-            EXPECT_EQ(
-                fake_.requested_arena_bytes,
-                tasks ? simpler::percounter::calendar_working_bytes(entry == recording_orch_entry ? tasks : 0) :
-                        pending.bytes
-            );
+            const auto working_bytes = sizeof(SharedMemoryHeader) + (graph ? sizeof(ChipTaskStorage) : 0);
+            EXPECT_EQ(fake_.requested_arena_bytes, tasks ? working_bytes : pending.bytes);
             using namespace simpler::percounter;
             CalendarHeader header{};
             PercounterControl seed{};
             const auto *control = calendar_control(runtime);
-            if (entry == recording_orch_entry) {
+            if (graph) {
                 ASSERT_TRUE(pending.prerequisites.empty());
                 const auto offset = runtime.dev.scheduler_bootstrap.packet_calendar_offset;
                 ASSERT_GT(offset, 0u);
@@ -7711,7 +7715,8 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
                 ASSERT_GE(launch.state_bytes, sizeof(seed));
                 ASSERT_LE(state + launch.state_bytes, image.size());
                 std::memcpy(&seed, image.data() + state, sizeof(seed));
-                EXPECT_NE(seed.graph_invocation_count, 0u);
+                EXPECT_EQ(seed.graph_invocation_count, 1U);
+                EXPECT_EQ(seed.graph_storage_count, entry == mixed ? 2U : 1U);
                 EXPECT_EQ(seed.image_bytes, launch.workspace_bytes);
                 control = &seed;
                 std::memcpy(&header, image.data() + start + sizeof(launch), sizeof(header));
@@ -7802,14 +7807,257 @@ TEST_F(HbgBindLedgerTest, MissingFinishCallbackRejectsBeforeOrchestration) {
     EXPECT_EQ(runtime.pending_publication().bytes, 0u);
 }
 
+TEST_F(HbgCalendarStorageTest, MixedFallbackReplaysHostBoundDispatchesAtBothPacketAddresses) {
+    using namespace simpler::percounter;
+    // Exactly 65,536 ordinary Tensor slots. The first vector has a predicate
+    // and the last has a Scalar, so each takes one extra 64-byte line.
+    constexpr uint32_t kernels = 2048;
+    constexpr uint32_t tasks = kernels + 2;
+    constexpr uint64_t words = 65536 + 2 * 8;
+    auto ops = fake_ops();
+    ops.launch_owns_execution_image = true;
+    api_ = HostApi(nullptr, 0, 0, &ops);
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    install_callable_tables(runtime, 2);
+    eps_ = {
+        +[](const ChipTaskArgs &input) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            MixedKernels kernel{};
+            kernel.aiv0_kernel_id = 0;
+            CoreTaskArgs task;
+            for (int i = 0; i < 32; ++i)
+                task.add_input(input.tensor(0).ref());
+            CoreTaskPredicate predicate{};
+            predicate.operand.tensor = &input.tensor(0).ref();
+            predicate.operand.ndims = 1;
+            predicate.op = PredicateOp::EQ;
+            predicate.target = 19;
+            task.set_predicate(predicate);
+            ASSERT_TRUE(orch.submit_task(kernel, task).task_id().is_valid());
+            task.set_predicate({});
+            native_scalar_dump_orch_entry(input);
+            ASSERT_TRUE(orch.submit_dummy_task(CoreTaskArgs{}).task_id().is_valid());
+            for (uint32_t i = 1; i < kernels; ++i) {
+                if (i + 1 == kernels) task.add_scalar(uint32_t{73});
+                ASSERT_TRUE(orch.submit_task(kernel, task).task_id().is_valid());
+            }
+        },
+        capture_orch_bind
+    };
+    uint32_t ready = 19;
+    uint32_t shape[]{1};
+    ChipTensor input;
+    input.init_external(&ready, sizeof(ready), shape, 1, DataType::UINT32, AddressSpace::DEVICE);
+    ChipStorageTaskArgs args;
+    args.add_tensor(input);
+    ASSERT_EQ(bind(runtime, args, 4096), 0);
+    const auto &image = runtime.pending_publication();
+    ASSERT_EQ(runtime.dev.host_total_tasks, tasks);
+    ASSERT_EQ(image.tensor_elems, 65536U);
+    ASSERT_EQ(image.image_references.size(), 1U);
+    ASSERT_TRUE(image.relocations.empty());
+    ASSERT_TRUE(image.prerequisites.empty());
+    const auto offset = runtime.dev.scheduler_bootstrap.packet_calendar_offset;
+    ASSERT_NE(offset, 0U);
+    ASSERT_LE(offset + sizeof(CalendarLaunch), image.bytes);
+    const size_t bytes = sizeof(HbgExecutionImage) + image.bytes + sizeof(HbgImageReference);
+    auto *header = static_cast<SharedMemoryHeader *>(runtime.get_gm_sm_ptr());
+    auto *control = reinterpret_cast<PercounterControl *>(runtime.dev.scheduler_bootstrap.worker_context_base);
+    auto *shell = reinterpret_cast<ChipTaskStorage *>(header + 1);
+    auto *pool_base = reinterpret_cast<uint64_t *>(shell + 1);
+    const auto base = reinterpret_cast<uint64_t>(pool_base);
+    ASSERT_EQ(fake_.requested_arena_bytes, sizeof(*header) + sizeof(*shell) + words * 8);
+    std::array<std::vector<uint8_t>, 2> copies;
+    for (auto &copy : copies) {
+        copy.resize(kAlign + hbg_execution_image_offset(0) + bytes);
+        auto *packet = static_cast<uint8_t *>(aligned_in(copy)) + hbg_execution_image_offset(0);
+        new (packet) HbgExecutionImage{
+            reinterpret_cast<uint64_t>(image.device_target), image.bytes, image.mutable_prefix_bytes,
+            image.image_references.size()
+        };
+        auto *data = packet + sizeof(HbgExecutionImage);
+        std::memcpy(data, image.source, image.bytes);
+        std::memcpy(data + image.bytes, image.image_references.data(), sizeof(HbgImageReference));
+        const auto maintain = [](const void *, size_t) {};
+        ASSERT_EQ(restore_calendar_execution_image(packet, bytes, maintain, maintain), 0);
+        runtime.dev.image_section.bytes = bytes;
+        const auto *launch = reinterpret_cast<const CalendarLaunch *>(data + offset);
+        ASSERT_EQ(launch->fallback_argument_words, words);
+        ASSERT_TRUE(bind_calendar_launch(&runtime, control));
+        ASSERT_EQ(control->fallback_argument_words, words);
+        ASSERT_EQ(control->argument_base_field, 0U);
+        ASSERT_EQ(control->graph_invocation_count, 1U);
+        const auto *source = header->tasks.initial_storage;
+        ASSERT_EQ(reinterpret_cast<const uint8_t *>(source), data + sizeof(*header));
+        bind_calendar_graph_shell(*shell, source[1]);
+        KernelArgumentPool pool{control->fallback_argument_words};
+        ASSERT_TRUE(bind_calendar_launch_arguments(pool, pool_base, source[0]));
+        for (uint32_t id = 3; id < tasks; ++id)
+            ASSERT_TRUE(bind_calendar_launch_arguments(pool, pool_base, source[id]));
+        ASSERT_TRUE(pool.full());
+        const auto &calendar = *calendar_header_at(control);
+        auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+        ASSERT_TRUE(initialize_calendar_graph_order(control, calendar, prepare));
+        const auto *execution = calendar_execution_at(control);
+        // Check execution records, not Host counters or the upload's shorter stride.
+        for (uint32_t r = 0; r < 4; ++r) {
+            const auto *rows = reinterpret_cast<const CalendarDispatch *>(
+                execution + calendar.dispatch_offset + r * calendar.replica_stride
+            );
+            std::vector<bool> seen(tasks);
+            for (uint32_t i = 0; i < calendar.outer_stride / sizeof(CalendarDispatch); ++i) {
+                const auto &dispatch = rows[i];
+                if (!dispatch.kernel_entry) continue;
+                const uint32_t id = dispatch.profile_task_id;
+                ASSERT_TRUE(id == 0 || (id >= 3 && id < tasks));
+                ASSERT_FALSE(seen[id]);
+                seen[id] = true;
+                ASSERT_EQ(dispatch.args_address, base + (id == 0 ? 0 : 320 + (id - 3) * 256));
+                const auto *vector = reinterpret_cast<const uint64_t *>(dispatch.args_address);
+                EXPECT_EQ(vector[0], reinterpret_cast<uint64_t>(source[id].payload.tensor_data()));
+                EXPECT_GE(vector[0], reinterpret_cast<uint64_t>(source + tasks));
+                EXPECT_EQ(vector[31], vector[0] + 31 * sizeof(simpler::hbg::Tensor));
+                EXPECT_LT(vector[31], reinterpret_cast<uint64_t>(data + offset));
+                if (id == tasks - 1) EXPECT_EQ(vector[32], 73U);
+                ASSERT_LE(dispatch.extra_offset + sizeof(CalendarExecutionExtra), calendar.execution_bytes);
+                const auto &extra =
+                    *reinterpret_cast<const CalendarExecutionExtra *>(execution + dispatch.extra_offset);
+                EXPECT_EQ(extra.task_id, id);
+                ASSERT_EQ(extra.predicate_address, id == 0 ? base + 296 : 0);
+                if (id == 0) {
+                    const auto *predicate = reinterpret_cast<const DispatchPredicate *>(extra.predicate_address);
+                    EXPECT_EQ(predicate->addr, reinterpret_cast<uint64_t>(&ready));
+                    EXPECT_EQ(predicate->target, 19);
+                }
+            }
+            EXPECT_EQ(std::count(seen.begin(), seen.end(), true), kernels);
+        }
+    }
+}
+
+TEST(ArgsDumpSignatureTest, PreservesDirectionsAcrossWordsAndCountsTrailingScalars) {
+    using Wide = args_dump_detail::PackedSignature<34>;
+    std::array<ArgDirection, 34> directions{};
+    directions[0] = ArgDirection::IN;
+    directions[31] = ArgDirection::INOUT;
+    directions[32] = ArgDirection::OUT;
+    directions[33] = ArgDirection::SCALAR;
+    auto storage = make_callable<34>(directions.data(), directions.size(), nullptr, 0);
+    auto &callable = *reinterpret_cast<Callable<void, 34, 0> *>(storage.data());
+    const auto packed = Wide::encode(callable);
+    ASSERT_EQ(packed.sig_count(), 34);
+    EXPECT_EQ(packed.directions[0], (UINT64_C(3) << 62) | 1);
+    EXPECT_EQ(packed.directions[1], 2U);
+    for (int32_t i = 0; i < packed.sig_count(); ++i)
+        EXPECT_EQ(packed.sig(i), directions[i]);
+
+    EXPECT_EQ(args_dump_detail::PackedSignature<33>::encode(callable).sig_count(), -1);
+    callable.signature_[32] = static_cast<ArgDirection>(4);
+    EXPECT_EQ(Wide::encode(callable).sig_count(), -1);
+}
+
+TEST_F(HbgCalendarStorageTest, HostBindsTheWidestActiveDumpSignatureAndKeepsEachRunIndependent) {
+    using namespace simpler::percounter;
+    // Device addresses are deliberately not dereferenceable on the Host.
+    const uint64_t objects[] = {0, 0x1000, 0, 0, 0, 0x3000, 0, 0x5000};
+    ArgsDumpSignature signatures[8]{};
+    const auto pack = [](std::initializer_list<ArgDirection> directions) {
+        auto storage = make_callable<CORE_MAX_TENSOR_ARGS>(directions.begin(), directions.size(), nullptr, 0);
+        return ArgsDumpSignature::encode(*reinterpret_cast<const CoreCallable *>(storage.data()));
+    };
+    signatures[1] = pack({ArgDirection::OUT});
+    signatures[5] = pack({ArgDirection::IN, ArgDirection::INOUT, ArgDirection::OUT});
+    signatures[7] = pack({ArgDirection::OUT, ArgDirection::IN, ArgDirection::IN});
+    Runtime runtime;
+    runtime.set_host_callable_table(objects, 8, signatures);
+    ASSERT_EQ(runtime.callable_table_len(), 8U);
+    ASSERT_EQ(runtime.callable_signatures(), signatures);
+    ASSERT_EQ(runtime.get_function_bin_addr(5), objects[5]);
+    SchedulerArgsDumpTask task{};
+    task.active_mask = 7;
+    task.kernel_id[0] = 1;
+    task.kernel_id[1] = 5;
+    task.kernel_id[2] = 7;
+    const auto append = [&](CalendarArgsDumpPlan &plan, DumpArgsLevel level, uint64_t mask) {
+        task.dump_metadata.dump_arg_mask = mask;
+        return append_calendar_args_dump_task(plan, runtime, SchedulerCallableAddressSpace::DEVICE, level, task, 3, 0);
+    };
+    CalendarArgsDumpPlan first;
+    ASSERT_TRUE(append(first, DumpArgsLevel::FULL, 0));
+    ASSERT_EQ(first.tasks.size(), 1U);
+    EXPECT_EQ(first.tasks[0].output_tensor_mask, 6U);
+    EXPECT_EQ(first.tasks[0].signature.sig(0), ArgDirection::IN);
+    EXPECT_EQ(first.tasks[0].signature.sig(1), ArgDirection::INOUT);
+    ASSERT_TRUE(append(first, DumpArgsLevel::HYBRID, 0));
+    EXPECT_EQ(first.tasks.back().output_tensor_mask, 0U);
+    ASSERT_TRUE(append(first, DumpArgsLevel::HYBRID, 2));
+    EXPECT_EQ(first.tasks.back().output_tensor_mask, 2U);
+    ASSERT_TRUE(append(first, DumpArgsLevel::PARTIAL, 5));
+    EXPECT_EQ(first.tasks.back().output_tensor_mask, 4U);
+
+    CalendarArgsDumpPlan next;
+    ArgsDumpSignature rebound[8]{};
+    rebound[5] = signatures[7];
+    runtime.set_host_callable_table(objects, 8, rebound);
+    ASSERT_TRUE(append(next, DumpArgsLevel::FULL, 0));
+    EXPECT_EQ(next.tasks.back().output_tensor_mask, 1U);
+    EXPECT_EQ(first.tasks[0].output_tensor_mask, 6U);
+    EXPECT_EQ(first.tasks[0].signature.sig(2), ArgDirection::OUT);
+    task.kernel_id[1] = 4;
+    EXPECT_FALSE(append(next, DumpArgsLevel::FULL, 0));
+    task.kernel_id[1] = 8;
+    EXPECT_FALSE(append(next, DumpArgsLevel::FULL, 0));
+    EXPECT_TRUE(append(next, DumpArgsLevel::PARTIAL, 0));
+    EXPECT_EQ(next.tasks.size(), 1U);
+
+    std::array<ArgDirection, CORE_MAX_TENSOR_ARGS> full{};
+    full[0] = ArgDirection::IN;
+    full.back() = ArgDirection::INOUT;
+    auto storage = make_callable<CORE_MAX_TENSOR_ARGS>(full.data(), full.size(), nullptr, 0);
+    rebound[5] = ArgsDumpSignature::encode(*reinterpret_cast<const CoreCallable *>(storage.data()));
+    task.kernel_id[1] = 5;
+    ASSERT_TRUE(append_calendar_args_dump_task(
+        next, runtime, SchedulerCallableAddressSpace::DEVICE, DumpArgsLevel::FULL, task, 32, 0
+    ));
+    EXPECT_EQ(next.tasks.back().signature.sig(1), ArgDirection::SCALAR);
+    EXPECT_EQ(next.tasks.back().signature.sig(31), ArgDirection::INOUT);
+    EXPECT_EQ(next.tasks.back().output_tensor_mask, UINT64_C(1) << 31);
+    EXPECT_EQ(next.tasks.front().output_tensor_mask, 1U);
+}
+
+TEST_F(HbgCalendarStorageTest, DumpSelectionCanChangeBetweenBindsOfOneRegistration) {
+    for (TestOrchEntryFunc entry : {scalar_dump_orch_entry, native_scalar_dump_orch_entry}) {
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        install_callable_tables(runtime, 2);
+        runtime.set_host_callable_table(object_table_, 2, nullptr);
+        eps_ = {entry, capture_orch_bind};
+        ChipStorageTaskArgs args;
+        for (auto level : {DumpArgsLevel::OFF, DumpArgsLevel::FULL, DumpArgsLevel::OFF}) {
+            runtime.dev.dump_args_level = static_cast<uint32_t>(level);
+            ASSERT_EQ(bind(runtime, args), 0);
+            const auto *control = calendar_control(runtime);
+            ASSERT_NE(control, nullptr);
+            EXPECT_EQ(control->args_dump_offset != 0, level == DumpArgsLevel::FULL);
+            EXPECT_EQ(runtime.callable_table_len(), 2U);
+            ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+            ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+        }
+    }
+}
+
 TEST_F(HbgCalendarStorageTest, ArgsDumpUsesCalendarTaskIdentities) {
-    api_ = HostApi(nullptr, 0, 0, &fake_ops());
+    using namespace simpler::percounter;
+    api_ = HostApi(nullptr, 0, 0, &fake_ops(), HostApi::DiagnosticConfig{0, true});
     for (TestOrchEntryFunc entry : {scalar_dump_orch_entry, native_scalar_dump_orch_entry}) {
         const bool graph = entry == native_scalar_dump_orch_entry;
         Runtime runtime;
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
-        install_callable_tables(runtime);
+        install_callable_tables(runtime, 2);
         eps_ = {entry, capture_orch_bind};
         runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
         ChipStorageTaskArgs args;
@@ -7829,11 +8077,29 @@ TEST_F(HbgCalendarStorageTest, ArgsDumpUsesCalendarTaskIdentities) {
         EXPECT_EQ(tasks[0].scalar_count, 1u);
         EXPECT_EQ(tasks[0].tensor_count, 0u);
         EXPECT_EQ(tasks[0].task_id, graph ? TaskId::make_sub_task(0, 0) : TaskId::make_global(0));
+        EXPECT_EQ(tasks[0].kernel_id[1], 1U);
         EXPECT_EQ(tasks[0].expected_participants, graph ? 9u : 5u);
         EXPECT_EQ(tasks[0].scalars_address != 0, !graph);
         EXPECT_EQ(
             tasks[0].dump_metadata.scalar_dtypes[0], static_cast<uint8_t>(graph ? DataType::UINT64 : DataType::UINT32)
         );
+        if (graph) {
+            const auto *image = calendar_image_bytes(runtime, control);
+            ASSERT_NE(image, nullptr);
+            const auto *header = reinterpret_cast<const CalendarHeader *>(image);
+            ASSERT_EQ(header->span_count, 1U);
+            const auto *span = reinterpret_cast<const CalendarSpanRecord *>(image + header->span_offset);
+            ASSERT_NE(span->pmu_offset, 0U);
+            const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(image + span->rows_offset);
+            const auto *cells = reinterpret_cast<const CalendarPmuCell *>(image + span->pmu_offset);
+            uint32_t participants = 0;
+            for (uint32_t i = 0; i < span->row_count; ++i) {
+                if (rows[i].flags & CALENDAR_EXEC_CONTROL) continue;
+                EXPECT_EQ(cells[i].kernel_id, 1U);
+                ++participants;
+            }
+            EXPECT_EQ(participants, tasks[0].expected_participants);
+        }
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         EXPECT_EQ(tasks[0].returned_participants, 0u);
         EXPECT_EQ(tasks[0].before_state, 0u);
@@ -7848,7 +8114,7 @@ TEST_F(HbgCalendarStorageTest, ArgsDumpExcludesControlRows) {
         Runtime runtime;
         init_runtime(runtime);
         auto cleanup = cleanup_runtime(runtime);
-        install_callable_tables(runtime);
+        install_callable_tables(runtime, 2);
         eps_ = {entry, capture_orch_bind};
         runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::FULL);
         ChipStorageTaskArgs args;
@@ -8173,6 +8439,70 @@ TEST_F(HbgCalendarStorageTest, SyncMixTrainingAndCacheHitLogsSelectedVariantAndR
     }
 }
 
+#else
+
+TEST_F(HbgBindLedgerTest, RepeatedGraphUsesOneBoundEntryAndOnlyTheSelectedSignature) {
+    eps_ = {
+        +[](const ChipTaskArgs &) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            GraphTaskArgs boundary;
+            auto graph = orch.graph_begin(0x556, boundary);
+            ASSERT_TRUE(graph.recording);
+            ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+            MixedKernels kernels{};
+            kernels.aiv0_kernel_id = 0;
+            for (bool mark : {false, true}) {
+                CoreTaskArgs args;
+                args.add_scalar(42);
+                if (mark) args.dump();
+                ASSERT_TRUE(orch.submit_task(kernels, args).task_id().is_valid());
+            }
+            ASSERT_TRUE(orch.graph_end());
+            ASSERT_FALSE(orch.graph_begin(0x556, boundary).recording);
+            orch.graph_commit();
+        },
+        capture_orch_bind
+    };
+
+    Runtime runtime;
+    init_runtime(runtime);
+    auto cleanup = cleanup_runtime(runtime);
+    runtime.dev.dump_args_level = static_cast<uint32_t>(DumpArgsLevel::PARTIAL);
+    ChipStorageTaskArgs args;
+    EXPECT_NE(bind(runtime, args), 0);
+    ASSERT_EQ(runtime.pending_publication().bytes, 0U);
+    const ArgDirection direction = ArgDirection::SCALAR;
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(&direction, 1, nullptr, 0);
+    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
+    runtime.set_host_callable_table(objects, 1, nullptr);
+    for (const uint64_t entry : {0x1000U, 0x2000U}) {
+        reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(entry);
+        ASSERT_EQ(bind(runtime, args), 0);
+        ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+        const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
+        ASSERT_EQ(runtime.dev.host_total_tasks, 2);
+        const auto *slots = reinterpret_cast<const ChipTaskStorage *>(sm + sm_layout::segment_offsets(2).storage);
+        const GraphKernelBinding *rows = nullptr;
+        for (int i = 0; i < 2; ++i) {
+            const auto &payload = slots[i].payload;
+            ASSERT_NE(payload.graph_bindings_offset, 0U);
+            const auto offset = reinterpret_cast<const char *>(&payload) - sm + payload.graph_bindings_offset;
+            ASSERT_LE(offset + 2 * sizeof(GraphKernelBinding), runtime.dev.sm_image_bytes);
+            const auto *child = reinterpret_cast<const GraphKernelBinding *>(sm + offset);
+            if (i) EXPECT_EQ(rows, child);
+            rows = child;
+        }
+        for (int i = 0; i < 2; ++i)
+            EXPECT_EQ(rows[i].kernel_entries[static_cast<int>(SubtaskSlot::AIV0)], entry);
+        EXPECT_EQ(kernel_dump_signature(rows[0]), nullptr);
+        const auto *signature = kernel_dump_signature(rows[1]);
+        ASSERT_NE(signature, nullptr);
+        ASSERT_EQ(signature->sig_count(), 1);
+        EXPECT_EQ(signature->sig(0), ArgDirection::SCALAR);
+        ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
+    }
+}
+
 #endif
 
 TEST_F(HbgBindLedgerTest, RecordedGraphHeapCompactionFollowsRuntimeEarlyDispatchPolicy) {
@@ -8181,11 +8511,7 @@ TEST_F(HbgBindLedgerTest, RecordedGraphHeapCompactionFollowsRuntimeEarlyDispatch
     auto cleanup = cleanup_runtime(runtime);
     eps_ = {early_resolve_graph_chain_orch_entry, capture_orch_bind};
 
-    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
-    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
-    const uint64_t objects[] = {reinterpret_cast<uint64_t>(callable.data())};
-    const uint64_t entries[] = {0x1000};
-    runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), reinterpret_cast<uint64_t>(entries), 1);
+    install_callable_tables(runtime);
 
     ChipStorageTaskArgs args;
     ASSERT_EQ(bind(runtime, args), 0);
@@ -8220,7 +8546,7 @@ TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurre
     first[1].mode = CoreInputCacheMode::NO_CACHED_READS;
     second[1].mode = CoreInputCacheMode::SCALAR_RANGES;
     runtime.set_active_callable_id(7);
-    runtime.set_callable_tables(first_objects, 0x3000, 0, 2);
+    runtime.set_host_callable_table(first_objects, 2, nullptr);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
     bind_registered_input_cache_proofs(runtime, first);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), &first[1]);
@@ -8230,13 +8556,13 @@ TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurre
 
     runtime.clear_callable_tables();
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
-    runtime.set_callable_tables(second_objects, 0x4000, 0, 2);
+    runtime.set_host_callable_table(second_objects, 2, nullptr);
     runtime.set_active_callable_id(7);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
     bind_registered_input_cache_proofs(runtime, second);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
 
-    runtime.set_callable_tables(second_objects, 0x4000, 0, 2);
+    runtime.set_host_callable_table(second_objects, 2, nullptr);
     bind_registered_input_cache_proofs(runtime, {});
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
     bind_registered_input_cache_proofs(runtime, second);

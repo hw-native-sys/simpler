@@ -35,6 +35,8 @@
 #include "common/host_build_graph/hbg_urma_shutdown_fixture.h"
 #include "common/native_invocation_evidence.h"
 #include "common/runtime_phase.h"
+#include "graph_template.h"
+#include "image_pack.h"
 #include "host_build_graph/shared_memory.h"
 #include "runtime_status/kernel_validation_log.h"
 #include "scheduler/wire_types.h"
@@ -53,6 +55,7 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -392,7 +395,8 @@ struct alignas(128) CalendarGraphMockImage {
     uint64_t sink_index{0};
     simpler::percounter::PercounterCounter counters[4]{};
     simpler::percounter::PercounterGraphInvocation invocations[2]{};
-    simpler::percounter::PercounterGraphTemplate graph_template{1};
+    simpler::percounter::PercounterGraphTemplate graph_template{1, 1};
+    uint64_t graph_entry{0x1000};
     simpler::percounter::PercounterGraphPrepare prepare{};
     alignas(128) simpler::percounter::CalendarHeader calendar{};
     simpler::percounter::CalendarLane lanes[kWorkers]{};
@@ -404,7 +408,6 @@ struct alignas(128) CalendarGraphMockImage {
     alignas(128) uint8_t dispatch[512]{};
     alignas(64) simpler::percounter::CalendarExecutionRow rows[kWorkers]{};
     alignas(ChipTaskStorage) uint64_t dummy_storage{0};
-    uint64_t dummy_callable{0x1000};
 
     void init(uint32_t workers, uint32_t graphs, uint32_t *progress_word) {
         const uint64_t cal = offsetof(CalendarGraphMockImage, calendar);
@@ -434,19 +437,19 @@ struct alignas(128) CalendarGraphMockImage {
         control.task_count = control.table_task_count + graphs;
         for (uint32_t g = 0; g < graphs; ++g)
             invocations[g] = {
-                offsetof(CalendarGraphMockImage, graph_template), 0, control.table_task_count + g, 1, 0, 0
+                offsetof(CalendarGraphMockImage, graph_template), g, control.table_task_count + g, 1, 0, 0
             };
         control.sink_count = 1;
         control.sinks_offset = offsetof(CalendarGraphMockImage, sink_index);
         control.graph_invocation_count = graphs;
         control.graph_invocations_offset = offsetof(CalendarGraphMockImage, invocations);
+        control.graph_templates_offset = graphs ? offsetof(CalendarGraphMockImage, graph_template) : 0;
+        control.graph_templates_bytes = graphs ? sizeof(graph_template) + sizeof(graph_entry) : 0;
         control.graph_prepare_offset = offsetof(CalendarGraphMockImage, prepare);
         control.calendar_offset = cal;
         control.image_bytes = sizeof(CalendarGraphMockImage);
         control.graph_storage_address = reinterpret_cast<uint64_t>(&dummy_storage);
-        control.graph_storage_count = 1;
-        control.callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_callable);
-        control.callable_addresses_count = 1;
+        control.graph_storage_count = control.table_task_count;
     }
 };
 
@@ -454,12 +457,16 @@ namespace graph_prepare_tests {
 using namespace simpler::percounter;
 
 constexpr uint32_t kBodySize = 12;
+constexpr uint32_t kEntryCount = kBodySize + 2;
+constexpr uint32_t kLastKernelId = 37;
+constexpr uint64_t kLastEntry = 0x2000;
 
 std::vector<std::byte> scalar_graph(uint32_t boundary_tensors = 0) {
     std::vector<std::byte> image(sizeof(Graph));
     Graph graph{};
     graph.graph_key = 17;
     graph.task_count = graph.root_count = graph.scalar_arg_count = kBodySize;
+    graph.kernel_argument_words = kBodySize * 8;
     graph.boundary_scalar_count = 1;
     graph.boundary_tensor_count = boundary_tensors;
     std::vector<GraphSubTask> tasks(kBodySize);
@@ -473,6 +480,11 @@ std::vector<std::byte> scalar_graph(uint32_t boundary_tensors = 0) {
         task.logical_block_num = task.total_required_subtasks = task.scalar_count = 1;
         task.scalar_offset = i;
     }
+    auto &mix = tasks.back();
+    mix.active_mask = LaneMask::all();
+    mix.total_required_subtasks = 3;
+    mix.kernel_id[1] = 36;
+    mix.kernel_id[2] = kLastKernelId;
     graph.off_fanin_offsets = graph.off_fanout_offsets = append_section(image, std::vector<int32_t>(kBodySize + 1));
     graph.off_root_indices = append_section(image, roots);
     graph.off_sub_task_offsets = append_section(image, std::vector<uint64_t>(kBodySize));
@@ -492,71 +504,92 @@ class CalendarInvocation : public ::testing::Test {
 protected:
     static constexpr uint32_t kWindow = 8;
     static constexpr uint32_t kCount = kWindow + 1;
+    static constexpr uint32_t kTaskCount = 2 * kCount;
+    // An ordinary task precedes each Graph in the source table.
+    static constexpr uint32_t shell_id(uint32_t rank) { return 2 * rank + 1; }
     struct Image {
         PercounterControl control{};
-        PercounterCounter counters[kCount * (1 + kBodySize)]{};
-        PercounterGraphTemplate body{kBodySize};
         PercounterGraphInvocation invocations[kCount]{};
+        PercounterGraphTemplate body{};
+        uint64_t entries[kEntryCount]{};
+        PercounterCounter counters[kTaskCount + kCount * kBodySize]{};
         PercounterGraphPrepare prepare{};
         CalendarHeader calendar{};
         uint32_t order[kCount]{2, 0, 1, 3, 4, 5, 6, 8, 7};
         CalendarGraphBinding bindings[kCount]{};
         CalendarGraphTask tasks[kBodySize]{};
         CalendarExecutionExtra extras[kCount][kBodySize]{};
-        alignas(128) uint8_t copies[kCount][kBodySize][(CALENDAR_DISPATCH_REPLICAS - 1) * sizeof(DispatchPayload)]{};
+        alignas(
+            128
+        ) uint8_t copies[kCount][kBodySize][(CALENDAR_DISPATCH_REPLICAS - 1) * CALENDAR_PREFETCH_LINE_BYTES]{};
         CalendarDispatch dispatches[kCount][CALENDAR_DISPATCH_REPLICAS]{};
     } image;
     Runtime runtime{};
     TestGraphImageObject graph{scalar_graph()};
-    ChipTaskStorage shells[kCount]{};
+    ChipTaskStorage shells[kTaskCount]{};
     uint64_t scalars[kCount]{};
-    uint64_t entry{0x1000};
     std::unique_ptr<AlignedStorage> storage[kCount];
     PercounterGraphProfile profiles[kCount]{};
 
     void SetUp() override {
+        constexpr uint32_t workers = 6;
+        GraphImageValue recorded{};
+        ASSERT_TRUE(graph_image_decode_framed(graph.view(), graph.image_offset(), &recorded));
+        HostGraphTemplate body{};
+        ASSERT_EQ(read_graph_tasks(graph.view(), recorded, workers, &body).status, TemplateStatus::OK);
+        const auto resolve = [](int32_t id) -> uint64_t {
+            if (id == 0) return 0x1000;
+            if (id == 36) return 0x1800;
+            return id == kLastKernelId ? kLastEntry : 0;
+        };
+        std::vector<GraphInstanceLayout> instances;
+        for (uint32_t rank = 0; rank < kCount; ++rank)
+            instances.push_back({shell_id(rank), 0, kTaskCount + rank * kBodySize, kBodySize});
+        PercounterLayout layout{};
+        layout.task_count = kTaskCount + kCount * kBodySize;
+        layout.table_task_count = kTaskCount;
+        layout.graph_invocation_count = kCount;
+        layout.graph_invocations_offset = offsetof(Image, invocations);
+        layout.graph_templates_offset = offsetof(Image, body);
+        layout.graph_templates_bytes = sizeof(image.body) + sizeof(image.entries);
+        layout.graph_prepare_offset = offsetof(Image, prepare);
+        layout.upload_size = layout.counters_offset = offsetof(Image, counters);
+        const ExternalAddresses external{reinterpret_cast<uint64_t>(shells), kTaskCount};
+        ASSERT_TRUE(build_tables({}, layout, &image, external, {&body, 1, nullptr, kCount}, resolve, instances));
+        ASSERT_EQ(image.control.graph_templates_offset, offsetof(Image, body));
+        ASSERT_EQ(image.control.graph_templates_bytes, sizeof(image.body) + sizeof(image.entries));
+        ASSERT_EQ(image.body.task_count, kBodySize);
+        ASSERT_EQ(image.body.entry_count, kEntryCount);
+        ASSERT_EQ(image.entries[kEntryCount - 1], kLastEntry);
         auto &control = image.control;
-        control.graph_invocation_count = kCount;
-        control.graph_invocations_offset = offsetof(Image, invocations);
-        control.graph_prepare_offset = offsetof(Image, prepare);
-        control.graph_storage_address = reinterpret_cast<uint64_t>(shells);
         control.calendar_offset = offsetof(Image, calendar);
-        control.callable_addresses_address = reinterpret_cast<uint64_t>(&entry);
-        control.callable_addresses_count = 1;
         control.profiling_address = reinterpret_cast<uint64_t>(profiles);
         control.profiling_bytes = sizeof(profiles);
         auto &header = image.calendar;
-        header.worker_count = 6;
+        header.worker_count = workers;
         header.source_bytes = sizeof(Image) - control.calendar_offset;
         header.graph_order_offset = offsetof(Image, order) - control.calendar_offset;
         header.patch_offset = offsetof(Image, bindings) - control.calendar_offset;
         header.replica_stride = sizeof(CalendarDispatch);
-        control.task_count = kCount * (1 + kBodySize);
-        control.table_task_count = kCount;
-        control.counters_offset = offsetof(Image, counters);
         control.image_bytes = sizeof(image);
         image.prepare.scheduled_graph_steps = kCount;
         for (uint32_t i = 0; i < kBodySize; ++i) {
             auto &t = image.tasks[i];
             std::fill_n(t.bindings, 3, UINT32_MAX);
             t.extra = i * sizeof(CalendarExecutionExtra);
-            t.mask = 1;
-            t.rows = 1;
+            t.mask = body.tasks[i].active_mask;
+            t.rows = body.tasks[i].subtask_total;
             t.timing_slot = TASK_TIMING_SLOT_NONE;
         }
-        image.tasks[kBodySize - 1].bindings[0] = 0;
+        // Only the last MIX task's AIV1 has a dispatch. All active roles consume template entries.
+        image.tasks[kBodySize - 1].bindings[2] = 0;
         reset_calendar_graph_prepare_counters(image.prepare, calendar_full_lane_cut(header));
         runtime.publish_graph_section(GraphSectionSource::HostSnapshot, graph.address(), graph.section_bytes());
-        GraphExecutionStorageLayout layout{};
-        ASSERT_TRUE(
-            graph_execution_storage_layout(kBodySize, 0, kBodySize, 0, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS)
-        );
+        GraphExecutionStorageLayout execution_layout{};
+        ASSERT_TRUE(graph_kernel_execution_layout(*graph.graph(), &execution_layout));
         for (uint32_t rank = 0; rank < kCount; ++rank) {
-            auto &inv = image.invocations[rank];
-            inv.template_offset = offsetof(Image, body);
-            inv.shell_task_id = rank;
-            inv.body_base = kCount + rank * kBodySize;
-            inv.task_count = kBodySize;
+            ASSERT_EQ(image.invocations[rank].template_offset, offsetof(Image, body));
+            ASSERT_EQ(image.invocations[rank].shell_task_id, shell_id(rank));
             auto &g = image.bindings[rank];
             g.tasks = offsetof(Image, tasks) - control.calendar_offset;
             g.task_count = kBodySize;
@@ -566,16 +599,16 @@ protected:
             g.auxiliary_bytes = sizeof(image.extras[0]);
             g.argument_base = reinterpret_cast<uint64_t>(image.copies[rank]);
             g.argument_bytes = sizeof(image.copies[rank]);
-            auto &shell = shells[rank];
+            auto &shell = shells[shell_id(rank)];
             shell.slot.task_kind = TaskKind::GRAPH;
             shell.task.graph_image_offset = graph.image_offset();
-            shell.task.packed_buffer_base = shell.task.packed_buffer_end = &entry;
+            shell.task.packed_buffer_base = shell.task.packed_buffer_end = &scalars[rank];
             shell.payload.scalar_count = 1;
             scalars[rank] = 11 * (rank + 1);
             shell.payload.bind_regions(nullptr, &scalars[rank], nullptr);
-            storage[rank] = std::make_unique<AlignedStorage>(layout.total_bytes);
+            storage[rank] = std::make_unique<AlignedStorage>(execution_layout.total_bytes);
             shell.task.graph_execution_address = reinterpret_cast<uint64_t>(storage[rank]->data());
-            shell.task.graph_execution_bytes = layout.total_bytes;
+            shell.task.graph_execution_bytes = execution_layout.total_bytes;
         }
     }
 };
@@ -593,7 +626,7 @@ TEST_F(CalendarInvocation, StartupClaimBindsWholeFirstGraphAndLeavesLaterInvocat
         calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks, nullptr, CalendarPreparePhase::STARTUP)
     );
     EXPECT_EQ(tasks, kBodySize);
-    EXPECT_EQ(shells[0].slot.graph_context.load(), nullptr);
+    EXPECT_EQ(shells[shell_id(0)].slot.graph_context.load(), nullptr);
     EXPECT_EQ(profiles[2].materializer_thread_id, 1U);
     for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
         const auto &dispatch = image.dispatches[2][r];
@@ -601,16 +634,27 @@ TEST_F(CalendarInvocation, StartupClaimBindsWholeFirstGraphAndLeavesLaterInvocat
         if (r) {
             EXPECT_EQ(
                 dispatch.args_address,
-                reinterpret_cast<uint64_t>(image.copies[2][kBodySize - 1]) + (r - 1) * sizeof(DispatchPayload)
+                reinterpret_cast<uint64_t>(image.copies[2][kBodySize - 1]) + (r - 1) * CALENDAR_PREFETCH_LINE_BYTES
             );
         }
-        EXPECT_EQ(dispatch.kernel_entry, entry);
+        EXPECT_EQ(dispatch.kernel_entry, kLastEntry);
+        EXPECT_EQ(dispatch.kernel_id, kLastKernelId);
         ASSERT_NE(dispatch.args_address, 0U);
         EXPECT_EQ(*reinterpret_cast<uint64_t *>(dispatch.args_address), 33U);
     }
     EXPECT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
     EXPECT_EQ(tasks, 2 * kBodySize);
     EXPECT_EQ(image.prepare.published_step, 2U);
+    for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
+        const auto &first = image.dispatches[2][r];
+        const auto &second = image.dispatches[0][r];
+        EXPECT_EQ(second.kernel_entry, kLastEntry);
+        EXPECT_EQ(second.kernel_id, kLastKernelId);
+        ASSERT_NE(second.args_address, 0U);
+        EXPECT_NE(second.args_address, first.args_address);
+        EXPECT_EQ(*reinterpret_cast<const uint64_t *>(second.args_address), 11U);
+        EXPECT_EQ(*reinterpret_cast<const uint64_t *>(first.args_address), 33U);
+    }
 }
 
 TEST_F(CalendarInvocation, OrderWorkerCanExpandFirstGraphBeforeLanesFinishButMustWaitForCounters) {
@@ -662,7 +706,7 @@ TEST_F(CalendarInvocation, MatchingTotalsCannotHideAnIncompatibleGraphTask) {
 }
 
 TEST_F(CalendarInvocation, InvalidLocalBindingCannotPublishOrWriteTheNextInstance) {
-    image.tasks[kBodySize - 1].bindings[0] = image.bindings[2].binding_count;
+    image.tasks[kBodySize - 1].bindings[2] = image.bindings[2].binding_count;
     uint64_t tasks = 0;
     EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
     EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
@@ -672,8 +716,28 @@ TEST_F(CalendarInvocation, InvalidLocalBindingCannotPublishOrWriteTheNextInstanc
     EXPECT_EQ(image.dispatches[2][1].kernel_entry, 0u);
 }
 
+TEST_F(CalendarInvocation, ActiveRoleWithoutADispatchStillRequiresAnEntry) {
+    image.entries[0] = 0;
+    uint64_t tasks = 0;
+    EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
+    EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
+    EXPECT_EQ(image.prepare.published_step, 0U);
+    EXPECT_EQ(tasks, 0U);
+    EXPECT_EQ(image.dispatches[2][0].kernel_entry, 0U);
+}
+
+TEST_F(CalendarInvocation, TemplateCannotReadAnEntryPastItsDeclaredRegion) {
+    image.control.graph_templates_bytes -= sizeof(uint64_t);
+    uint64_t tasks = 0;
+    EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
+    EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    EXPECT_EQ(image.prepare.published_step, 0U);
+    EXPECT_EQ(tasks, 0U);
+    EXPECT_EQ(image.dispatches[2][0].kernel_entry, 0U);
+}
+
 TEST_F(CalendarInvocation, ArgumentIntervalMustCoverEveryTaskExactly) {
-    image.bindings[2].argument_bytes -= sizeof(DispatchPayload);
+    image.bindings[2].argument_bytes -= CALENDAR_PREFETCH_LINE_BYTES;
     uint64_t tasks = 0;
     EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
     EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
@@ -715,7 +779,7 @@ TEST_F(CalendarInvocation, OrdinaryPrefixHoldsNinthClaimUntilFirstInvocationPubl
     EXPECT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 1, &tasks));
     EXPECT_EQ(tasks, (kWindow - 1) * kBodySize);
     EXPECT_EQ(image.prepare.next_graph_step, kWindow);
-    EXPECT_EQ(shells[ninth].slot.graph_context.load(), nullptr);
+    EXPECT_EQ(shells[shell_id(ninth)].slot.graph_context.load(), nullptr);
     EXPECT_EQ(image.prepare.published_step, 0U);
     EXPECT_EQ(image.prepare.cluster_ready[0].state, 0U);
     EXPECT_EQ(image.prepare.cluster_ready[1].state, 0U);
@@ -735,7 +799,7 @@ TEST_F(CalendarInvocation, OrdinaryPrefixHoldsNinthClaimUntilFirstInvocationPubl
         EXPECT_EQ(image.prepare.cluster_ready[cluster].state, uint64_t{kCount} << PERCOUNTER_GRAPH_READY_STEP_SHIFT);
     for (uint32_t rank = 0; rank < kCount; ++rank) {
         EXPECT_EQ(profiles[rank].materializer_thread_id, rank == 2 ? 0U : 1U);
-        const auto *execution = graph_execution_from_outer_slot(shells[rank].slot);
+        const auto *execution = graph_execution_from_outer_slot(shells[shell_id(rank)].slot);
         ASSERT_NE(execution, nullptr);
         ASSERT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::MATERIALIZED);
         for (uint32_t local = 0; local < kBodySize; ++local)
@@ -747,16 +811,17 @@ TEST_F(CalendarInvocation, LastDispatchFailurePreservesReadyPrefixAndStopsFurthe
     uint64_t tasks = 0;
     ASSERT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
     ASSERT_EQ(image.prepare.published_step, 1U);
-    entry = 0;
+    image.entries[kEntryCount - 1] = 0;
     EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 1, &tasks));
     EXPECT_EQ(image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
     EXPECT_EQ(image.prepare.error_invocation, 1U);
     EXPECT_EQ(image.prepare.aborted, 1U);
     EXPECT_EQ(image.invocations[0].prep_state, PERCOUNTER_GRAPH_PREP_PENDING);
-    ASSERT_NE(graph_execution_from_outer_slot(shells[0].slot), nullptr);
-    EXPECT_EQ(graph_execution_phase(*graph_execution_from_outer_slot(shells[0].slot)), GraphExecutionPhase::SUBMITTED);
+    const auto *failed = graph_execution_from_outer_slot(shells[shell_id(0)].slot);
+    ASSERT_NE(failed, nullptr);
+    EXPECT_EQ(graph_execution_phase(*failed), GraphExecutionPhase::SUBMITTED);
     EXPECT_FALSE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
-    EXPECT_EQ(shells[1].slot.graph_context.load(), nullptr);
+    EXPECT_EQ(shells[shell_id(1)].slot.graph_context.load(), nullptr);
     EXPECT_EQ(tasks, kBodySize);
     EXPECT_EQ(image.prepare.published_step, 1U);
     for (int cluster = 0; cluster < 2; ++cluster)
@@ -766,32 +831,81 @@ TEST_F(CalendarInvocation, LastDispatchFailurePreservesReadyPrefixAndStopsFurthe
         );
 }
 
+TEST_F(CalendarInvocation, GraphTensorCopiesUsePacketRelativeVectorAddresses) {
+    const auto recorded = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded);
+    OuterHeap heap(recorded, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    ASSERT_TRUE(graph_execution_materialize_body(*execution, heap.image()));
+    graph_execution_publish_materialized(*execution);
+
+    // Each child has one Tensor and one Scalar. Only the second has a dispatch,
+    // but its copies must follow all three descriptor/vector pairs of the first.
+    auto &binding = image.bindings[0];
+    binding.task_count = 2;
+    binding.argument_bytes = 2 * 3 * 192;
+    image.tasks[1].bindings[0] = 0;
+    CalendarGraphWriter writer{
+        image.calendar, binding, calendar_execution_at(&image.control), image.counters + kTaskCount,
+        kTaskCount,     nullptr
+    };
+    const auto base = reinterpret_cast<uint64_t>(shells);
+    const uint64_t *entry = image.entries;
+    for (uint32_t local = 0; local < 2; ++local)
+        ASSERT_EQ(
+            bind_calendar_graph_task(&image.control, writer, *execution, local, base, entry, image.entries + 2),
+            SchedulerGraphResult::OK
+        );
+    ASSERT_TRUE(writer.write_exits());
+    const auto primary = reinterpret_cast<uint64_t>(execution->task_argument_pool) + 64;
+    const auto copies = reinterpret_cast<uint64_t>(image.copies[0]) + 3 * 192;
+    for (uint32_t r = 0; r < 4; ++r) {
+        const auto &dispatch = image.dispatches[0][r];
+        const auto address = r ? copies + (r - 1) * 192 + 128 : primary;
+        ASSERT_EQ(dispatch.args_address, address - base);
+        const auto prefetch = calendar_decode_argument_prefetch(dispatch.prefetch_word);
+        EXPECT_EQ(prefetch.tensor_distance, r ? 128U : 192U);
+        EXPECT_EQ(prefetch.tensor_bytes, 128U);
+        EXPECT_EQ(prefetch.argument_bytes, 64U);
+        const auto *args = reinterpret_cast<const uint64_t *>(base + dispatch.args_address);
+        ASSERT_EQ(args[0], address - (r ? 128 : 192));
+        EXPECT_EQ(std::memcmp(reinterpret_cast<const void *>(args[0]), execution->task_tensor_pool + 1, 128), 0);
+        EXPECT_EQ(args[1], 18U);
+    }
+}
+
 TEST_F(CalendarInvocation, RelocatedOwnerBindsGraphShellFromPacketAndRejectsInvalidShell) {
     struct alignas(ChipTaskStorage) Packet {
         SharedMemoryHeader header{};
-        alignas(ChipTaskStorage) ChipTaskStorage tasks[kCount]{};
+        alignas(ChipTaskStorage) ChipTaskStorage tasks[kTaskCount]{};
         uint64_t scalars[kCount]{};
         simpler::hbg::Tensor tensors[kCount]{};
     } packet{};
     TestGraphImageObject with_tensor{scalar_graph(/*boundary_tensors=*/1)};
     runtime.publish_graph_section(GraphSectionSource::HostSnapshot, with_tensor.address(), with_tensor.section_bytes());
-    alignas(CalendarTaskBinding) CalendarTaskBinding bindings[kCount]{};
+    ChipTaskStorage bindings[kCount]{};
     std::memset(bindings, 0xcc, sizeof(bindings));
     packet.header.tasks.initial_storage = packet.tasks;
-    packet.header.tasks.total_tasks = kCount;
+    packet.header.tasks.total_tasks = kTaskCount;
     for (uint32_t rank = 0; rank < kCount; ++rank) {
-        packet.tasks[rank].bind_initial_task(shells[rank]);
+        auto &source = packet.tasks[shell_id(rank)];
+        source.bind_initial_task(shells[shell_id(rank)]);
         packet.scalars[rank] = scalars[rank];
         packet.tensors[rank] = make_test_boundary(0x1000 + 64 * rank);
-        packet.tasks[rank].payload.tensor_count = 1;
-        packet.tasks[rank].payload.bind_regions(&packet.tensors[rank], &packet.scalars[rank], nullptr);
+        source.payload.tensor_count = 1;
+        source.payload.bind_regions(&packet.tensors[rank], &packet.scalars[rank], nullptr);
     }
     runtime.set_gm_sm_ptr(&packet.header);
-    runtime.dev.host_total_tasks = kCount;
+    runtime.dev.host_total_tasks = kTaskCount;
     runtime.dev.sm_image_bytes = sizeof(packet);
+    alignas(128) std::array<std::byte, offsetof(Image, counters)> inputs;
+    std::memcpy(inputs.data(), &image, inputs.size());
+    image.control.packet_graph_inputs = reinterpret_cast<uint64_t>(inputs.data());
+    std::fill_n(image.entries, kEntryCount, 0);
     image.control.argument_base_field = reinterpret_cast<uint64_t>(&packet.header.tasks.initial_storage);
     image.control.graph_storage_address = reinterpret_cast<uint64_t>(bindings);
-    image.control.graph_storage_count = kCount;
+    ASSERT_EQ(image.control.graph_storage_count, kTaskCount);
 
     uint64_t tasks = 0;
     const uint32_t first = image.order[0];
@@ -799,8 +913,9 @@ TEST_F(CalendarInvocation, RelocatedOwnerBindsGraphShellFromPacketAndRejectsInva
     ASSERT_TRUE(calendar_graph_prepare_step(&runtime, &image.control, 0, &tasks));
     ASSERT_EQ(image.prepare.error, 0U);
     EXPECT_EQ(tasks, kBodySize);
-    ASSERT_EQ(bindings[first].graph.slot.task_kind, TaskKind::GRAPH);
-    const auto *execution = graph_execution_from_outer_slot(bindings[first].graph.slot);
+    ASSERT_EQ(bindings[first].slot.task_kind, TaskKind::GRAPH);
+    EXPECT_EQ(bindings[first].payload.image_arguments, &packet.tasks[shell_id(first)].payload);
+    const auto *execution = graph_execution_from_outer_slot(bindings[first].slot);
     ASSERT_NE(execution, nullptr);
     EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::MATERIALIZED);
     ASSERT_EQ(execution->boundary_tensor_count, 1);
@@ -813,14 +928,15 @@ TEST_F(CalendarInvocation, RelocatedOwnerBindsGraphShellFromPacketAndRejectsInva
     const auto copies = reinterpret_cast<uint64_t>(image.copies[first][kBodySize - 1]);
     for (uint32_t r = 0; r < CALENDAR_DISPATCH_REPLICAS; ++r) {
         const auto &dispatch = image.dispatches[first][r];
-        const auto expected = r == 0 ? original : copies + (r - 1) * sizeof(DispatchPayload);
-        EXPECT_EQ(dispatch.kernel_entry, entry);
+        const auto expected = r == 0 ? original : copies + (r - 1) * CALENDAR_PREFETCH_LINE_BYTES;
+        EXPECT_EQ(dispatch.kernel_entry, kLastEntry);
+        EXPECT_EQ(dispatch.kernel_id, kLastKernelId);
         ASSERT_EQ(dispatch.args_address, expected - base) << "replica " << r;
         EXPECT_EQ(*reinterpret_cast<const uint64_t *>(base + dispatch.args_address), packet.scalars[first]);
     }
     EXPECT_EQ(reinterpret_cast<const uint8_t *>(&bindings[second])[0], 0xccU);
 
-    auto &source = packet.tasks[second];
+    auto &source = packet.tasks[shell_id(second)];
     const auto expect_rejected = [&](const char *reason) {
         SCOPED_TRACE(reason);
         reset_calendar_graph_prepare_counters(image.prepare, calendar_full_lane_cut(image.calendar));
@@ -834,7 +950,7 @@ TEST_F(CalendarInvocation, RelocatedOwnerBindsGraphShellFromPacketAndRejectsInva
     source.slot.task_kind = TaskKind::KERNEL;
     expect_rejected("ordinary task");
     source.slot.task_kind = TaskKind::GRAPH;
-    source.payload.image_arguments = &packet.tasks[first].payload;
+    source.payload.image_arguments = &packet.tasks[shell_id(first)].payload;
     expect_rejected("indirect packet arguments");
 
     source.payload.bind_regions(&packet.tensors[second], reinterpret_cast<uint64_t *>(packet.tasks), nullptr);
@@ -1203,6 +1319,23 @@ struct alignas(128) PacketCalendar {
 };
 static_assert(offsetof(PacketCalendar, calendar) == simpler::percounter::CalendarLaunch::rows_offset(1));
 
+struct CalendarGraphSeed {
+    simpler::percounter::PercounterControl control;
+    simpler::percounter::PercounterGraphInvocation invocation;
+    simpler::percounter::PercounterGraphTemplate definition{1, 1};
+    uint64_t entry{0x1000};
+
+    void init(uint32_t table_tasks, uint32_t shell_id) {
+        control.task_count = table_tasks + 1;
+        control.table_task_count = control.graph_storage_count = table_tasks;
+        control.graph_invocation_count = 1;
+        control.graph_invocations_offset = offsetof(CalendarGraphSeed, invocation);
+        control.graph_templates_offset = offsetof(CalendarGraphSeed, definition);
+        control.graph_templates_bytes = sizeof(definition) + sizeof(entry);
+        invocation = {control.graph_templates_offset, shell_id, table_tasks, 1, 0, 0};
+    }
+};
+
 TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingReadOnlyTables) {
     using namespace simpler::percounter;
     struct Source {
@@ -1212,21 +1345,16 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
         uint64_t wait;
         CalendarPmuCell pmu;
     };
-    struct Prefix {
-        PercounterControl control;
-        PercounterGraphInvocation invocation;
-        PercounterGraphTemplate definition;
-    };
     struct Packet {
         CalendarLaunch launch;
         Source source;
-        Prefix seed;
+        CalendarGraphSeed seed;
         CalendarCounterInput inputs[2];
     } packet{};
     static_assert(offsetof(Packet, source) == sizeof(CalendarLaunch));
     static_assert(offsetof(Packet, seed) == CalendarLaunch::state_offset(sizeof(Source)));
     struct Workspace {
-        Prefix state;
+        CalendarGraphSeed state;
         TaskTimingRecord slots[NUM_TASK_TIMING_SLOTS];
         PercounterCounter counters[3];
         PercounterGraphPrepare prepare;
@@ -1234,7 +1362,7 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
     } workspace{};
     auto &launch = packet.launch;
     launch.workspace_bytes = sizeof(workspace);
-    launch.state_bytes = sizeof(Prefix) + sizeof(packet.inputs);
+    launch.state_bytes = sizeof(packet.seed) + sizeof(packet.inputs);
     launch.calendar_bytes = sizeof(Source);
     launch.auxiliary_offset = offsetof(Source, wait);
     launch.auxiliary_bytes = sizeof(uint64_t);
@@ -1254,18 +1382,15 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
     source.header.graph_order_offset = offsetof(Source, order);
     source.wait = 37;
     source.pmu.kernel_id = 11;
+    packet.seed.init(2, 1);
     auto &seed = packet.seed.control;
     seed.calendar_sample_base = reinterpret_cast<uint64_t>(&sample);
     seed.image_bytes = sizeof(workspace);
-    seed.task_count = 3;
-    seed.table_task_count = seed.graph_storage_count = 2;
-    seed.graph_invocation_count = 1;
-    seed.graph_invocations_offset = offsetof(Prefix, invocation);
     seed.task_timing_offset = offsetof(Workspace, slots);
     seed.counters_offset = offsetof(Workspace, counters);
     seed.graph_prepare_offset = offsetof(Workspace, prepare);
-    packet.seed.invocation = {offsetof(Prefix, definition), 1, 2, 1, 7, 9};
-    packet.seed.definition.task_count = 1;
+    packet.seed.invocation.prep_state = 7;
+    packet.seed.invocation.entry_boundary = 9;
     packet.inputs[0] = {0x1000, 3, 1U << 24, 2};
     seed.calendar_offset = offsetof(Workspace, output);
     std::array<uint8_t, sizeof(packet)> original{};
@@ -1316,7 +1441,9 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
         EXPECT_EQ(workspace.state.invocation.body_base, untouched);
         EXPECT_EQ(workspace.state.invocation.prep_state, PERCOUNTER_GRAPH_PREP_PENDING);
         EXPECT_EQ(workspace.state.invocation.entry_boundary, 0u);
-        EXPECT_EQ(workspace.state.definition.task_count, untouched);
+        EXPECT_EQ(workspace.state.definition.task_count, static_cast<uint32_t>(untouched));
+        EXPECT_EQ(workspace.state.definition.entry_count, static_cast<uint32_t>(untouched));
+        EXPECT_EQ(workspace.state.entry, untouched);
         EXPECT_EQ(workspace.output.wait, 37u);
         EXPECT_EQ(control->calendar_sample_base, reinterpret_cast<uint64_t>(&sample));
         EXPECT_EQ(sample.header.complete, 1u);
@@ -1336,7 +1463,7 @@ TEST(CalendarLaunchBinding, RebindsGraphStateWithoutOverwritingSourceOrCopyingRe
     ASSERT_TRUE(bind_graph_calendar_launch(launch, end, 2, control));
     packet.seed.invocation.template_offset = seed.task_timing_offset;
     EXPECT_FALSE(validate_calendar_invocations_and_order(control, source.header, &workspace.prepare));
-    packet.seed.invocation.template_offset = offsetof(Prefix, definition);
+    packet.seed.invocation.template_offset = seed.graph_templates_offset;
     source.span.pmu_offset = sizeof(Source);
     EXPECT_FALSE(bind_graph_calendar_launch(launch, sizeof(packet), 2, control));
     source.span.pmu_offset = offsetof(Source, pmu);
@@ -1403,7 +1530,8 @@ struct alignas(128) OneshotMockImage {
     uint64_t sink_indices[2]{0, 1};
     simpler::percounter::PercounterCounter counters[2]{};
     simpler::percounter::PercounterGraphInvocation invocations[1]{};
-    simpler::percounter::PercounterGraphTemplate graph_template{1};
+    simpler::percounter::PercounterGraphTemplate graph_template{1, 1};
+    uint64_t graph_entry{0x1000};
     simpler::percounter::PercounterGraphPrepare prepare{};
     alignas(128) simpler::percounter::CalendarHeader calendar{};
     simpler::percounter::CalendarLane lanes[kWorkers]{};
@@ -1412,7 +1540,6 @@ struct alignas(128) OneshotMockImage {
     uint64_t notify_slots[2]{};
     alignas(64) simpler::percounter::CalendarExecutionRow rows[kWorkers]{};
     alignas(ChipTaskStorage) uint64_t dummy_storage{0};
-    uint64_t dummy_callable{0x1000};
 
     void init(uint32_t graphs, uint32_t *progress_word) {
         const uint64_t cal = offsetof(OneshotMockImage, calendar);
@@ -1441,13 +1568,13 @@ struct alignas(128) OneshotMockImage {
         control.counters_offset = offsetof(OneshotMockImage, counters);
         control.graph_invocation_count = graphs;
         control.graph_invocations_offset = offsetof(OneshotMockImage, invocations);
+        control.graph_templates_offset = graphs ? offsetof(OneshotMockImage, graph_template) : 0;
+        control.graph_templates_bytes = graphs ? sizeof(graph_template) + sizeof(graph_entry) : 0;
         control.graph_prepare_offset = offsetof(OneshotMockImage, prepare);
         control.calendar_offset = cal;
         control.image_bytes = sizeof(OneshotMockImage);
         control.graph_storage_address = reinterpret_cast<uint64_t>(&dummy_storage);
-        control.graph_storage_count = 1;
-        control.callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_callable);
-        control.callable_addresses_count = 1;
+        control.graph_storage_count = control.table_task_count;
     }
 };
 
@@ -1556,7 +1683,7 @@ protected:
 TEST_F(OneshotRun, CancelledGraphPacketDrainsUrmaOnlyWithCurrentBinding) {
     using namespace simpler::percounter;
     struct Workspace {
-        PercounterControl control;
+        CalendarGraphSeed state;
         PercounterCounter counters[2];
         PercounterGraphPrepare graph;
         pto2::resident::AsyncGroupData groups[kWorkers];
@@ -1568,18 +1695,17 @@ TEST_F(OneshotRun, CancelledGraphPacketDrainsUrmaOnlyWithCurrentBinding) {
         ChipTaskStorage task;
         alignas(128) CalendarLaunch launch;
         CalendarHeader calendar;
-        PercounterControl seed;
+        CalendarGraphSeed seed;
         CalendarCounterInput input;
     } packet{};
     auto &launch = packet.launch;
-    auto &seed = packet.seed;
+    packet.seed.init(1, 0);
+    auto &seed = packet.seed.control;
     launch.workspace_bytes = seed.image_bytes = sizeof(workspace);
     launch.async_groups_offset = seed.async_groups_offset = offsetof(Workspace, groups);
     launch.async_entries_offset = seed.async_entries_offset = offsetof(Workspace, entries);
     launch.calendar_bytes = packet.calendar.source_bytes = packet.calendar.execution_bytes = sizeof(CalendarHeader);
-    launch.state_bytes = sizeof(seed) + sizeof(packet.input);
-    seed.task_count = 2;
-    seed.table_task_count = seed.graph_storage_count = seed.graph_invocation_count = 1;
+    launch.state_bytes = sizeof(packet.seed) + sizeof(packet.input);
     seed.counters_offset = offsetof(Workspace, counters);
     seed.graph_prepare_offset = offsetof(Workspace, graph);
     seed.calendar_offset = offsetof(Workspace, calendar);
@@ -1600,7 +1726,7 @@ TEST_F(OneshotRun, CancelledGraphPacketDrainsUrmaOnlyWithCurrentBinding) {
         runtime.dev.image_section.bytes =
             sizeof(HbgExecutionImage) + runtime.dev.sm_image_bytes + sizeof(HbgImageReference);
         auto &bootstrap = runtime.dev.scheduler_bootstrap;
-        bootstrap.worker_context_base = reinterpret_cast<uint64_t>(&workspace.control);
+        bootstrap.worker_context_base = reinterpret_cast<uint64_t>(&workspace.state.control);
         bootstrap.packet_calendar_offset = sizeof(header_storage) + offsetof(Packet, launch);
         if (!binds) launch.state_bytes = 1;
         queue.report = {};
@@ -1622,7 +1748,7 @@ TEST_F(OneshotRun, CancelledGraphPacketDrainsUrmaOnlyWithCurrentBinding) {
         for (bool binds : {true, false}) {
             aicpu_reset_execution_entry();
             queue.report = {};
-            launch.state_bytes = binds ? sizeof(seed) + sizeof(packet.input) : 1;
+            launch.state_bytes = binds ? sizeof(packet.seed) + sizeof(packet.input) : 1;
             aicpu_prepare_calendar_launch(&runtime);
             ASSERT_EQ(g_aicpu_executor.calendar_control_bound_, binds);
             aicpu_finish_rejected_calendar_launch(&runtime, retired);
@@ -1684,7 +1810,7 @@ TEST_F(OneshotRun, EntryOwnerValidatesOrderWithoutPublishingOrConsumingALane) {
     prepare(participants);
     struct alignas(ChipTaskStorage) Workspace {
         SharedMemoryHeader header{};
-        CalendarTaskBinding bindings[2]{};
+        ChipTaskStorage bindings[2]{};
     } workspace{};
     ChipTaskStorage tasks[2]{};
     workspace.header.tasks.total_tasks = 2;
@@ -1728,16 +1854,88 @@ TEST_F(OneshotRun, EntryOwnerValidatesOrderWithoutPublishingOrConsumingALane) {
     EXPECT_EQ(lifecycle, 0u);
 }
 
-TEST_F(OneshotRun, RelocatedGraphInitSkipsPacketScanUntilOwnerPrepares) {
-    using simpler::percounter::CalendarTaskBinding;
+TEST_F(OneshotRun, FallbackBindsOrdinaryVectorsAfterGraphShells) {
+    using namespace simpler::percounter;
+    constexpr uint32_t wide_tasks = 65536 / MAX_TENSOR_ARGS;
+    constexpr uint32_t count = wide_tasks + 4;
+    const auto offsets = sm_layout::segment_offsets(count);
+    AlignedStorage mirror(offsets.end);
+    auto *source = static_cast<char *>(mirror.data());
+    auto *tasks = reinterpret_cast<ChipTaskStorage *>(source + offsets.storage);
+    auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(source + offsets.tensor_pool);
+    auto *scalars = reinterpret_cast<uint64_t *>(source + offsets.scalar_pool);
+    auto *source_header = new (source) SharedMemoryHeader{};
+    source_header->tasks.total_tasks = count;
+    for (int i = 0; i < MAX_TENSOR_ARGS; ++i)
+        new (&tensors[i]) simpler::hbg::Tensor{};
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &task = *new (&tasks[i]) ChipTaskStorage{};
+        if (i == 1) task.slot.task_kind = TaskKind::GRAPH;
+        if (i == 1 || i == 2) continue;
+        task.slot.active_mask = LaneMask::aic();
+        task.payload.tensor_count = i < 4 ? 1 : MAX_TENSOR_ARGS;
+        task.payload.bind_regions(tensors, scalars + (i == 3 ? 8 : 0), nullptr);
+    }
+    tasks[0].slot.task_attrs.set_predicate();
+    tasks[0].payload.predicate = {0x1000, 19, 4, PredicateOp::EQ};
+    tasks[0].payload.scalar_count = 6;
+    tasks[3].payload.scalar_count = 1;
+    scalars[5] = 41;
+    scalars[8] = 73;
+    const sm_layout::BindUsage usage{count, 0, MAX_TENSOR_ARGS, 16};
+    const auto layout = task_image::layout(source, count, usage, true);
+    ASSERT_FALSE(layout.relocatable());
+    ASSERT_EQ(layout.graph_count, 1U);
+    ASSERT_EQ(layout.fallback_argument_words, 16 + 8 + 65536U);
+    const auto working_bytes = calendar_working_bytes(1, layout.fallback_argument_words);
+    AlignedStorage workspace(working_bytes + 64, 0xcc);
+    auto *header = static_cast<SharedMemoryHeader *>(workspace.data());
+    auto *shell = reinterpret_cast<ChipTaskStorage *>(header + 1);
+    const auto base = reinterpret_cast<uint64_t>(shell + 1);
+    const auto packet_size = sizeof(HbgExecutionImage) + layout.end + sizeof(HbgImageReference);
+    AlignedStorage first(hbg_execution_image_offset(0) + packet_size);
+    AlignedStorage second(first.size());
+    runtime.set_gm_sm_ptr(header);
+    runtime.dev.host_total_tasks = count;
+    runtime.dev.sm_image_bytes = runtime.dev.image_section.bytes = layout.end;
+    PercounterControl control{};
+    control.graph_storage_address = reinterpret_cast<uint64_t>(shell);
+    control.graph_storage_count = count;
+    control.graph_invocation_count = 1;
+    for (auto *buffer : {first.bytes(), second.bytes()}) {
+        auto *launch = buffer + hbg_execution_image_offset(0);
+        auto *data = reinterpret_cast<char *>(launch + sizeof(HbgExecutionImage));
+        new (launch) HbgExecutionImage{reinterpret_cast<uint64_t>(header), layout.end, sizeof(*header), 1};
+        ASSERT_EQ(task_image::pack(source, count, usage, layout, {0, 0}, data, 0, true), layout.end);
+        new (data + layout.end)
+            HbgImageReference{reinterpret_cast<uint64_t>(&header->tasks.initial_storage), layout.storage};
+        const auto maintain = [](const void *, size_t) {};
+        ASSERT_EQ(restore_calendar_execution_image(launch, packet_size, maintain, maintain), 0);
+        control.fallback_argument_words = layout.fallback_argument_words;
+        ASSERT_TRUE(bind_packet_arguments(&runtime, &control));
+        EXPECT_EQ(shell->payload.image_arguments, &header->tasks.initial_storage[1].payload);
+        const auto *words = reinterpret_cast<const uint64_t *>(base);
+        EXPECT_EQ(words[0], reinterpret_cast<uint64_t>(data + layout.tensor_pool));
+        EXPECT_EQ(words[6], 41U);
+        EXPECT_EQ(reinterpret_cast<const DispatchPredicate *>(base + 128 - sizeof(DispatchPredicate))->target, 19);
+        EXPECT_EQ(words[16], reinterpret_cast<uint64_t>(data + layout.tensor_pool));
+        EXPECT_EQ(words[17], 73U);
+        for (int delta : {-8, 8}) {
+            control.fallback_argument_words = layout.fallback_argument_words + delta;
+            EXPECT_FALSE(bind_packet_arguments(&runtime, &control));
+        }
+        EXPECT_EQ(workspace.bytes()[working_bytes], 0xcc);
+    }
+}
 
+TEST_F(OneshotRun, RelocatedGraphInitSkipsPacketScanUntilOwnerPrepares) {
     struct alignas(ChipTaskStorage) Packet {
         SharedMemoryHeader header{};
         alignas(ChipTaskStorage) ChipTaskStorage tasks[2]{};
     } packet{};
     struct alignas(ChipTaskStorage) Workspace {
         SharedMemoryHeader header{};
-        CalendarTaskBinding bindings[2]{};
+        ChipTaskStorage bindings[2]{};
     } workspace{};
     std::memset(workspace.bindings, 0xaa, sizeof(workspace.bindings));
     packet.tasks[0].slot.task_kind = TaskKind::GRAPH;
@@ -1779,8 +1977,8 @@ TEST_F(OneshotRun, RelocatedGraphInitSkipsPacketScanUntilOwnerPrepares) {
     EXPECT_EQ(peer_rc, -SIMPLER_ERROR_INVALID_ARGS);
     EXPECT_EQ(graph_image.prepare.error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
     EXPECT_EQ(graph_image.prepare.error_invocation, 1U);
-    EXPECT_EQ(workspace.bindings[0].graph.slot.task_kind, TaskKind::GRAPH);
-    EXPECT_EQ(workspace.bindings[0].graph.payload.image_arguments, &packet.tasks[0].payload);
+    EXPECT_EQ(workspace.bindings[0].slot.task_kind, TaskKind::GRAPH);
+    EXPECT_EQ(workspace.bindings[0].payload.image_arguments, &packet.tasks[0].payload);
     EXPECT_EQ(reinterpret_cast<const uint8_t *>(&workspace.bindings[1])[0], 0xaaU);
     ASSERT_TRUE(executor.completion_gate_.claim_cleanup());
     executor.deinit(&runtime);
@@ -2624,7 +2822,6 @@ struct alignas(128) StaticCalendarMockImage {
     alignas(64) std::array<uint32_t, kNotifySlots> notify_values{};
     std::atomic<uint32_t> completion_word{0};
     alignas(64) std::array<simpler::percounter::PercounterAicpuTiming, PLATFORM_MAX_AICPU_THREADS> aicpu_timing{};
-    uint8_t dummy_kernel{0};
 
     void init() {
         const size_t cal = offsetof(StaticCalendarMockImage, calendar);
@@ -2654,8 +2851,6 @@ struct alignas(128) StaticCalendarMockImage {
         control.image_bytes = static_cast<uint32_t>(offsetof(StaticCalendarMockImage, notify_values));
         control.sinks_offset = sizeof(simpler::percounter::PercounterControl);
         control.counters_offset = sizeof(simpler::percounter::PercounterControl);
-        control.callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_kernel);
-        control.callable_addresses_count = 1;
         control.profiling_address = reinterpret_cast<uint64_t>(aicpu_timing.data());
         control.profiling_bytes = sizeof(aicpu_timing);
         control.aicpu_profile_offset = 0;

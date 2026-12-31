@@ -655,7 +655,7 @@ extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const PlatformChipArgs *orch_args, void *host_orch_func_ptr,
     const WorkerLayout *layout, const std::vector<wse::GlobalMemoryWindow> &global_windows,
     const std::vector<wse::KernelSyncWindow> &sync_windows, const std::vector<wse::SramAllocation> &sram,
-    uint32_t device_id
+    uint32_t device_id, const std::vector<WseKernelMode> &registered_modes
 );
 
 int WseHostRunner::bind_callable_to_runtime(
@@ -680,18 +680,15 @@ int WseHostRunner::bind_callable_to_runtime(
         LOG_ERROR("bind_callable_to_runtime: callable_id=%d has no retained registration block", callable_id);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // Sim holds the tables in host memory the registration built, so the
-    // reference is the same on both sides and nothing is copied per run.
     const ChipCallableBuffer &tables = block->second;
-    runtime.set_callable_tables(
-        tables.object_table.empty() ? nullptr : tables.object_table.data(), tables.object_table_dev,
-        tables.entry_table_dev, tables.table_len
+    runtime.set_host_callable_table(
+        tables.object_table.data(), static_cast<uint32_t>(tables.object_table.size()), nullptr
     );
     runtime.set_active_callable_id(callable_id);
 
     return bind_callable_to_runtime_impl(
         &runtime, api, args, state.host_orch_func_ptr, worker_layout_.get(), global_memory_windows(),
-        kernel_sync_windows(), sram_allocations(), device_id_
+        kernel_sync_windows(), sram_allocations(), device_id_, tables.registered_modes
     );
 }
 
@@ -735,9 +732,6 @@ bool WseHostRunner::seal_host_dep_gen_graph(const DfxRunConfig &dfx) noexcept {
     return host_graph_exporter_.seal(dfx.output_prefix, &dep_gen_host_graph_take);
 }
 
-// The runtime declares whether dispatch consumes resolved kernel-entry addresses.
-extern "C" bool runtime_uses_callable_entry_table_impl();
-
 uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable) {
     if (callable == nullptr) {
         return 0;
@@ -763,14 +757,11 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
         LOG_ERROR("Chip callable declares func_id=%d outside [0, %d)", bad_func_id, CHIP_MAX_FUNC_ID);
         return 0;
     }
-    const bool want_entry_table = table_len != 0 && runtime_uses_callable_entry_table_impl();
-
     // Every allocation this upload makes is taken before the scratch, so the
     // only raw resource it owns is created with nothing fallible left between
     // it and the guard that owns it. Filling these below allocates nothing.
     std::vector<uint64_t> object_table(table_len, 0);
-    std::vector<uint64_t> entry_table;
-    if (want_entry_table) entry_table.assign(wse::callable_entry_words(table_len), 0);
+    std::vector<WseKernelMode> registered_modes(table_len);
     std::vector<void *> dlopen_handles;
     dlopen_handles.reserve(callable->child_count());
     bool published = false;
@@ -849,8 +840,6 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             LOG_ERROR("Child kernel #%d declares invalid WSE mode %u", i, static_cast<unsigned>(mode));
             return 0;
         }
-        if (want_entry_table)
-            wse::kernel_modes(entry_table.data(), table_len)[callable->child_func_id(i)] = static_cast<uint32_t>(mode);
         auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_bind_checked_kernel"));
         auto func = body && bind ? bind(body) : nullptr;
         if (!func) {
@@ -863,29 +852,20 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
 
         wse_memory_register_kernel(reinterpret_cast<const void *>(func));
         child_in_scratch->set_resolved_addr(reinterpret_cast<uint64_t>(func));
+        const int32_t id = callable->child_func_id(i);
+        object_table[id] = reinterpret_cast<uint64_t>(child_in_scratch);
+        registered_modes[id] = mode;
     }
 
     const uint64_t chip_dev = reinterpret_cast<uint64_t>(scratch);
 
-    // Both tables describe the patched scratch: one contains CoreCallable objects,
-    // the other the resolved Host entry addresses.
-    chip_callable_fill_tables(
-        callable, layout, scratch, chip_dev, table_len, object_table.data(),
-        want_entry_table ? entry_table.data() : nullptr
-    );
-
     // Map insertion is the last fallible publication step. Subsequent vector moves
     // are noexcept, so the retained entry cannot be published partially.
     ChipCallableBuffer retained{chip_dev, scratch, layout.total_size, 1, {}};
-    retained.table_len = table_len;
-    if (table_len != 0) {
-        retained.object_table_dev = reinterpret_cast<uint64_t>(object_table.data());
-        if (want_entry_table) retained.entry_table_dev = reinterpret_cast<uint64_t>(entry_table.data());
-    }
     auto inserted = chip_callable_buffers_.emplace(layout.content_hash, std::move(retained));
     ChipCallableBuffer &owner = inserted.first->second;
     owner.object_table = std::move(object_table);
-    owner.entry_table = std::move(entry_table);
+    owner.registered_modes = std::move(registered_modes);
     owner.dlopen_handles = std::move(dlopen_handles);
     published = true;
     LOG_DEBUG(

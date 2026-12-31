@@ -138,11 +138,10 @@ DumpArgFlushResult dump_args_try_flush(int thread_idx);
 // pointer, host_build_graph's storage by layout — and neither is this dump's concern,
 // so a caller passes what it already has in hand. The types differ per runtime too,
 // hence the deduced parameters.
-template <
-    int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, typename GetFunctionBinAddrFn, typename Sink>
+template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, typename SignatureSource, typename Sink>
 inline void for_each_dump_arg_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &pl, LaneMask active_mask,
-    ArgsDumpStage stage, GetFunctionBinAddrFn get_function_bin_addr, Sink sink,
+    ArgsDumpStage stage, SignatureSource signature_source, Sink sink,
     const ArgsDumpTaskMetadata *task_metadata = nullptr
 ) {
     // The record's func_ids[] must hold every active subtask's id. MaxSubtaskSlots
@@ -166,25 +165,28 @@ inline void for_each_dump_arg_for_task(
     // the func set on each slot (no per-subtask duplication of the geometry).
     int32_t active_fids[ARGS_DUMP_MAX_FUNC_IDS] = {};
     int32_t active_count = 0;
-    const CoreCallable *sig_src = nullptr;
+    // Host-bound dumps already carry the widest signature. Other schedulers
+    // still supply an object lookup for their active roles.
+    constexpr bool bound = std::is_same_v<SignatureSource, ArgsDumpSignature>;
+    using Signature = std::conditional_t<bound, ArgsDumpSignature, CoreCallable>;
+    const Signature *sig_src = nullptr;
+    if constexpr (bound) sig_src = &signature_source;
 
     for (int raw_subtask_id = 0; raw_subtask_id < MaxSubtaskSlots; raw_subtask_id++) {
         if (!active_mask.has(static_cast<SubtaskSlot>(raw_subtask_id))) {
             continue;
         }
-        uint64_t callable_addr = get_function_bin_addr(descriptor.kernel_id[raw_subtask_id]);
-        if (callable_addr == 0) {
-            return;
-        }
-        const CoreCallable *cand = reinterpret_cast<const CoreCallable *>(callable_addr);
-        if (sig_src == nullptr || cand->sig_count() > sig_src->sig_count()) {
-            sig_src = cand;
+        if constexpr (!bound) {
+            const uint64_t address = signature_source(descriptor.kernel_id[raw_subtask_id]);
+            if (address == 0) return;
+            const auto *candidate = reinterpret_cast<const CoreCallable *>(address);
+            if (sig_src == nullptr || candidate->sig_count() > sig_src->sig_count()) sig_src = candidate;
         }
         if (active_count < ARGS_DUMP_MAX_FUNC_IDS) {
             active_fids[active_count++] = descriptor.kernel_id[raw_subtask_id];
         }
     }
-    if (sig_src == nullptr) {
+    if (sig_src == nullptr || active_count == 0) {
         return;  // no active subtask
     }
 
@@ -204,7 +206,7 @@ inline void for_each_dump_arg_for_task(
     // the func set on each slot.
     bool covered[CORE_MAX_TENSOR_ARGS] = {};
     int32_t covered_count = 0;
-    const CoreCallable &sig = *sig_src;
+    const auto &sig = *sig_src;
 
     const auto *pl_tensors = pl.tensor_data();
     for (int32_t sig_idx = 0; sig_idx < sig.sig_count(); sig_idx++) {
@@ -304,17 +306,17 @@ inline void for_each_dump_arg_for_task(
     }
 }
 
-template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, typename GetFunctionBinAddrFn>
+template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, typename SignatureSource>
 inline bool next_dump_arg_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &payload, LaneMask active_mask,
-    ArgsDumpStage stage, GetFunctionBinAddrFn get_function_bin_addr, uint32_t *cursor, ArgsDumpInfo *out,
+    ArgsDumpStage stage, SignatureSource signature_source, uint32_t *cursor, ArgsDumpInfo *out,
     const ArgsDumpTaskMetadata *task_metadata = nullptr
 ) {
     if (cursor == nullptr || out == nullptr) return false;
     uint32_t visited = 0;
     bool found = false;
     for_each_dump_arg_for_task<MaxSubtaskSlots>(
-        thread_idx, descriptor, payload, active_mask, stage, get_function_bin_addr,
+        thread_idx, descriptor, payload, active_mask, stage, signature_source,
         [&](const ArgsDumpInfo &info) {
             if (visited++ < *cursor) return true;
             *out = info;
@@ -327,13 +329,13 @@ inline bool next_dump_arg_for_task(
     return found;
 }
 
-template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, typename GetFunctionBinAddrFn>
+template <int MaxSubtaskSlots, typename TaskDescriptorT, typename TaskPayloadT, typename SignatureSource>
 inline void dump_args_for_task(
     int32_t thread_idx, const TaskDescriptorT &descriptor, const TaskPayloadT &payload, LaneMask active_mask,
-    ArgsDumpStage stage, GetFunctionBinAddrFn get_function_bin_addr, const ArgsDumpTaskMetadata *task_metadata = nullptr
+    ArgsDumpStage stage, SignatureSource signature_source, const ArgsDumpTaskMetadata *task_metadata = nullptr
 ) {
     for_each_dump_arg_for_task<MaxSubtaskSlots>(
-        thread_idx, descriptor, payload, active_mask, stage, get_function_bin_addr,
+        thread_idx, descriptor, payload, active_mask, stage, signature_source,
         [&](const ArgsDumpInfo &info) {
             (void)dump_arg_record(thread_idx, info);
             return true;

@@ -14,7 +14,7 @@
 #include <cstdint>
 
 #include "aicore_lifecycle.h"
-#include "args_dump_service.h"
+#include "host_build_graph/aicpu/args_dump_service.h"
 #include "aicpu/device_run_result_aicpu.h"
 #include "common/run_terminal_accumulator.h"
 #include "platform_comm/urma_run_binding.h"

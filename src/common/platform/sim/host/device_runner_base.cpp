@@ -936,6 +936,14 @@ extern "C" int bind_callable_to_runtime_impl(
     const WorkerLayout *layout
 );
 
+template <typename RuntimeType, typename Tables>
+static void bind_runtime_callable_tables(RuntimeType &runtime, const Tables &tables) {
+    const auto *objects = tables.object_table.empty() ? nullptr : tables.object_table.data();
+    if constexpr (RuntimeType::USES_DEVICE_CALLABLE_TABLE)
+        runtime.set_callable_tables(objects, reinterpret_cast<uint64_t>(objects), 0, tables.table_len);
+    else runtime.set_host_callable_table(objects, tables.table_len, nullptr);
+}
+
 int SimDeviceRunnerBase::bind_callable_to_runtime(
     Runtime &runtime, int32_t callable_id, const HostApi *api, const void *orch_args
 ) {
@@ -960,11 +968,7 @@ int SimDeviceRunnerBase::bind_callable_to_runtime(
     }
     // Sim holds the tables in host memory the registration built, so the
     // reference is the same on both sides and nothing is copied per run.
-    const ChipCallableBuffer &tables = block->second;
-    runtime.set_callable_tables(
-        tables.object_table.empty() ? nullptr : tables.object_table.data(), tables.object_table_dev,
-        tables.entry_table_dev, tables.table_len
-    );
+    bind_runtime_callable_tables(runtime, block->second);
     // The AICPU dispatches the orch SO via this callable_id; the SO descriptor
     // was already delivered at launch_device_register time.
     runtime.set_active_callable_id(callable_id, state.chip_buffer_hash);
@@ -1605,13 +1609,6 @@ int SimDeviceRunnerBase::teardown_shared_collectors_after_run(
     return first_error;
 }
 
-// Whether this runtime's device scheduler dispatches from resolved kernel-entry
-// addresses rather than resolving each entry out of the CoreCallable object it
-// is handed. Defined by every runtime's runtime_maker.cpp, so adding a runtime
-// cannot leave the answer implicit, and true only where a device consumer reads
-// the entry view.
-extern "C" bool runtime_uses_callable_entry_table_impl();
-
 uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *callable) {
     if (callable == nullptr) {
         return 0;
@@ -1643,14 +1640,11 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
         LOG_ERROR("Chip callable declares func_id=%d outside [0, %d)", bad_func_id, CHIP_MAX_FUNC_ID);
         return 0;
     }
-    const bool want_entry_table = table_len != 0 && runtime_uses_callable_entry_table_impl();
 
     // Every allocation this upload makes is taken before the scratch, so the
     // only raw resource it owns is created with nothing fallible left between
     // it and the guard that owns it. Filling these below allocates nothing.
     std::vector<uint64_t> object_table(table_len, 0);
-    std::vector<uint64_t> entry_table;
-    if (want_entry_table) entry_table.assign(table_len, 0);
     std::vector<void *> dlopen_handles;
     dlopen_handles.reserve(callable->child_count());
     bool published = false;
@@ -1744,15 +1738,7 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
 
     const uint64_t chip_dev = reinterpret_cast<uint64_t>(scratch);
 
-    // The tables are filled from the same scratch the dlopen loop just patched,
-    // by the same helper the onboard path uses: sim's own host addresses stand
-    // in for the device base, so the object view addresses each CoreCallable
-    // inside the scratch and the entry view carries the host function pointer
-    // that child's resolved_addr_ now holds.
-    chip_callable_fill_tables(
-        callable, layout, scratch, chip_dev, table_len, object_table.data(),
-        want_entry_table ? entry_table.data() : nullptr
-    );
+    chip_callable_fill_object_table(callable, layout, chip_dev, table_len, object_table.data());
 
     // One publication point. The entry is built with no handles and inserted
     // first: the insertion is the last thing that can fail, and until it
@@ -1761,14 +1747,9 @@ uint64_t SimDeviceRunnerBase::upload_chip_callable_buffer(const ChipCallable *ca
     // assignment, so the entry cannot end up published and incomplete.
     ChipCallableBuffer retained{chip_dev, scratch, layout.total_size, 1, {}};
     retained.table_len = table_len;
-    if (table_len != 0) {
-        retained.object_table_dev = reinterpret_cast<uint64_t>(object_table.data());
-        if (want_entry_table) retained.entry_table_dev = reinterpret_cast<uint64_t>(entry_table.data());
-    }
     auto inserted = chip_callable_buffers_.emplace(layout.content_hash, std::move(retained));
     ChipCallableBuffer &owner = inserted.first->second;
     owner.object_table = std::move(object_table);
-    owner.entry_table = std::move(entry_table);
     owner.dlopen_handles = std::move(dlopen_handles);
     published = true;
     LOG_DEBUG(

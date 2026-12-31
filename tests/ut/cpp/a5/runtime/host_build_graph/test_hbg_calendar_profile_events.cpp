@@ -46,7 +46,7 @@ struct ProfiledLane {
     uint32_t dropped{0};
     alignas(32) uint32_t lifecycle{0};
     alignas(32) uint32_t done{0};
-    DispatchPayload arguments{};
+    alignas(64) uint64_t execution_count{};
     LaneConfig cfg{};
 
     ProfiledLane(
@@ -93,7 +93,7 @@ struct Program {
         dispatch.kernel_entry = reinterpret_cast<uint64_t>(+[](int64_t *args) {
             ++args[0];
         });
-        dispatch.args_address = reinterpret_cast<uint64_t>(&worker.arguments);
+        dispatch.args_address = reinterpret_cast<uint64_t>(&worker.execution_count);
         dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&worker.done));
         dispatch.extra_offset = offsetof(Program, extra);
         dispatch.profile_task_id = task_id;
@@ -120,7 +120,7 @@ TEST(CalendarProfileEvents, LongLaneUsesCompactCompletionAndDoesNotSpendSlotsOnF
     CalendarSyncState boundaries{};
     ASSERT_TRUE(program->run(worker, boundaries));
     EXPECT_EQ(control.lane_error, 0U);
-    EXPECT_EQ(worker.arguments.args[0], rows);
+    EXPECT_EQ(worker.execution_count, rows);
     EXPECT_EQ(worker.done, rows);
     EXPECT_EQ(worker.task_count, rows);
     EXPECT_EQ(worker.dropped, 0U);
@@ -201,7 +201,7 @@ TEST(CalendarProfileEvents, PredicatedSkipPublishesItsInputWaitWithoutKernelTimi
     CalendarSyncState boundaries{};
     ASSERT_TRUE(program.run(worker, boundaries));
     EXPECT_EQ(control.lane_error, 0U);
-    EXPECT_EQ(worker.arguments.args[0], 0);
+    EXPECT_EQ(worker.execution_count, 0);
     EXPECT_EQ(worker.done, 1U);
     EXPECT_EQ(worker.task_count, 0U);
     const auto *wait = worker.event(Kind::SkippedRowWait);

@@ -34,6 +34,10 @@ LaneMask mask_of(int bits) { return {bool(bits & 1), bool(bits & 2), bool(bits &
 template <typename Slot, typename = void>
 struct TaskStorage {
     using Type = ChipTaskStorage;
+    template <typename Storage>
+    static void set_entry(Storage &storage, int role, bool active) {
+        storage.payload.kernel_entries[role] = active ? 1 : 0;
+    }
 };
 
 template <typename Slot>
@@ -47,6 +51,7 @@ struct TaskStorage<Slot, std::void_t<decltype(std::declval<Slot>().task), declty
             slot.payload = &payload;
         }
     };
+    static void set_entry(Type &, int, bool) {}
 };
 
 struct TestTask {
@@ -59,8 +64,11 @@ struct TestTask {
         slot.logical_block_num = blocks;
         slot.total_required_subtasks = blocks * slot.active_mask.count();
         descriptor.task_id = simpler::ut::test_task_id(id);
-        for (int i = 0; i < 3; ++i)
-            descriptor.kernel_id[i] = (bits & (1 << i)) ? 0 : INVALID_KERNEL_ID;
+        for (int i = 0; i < 3; ++i) {
+            const bool active = (bits & (1 << i)) != 0;
+            descriptor.kernel_id[i] = active ? 0 : INVALID_KERNEL_ID;
+            TaskStorage<ChipTaskSlotState>::set_entry(storage, i, active);
+        }
     }
 };
 void init_queue(ChipReadyQueue &q, ChipReadyQueueSlot *slots) {
@@ -89,11 +97,12 @@ public:
         c.sched_ = &s;
 #ifdef PTO_ASYNC_WAIT_H
         c.active_sched_threads_ = 1;
-#else
-        c.thread_plan_ = {2, false};
-#endif
         c.func_id_to_addr_ = callables;
         c.func_id_to_addr_count_ = 1;
+#else
+        (void)callables;
+        c.thread_plan_ = {2, false};
+#endif
         c.completed_.store(false);
         c.drain_state_.sync_start_pending.store(0);
         auto &tracker = c.core_trackers_[0];

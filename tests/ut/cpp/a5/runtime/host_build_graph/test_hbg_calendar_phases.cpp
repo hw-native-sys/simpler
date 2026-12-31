@@ -3309,6 +3309,52 @@ TEST(CalendarPhases, TwoCubePublishersKeepIndividualCompletionWaits) {
     }
 }
 
+TEST(CalendarPhases, ArgumentCopiesReserveAllThreeBeforeWriting) {
+    constexpr size_t narrow_bytes = 3 * 64;
+    constexpr size_t wide_stride = 128 + 128;
+    alignas(128) uint8_t storage[narrow_bytes + 3 * wide_stride];
+    std::memset(storage, 0xa5, sizeof(storage));
+    const auto base = reinterpret_cast<uint64_t>(storage);
+    TaskPayload payload{};
+    uint64_t cursor = 0;
+    uint64_t first = UINT64_MAX;
+    ASSERT_TRUE(calendar_copy_arguments(nullptr, 0, 0, cursor, payload, first));
+    EXPECT_EQ(first, 0U);
+    EXPECT_EQ(cursor, 0U);
+
+    uint64_t scalars[]{1, 2, 3, 4, 5, 6, 7, 8};
+    payload.scalar_count = 8;
+    payload.bind_regions(nullptr, scalars, nullptr);
+    ASSERT_TRUE(calendar_copy_arguments(storage, base, sizeof(storage), cursor, payload, first));
+    ASSERT_EQ(first, base);
+    ASSERT_EQ(cursor, narrow_bytes);
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(std::memcmp(storage + i * 64, scalars, sizeof(scalars)), 0);
+
+    simpler::hbg::Tensor tensor{};
+    tensor.buffer.addr = 0x123400;
+    payload.tensor_count = 1;
+    payload.bind_regions(&tensor, scalars, nullptr);
+    EXPECT_FALSE(calendar_copy_arguments(storage, base, cursor - 8, cursor, payload, first));
+    EXPECT_FALSE(calendar_copy_arguments(storage, base, sizeof(storage) - 8, cursor, payload, first));
+    EXPECT_EQ(cursor, narrow_bytes);
+    EXPECT_EQ(first, base);
+    EXPECT_TRUE(std::all_of(storage + narrow_bytes, storage + sizeof(storage), [](uint8_t x) {
+        return x == 0xa5;
+    }));
+
+    ASSERT_TRUE(calendar_copy_arguments(storage, base, sizeof(storage), cursor, payload, first));
+    EXPECT_EQ(first, base + narrow_bytes + 128);
+    EXPECT_EQ(cursor, sizeof(storage));
+    for (size_t i = 0; i < 3; ++i) {
+        const auto *descriptor = storage + narrow_bytes + i * wide_stride;
+        const auto *vector = reinterpret_cast<const uint64_t *>(descriptor + 128);
+        EXPECT_EQ(vector[0], reinterpret_cast<uint64_t>(descriptor));
+        EXPECT_EQ(std::memcmp(vector + 1, scalars, sizeof(scalars)), 0);
+        EXPECT_EQ(vector[15], 0U);
+    }
+}
+
 TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}, {1}, {2, 3}};
     auto tasks = cube_tasks(fanins);
@@ -3336,22 +3382,25 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
         slots[i] = 0x1000 + i * 32;
     constexpr uint32_t tensor_count = 3;
     constexpr uint32_t scalar_count = 6;
-    constexpr size_t stride = calendar_argument_copy_bytes(tensor_count);
+    constexpr size_t stride = tensor_count * sizeof(simpler::hbg::Tensor) + 128;
     alignas(128) uint8_t replicas[(CALENDAR_DISPATCH_REPLICAS - 1) * stride];
     std::memset(replicas, 0xa5, sizeof(replicas));
     simpler::hbg::Tensor descriptors[tensor_count]{};
-    uint64_t args[tensor_count + scalar_count]{};
+    uint64_t scalars[scalar_count]{0x1122334455667788ULL};
     for (uint32_t j = 0; j < tensor_count; ++j) {
         descriptors[j].buffer.addr = 0x10000 + j * 128;
         descriptors[j].start_offset = j;
-        args[j] = reinterpret_cast<uint64_t>(&descriptors[j]);
     }
-    args[tensor_count] = 0x1122334455667788ULL;
-    tables.counters[2].argument_replica_base = reinterpret_cast<uint64_t>(replicas);
-    for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
-        auto *dst = replicas + n * stride;
-        calendar_copy_arguments(dst, reinterpret_cast<uint64_t>(dst), descriptors, args, tensor_count, scalar_count);
-    }
+    TaskPayload payload{};
+    payload.tensor_count = tensor_count;
+    payload.scalar_count = scalar_count;
+    payload.bind_regions(descriptors, scalars, nullptr);
+    constexpr uint64_t device_base = 0x400000;
+    uint64_t cursor = 0;
+    ASSERT_TRUE(calendar_copy_arguments(
+        replicas, device_base, sizeof(replicas), cursor, payload, tables.counters[2].first_argument_copy_address
+    ));
+    ASSERT_EQ(cursor, sizeof(replicas));
     tables.counters[2].arguments_address = 0x8000;
     tables.counters[2].function_addresses[1] = 0x9000;
     tables.counters[2].prefetch = calendar_argument_prefetch(3, 6, 8192);
@@ -3384,20 +3433,20 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
             const uint32_t delta = i * range.dispatch_replica_stride;
             const auto copy = image.load<CalendarDispatch>(dispatch_offset + delta);
             if (consumer == 2) {
-                const auto *words = reinterpret_cast<const uint64_t *>(copy.args_address);
-                const uint64_t first = reinterpret_cast<uint64_t>(replicas + (i - 1) * stride);
+                const auto *dst = replicas + (i - 1) * stride;
+                const auto *words = reinterpret_cast<const uint64_t *>(dst + sizeof(descriptors));
+                const uint64_t first = device_base + (i - 1) * stride;
                 EXPECT_EQ(copy.args_address, first + sizeof(descriptors));
                 EXPECT_EQ(calendar_decode_argument_prefetch(copy.prefetch_word).tensor_distance, sizeof(descriptors));
                 for (uint32_t j = 0; j < tensor_count; ++j) {
                     ASSERT_EQ(words[j], first + j * sizeof(descriptors[j]));
                     EXPECT_EQ(
-                        std::memcmp(reinterpret_cast<const void *>(words[j]), &descriptors[j], sizeof(descriptors[j])),
-                        0
+                        std::memcmp(dst + j * sizeof(descriptors[j]), &descriptors[j], sizeof(descriptors[j])), 0
                     );
                 }
-                EXPECT_EQ(words[tensor_count], args[tensor_count]);
+                EXPECT_EQ(words[tensor_count], scalars[0]);
                 const auto *tail = reinterpret_cast<const uint8_t *>(words + tensor_count + scalar_count);
-                const auto *end = reinterpret_cast<const uint8_t *>(words) + sizeof(DispatchPayload);
+                const auto *end = reinterpret_cast<const uint8_t *>(words) + 128;
                 EXPECT_TRUE(std::all_of(tail, end, [](uint8_t byte) {
                     return byte == 0;
                 }));
@@ -3418,6 +3467,8 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
         EXPECT_EQ(dispatch.inline_wait.read_cmd, 0x1000U | CALENDAR_WAIT_NOTIFY);
         EXPECT_EQ(dispatch.inline_wait.target, 2U);
         const auto prefetch = calendar_decode_argument_prefetch(dispatch.prefetch_word);
+        EXPECT_EQ(dispatch.args_address, consumer == 2 ? 0x8000U : 0U);
+        EXPECT_EQ(prefetch.tensor_distance, consumer == 2 ? 8192U : 0U);
         EXPECT_EQ(prefetch.argument_bytes, consumer == 2 ? 128U : 0U);
         EXPECT_EQ(prefetch.tensor_bytes, consumer == 2 ? 384U : 0U);
     }
@@ -5014,6 +5065,9 @@ TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
     ASSERT_TRUE(graph_execution_materialize_body(*execution, heap.image()));
     graph_execution_publish_materialized(*execution);
     ASSERT_EQ(graph.tasks.size(), 2U);
+    EXPECT_EQ(execution->kernel_arguments(1) - execution->kernel_arguments(0), 8);
+    EXPECT_EQ(reinterpret_cast<void *>(execution->kernel_arguments(1) + 8), execution->fanin_offsets);
+    EXPECT_EQ(graph.argument_bytes, 2 * (CALENDAR_DISPATCH_REPLICAS - 1) * (128 + 64));
     for (int32_t i = 0; i != 2; ++i) {
         const auto &prefetch = graph.tasks[i].prefetch;
         const auto args = reinterpret_cast<uintptr_t>(execution->kernel_arguments(i));
@@ -5022,6 +5076,84 @@ TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
         EXPECT_EQ(prefetch.argument_bytes, 64U);
         EXPECT_EQ(prefetch.tensor_bytes, 128U);
     }
+}
+
+TEST(CalendarPhases, GraphReplaysUnequalVectorsOnlyInTheirOwnAllocation) {
+    auto image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject small(image);
+    OuterHeap small_heap(image, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    auto *small_execution = small_heap.initialize_execution(small, 0x2000, 17);
+    ASSERT_NE(small_execution, nullptr);
+
+    // The first vector spans two lines (1T + 8S), the second has only a Tensor.
+    Graph header = *small.graph();
+    auto *tasks = reinterpret_cast<GraphSubTask *>(image.data() + header.off_sub_tasks);
+    tasks[0].scalar_count = tasks[1].scalar_offset = 8;
+    tasks[1].scalar_count = 0;
+    header.scalar_arg_count = 8;
+    header.kernel_argument_words = 16 + 8;
+    header.off_scalars = append_section(image, std::vector<uint64_t>(8, 42));
+    header.off_scalar_inheritance =
+        append_section(image, std::vector<GraphScalarInheritance>(8, GraphScalarInheritance::self_value()));
+    header.total_bytes = image.size();
+    size_t bytes = 0;
+    ASSERT_TRUE(graph_execution_storage_bytes(2, 2, 8, 1, &bytes));
+    header.execution_storage_bytes = bytes;
+    std::memcpy(image.data(), &header, sizeof(header));
+    const TestGraphImageObject wide(image);
+    EXPECT_FALSE(graph_execution_materialize_body(*small_execution, wide.view()));
+    EXPECT_EQ(small_execution->consumed_argument_words, 0);
+
+    OuterHeap heap(image, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    auto *execution = heap.initialize_execution(wide, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    auto &slot = *execution->outer_slot;
+    ASSERT_EQ(graph_execution_materialize_slice(slot, *execution, heap.image(), 1), GraphMaterializeResult::PENDING);
+    ASSERT_EQ(
+        graph_execution_materialize_slice(slot, *execution, heap.image(), 1), GraphMaterializeResult::MATERIALIZED
+    );
+    EXPECT_EQ(execution->kernel_arguments(0)[8], 42U);
+    EXPECT_EQ(execution->kernel_arguments(1) - execution->kernel_arguments(0), 16);
+    EXPECT_EQ(
+        execution->kernel_arguments(1)[0], reinterpret_cast<uint64_t>(execution->task_at(1).payload.tensor_data())
+    );
+}
+
+TEST(CalendarPhases, GraphTaskArrayIsBoundedByItsOwnUnalignedImage) {
+    const TestGraphImageObject object(make_test_graph_image(0x1234, 0x1000));
+    // Keep the bytes after the Graph readable, as in a section with several objects.
+    std::vector<std::byte> bytes(object.section_bytes() + 1 + sizeof(GraphSubTask));
+    std::memcpy(bytes.data() + 1, object.view().section, object.section_bytes());
+    const GraphImageView view{bytes.data() + 1, static_cast<uint32_t>(bytes.size() - 1)};
+    GraphImageValue decoded{};
+    ASSERT_TRUE(graph_image_decode_framed(view, object.image_offset(), &decoded));
+    HostGraphTemplate body;
+    ASSERT_EQ(read_graph_tasks(view, decoded, 3, &body).status, TemplateStatus::OK);
+    ASSERT_EQ(body.tasks.size(), 2U);
+
+    // Both records fit in the section, but the second extends one byte outside the Graph.
+    const auto *tasks = object.view().section + decoded.image_offset + decoded.graph.off_sub_tasks;
+    const uint32_t extent = 2 * sizeof(GraphSubTask);
+    decoded.graph.off_sub_tasks = decoded.graph.total_bytes - extent + 1;
+    std::memcpy(bytes.data() + 1 + decoded.image_offset + decoded.graph.off_sub_tasks, tasks, extent);
+    EXPECT_EQ(read_graph_tasks(view, decoded, 3, &body).status, TemplateStatus::MALFORMED);
+}
+
+TEST(CalendarPhases, GraphRejectsMismatchedArgumentPoolBeforeWritingChildren) {
+    auto recorded = make_test_graph_image(0x1234, 0x1000);
+    auto *header = reinterpret_cast<Graph *>(recorded.data());
+    header->kernel_argument_words += 8;
+    const TestGraphImageObject object(recorded);
+    GraphImageValue decoded{};
+    ASSERT_TRUE(graph_image_decode_framed(object.view(), object.image_offset(), &decoded));
+    HostGraphTemplate graph;
+    EXPECT_EQ(read_graph_tasks(object.view(), decoded, 3, &graph).status, TemplateStatus::MALFORMED);
+
+    OuterHeap heap(recorded, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    EXPECT_FALSE(graph_execution_materialize_body(*execution, heap.image()));
+    EXPECT_EQ(execution->consumed_argument_words, 0);
 }
 
 TEST(CalendarPhases, WholeGraphRejectsOverlappingArgumentSpans) {
@@ -5716,11 +5848,10 @@ inline void init_wire_graph_rig(
     }
     rig.control->image_bytes = rig.total_bytes;
     alignas(ChipTaskStorage) static uint64_t dummy_storage = 0;
-    static uint64_t dummy_callable = 0x1000;
     rig.control->graph_storage_address = reinterpret_cast<uint64_t>(&dummy_storage);
     rig.control->graph_storage_count = outer.size() + 8;
-    rig.control->callable_addresses_address = reinterpret_cast<uint64_t>(&dummy_callable);
-    rig.control->callable_addresses_count = 1;
+    rig.control->graph_templates_offset = rig.layout.graph_templates_offset;
+    rig.control->graph_templates_bytes = rig.layout.graph_templates_bytes;
     rig.inv_table =
         reinterpret_cast<PercounterGraphInvocation *>(rig.raw_control + rig.layout.graph_invocations_offset);
     for (uint32_t g = 0; g < inv_count; ++g)
@@ -5745,7 +5876,7 @@ TEST(CalendarPhases, InvocationOrderRejectsDuplicatesAndResetsEveryReusedRecord)
     constexpr uint32_t count = 4097;
     struct Image {
         PercounterControl control{};
-        PercounterGraphTemplate body{1};
+        PercounterGraphTemplate body{1, 0};
         PercounterGraphInvocation invocations[count]{};
         CalendarHeader header{};
         uint32_t order[count]{};
@@ -5753,6 +5884,8 @@ TEST(CalendarPhases, InvocationOrderRejectsDuplicatesAndResetsEveryReusedRecord)
     auto image = std::make_unique<Image>();
     auto &control = image->control;
     control.graph_invocations_offset = offsetof(Image, invocations);
+    control.graph_templates_offset = offsetof(Image, body);
+    control.graph_templates_bytes = sizeof(image->body);
     control.calendar_offset = offsetof(Image, header);
     image->header.graph_order_offset = offsetof(Image, order) - control.calendar_offset;
     PercounterGraphPrepare prepare{};

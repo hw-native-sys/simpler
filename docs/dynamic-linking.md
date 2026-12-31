@@ -442,9 +442,9 @@ for the owner lifetime and binding contract.
 ### Known Risks
 
 1. **PTO ISA `thread_local`** variables (`execution_context`,
-   `NPUMemoryModel::instance`) are in kernel SOs. Kernel SOs are short-lived
-   (loaded per task, dlclosed after validation), and each kernel thread is
-   freshly created, so stale TLS is not a concern in practice.
+   `NPUMemoryModel::instance`) are in kernel SOs. The SOs stay loaded across
+   runs of a registered callable. The A2/A3 and A5 simulators create fresh
+   AICore threads for each run, so their TLS starts fresh too.
 
 ## `-fno-gnu-unique`
 
@@ -478,8 +478,9 @@ its own teardown:
   execution, coordination, and binding fields (`core_exec_states_` with
   `AICPU_TASK_INVALID`, sync-start drain coordination, task counters,
   completion/shutdown flags, `core_trackers_[t] = CoreTracker{}`,
-  `cores_total_num_` / `aic_count_` / `aiv_count_`, `regs_`, `sched_`, `rt_`,
-  and `func_id_to_addr_`) using release stores for the coordination atomics.
+  `cores_total_num_` / `aic_count_` / `aiv_count_`, `regs_`, `sched_`, and `rt_`)
+  using release stores for the coordination atomics. A5 TMR also clears
+  `func_id_to_addr_` and `func_id_to_addr_count_`.
   The next `pre_handshake_init()` resets `retirement_state_` and
   `retirement_error_`, plus `core_publications_` on A5 TMR.
   `AicpuExecutor::deinit()` calls
@@ -497,7 +498,8 @@ its own teardown:
   task counters, completion/shutdown/abort state, `retirement_error_`,
   `released_clean_count_`, `sched_retire_ready_mask_`, `orch_retire_assist_`,
   `cores_total_num_` / `aic_count_` / `aiv_count_`, `regs_`, `sched_`, `rt_`,
-  and `func_id_to_addr_`) with relaxed stores for atomics plus one trailing
+  `func_id_to_addr_`, and `func_id_to_addr_count_`) with relaxed stores for
+  atomics plus one trailing
   `std::atomic_thread_fence(std::memory_order_release)` under sole cleanup
   ownership (`completion_gate_.claim_cleanup()`). It clears the idle hints and
   resets tracker state via `core_trackers_[t].reset_relaxed()` while retaining
@@ -541,6 +543,14 @@ must not destroy unresolved owners or reuse backing from unproved retirement.
 
 ## SO Handle Caching and Reuse
 
+Registrations of the same `ChipCallable` share the child kernels and a Host
+table of `CoreCallable` addresses indexed by `func_id`. The runner releases
+these resources when the last registration is removed or the runner shuts down.
+
+At every bind, HBG resolves entries on the Host and writes them into the
+current launch image or WSE launch plan. Only TMR exposes the object table
+to its device scheduler.
+
 ### Simulation
 
 | SO | Caching | Lifecycle |
@@ -548,8 +558,8 @@ must not destroy unresolved owners or reuse backing from unproved retirement.
 | Sim context | Process registry keyed by path | Process lifetime: loaded once with `RTLD_GLOBAL`, never explicitly closed |
 | Host runtime | `RuntimeModule` shared by context and native storage | Final reference after successful teardown; terminal failure retains code for process lifetime |
 | AICPU | `DeviceRunner::aicpu_so_handle_` | Per-init: loaded lazily by the first `prepare_execution()`, retained across runs, closed by `finalize()` |
-| AICore | `DeviceRunner::aicore_so_handle_` | Per-run: reloaded for the run's kernel binary, closed after a successful `drain_execution()` (or by final cleanup) |
-| Kernel | `DeviceRunner::func_id_to_addr_` (map by func_id) | Per-task: uploaded in `init_runtime_impl()`, removed in `release_run_bindings_impl()` |
+| AICore | `DeviceRunner::aicore_so_handle_` | Executor SO reloaded per run, closed after a successful `drain_execution()` (or by final cleanup) |
+| Kernel | `ChipCallableBuffer` holds the child SO handles and local objects. TMR reuses the Host table. | `dlopen` per child on first registration, `dlclose` when the runner releases the image |
 | Orchestration | `AicpuExecutor::orch_so_table_` | Per-registration (TMR): populated once per registered callable ID, preserved across `deinit()`, released by `release_callables()` / executor destruction |
 
 ### Onboard
@@ -561,7 +571,7 @@ must not destroy unresolved owners or reuse backing from unproved retirement.
 | Runtime AICPU SO | Process-directory file `simpler_inner_<fp>_<device_id>.so` | Uploaded per runner; TSD removes the directory at session teardown |
 | AICPU entry handles | `LoadAicpuOp` cached `rtFuncHandle`s | Per-runtime-group: reused by `rtsLaunchCpuKernel` on every task |
 | AICore binary | `rtRegisterAllKernel` handle | Lazily registered on the first `launch_aicore_kernel()`, then the cached handle is reused |
-| Kernel binaries | `func_id_to_addr_` (device GM addresses) | Per-task: uploaded to device GM, cached by func_id |
+| Kernel binaries | `ChipCallable` image in device GM. TMR appends its object table to the image. | Uploaded on first registration and reused across runs |
 | CANN HAL | `g_hal_handle` (file-scope static) | Process lifetime: loaded once for profiling, never closed |
 
 ### Key difference
@@ -571,8 +581,8 @@ within a runtime group, each runner uploads its runtime AICPU SO through the
 dispatcher bootstrap, and per-task launches reuse cached `rtFuncHandle`s.
 Simulation also retains the AICPU SO across runs so `g_aicpu_executor` can
 reuse its orchestration-SO cache; `AicpuExecutor::deinit()` resets its per-run
-state. The AICore SO is reloaded for each run because its kernel binary varies
-per callable.
+state. Reloading the AICore executor SO each run leaves registered kernel
+SOs in place.
 
 Onboard per-task launches pass the front-less `KernelArgs` payload directly to
 `rtsLaunchCpuKernel` with no CANN launch front: runtime state flows through
@@ -617,6 +627,9 @@ ChipWorker.init(device_id, bins)                       # Python wrapper
         pto_cpu_sim_acquire_device(device_id)
       DeviceRunner::set_executors(aicpu, aicore)       binaries owned by runner
 
+ChipWorker.register_callable(callable)                 # returns a reusable handle
+  DeviceRunner::upload_chip_callable_buffer()          retain child SOs and object addresses
+
 ChipWorker.run(handle, args, config)                   # public wrapper path
   simpler_run(ctx, buf, cid, args, config, &descriptor)
     simpler_prepare_run(..., &descriptor)
@@ -635,7 +648,7 @@ ChipWorker.run(handle, args, config)                   # public wrapper path
       DeviceRunner::drain_execution(active)   join threads; close AICore SO
     simpler_finalize_run(...)
       copy_back_run_outputs_impl(r)          copy results
-      release_run_bindings_impl(r)           release leases, remove kernels
+      release_run_bindings_impl(r)           release per-run bindings
       state->~NativeRunContext()               destroys Runtime
 
 ChipWorker.finalize()
@@ -677,7 +690,7 @@ device_worker_main(device_id)
     for each callable:
         ChipWorker.register_callable(callable)   # returns opaque handle
           simpler_register_callable(ctx, internal callable entry, callable)
-            upload child kernels, copy orch SO to device buffer
+            upload ChipCallable image with child kernels and any TMR object table
         for each launch with that handle:
           ChipWorker.run(handle, args, config)
             simpler_run(ctx, buf, cid, args, config, &descriptor)

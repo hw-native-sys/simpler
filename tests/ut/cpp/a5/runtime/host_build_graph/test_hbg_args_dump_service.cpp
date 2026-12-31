@@ -18,7 +18,7 @@
 #include <memory>
 #include <vector>
 
-#include "args_dump_service.h"
+#include "host_build_graph/aicpu/args_dump_service.h"
 #include "aicpu/dfx_execution_aicpu.h"
 #include "task_image_types.h"
 #include "host_build_graph/tensor.h"
@@ -58,10 +58,6 @@ protected:
         for (uint32_t index = 0; index < input.size(); ++index)
             input[index] = index + 100;
         output.resize(input.size(), 7);
-        const ArgDirection signature[] = {ArgDirection::IN, ArgDirection::OUT};
-        const uint8_t binary = 0;
-        callable_storage = make_callable<CORE_MAX_TENSOR_ARGS>(signature, 2, &binary, 1);
-        callables[0] = reinterpret_cast<uint64_t>(callable_storage.data());
         for (uint32_t id = 0; id < storage.size(); ++id) {
             auto &entry = storage[id];
             entry.task.task_id = TaskId::make_global(id);
@@ -93,6 +89,9 @@ protected:
             task.kernel_id[0] = task.kernel_id[2] = -1;
             task.kernel_id[1] = 0;
             task.tensor_count = 2;
+            // The two tensors have IN and OUT direction respectively.
+            task.signature = {{1 | (2 << 2)}, 2};
+            task.output_tensor_mask = 2;
             task.tensors_address = reinterpret_cast<uint64_t>(tensors[id].data());
             task.argument_region_base = reinterpret_cast<uint64_t>(&graph_image);
             task.argument_region_bytes = sizeof(graph_image);
@@ -103,7 +102,7 @@ protected:
         set_platform_dump_base(reinterpret_cast<uint64_t>(shared.get()));
         simpler::dfx::device_execution::current.recording_key = recording_key;
         dump_args_init(2, DumpArgsLevel::FULL);
-        ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+        ASSERT_TRUE(bind_args_dump_recording(image.data()));
         requests = reinterpret_cast<SchedulerArgsDumpRequest *>(image.data() + layout.requests_offset);
         acknowledgements = reinterpret_cast<SchedulerArgsDumpAck *>(image.data() + layout.acknowledgements_offset);
     }
@@ -114,7 +113,6 @@ protected:
         simpler::dfx::device_execution::current.recording_key = 0;
         set_dump_args_enabled(false);
     }
-    uint64_t table_address() const { return reinterpret_cast<uint64_t>(callables.data()); }
     void request(uint32_t worker, uint32_t task_id, uint64_t cursor = 0, uint64_t byte_cursor = 0) {
         auto *task = scheduler_args_dump_task(image.data(), task_id);
         if (task->before_state == 0) ASSERT_EQ(scheduler_args_dump_enter(task), SchedulerArgsDumpArrival::Publisher);
@@ -145,8 +143,6 @@ protected:
     std::array<TaskImageStorage, 2> &storage = graph_image.storage;
     std::array<std::array<simpler::hbg::Tensor, 2>, 2> &tensors = graph_image.tensors;
     std::vector<uint32_t> input, output;
-    std::vector<uint8_t> callable_storage;
-    std::array<uint64_t, 1> callables{};
     SchedulerArgsDumpLayout layout{};
     alignas(64) std::array<uint8_t, 4096> image{};
     SchedulerArgsDumpRequest *requests{};
@@ -157,9 +153,9 @@ TEST_F(ResidentDumpServiceTest, OutputInitializationBindsTheDeviceRecording) {
     const auto *header = reinterpret_cast<const SchedulerArgsDumpHeader *>(image.data());
     EXPECT_EQ(header->recording_key, recording_key);
     simpler::dfx::device_execution::current.recording_key = 0;
-    EXPECT_FALSE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    EXPECT_FALSE(bind_args_dump_recording(image.data()));
     simpler::dfx::device_execution::current.recording_key = recording_key + 1;
-    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    ASSERT_TRUE(bind_args_dump_recording(image.data()));
     EXPECT_EQ(header->recording_key, recording_key + 1);
 }
 
@@ -170,14 +166,14 @@ TEST_F(ResidentDumpServiceTest, InitializationDoesNotReadUnboundNativeArguments)
     observe_invalidation = [&](const void *address, size_t) {
         if (address == reinterpret_cast<const void *>(UINT64_C(1))) observed_tensor = true;
     };
-    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
+    ASSERT_TRUE(bind_args_dump_recording(image.data()));
     EXPECT_FALSE(observed_tensor);
     EXPECT_EQ(task->output_tensor_mask, 2u);
 }
 
 TEST_F(ResidentDumpServiceTest, ServiceObservesNativeArgumentPoolBeforeCopying) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     bool observed_tensor = false;
     observe_invalidation = [&](const void *address, size_t bytes) {
         if (address == tensors[1].data() && bytes == sizeof(tensors[1])) {
@@ -194,7 +190,7 @@ TEST_F(ResidentDumpServiceTest, ServiceObservesNativeArgumentPoolBeforeCopying) 
 
 TEST_F(ResidentDumpServiceTest, InvalidWholePoolRefusesBeforeAnySourceObservation) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     auto *task = scheduler_args_dump_task(image.data(), 1);
     task->tensors_address = 1;
     bool observed_bad_source = false;
@@ -212,7 +208,7 @@ TEST_F(ResidentDumpServiceTest, InvalidWholePoolRefusesBeforeAnySourceObservatio
 
 TEST_F(ResidentDumpServiceTest, LargeInputYieldsAfterOneChunkAndCommitsOnlyAfterAllBytes) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     request(0, 0);
     ASSERT_TRUE(service.step());
     EXPECT_TRUE(service.has_open_record());
@@ -237,7 +233,7 @@ TEST_F(ResidentDumpServiceTest, LargeInputYieldsAfterOneChunkAndCommitsOnlyAfter
 
 TEST_F(ResidentDumpServiceTest, AnotherWorkerRetriesWithoutLossWhileTheLaneOwnsALargeRecord) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     request(0, 0);
     ASSERT_TRUE(service.step());
     request(1, 1);
@@ -256,12 +252,12 @@ TEST_F(ResidentDumpServiceTest, AnotherWorkerRetriesWithoutLossWhileTheLaneOwnsA
 
 TEST_F(ResidentDumpServiceTest, AnOpenCopyCannotBeReboundOrDetachedFromItsOwner) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     request(0, 0);
     ASSERT_TRUE(service.step());
     ASSERT_TRUE(service.has_open_record());
-    EXPECT_FALSE(service.initialize(nullptr, table_address(), callables.size(), 0, 1));
-    EXPECT_FALSE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    EXPECT_FALSE(service.initialize(nullptr, 0, 1));
+    EXPECT_FALSE(service.initialize(image.data(), 0, 1));
     EXPECT_TRUE(service.has_open_record());
     EXPECT_EQ(metadata[0]->count, 0);
     service.stop();
@@ -273,7 +269,7 @@ TEST_F(ResidentDumpServiceTest, AnOpenCopyCannotBeReboundOrDetachedFromItsOwner)
 
 TEST_F(ResidentDumpServiceTest, RefusesStaleRecordingKeyAndWrongPublisherWithoutOpeningARecord) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     request(0, 0);
     requests[0].recording_key ^= UINT64_C(1) << 40;
     EXPECT_FALSE(service.step());
@@ -291,8 +287,8 @@ TEST_F(ResidentDumpServiceTest, RefusesStaleRecordingKeyAndWrongPublisherWithout
 TEST_F(ResidentDumpServiceTest, AnotherParticipantPublishesWhileTheLargeCopyRemainsOpen) {
     ResidentArgsDumpService first;
     ResidentArgsDumpService second;
-    ASSERT_TRUE(first.initialize(image.data(), table_address(), callables.size(), 0, 2));
-    ASSERT_TRUE(second.initialize(image.data(), table_address(), callables.size(), 1, 2));
+    ASSERT_TRUE(first.initialize(image.data(), 0, 2));
+    ASSERT_TRUE(second.initialize(image.data(), 1, 2));
     tensors[1][0].shapes[0] = 1;
     request(0, 0);
     ASSERT_TRUE(first.step());
@@ -315,7 +311,7 @@ TEST_F(ResidentDumpServiceTest, AnotherParticipantPublishesWhileTheLargeCopyRema
 
 TEST_F(ResidentDumpServiceTest, DiscontinuousAcknowledgedCursorAbortsWithoutPublishingAPartialRecord) {
     ResidentArgsDumpService service;
-    ASSERT_TRUE(service.initialize(image.data(), table_address(), callables.size(), 0, 1));
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
     request(0, 0);
     ASSERT_TRUE(service.step());
     ASSERT_TRUE(service.has_open_record());
@@ -331,16 +327,37 @@ TEST_F(ResidentDumpServiceTest, DiscontinuousAcknowledgedCursorAbortsWithoutPubl
     EXPECT_EQ(states[0]->run_dropped_record_count, 1);
 }
 
-TEST_F(ResidentDumpServiceTest, OutputVisibilityMaskUsesTheRealSignatureAndHybridPayloadSelection) {
-    EXPECT_EQ(scheduler_args_dump_task(image.data(), 0)->output_tensor_mask, 2);
-    auto *task = scheduler_args_dump_task(image.data(), 0);
-    auto *config = reinterpret_cast<SchedulerArgsDumpHeader *>(image.data());
-    config->dump_level = static_cast<uint64_t>(DumpArgsLevel::HYBRID);
-    dump_args_init(2, DumpArgsLevel::HYBRID);
-    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
-    EXPECT_EQ(task->output_tensor_mask, 0);
-    task->dump_metadata.dump_arg_mask = 2;
-    ASSERT_TRUE(initialize_resident_args_dump_outputs(image.data(), table_address(), callables.size()));
-    EXPECT_EQ(task->output_tensor_mask, 2);
+TEST_F(ResidentDumpServiceTest, MixedTaskCapturesItsBoundSignatureWithoutLookingUpKernelIds) {
+    auto *task = scheduler_args_dump_task(image.data(), 1);
+    task->active_mask = 7;
+    task->kernel_id[0] = 1;
+    task->kernel_id[1] = 19;
+    task->kernel_id[2] = 2031;
+    tensors[1][0].shapes[0] = 1;
+    ResidentArgsDumpService service;
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
+    request(0, 1);
+    ASSERT_TRUE(service.step());
+    ASSERT_EQ(metadata[0]->count, 1u);
+    const auto &record = metadata[0]->records[0];
+    EXPECT_EQ(record.arg_index, 0u);
+    EXPECT_EQ(record.role, static_cast<uint8_t>(ArgsDumpRole::INPUT));
+    ASSERT_EQ(record.func_count, 3u);
+    EXPECT_EQ(record.func_ids[0], 1);
+    EXPECT_EQ(record.func_ids[1], 19);
+    EXPECT_EQ(record.func_ids[2], 2031);
+    EXPECT_EQ(*reinterpret_cast<const uint32_t *>(arenas[0].data()), input[0]);
+    service.stop();
+}
+
+TEST_F(ResidentDumpServiceTest, InvalidBoundSignatureIsRejectedBeforeReadingArguments) {
+    scheduler_args_dump_task(image.data(), 1)->signature.count = CORE_MAX_TENSOR_ARGS + 1;
+    ResidentArgsDumpService service;
+    ASSERT_TRUE(service.initialize(image.data(), 0, 1));
+    request(0, 1);
+    EXPECT_FALSE(service.step());
+    EXPECT_EQ(scheduler_args_dump_ack_status(acknowledgements[0]), SchedulerArgsDumpStatus::Aborted);
+    EXPECT_EQ(metadata[0]->count, 0);
+    service.stop();
 }
 }  // namespace

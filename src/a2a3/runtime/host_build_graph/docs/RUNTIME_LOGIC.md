@@ -45,8 +45,12 @@ The resolved handle and entry points belong to the registered callable and stay
 alive across prepared runs. Unregister/context teardown closes the handle and
 removes its temporary file.
 
-Child AIC/AIV callables are uploaded separately. Their resolved device function
-addresses populate the per-run dispatch table.
+The Host resolves AIC/AIV kernel IDs against the active registration at bind
+time. Ordinary tasks carry their entry addresses in the initial `TaskPayload`.
+All invocations of a recorded Graph share one set of child entries by local
+task index. The launch image also carries argument directions for kernels
+selected for dumping. The AICPU uses the same binding for dispatch, completion
+and timeout capture.
 
 ### 2.2 Host Graph Construction
 

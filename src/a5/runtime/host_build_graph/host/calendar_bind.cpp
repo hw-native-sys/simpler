@@ -10,7 +10,7 @@
  */
 
 #include "calendar_image.h"
-#include "scheduler/argument_replicas.h"
+#include "scheduler/argument_metadata.h"
 
 #include <algorithm>
 
@@ -152,47 +152,23 @@ bool bind_calendar_to_buffer(
         const bool barrier_only =
             !image.barrier_only_completion.empty() && image.barrier_only_completion[patch.global_task];
         if (counter.completion_notify_address == 0 && !barrier_only) return false;
-        const uint32_t base_offset = patch.offset;
-        auto dispatch = patch.record();
         const bool has_inline_wait = patch.inline_wait_index != UINT32_MAX;
-        if (has_inline_wait) {
-            if (!resolve_wait_patch(
-                    image, image.waits[patch.inline_wait_index], layout, counters, notifications, notification_count,
-                    first_fanin_slot, &dispatch.inline_wait
-                ))
-                return false;
-            dispatch.waits_offset += inline_delta;
-        }
+        CalendarWait inline_wait{};
+        if (has_inline_wait && !resolve_wait_patch(
+                                   image, image.waits[patch.inline_wait_index], layout, counters, notifications,
+                                   notification_count, first_fanin_slot, &inline_wait
+                               ))
+            return false;
+        auto dispatch = patch.record();
+        dispatch.inline_wait = inline_wait;
         dispatch.done_add_cmd = barrier_only ? 0 : range_add_command(counter);
         dispatch.kernel_entry = counter.function_addresses[patch.role];
         dispatch.kernel_id = static_cast<uint32_t>(counter.kernel_ids[patch.role]);
         dispatch.args_address = counter.arguments_address;
-        dispatch.prefetch_word = calendar_argument_prefetch_word(counter.prefetch);
-        const auto first_wait = dispatch.waits_offset;
-        store_at(base_offset, dispatch);
-
-        const bool has_arg_replicas = counter.argument_replica_base != 0;
-        uint64_t replica_args_addr = 0;
-        size_t replica_copy_bytes = 0;
-        if (has_arg_replicas) {
-            auto prefetch = counter.prefetch;
-            prefetch.tensor_distance = prefetch.tensor_bytes;
-            dispatch.prefetch_word = calendar_argument_prefetch_word(prefetch);
-            replica_args_addr = counter.argument_replica_base + prefetch.tensor_bytes;
-            replica_copy_bytes = calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
-        }
-        for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
-            const uint32_t displacement = replica * execution_stride;
-            if (has_arg_replicas) {
-                dispatch.args_address = replica_args_addr;
-                replica_args_addr += replica_copy_bytes;
-            }
-            // External waits and extras use image offsets. Only an inline wait moves with its dispatch.
-            if (has_inline_wait) {
-                dispatch.waits_offset = first_wait + displacement;
-            }
-            store_at(base_offset + replica * stride, dispatch);
-        }
+        emit_calendar_dispatches(
+            host_calendar + patch.offset, stride, patch.offset + inline_delta, execution_stride, dispatch,
+            has_inline_wait, counter.prefetch, counter.first_argument_copy_address
+        );
     }
     for (const auto &patch : image.extras) {
         store_at(
