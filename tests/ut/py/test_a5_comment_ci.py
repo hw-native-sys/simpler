@@ -105,12 +105,10 @@ def test_command_and_aggregate_publishers_share_the_short_writer_queue():
         "Dispatch ${{ needs.route.outputs.command }} PR #${{ github.event.issue.number }} "
         "@${{ needs.route.outputs.head }} ci:${{ needs.route.outputs.ci_run_id }}"
     )
-    assert command["env"]["CI_COMMAND"] == "a3-network1"
-    assert command["jobs"]["route"]["if"] == (
-        "github.event.issue.pull_request && "
-        "(contains(github.event.comment.body, '/run-a3-network1') || "
-        "contains(github.event.comment.body, '/run a3-network1'))"
-    )
+    assert "github.event.issue.pull_request &&" in command["jobs"]["route"]["if"]
+    assert "&& 'a5-network1' || 'a3-network1'" in command["env"]["CI_COMMAND"]
+    for alias in ("/run a5-network1", "/run-a5-network1"):
+        assert f"contains(github.event.comment.body, '{alias}')" in command["env"]["CI_COMMAND"]
     dispatch_env = next(step["env"] for step in command["jobs"]["dispatch"]["steps"] if step.get("id") == "dispatch")
     assert command["jobs"]["route"]["permissions"]["actions"] == "read"
     assert command["jobs"]["route"]["permissions"]["statuses"] == "read"
@@ -127,7 +125,14 @@ def test_command_and_aggregate_publishers_share_the_short_writer_queue():
 
 
 def test_control_jobs_execute_only_trusted_main_files():
-    for name in ("ci-command", "ci-a5-comment", "ci-a3-network1", "ci-command-status", "ci-command-progress"):
+    for name in (
+        "ci-command",
+        "ci-a5-comment",
+        "ci-a3-network1",
+        "ci-a5-network1",
+        "ci-command-status",
+        "ci-command-progress",
+    ):
         for job in _workflow(name)["jobs"].values():
             if "uses" in job:
                 continue
@@ -143,48 +148,70 @@ def test_control_jobs_execute_only_trusted_main_files():
 
 def test_registered_suites_match_the_real_reusable_job_names():
     config = json.loads((_ROOT / ".github/ci-commands.json").read_text())
-    assert set(config) == {"a5", "a3-network1"}
+    assert set(config) == {"a5", "a3-network1", "a5-network1"}
     for label, api_name in config["a5"]["jobs"].items():
         reusable = "_ut-npu-a5" if label == "ut-a5" else "_st-npu-a5"
         inner_jobs = _workflow(reusable)["jobs"]
         assert api_name == f"{label} / {inner_jobs['run']['name']}"
 
 
-def test_a3_network1_reuses_daily_with_the_admitted_merge_and_independent_feedback():
-    config = json.loads((_ROOT / ".github/ci-commands.json").read_text())["a3-network1"]
+def test_network1_dispatch_workflows_share_the_same_protocol():
+    # Admission and status publication use the registered workflow and step names.
+    a3 = json.dumps(_workflow("ci-a3-network1"), sort_keys=True)
+    a5 = json.dumps(_workflow("ci-a5-network1"), sort_keys=True)
+    assert a5 == a3.replace("a2a3", "a5").replace("a3-network1", "a5-network1").replace("A3 Network1", "A5 Network1")
+
+
+@pytest.mark.parametrize("command,platform", [("a3-network1", "a2a3"), ("a5-network1", "a5")])
+def test_network1_reuses_the_suite_with_the_admitted_merge_and_independent_feedback(command, platform):
+    config = json.loads((_ROOT / ".github/ci-commands.json").read_text())[command]
     workflow = _workflow(Path(config["workflow"]).stem)
     jobs = workflow["jobs"]
     (suite,) = config["jobs"]
-    daily = _workflow("daily")["jobs"][suite]
+    daily = _workflow("daily")["jobs"]
+    if platform == "a2a3":
+        expected = daily[suite]["with"]
+    else:
+        assert suite not in daily and suite not in _workflow("ci")["jobs"]
+        expected = {"platform": "a5", "runs_on": '["self-hosted","Linux","ARM64","a5pod"]'}
     assert set(workflow["on"]) == {"workflow_dispatch"}
-    assert workflow["env"]["CI_COMMAND"] == "a3-network1"
+    assert workflow["env"]["CI_COMMAND"] == command
     router = _workflow("ci-command")["jobs"]["route"]
     assert all(f"contains(github.event.comment.body, '{alias}')" in router["if"] for alias in config["aliases"])
     assert jobs[suite]["needs"] == "prepare"
     assert jobs[suite]["concurrency"]["cancel-in-progress"] == "false"
     assert jobs[suite]["concurrency"]["queue"] == "max"
-    assert jobs[suite]["uses"] == daily["uses"]
+    assert jobs[suite]["uses"] == daily["st-network1-onboard-a2a3"]["uses"] == "./.github/workflows/_st-network1.yml"
     assert jobs[suite]["permissions"] == {"contents": "read", "pull-requests": "read"}
     assert jobs[suite]["with"] == {
-        **daily["with"],
+        **expected,
         "repository": "${{ github.repository }}",
         "ref": "${{ needs.prepare.outputs.checkout_sha }}",
         "pr_number": "${{ inputs.pr_number }}",
         "head_sha": "${{ inputs.head_sha }}",
         "checked_main": "${{ needs.prepare.outputs.checked_main }}",
     }
-    inner = _workflow("_st-network1")["jobs"]["run"]["name"].replace("${{ inputs.platform }}", "a2a3")
+    inner = _workflow("_st-network1")["jobs"]["run"]["name"].replace("${{ inputs.platform }}", platform)
     assert config["jobs"][suite] == f"{suite} / {inner}"
     assert jobs[config["result_job"]]["needs"] == ["prepare", suite]
     assert set(jobs) == {"prepare", suite, config["result_job"]}
-    assert config["status_context"] == "ci/run/a3-network1"
+    assert config["status_context"] == f"ci/run/{command}"
     for key in ("status_workflow", "progress_workflow"):
         publisher = _workflow(Path(config[key]).stem)
-        assert set(publisher["on"]["workflow_run"]["workflows"]) == {workflow["name"], _workflow()["name"]}
-        assert "a3-network1" in publisher["on"]["workflow_dispatch"]["inputs"]["command"]["options"]
+        assert set(publisher["on"]["workflow_run"]["workflows"]) == {
+            "CI A3 Network1",
+            "CI A5 Network1",
+            _workflow()["name"],
+        }
+        assert command in publisher["on"]["workflow_dispatch"]["inputs"]["command"]["options"]
+        assert (
+            f"github.event.workflow_run.name == '{workflow['name']}' && '{command}'" in publisher["env"]["CI_COMMAND"]
+        )
 
 
-@pytest.mark.parametrize("command,workflow", [("a5", "ci-a5-comment"), ("a3-network1", "ci-a3-network1")])
+@pytest.mark.parametrize(
+    "command,workflow", [("a5", "ci-a5-comment"), ("a3-network1", "ci-a3-network1"), ("a5-network1", "ci-a5-network1")]
+)
 def test_hardware_admission_serializes_with_comment_recovery(command, workflow):
     assert _workflow(workflow)["on"]["workflow_dispatch"]["inputs"]["ci_run_id"]["required"] == "true"
     admission = _workflow(workflow)["jobs"]["prepare"]
@@ -242,7 +269,9 @@ def test_all_comment_suites_recheck_the_queued_pr_before_checkout(command, confi
         # Three API reads can each take two 20s attempts plus a 1s backoff.
         assert int(gate["timeout-minutes"]) * 60 > 180 + 3 * (2 * 20 + 1)
         assert gate["env"] == {
-            "CI_COMMAND": command,
+            "CI_COMMAND": command
+            if command == "a5"
+            else "${{ inputs.platform == 'a5' && 'a5-network1' || 'a3-network1' }}",
             "GH_TOKEN": "${{ github.token }}",
             "CI_PR_NUMBER": "${{ inputs.pr_number }}",
             "CI_HEAD_SHA": "${{ inputs.head_sha }}",

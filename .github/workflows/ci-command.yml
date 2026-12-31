@@ -9,13 +9,16 @@ on:
 permissions: {}
 
 env:
-  CI_COMMAND: a3-network1
+  CI_COMMAND: >-
+    ${{ (contains(github.event.comment.body, '/run-a5-network1') || contains(github.event.comment.body, '/run a5-network1'))
+        && 'a5-network1' || 'a3-network1' }}
 
 jobs:
   route:
     if: >-
       github.event.issue.pull_request &&
-      (contains(github.event.comment.body, '/run-a3-network1') || contains(github.event.comment.body, '/run a3-network1'))
+      (contains(github.event.comment.body, '/run-a3-network1') || contains(github.event.comment.body, '/run a3-network1') ||
+       contains(github.event.comment.body, '/run-a5-network1') || contains(github.event.comment.body, '/run a5-network1'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

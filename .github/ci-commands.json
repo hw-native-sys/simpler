@@ -31,5 +31,21 @@
     "command_workflow": "ci-command.yml",
     "result_job": "network1-result",
     "label": "A3 Network1"
+  },
+  "a5-network1": {
+    "aliases": [
+      "/run-a5-network1",
+      "/run a5-network1"
+    ],
+    "workflow": "ci-a5-network1.yml",
+    "jobs": {
+      "st-network1-onboard-a5": "st-network1-onboard-a5 / st-network1-onboard-a5"
+    },
+    "status_context": "ci/run/a5-network1",
+    "status_workflow": "ci-command-status.yml",
+    "progress_workflow": "ci-command-progress.yml",
+    "command_workflow": "ci-command.yml",
+    "result_job": "network1-result",
+    "label": "A5 Network1"
   }
 }
