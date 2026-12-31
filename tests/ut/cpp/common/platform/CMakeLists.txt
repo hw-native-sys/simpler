@@ -909,18 +909,19 @@ platform_case(test_chip_swimlane_retained_runs.cpp
     PER_ARCH PER_RUNTIME TIER aicpu
     PYUT_EXPORT chip_swimlane_retained_runs
     SOURCES ${CHIP_SWIMLANE_CASE_SOURCES})
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    foreach(_arch IN ITEMS a2a3 a5)
-        foreach(_rt IN ITEMS tmr hbg)
+foreach(_arch IN ITEMS a2a3 a5)
+    foreach(_rt IN ITEMS tmr hbg)
+        set_tests_properties(test_${_arch}_${_rt}_chip_swimlane_retained_runs PROPERTIES TIMEOUT 120)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_options(test_${_arch}_${_rt}_chip_swimlane_retained_runs PRIVATE
                 -Wl,--wrap=link
                 -Wl,--wrap=pthread_mutex_lock
                 -Wl,--wrap=_ZdlPvm
                 -Wl,--wrap=_ZdlPv
                 -Wl,--wrap=_ZnwmSt11align_val_t)
-        endforeach()
+        endif()
     endforeach()
-endif()
+endforeach()
 
 # Both axes, and neither is about what the case covers: the decision under test
 # is header-only and arch-independent, but it names `ChipSwimlaneLevel` and
@@ -1117,6 +1118,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/support/frequency)
     foreach(_arch IN ITEMS a2a3 a5)
         foreach(_rt IN ITEMS tmr hbg)
+            set_tests_properties(test_${_arch}_${_rt}_soc_frequency PROPERTIES TIMEOUT 30)
             target_link_options(test_${_arch}_${_rt}_soc_frequency PRIVATE
                 -Wl,--wrap=sched_getcpu -Wl,--wrap=_Z17get_sys_cnt_aicpuv)
         endforeach()

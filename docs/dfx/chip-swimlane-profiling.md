@@ -175,8 +175,13 @@ device counter ticks (`max_hal_ticks`).
 The converter places the AI Core counter in Worker View without
 changing the Chip, Host or multi-Rank timeline origin. It omits points
 outside the execution interval `[start_cycle, end_cycle)` or before the
-display origin. When the end cycle is unavailable, it applies only the
-lower bounds.
+display origin. If the end cycle is unavailable, the execution interval
+has only a lower bound. A merged trace also clips each Rank's samples
+to its placed device block, including the start and excluding the end.
+Native Perfetto stores whole nanoseconds. If rounding a sample inside
+the block would put it at the end, the exporter uses the last nanosecond
+inside the block. JSON retains the fractional timestamp.
+Frequency samples do not affect task placement.
 On an uncalibrated HBG timeline, the converter also clips device samples
 at the start of the device segment so they cannot appear during Host
 orchestration.

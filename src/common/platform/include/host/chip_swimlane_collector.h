@@ -1210,13 +1210,12 @@ public:
      * mutable aggregate — the writer takes it by `const &`, which is what keeps
      * serialization from touching it; nothing here is enforced by the type.
      *
-     * The accounting fields are not serialized. They are held so this object is
-     * the whole of the run's diagnostic state and no reader has to go back to
-     * the collector for part of it.
+     * Task records and accounting metadata belong to this run.
      *
-     * `sched_phase_dropped_records` and `num_orch_phase_threads` come from the
-     * shared-memory header at seal time, which is what lets the writer run
-     * without a region.
+     * When frequency sampling is enabled, the execution END identifies
+     * a range of samples that the writer reads from the device ring.
+     * The ring and its device context must remain valid until the read
+     * completes.
      */
     struct RunExport {
         std::string output_prefix;
@@ -1297,7 +1296,8 @@ public:
     RunExport seal_run_export();
 
     /**
-     * Write `<output_prefix>/chip_swimlane_records.json` from sealed data.
+     * Write `<output_prefix>/chip_swimlane_records.json` from sealed records
+     * and optional frequency samples read through `sampling`.
      *
      * @return 0 on success, error code on failure
      */
@@ -1650,8 +1650,7 @@ private:
         // recordings share one lazy destination across all enabled features.
         std::string artifact_dir;
         simpler::dfx::RecordingOutput output;
-        // Everything the writer needs, captured at run_close while the device
-        // state is still this run's.
+        // Run metadata and retained task records. The writer reads frequency samples separately.
         RunExport pending{};
         LiveTaskCounters live{};
         AicoreAccounting aicore{};

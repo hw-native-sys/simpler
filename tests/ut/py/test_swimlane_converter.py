@@ -903,23 +903,109 @@ def test_hbg_frequency_preserves_display_origin_and_alignment(tmp_path, saved):
     assert fixed["tasks"][0]["start_time_us"] == 0.5
 
 
-def test_l3_early_frequency_on_later_rank_preserves_global_origin(tmp_path):
+@pytest.mark.parametrize("launch_marker", [False, True])
+def test_l3_frequency_stays_in_each_rank_device_window(tmp_path, launch_marker):
     root = tmp_path / "dfx_outputs"
     _write_hbg_l3_rank(root, 0, host_shift_ns=0, task_id=7)
-    path = _write_hbg_l3_rank(root, 1, host_shift_ns=10_000, task_id=8) / "chip_swimlane_records.json"
+    directory = _write_hbg_l3_rank(root, 1, host_shift_ns=10_000, task_id=8)
+    if launch_marker:
+        with (directory / "host_clock_alignment.1001.log").open("a") as log:
+            log.write(
+                "[STRACE] v=1 pid=1001 tid=1001 inv=1 hid=abc depth=2 "
+                "name=chip.run.runner_run.aicpu_launch ts=12000 dur=0\n"
+            )
+    path = directory / "chip_swimlane_records.json"
     raw = json.loads(path.read_text())
-    raw["soc_frequency"] = {"aicore_mhz": [[89_700, 800], [101_100, 1650]]}
+    # Rank 1's 2 us device block spans [100100, 102100) at 1 GHz, inside a longer execution.
+    raw["metadata"]["collection"]["execution_end"] = {"sequence": 1, "start_cycle": 89_000, "end_cycle": 103_000}
+    raw["soc_frequency"] = {
+        "aicore_mhz": [
+            [89_700, 800],
+            [100_000, 900],
+            [100_100, 1500],
+            [101_100, 1650],
+            [102_099, 1700],
+            [102_100, 950],
+        ]
+    }
     path.write_text(json.dumps(raw))
     args = sc._build_parser().parse_args([str(root), "--dispatch", "d0"])
     output, _ = sc._generate_l3_trace(args, root)
     trace = json.loads(output.read_text())
     assert trace["metadata"]["global_origin_ns"] == 1000
     events = trace["traceEvents"]
-    assert [(e["ts"], e["args"]["MHz"]) for e in events if e["ph"] == "C"] == [(11, 1650)]
+    start_us = 11 if launch_marker else 10
+    assert [(e["ts"], e["args"]["MHz"]) for e in events if e["ph"] == "C"] == [
+        (start_us, 1500),
+        (start_us + 1, 1650),
+        (start_us + 1.999, 1700),
+    ]
     assert sorted(e["ts"] for e in events if e.get("name") == "chip.run") == [0, 10]
     workers = [e for e in events if e["ph"] == "X" and e["pid"] % 100 == 4]
-    assert sorted(e["ts"] for e in workers) == [1, 11]
+    assert sorted(e["ts"] for e in workers) == [1, start_us + 1]
     assert all(e["dur"] == pytest.approx(0.1) for e in workers)
+
+
+def _native_counter_samples(data):
+    from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace  # noqa: PLC0415
+
+    return sorted(
+        (p.timestamp, p.track_event.counter_value)
+        for p in Trace.FromString(data).packet
+        if p.track_event.type == p.track_event.TYPE_COUNTER
+    )
+
+
+@pytest.mark.parametrize("repack", [False, True], ids=["direct", "repacked"])
+def test_native_l3_frequency_stays_inside_rank_window_after_rounding(tmp_path, monkeypatch, repack):
+    from simpler_setup.tools import l2_pftrace  # noqa: PLC0415
+
+    root = tmp_path / "dfx_outputs"
+    for rank in (0, 1):
+        directory = _write_hbg_l3_rank(root, rank, host_shift_ns=rank * 10_000, task_id=rank + 7)
+        path = directory / "chip_swimlane_records.json"
+        raw = json.loads(path.read_text())
+        if rank == 0:
+            rows = [[100, 1500], [2100, 900]]
+        else:
+            # The join midpoint is cycle 100100.5. The last in-window point is at 11999.5 ns.
+            raw["scheduler_tasks"]["records"][0][3] = 101_301
+            rows = [[100_100, 800], [100_102, 1650], [102_100, 950], [102_101, 900]]
+        raw["soc_frequency"] = {"aicore_mhz": rows}
+        path.write_text(json.dumps(raw))
+
+    native = tmp_path / "trace.pftrace"
+    output = tmp_path / "trace.json" if repack else native
+    monkeypatch.setattr(sys, "argv", ["converter", str(root), "--dispatch", "d0", "-o", str(output)])
+    assert sc.main() == 0
+    if repack:
+        events = json.loads(output.read_text())["traceEvents"]
+        assert [e["ts"] for e in events if e["ph"] == "C"] == [0, 10.0015, 11.9995]
+        monkeypatch.setattr(sys, "argv", ["l2_pftrace", str(output), str(native)])
+        l2_pftrace.main()
+
+    assert _native_counter_samples(native.read_bytes()) == [(0, 1500), (10_002, 1650), (11_999, 950)]
+
+
+def test_native_repack_excludes_true_end_only_for_rank_frequency():
+    from simpler_setup.tools import l2_pftrace  # noqa: PLC0415
+
+    metadata = {
+        "layout": "containment_spliced_multi_rank",
+        "global_origin_ns": 1000,
+        "ranks": [{"rank": 1, "placement": {"place_lo_ns": 11_000, "device_extent_ns": 2000}}],
+    }
+    counter = {"ph": "C", "pid": 204, "cat": "frequency", "name": "AI Core"}
+    events = [
+        {**counter, "ts": 9.9999, "args": {"MHz": 900}},
+        {**counter, "ts": 11.9995, "args": {"MHz": 950, "other": 7}},
+        {**counter, "ts": 12, "args": {"MHz": 1500}},
+    ]
+
+    merged = l2_pftrace.encode_l2_trace(events, metadata=metadata)
+    assert _native_counter_samples(merged) == [(11_999, 950), (12_000, 7)]
+    standalone = l2_pftrace.encode_l2_trace(events)
+    assert _native_counter_samples(standalone) == [(10_000, 900), (12_000, 7), (12_000, 950), (12_000, 1500)]
 
 
 def test_l3_directory_merge_persists_hbg_alignment(tmp_path):

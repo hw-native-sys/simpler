@@ -15,8 +15,24 @@ from collections import defaultdict
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
+from simpler_setup.tools import swimlane_layout
 
-def _collect_tracks(events):
+
+def _collect_counter(counters, event, ts, window):
+    track = (event["pid"], event.get("tid"), event.get("id"))
+    for series, value in event["args"].items():
+        key = (event.get("cat", ""), event["name"], series)
+        sample_ns = ts
+        if window is not None and key == ("frequency", "AI Core", "MHz"):
+            start_ns, end_ns = window
+            if not start_ns / 1000 <= event["ts"] < end_ns / 1000:
+                continue
+            # The nearest nanosecond can be the first tick outside the device block.
+            sample_ns = min(ts, end_ns - 1)
+        counters[track + key].append((sample_ns, value))
+
+
+def _collect_tracks(events, worker_windows):
     processes, labels, ranks = {}, {}, {}
     streams, counters = defaultdict(list), defaultdict(list)
     bars = defaultdict(list)
@@ -48,9 +64,7 @@ def _collect_tracks(events):
         elif phase == "C":
             # Overhead rows can be the only events on their process and have no thread metadata.
             processes.setdefault(pid, f"Process {pid}")
-            for series, value in event["args"].items():
-                counter = (pid, event.get("tid"), event.get("id"), event.get("cat", ""), event["name"], series)
-                counters[counter].append((ts, value))
+            _collect_counter(counters, event, ts, worker_windows.get(pid))
         elif phase == "i":
             streams[key].append((ts, phase, event))
             if "id" in event:
@@ -190,7 +204,8 @@ def encode_l2_trace(events, *, metadata=None):
 
     trace = Trace()
     _add_capture_metadata(trace, metadata)
-    processes, labels, ranks, streams, counters, bars, by_id = _collect_tracks(events)
+    worker_windows = swimlane_layout.worker_windows_ns(metadata)
+    processes, labels, ranks, streams, counters, bars, by_id = _collect_tracks(events, worker_windows)
     starts, ends, tied_ticks = _flow_bindings(events, streams, bars, by_id)
     parents = {}
     for uuid, (pid, name) in enumerate(sorted(processes.items()), 1):
