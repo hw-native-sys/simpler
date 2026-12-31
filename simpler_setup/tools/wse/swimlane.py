@@ -25,7 +25,7 @@ def _pe_tid(level, cores, pes, core, pe):
     return _HOST_TID + 1 + ((level - 1) * cores + core) * pes + pe
 
 
-def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores, receivers=None):
+def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores):
     events = []
     for level in sorted(levels):
         process = {"ph": "M", "cat": "__metadata", "pid": level}
@@ -49,11 +49,6 @@ def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores, receivers=No
             if level == 1 and core in dma_lanes:
                 lane = {**process, "tid": dma_lanes[core]}
                 events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / DMA"}})
-                events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
-                order += 1
-            if level == 2 and receivers and core in receivers:
-                lane = {**process, "tid": receivers[core]}
-                events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / Receiver"}})
                 events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
                 order += 1
     return events
@@ -87,7 +82,6 @@ def _execution_ends(records):
 _KERNEL_BEGIN = {"KERNEL_BEGIN", "CORE_KERNEL_BEGIN"}
 _KERNEL_END = {"KERNEL_END", "CORE_KERNEL_END"}
 _KERNEL = _KERNEL_BEGIN | _KERNEL_END
-_COMM = {"COMM_SUBMITTED", "COMM_ARRIVED", "COMM_RELEASED"}
 _SCHEDULER = {
     "DISPATCH": "Block dispatch",
     "WORKER_RETURN": "Worker returned",
@@ -112,7 +106,7 @@ _PHASES = {
 def _event_level(kind):
     if kind in _KERNEL:
         return 1
-    if kind in _SCHEDULER or kind in _COMM:
+    if kind in _SCHEDULER:
         return 2
     if kind in _PHASES:
         return 3
@@ -129,7 +123,7 @@ def _select_records(capture, max_level):
 
 
 def _dependency_flows(records, tasks):
-    completions = {row["task_id"]: row for row in records if row["kind"] in ("TASK_DONE", "COMM_ARRIVED")}
+    completions = {row["task_id"]: row for row in records if row["kind"] == "TASK_DONE"}
     releases = {row["task_id"]: row for row in records if row["kind"] == "GROUP_START_READY"}
     flows = defaultdict(list)
     flow_id = 0
@@ -218,28 +212,7 @@ def _dma_endpoints(args, core):
     return source, destination
 
 
-def _transfer_links(rows, receivers, origin):
-    """Join physical requests by issuer and ticket. Many segments may satisfy the same receiver threshold."""
-    arrivals = {r["task_id"]: r for r in rows if r["kind"] == "COMM_ARRIVED"}
-    links = {}
-    for row in rows:
-        if row["kind"] != "COMM_SUBMITTED":
-            continue
-        key = row["core_id"], row["request_id"]
-        arrival = arrivals.get(row["task_id"])
-        if key in links or arrival is None or arrival["generation"] != row["generation"]:
-            raise ValueError("unmatched WSE transfer request")
-        destination = {
-            "pid": 2,
-            "tid": receivers[arrival["core_id"]],
-            "ts": (arrival["monotonic_ns"] - origin) / 1000,
-            "args": {"seq": arrival["seq"]},
-        }
-        links[key] = (row, destination)
-    return links
-
-
-def _dma_tracks(events, records, origin, cores, pes, dma_lanes, links):
+def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
     """Keep each engine on one physical lane even when requests complete out of order."""
     pending = {}
     flow_id = max((e["id"] for e in events if isinstance(e.get("id"), int)), default=0)
@@ -254,11 +227,6 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes, links):
             flow_id += 1
             args = {k: v for k, v in r.items() if k not in ("phase", "monotonic_ns")}
             args["bytes"] = r["rows"] * r["row_bytes"]
-            if key in links:
-                row, _ = links[key]
-                if row["pe_id"] != pe:
-                    raise ValueError("WSE transfer changed issuing PE")
-                args.update({field: row[field] for field in ("transfer_id", "segment", "generation", "target")})
             pending[key] = [phase, flow_id, args]
         elif key not in pending or (pending[key][0], phase) not in {("submit", "begin"), ("begin", "complete")}:
             raise ValueError("unmatched DMA execution boundary")
@@ -285,21 +253,8 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes, links):
             events.append({**flow, "ph": "f", "bp": "e"})
             pending[key][0] = phase
         else:
-            if key in links:
-                _, receiver = links.pop(key)
-                # Visibility can precede source ticket completion. Use the final payload write.
-                start = {**where, "ts": (r["last_write_ns"] - origin) / 1000}
-                if start["ts"] > receiver["ts"]:
-                    raise ValueError("WSE transfer arrived before the final payload write")
-                flow_id += 1
-                edge = {"id": flow_id, "cat": "flow", "name": "DMA visibility"}
-                events.append(
-                    {**start, "ph": "i", "s": "t", "cat": "wse.transfer", "name": "Payload written", "args": args}
-                )
-                events.append({**edge, **start, "ph": "s", "args": args})
-                events.append({**edge, **receiver, "ph": "f", "bp": "e"})
             del pending[key]
-    if pending or links:
+    if pending:
         raise ValueError("unfinished DMA requests in successful WSE capture")
 
 
@@ -334,24 +289,17 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
 
     levels = {_event_level(row["kind"]) for row in records} | {1}
     dma_lanes = {r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + r["core_id"] for r in dma_records}
-    receivers = {
-        r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + cores + r["core_id"]
-        for r in records
-        if r["kind"] == "COMM_ARRIVED"
-    }
     executor_cores = {
         1: {r["core_id"] for r in ends.values() if r["kind"] == "CORE_KERNEL_END"},
         2: range(cores),
         3: range(cores),
     }
-    events = _physical_tracks(levels, cores, pes, dma_lanes, executor_cores, receivers)
+    events = _physical_tracks(levels, cores, pes, dma_lanes, executor_cores)
     publications = {r["task_id"]: r for r in records if r["kind"] == "TASK_DONE"}
     covered_publications = set()
     host_track = False
     for row in records:
         seq, kind = row["seq"], row["kind"]
-        if kind in ("COMM_SUBMITTED", "COMM_RELEASED"):
-            continue
         if kind in _KERNEL_END or kind == "ROW_RETIRED" or (kind == "TASK_DONE" and seq not in flows):
             continue
         core, pe = row["core_id"], row["pe_id"]
@@ -366,10 +314,6 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
             if not host_track:
                 events.append({"ph": "M", "name": "thread_name", "pid": pid, "tid": tid, "args": {"name": "WSE Host"}})
                 host_track = True
-        elif kind == "COMM_ARRIVED" and pe is None and 0 <= core < cores:
-            tid = receivers[core]
-            args.update(core_id=core, pe_id=None)
-            args.update({field: row[field] for field in ("transfer_id", "target", "bytes", "generation")})
         elif isinstance(core, int) and 0 <= core < cores and (pe is None or (isinstance(pe, int) and 0 <= pe < pes)):
             if kind in _KERNEL and (pe is None) != kind.startswith("CORE_"):
                 raise ValueError(f"invalid WSE execution identity for event {seq}")
@@ -378,11 +322,9 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
         else:
             raise ValueError(f"invalid WSE coordinates for event {seq}")
         stamp = row["monotonic_ns"]
-        if kind not in ("TASK_DONE", "COMM_ARRIVED"):
+        if kind != "TASK_DONE":
             args["block_idx"] = row["block_idx"]
-        if kind == "COMM_ARRIVED":
-            event = {"ph": "i", "s": "t", "cat": "wse.receiver", "name": f"Visible · T{task_id} · {row['target']} B"}
-        elif kind in _PHASES:
+        if kind in _PHASES:
             duration = row["duration_ns"]
             if duration < 0:
                 raise ValueError(f"negative duration for WSE phase {seq}")
@@ -456,7 +398,7 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
                         "args": {k: v for k, v in row.items() if k != "monotonic_ns"},
                     }
                 )
-    _dma_tracks(events, dma_records, origin, cores, pes, dma_lanes, _transfer_links(records, receivers, origin))
+    _dma_tracks(events, dma_records, origin, cores, pes, dma_lanes)
     return {
         "traceEvents": events,
         "displayTimeUnit": "ns",

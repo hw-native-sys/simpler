@@ -51,7 +51,7 @@ extern "C" void kernel_entry(int64_t *args) {
         if (args[2] == 6 || args[2] == 9) wse::bind_sa(args).init(key, UINT32_MAX);
         (void)*static_cast<volatile int32_t *>(peer);
         if (args[2] == 5) {
-            auto event = wse::dma_submit(
+            auto event = wse::dma_copy_async(
                 args, {reinterpret_cast<uintptr_t>(peer), reinterpret_cast<uintptr_t>(local), 1, 4, 0, 0,
                        reinterpret_cast<uintptr_t>(peer + 1)}
             );

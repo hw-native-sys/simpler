@@ -35,13 +35,6 @@ rt_wse_tensor(uint32_t core, const TensorCreateInfo &info, DepMode mode = DepMod
     return static_cast<const WseOrchOps *>(ctx->ops)->tensor(ctx, core, info, mode);
 }
 
-// One input and one destination view, plus optional control dependencies.
-static inline TaskOutputTensors rt_submit_wse_comm_task(const CoreTaskArgs &args, const WseCommSpec &spec = {}) {
-    auto *ctx = current_orch_context();
-    if (ctx->ops->is_fatal(ctx)) return {};
-    return static_cast<const WseOrchOps *>(ctx->ops)->submit_comm(ctx, args, spec);
-}
-
 // Resolve a contiguous GM range in the address space of the Device executing this orchestration.
 static inline simpler::hbg::Tensor
 rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {

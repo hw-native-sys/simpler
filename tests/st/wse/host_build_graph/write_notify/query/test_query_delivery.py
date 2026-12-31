@@ -44,11 +44,11 @@ def _check_dispatch(output, receiver, src_offsets, level):
     assert len(calendar["cores"]) == 144
     waits = calendar["waits"]
     assert len(waits) == HEADS + 1
-    assert sorted(waits[-1]) == list(range(HEADS))
     for head, core in enumerate(src_offsets):
         assert any(row["task"] == head for row in calendar["cores"][core])
     consumer = calendar["cores"][receiver][-1]
     assert consumer["task"] == HEADS and sorted(consumer["thread_pes"]) == [0, 1, 2, 3]
+    _check_consumer(consumer, 0, receiver in src_offsets)
     if level != 2:
         return
 
@@ -56,52 +56,49 @@ def _check_dispatch(output, receiver, src_offsets, level):
     writes = [row for row in capture["dma_records"] if row["phase"] == "submit"]
     remote = set(src_offsets) - {receiver}
     assert {r["src_core"] for r in writes} == remote
-    assert len(writes) == len(remote) == len({r["dst_counter_offset"] for r in writes})
+    assert len(writes) == len(remote)
     for row in writes:
         assert row["src_offset"] == src_offsets[row["src_core"]]
         assert row["dst_core"] == receiver
         assert row["src_device_id"] == row["dst_device_id"]
-        assert row["notify_op"] == "add_bytes" and row["notify_bytes"] == ROW_BYTES
+        assert row["row_bytes"] == ROW_BYTES
+        assert row.get("notify_bytes", 0) == (0 if receiver in src_offsets else ROW_BYTES)
 
 
-def _check_graph(path, sources):
+def _check_consumer(row, first, local):
+    waits = row.get("tensor_waits", [])
+    assert sorted(row["waits"] + [w["task"] for w in waits]) == list(range(first, first + HEADS))
+    assert len(waits) == (0 if local else HEADS)
+    if waits:
+        assert len({w["counter"] for w in waits}) == 1
+        assert all(w["bytes"] == ROW_BYTES and w["target"] == HEADS * ROW_BYTES for w in waits)
+
+
+def _check_graph(path):
     cal = json.loads((path / "calendar.json").read_text())
     layout = json.loads((path / "wse_sram.json").read_text())
-    assert len(cal["waits"]) == 2640 and len(cal["transfers"]) == 2560
+    assert len(cal["waits"]) == 2640 and len(cal["bindings"]) == 2640
     roots = {r["core"]: r for r in layout["intermediates"]}
     assert len(roots) == len(layout["intermediates"]) == 80
-    remote_tasks = set()
-    counters = set()
+    capture = json.loads((path / "chip_swimlane_records.json").read_text())
+    writes = [r for r in capture["dma_records"] if r["phase"] == "submit"]
+    assert len(writes) == 2540 and all(r["row_bytes"] == ROW_BYTES for r in writes)
     for index, core in enumerate(RECEIVERS):
-        token, half = divmod(index // 5, 2)
         root = roots[core]
         assert root["offset"] == 0
         assert root["bytes"] == root["reserved"] == root["peak"] == 32768
         first = index * 33
-        assert sorted(cal["waits"][first + 32]) == list(range(first, first + 32))
-        for head in range(32):
-            rank = half * 32 + head
-            op = cal["transfers"][index * 32 + head]
-            assert op["task"] == first + head and not cal["waits"][op["task"]]
-            assert (op["src_core"], op["dst_core"]) == (SOURCES[rank], core)
-            assert op["src"] == sources[rank].base + ROW_BYTES * token
-            assert op["dst"] == root["address"] + ROW_BYTES * head
-            assert op["rows"] == 1 and op["row_bytes"] == ROW_BYTES
-            if SOURCES[rank] == core:
-                assert op["kind"] == "local_copy" and op["counter"] == op["target"] == 0
-            else:
-                assert op["kind"] == "write_with_notify" and op["target"] == ROW_BYTES
-                assert op["counter"] and op["counter"] not in counters
-                counters.add(op["counter"])
-                remote_tasks.add(op["task"])
-    assert len(remote_tasks) == len(counters) == 2540
-    # Each remote head generates a single submit, arrival and release. The 20 local copies issue no DMA.
+        half = index // 5 % 2
+        senders = set(SOURCES[half * HEADS : (half + 1) * HEADS])
+        consumer = next(r for r in cal["cores"][core] if r["task"] == first + HEADS)
+        _check_consumer(consumer, first, core in senders)
+        received = [r for r in writes if r["dst_core"] == core]
+        assert {r["src_core"] for r in received} == senders - {core}
+        assert all(r.get("notify_bytes", 0) == (0 if core in senders else ROW_BYTES) for r in received)
     header, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     assert header["expected_tasks"] == 2640 and header["core_count"] == 144
-    for kind in (29, 30, 31):
-        assert sorted(e["task"] for e in events if e["kind"] == kind) == sorted(remote_tasks)
     assert sorted(e["task"] for e in events if e["kind"] == 6) == list(range(2640))
-    consumers = [(e["task"], e["core"], e["pe"]) for e in events if e["kind"] == 16]
+    consumers = [(e["task"], e["core"], e["pe"]) for e in events if e["kind"] == 16 and e["task"] % 33 == HEADS]
     assert sorted(consumers) == [(33 * i + 32, core, pe) for i, core in enumerate(RECEIVERS) for pe in range(4)]
 
 
@@ -142,7 +139,7 @@ def _deliver(worker, handle, output, *, index=None, level=0):
         worker.copy_from(actual, dst)
         np.testing.assert_array_equal(actual, expected, err_msg=f"owner {RECEIVERS[i]}")
     if index is None:
-        _check_graph(output, sources)
+        _check_graph(output)
     else:
         offsets = {
             core: src.base - memory.get_base_addr(coreid=core).base + (index // 10) * ROW_BYTES
@@ -159,7 +156,7 @@ def test_query_delivery(request, tmp_path, st_platform, st_device_ids):
         Path(__file__).parent / "kernels",
         "orchestration.cpp",
         [D.IN] * HEADS + [D.INOUT, D.SCALAR, D.SCALAR],
-        [("consume.cpp", [D.IN, D.INOUT])],
+        [("consume.cpp", [D.IN, D.INOUT]), ("../../kernels/copy.cpp", [D.IN, D.OUT])],
         pools=((lambda args: args.scalar(1), 65536),),
     )
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
@@ -175,9 +172,9 @@ def test_query_fanout(tmp_path, st_platform, st_device_ids):
         Path(__file__).parent / "kernels",
         "orchestration.cpp",
         [D.IN] * 64 + [D.OUT] * 80,
-        [("consume.cpp", [D.IN, D.OUT])],
+        [("consume.cpp", [D.IN, D.OUT]), ("../../kernels/copy.cpp", [D.IN, D.OUT])],
         pools=tuple((core, 65536) for core in RECEIVERS),
     )
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
-        _deliver(worker, worker.register(program), tmp_path)
+        _deliver(worker, worker.register(program), tmp_path, level=2)

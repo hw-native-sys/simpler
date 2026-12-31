@@ -226,7 +226,7 @@ worker reports its return. The Core executor retires the row after the last
 return. A producer with consumers but no enclosing interval
 (for example, a control task) supplies a point for its outgoing arrows.
 
-At level 2, dependency arrows start at `TASK_DONE` or `COMM_ARRIVED`.
+At level 2, Task dependency arrows start at `TASK_DONE`.
 For independent start they end at `READY` on the Core executor. For
 synchronized start they end at `INPUTS_READY` on each participating PE.
 The last participant publishes `GROUP_START_READY`, which flows to each

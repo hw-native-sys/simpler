@@ -24,5 +24,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_submit_wse_task(0, c, {.placement = {{72}}});
     publish.add_input(scratch);
     publish.add_output(args.tensor(1).ref());
-    rt_submit_wse_comm_task(publish);
+    rt_submit_wse_task(1, publish, {.placement = {{72}}});
 }

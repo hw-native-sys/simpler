@@ -16,6 +16,14 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_wse_bind_sram(4);
     const auto mode = args.scalar<uint32_t>(0);
     const uint32_t shape[]{1024}, half[]{512}, zero[]{0};
+    if (mode == 20) {
+        CoreTaskArgs copy;
+        auto src = args.tensor(0).ref().view(half, zero);
+        copy.add_input(src);
+        copy.add_output(args.tensor(1).ref());
+        rt_submit_wse_task(1, copy, {.placement = {{6}}});
+        return;
+    }
     TensorCreateInfo info(shape, 1, DataType::UINT8);
     // Create the two roots in the opposite order to their output argument slots.
     const bool direct = mode == 18 || mode == 19;
@@ -64,7 +72,8 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto consume = [&](const auto &input, uint32_t output, uint32_t pe, bool explicit_wait) {
         CoreTaskArgs args_b;
         args_b.add_input(input);
-        args_b.add_output(args.tensor(output).ref());
+        auto dst = args.tensor(output).ref().view(input.shapes, zero);
+        args_b.add_output(dst);
         if (explicit_wait) args_b.set_dependencies(&sender, 1);
         return rt_submit_wse_task(1, args_b, {.placement = {{2, {pe}}}}).task_id();
     };

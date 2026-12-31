@@ -707,7 +707,6 @@ bool create_scheduler_state(
     if (worker_count <= 0 || worker_count % WSE_PE_PER_CORE != 0) return false;
     const uint32_t core_count = worker_count / WSE_PE_PER_CORE;
     std::vector<WseNodePlan> plans(count);
-    std::vector<WseCommPlan> communications;
     // Application SRAM windows are shared by every task in this run.
     std::set<std::pair<uint32_t, uint32_t>> peer_keys;
     std::vector<wse::CollectiveMember> collective_peers;
@@ -735,11 +734,7 @@ bool create_scheduler_state(
         const bool scheduled = !plan.host_done && !control;
         if (!scheduled && launches[ref]) return false;
         plan.blocks = 1;
-        if (launches[ref] && launches[ref]->comm.kind != WseCommKind::NONE) {
-            if (communications.size() == UINT32_MAX) return false;
-            communications.push_back(launches[ref]->comm);
-            plan.comm_index = static_cast<uint32_t>(communications.size());
-        } else if (scheduled) {
+        if (scheduled) {
             SchedulerTaskShape shape{};
             if (scheduler_classify_task_shape(access, ref, &shape) != SchedulerGraphResult::OK ||
                 shape.active_mask.count() != 1) {
@@ -849,7 +844,6 @@ bool create_scheduler_state(
     const auto tensor_waits_offset = reserve(packed_waits.size() * sizeof(WseTensorWait), alignof(WseTensorWait));
     const auto peers_offset =
         reserve(collective_peers.size() * sizeof(wse::CollectiveMember), alignof(wse::CollectiveMember));
-    const auto comm_offset = reserve(communications.size() * sizeof(WseCommPlan), alignof(WseCommPlan));
     const uint64_t indices_offset = reserve(calendar.indices.size() * sizeof(uint32_t), alignof(uint32_t));
     const uint64_t rows_offset =
         calendar.rows.empty() ? 0 : reserve(calendar.rows.size() * sizeof(wse::CalendarRow), alignof(wse::CalendarRow));
@@ -897,9 +891,6 @@ bool create_scheduler_state(
     descriptor->collective_peers_offset = peers_offset;
     descriptor->collective_peer_count = collective_peers.size();
     copy_table(peers_offset, collective_peers);
-    descriptor->comm_offset = comm_offset;
-    descriptor->comm_count = communications.size();
-    copy_table(comm_offset, communications);
     descriptor->notify_offset = notify_offset;
     descriptor->notify_count = notifications.size();
     copy_table(notify_offset, notifications);

@@ -23,7 +23,7 @@ from tests.st.wse.host_build_graph.scene_helpers import build_callable, capture_
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 # WseEventKind IDs in the two independent wse_events.jsonl captures.
-THREAD_BEGIN, COMM_ARRIVED, COMM_RELEASED = 16, 30, 31
+THREAD_BEGIN, WORKER_RETURN = 16, 36
 
 
 def _build(platform, entry, directions, cores):
@@ -32,7 +32,7 @@ def _build(platform, entry, directions, cores):
         Path(__file__).parent / "kernels",
         entry,
         [*directions, D.SCALAR, D.SCALAR],
-        [("gated_copy.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR])],
+        [("gated_copy.cpp", [D.IN, D.OUT, D.SCALAR, D.SCALAR]), ("../../kernels/copy.cpp", [D.IN, D.OUT])],
         pools=tuple((core, 4096) for core in cores),
     )
 
@@ -103,22 +103,20 @@ def test_hbg_handoff(tmp_path, st_device_ids, st_platform):
         args.add_tensor(x.tensor((3072,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
         before, graph, writes = _run(worker, produce, args, x, tmp_path / "producer")
         assert graph["waits"] == [[], [0], [1], [2]]
-        assert [t["dst"] for t in graph["transfers"]] == [x.base, x.base + 2048]
-        assert before["counter_bytes"] == 8
-        arrived = [e for e in writes if e["kind"] == COMM_ARRIVED]
-        assert sorted((e["task"], e["value"]) for e in arrived) == [(1, 2048), (3, 1024)]
+        views = [graph["bindings"][i]["blocks"][0]["views"][1] for i in (1, 3)]
+        assert [v["base"] + v["offset"] for v in views] == [x.base, x.base + 2048]
+        assert before["counter_bytes"] == 0
+        returned = {e["task"]: e for e in writes if e["kind"] == WORKER_RETURN}
         (b,) = (e for e in writes if e["kind"] == THREAD_BEGIN and e["task"] == 2)
-        assert min(e["seq"] for e in arrived) < b["seq"] < max(e["seq"] for e in arrived)
+        assert returned[1]["seq"] < b["seq"] < returned[3]["seq"]
         memory.free_local(sources)
         args = TaskArgs()
         args.add_tensor(x.tensor((3072,), DataType.UINT8), TensorArgType.INPUT)
         args.add_tensor(out.tensor((3072,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
         after, graph, reads = _run(worker, consume, args, x, tmp_path / "consumer")
         assert graph["waits"] == [[], [0]]
-        (c,) = (e for e in reads if e["kind"] == THREAD_BEGIN)
-        released = [e for e in writes if e["kind"] == COMM_RELEASED]
-        assert len(released) == 5
-        assert max(e["monotonic_ns"] for e in arrived + released) <= c["monotonic_ns"]
+        (c,) = (e for e in reads if e["kind"] == THREAD_BEGIN and e["task"] == 0)
+        assert returned[3]["monotonic_ns"] <= c["monotonic_ns"]
         assert before["pool_base"] == after["pool_base"]
         assert before["pool_identity"] != after["pool_identity"]
         assert after["counter_bytes"] == 0

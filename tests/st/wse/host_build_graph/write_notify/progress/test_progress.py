@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Check managed DMA progress alongside a hand-written DMA or an InCore AllToAllV."""
+"""Check a copy kernel alongside private DMA or an InCore AllToAllV."""
 
 import json
 import sys
@@ -25,15 +25,15 @@ pytestmark = [
     pytest.mark.skipif(sys.platform != "linux", reason="The DMA copy gate uses Linux LD_PRELOAD"),
 ]
 
-THREAD_BEGIN, THREAD_END, COMM_SUBMITTED, COMM_ARRIVED, COMM_RELEASED = 16, 17, 29, 30, 31
+THREAD_BEGIN, THREAD_END = 16, 17
 
 
 def _submissions(path):
     dma = json.loads((path / "chip_swimlane_records.json").read_text())["dma_records"]
     managed, private = [e for e in dma if e["phase"] == "submit"]
     for record in (managed, private):
-        assert (record["core_id"], record["pe_id"], record["dst_core"], record["notify_bytes"]) == (6, 0, 2, 64)
-    assert managed["dst_counter_offset"] != private["dst_counter_offset"]
+        assert (record["core_id"], record["pe_id"], record["dst_core"], record["row_bytes"]) == (6, 0, 2, 64)
+    assert "notify_bytes" not in managed and private["notify_bytes"] == 64
     return managed, private
 
 
@@ -46,35 +46,32 @@ def _check_events(output, lanes):
     def selected(task, kind):
         return [e for e in events if (e["task"], e["kind"]) == (task, kind)]
 
-    (submit,) = selected(0, COMM_SUBMITTED)
-    (arrival,) = selected(0, COMM_ARRIVED)
+    (started,) = selected(0, THREAD_BEGIN)
+    (returned,) = selected(0, THREAD_END)
     (send,) = selected(1, THREAD_BEGIN)
     waits, exits = selected(2, THREAD_BEGIN), selected(2, THREAD_END)
     assert len(waits) == len(exits) == lanes
-    assert submit["seq"] < arrival["seq"] < send["seq"]
-    assert max(e["seq"] for e in waits) < arrival["seq"]
+    assert started["seq"] < returned["seq"] < send["seq"]
+    assert max(e["seq"] for e in waits) < returned["seq"]
     assert send["seq"] < min(e["seq"] for e in exits)
     managed, private = _submissions(output)
-    assert managed["monotonic_ns"] <= arrival["monotonic_ns"] <= private["monotonic_ns"]
+    assert managed["monotonic_ns"] <= returned["monotonic_ns"] <= private["monotonic_ns"]
 
 
 def _check_handoff(path):
     _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     entered = [e["seq"] for e in events if e["kind"] == THREAD_BEGIN and e["task"] == 1]
-    (submit,) = [e for e in events if e["kind"] == COMM_SUBMITTED]
-    (sender,) = [e for e in events if e["kind"] == THREAD_BEGIN and e["core"] == 6]
-    assert submit["seq"] < sender["seq"]
-    (arrival,) = [e for e in events if e["kind"] == COMM_ARRIVED]
-    (release,) = [e for e in events if e["kind"] == COMM_RELEASED]
-    assert len(entered) == 2 and max(entered) < min(arrival["seq"], release["seq"])
+    (sender,) = [e for e in events if e["kind"] == THREAD_BEGIN and e["core"] == 6 and e["task"] == 1]
+    (returned,) = [e for e in events if e["kind"] == THREAD_END and e["task"] == 0]
+    assert len(entered) == 2
+    assert min(entered) < returned["seq"] < sender["seq"]
     managed, collective = _submissions(path)
-    assert managed["request_id"] == release["request_id"]
-    assert release["monotonic_ns"] <= collective["monotonic_ns"]
+    assert managed["monotonic_ns"] <= returned["monotonic_ns"] <= collective["monotonic_ns"]
     layout = json.loads((path / "wse_sram.json").read_text())
     (scratch,) = layout["intermediates"]
     (pool,) = layout["hbg_layout"]
-    assert scratch["bytes"] == 72 and pool["counter_bytes"] == 4
-    assert pool["pool_base"] <= scratch["address"] <= pool["pool_base"] + pool["pool_bytes"] - 76
+    assert scratch["bytes"] == 72 and pool["counter_bytes"] == 0
+    assert pool["pool_base"] <= scratch["address"] <= pool["pool_base"] + pool["pool_bytes"] - scratch["bytes"]
 
 
 def _run(program, platform, device, path, *, lanes=None, fail=False):
@@ -138,7 +135,7 @@ if __name__ == "__main__":
             kernels,
             "orchestration.cpp",
             [D.IN, D.OUT, D.INOUT, D.SCALAR, D.SCALAR],
-            [("hand.cpp", [D.IN, D.INOUT, D.SCALAR])],
+            [("hand.cpp", [D.IN, D.INOUT, D.SCALAR]), ("../../kernels/copy.cpp", [D.IN, D.OUT])],
             pools=((6, 4096), (2, 4096)),
         )
         _run(program, platform, device, root, lanes=int(extra[0]))
@@ -148,7 +145,10 @@ if __name__ == "__main__":
             kernels,
             "mixed.cpp",
             [D.IN, D.OUT, D.OUT, D.INOUT, D.INOUT, D.SCALAR, D.SCALAR],
-            [("collective.cpp", [D.IN, D.OUT, D.IN, D.IN, D.SCALAR, D.SCALAR])],
+            [
+                ("collective.cpp", [D.IN, D.OUT, D.IN, D.IN, D.SCALAR, D.SCALAR]),
+                ("../../kernels/copy.cpp", [D.IN, D.OUT]),
+            ],
             pools=((2, 256),),
         )
         _run(program, platform, device, root / "fail", fail=True)

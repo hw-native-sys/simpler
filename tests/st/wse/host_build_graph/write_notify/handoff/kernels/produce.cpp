@@ -26,7 +26,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto left = args.tensor(2).ref().view(first, zero);
     m0.add_input(y);
     m0.add_output(left);
-    const auto delivered = rt_submit_wse_comm_task(m0).task_id();
+    const auto delivered = rt_submit_wse_task(1, m0, {.placement = {{0}}}).task_id();
 
     // Hold the second writer while the first slice of the external allocation is already visible.
     b.set_dependencies(&delivered, 1);
@@ -37,5 +37,5 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     auto right = args.tensor(2).ref().view(second, first);
     m1.add_input(z);
     m1.add_output(right);
-    rt_submit_wse_comm_task(m1, {.rows = 4, .row_bytes = 256, .src_pitch = 256, .dst_pitch = 256});
+    rt_submit_wse_task(1, m1, {.placement = {{36}}});
 }

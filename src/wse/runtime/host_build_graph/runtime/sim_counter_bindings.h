@@ -38,14 +38,6 @@ public:
         return pool->base + pool->bytes - bytes(pool->counter_count - counter.id);
     }
 
-    WseCommPlan bind(WseCommPlan plan) const {
-        if (plan.transfer.notify_address)
-            throw std::invalid_argument("WSE graph contains a physical notification address");
-        if (plan.kind == WseCommKind::WRITE_WITH_NOTIFY) plan.transfer.notify_address = address(plan.counter());
-        else if (plan.counter_id != UINT32_MAX) throw std::invalid_argument("local WSE transfer has a counter ID");
-        return plan;
-    }
-
 private:
     std::array<const WsePoolPlan *, MAX_CORE_COUNT> pools_{};
 };

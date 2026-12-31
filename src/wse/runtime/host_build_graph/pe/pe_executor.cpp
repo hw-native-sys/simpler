@@ -13,7 +13,6 @@
 #include "wse/collective_group.h"
 #include "wse/dma_counter.h"
 #include "calendar_sync.h"
-#include "communication.h"
 #include "intrinsic.h"
 #include "wse/host/barrier.h"
 #include "wse/pe_identity.h"
@@ -111,7 +110,7 @@ struct TaskCalendar {
     std::vector<uint32_t> row_by_block;
     uint32_t last_row{};
     uint32_t local_source{UINT32_MAX};
-    bool multi_core{}, reclaim_output{}, needs_word{};
+    bool multi_core{}, needs_word{};
     uint64_t first_tick = UINT64_MAX;
     uint64_t finish_tick = 0;
 };
@@ -175,12 +174,12 @@ std::vector<uint32_t> task_owners(
     for (uint32_t ref = 0; ref < count; ++ref) {
         const auto &plan = plans[ref];
         if (plan.host_done && plan.wait_count) throw std::invalid_argument("host-completed WSE task has waits");
-        if (wse::has_calendar_row(plan)) {
+        if (plan.entry) {
             const auto *blocks = descriptor_table<WseBlockPlan>(d, plan.block_plans_offset, plan.block_plan_count);
             if (blocks[0].core_id >= cores) throw std::invalid_argument("invalid WSE Block Core");
             owners[ref] = blocks[0].core_id;
             calendar[ref].local_source = d.serial_source_core(plan);
-            calendar[ref].multi_core = plan.entry && calendar[ref].local_source == UINT32_MAX;
+            calendar[ref].multi_core = calendar[ref].local_source == UINT32_MAX;
             queue.push_back(ref);
         }
         const auto *waits = descriptor_table<uint32_t>(d, plan.waits_offset, plan.wait_count);
@@ -189,11 +188,8 @@ std::vector<uint32_t> task_owners(
             if (producer >= ref || plans[producer].host_done) throw std::invalid_argument("invalid WSE calendar wait");
             // Keep the logical fanin for scheduling even when row order covers it.
             auto &source = calendar[producer];
-            const auto &comm = d.communication(plans[producer]);
-            const auto local = comm.kind == WseCommKind::WRITE_WITH_NOTIFY ? comm.dst_core : source.local_source;
-            if (!wse::has_calendar_row(plan) || calendar[ref].multi_core || local != owners[ref])
-                source.needs_word = true;
-            if (wse::has_calendar_row(plan) && wse::has_calendar_row(plans[producer])) continue;
+            if (!plan.entry || calendar[ref].multi_core || source.local_source != owners[ref]) source.needs_word = true;
+            if (plan.entry && plans[producer].entry) continue;
             neighbors[ref].push_back(producer);
             neighbors[producer].push_back(ref);
         }
@@ -213,7 +209,7 @@ uint32_t work_participants(const wse::Work &work) {
     return work.task->mode == WseKernelMode::SINGLE_THREAD ? 1u : work.thread_num;
 }
 
-struct RunAborted {};
+using wse::RunAborted;
 
 struct CoreDispatch {
     std::mutex mutex;
@@ -252,8 +248,6 @@ struct WseRun {
     bool configured = false, go = false, stop = false;
     std::atomic<bool> failed{false};
     std::vector<WseEvent> host_events;
-    // DMA callbacks must not append to a PE's trace while it is in a kernel.
-    std::vector<WseEvent> receiver_events;
     mutable std::mutex mutex;
     std::condition_variable changed, finished;
     std::atomic<uint64_t> sequence{0};
@@ -323,6 +317,10 @@ struct WseRun {
         changed.notify_all();
         finished.notify_all();
         wake_core_waiters();
+        for (const auto *core : core_controls) {
+            const auto &dma = core->global.dma;
+            if (dma.wake_waiters) dma.wake_waiters(dma.engine);
+        }
         for (auto &[_, barrier] : block_barriers)
             barrier->abort();
         for (auto &[_, barrier] : start_barriers)
@@ -341,6 +339,7 @@ struct WseRun {
         const auto &access = local(core).access;
         const auto *regions = reinterpret_cast<const wse::SramRegion *>(application_base + access.regions_offset);
         wse::Invocation ctx{static_cast<int32_t>(core), pe, regions, access.region_count};
+        ctx.run_failed = &failed;
         for (uint32_t i = 0; i < ctx.count; ++i) {
             ctx.first = std::min(ctx.first, regions[i].base);
             ctx.end = std::max(ctx.end, regions[i].runtime_base);
@@ -461,8 +460,6 @@ struct WseRun {
         }
         return pending;
     }
-    // Either the last write or the send's retirement can arrive first. The
-    // simulated receiver rechecks its own word when either side progresses.
     void publish_arrival(uint32_t core, uint32_t id) {
         auto &home = local(core);
         auto &slot = home.subscriptions[id];
@@ -471,20 +468,7 @@ struct WseRun {
         const auto *word = reinterpret_cast<const uint32_t *>(home.counter_base) + id;
         if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < slot.target) return;
         --home.pending_arrivals;
-        if (const auto *sender = slot.sender) {
-            record(
-                WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::COMM_ARRIVED, sender->ref, 0,
-                slot.target - previous, event_time_ns(1)
-            );
-            const auto count = ++completed;
-            record(
-                WSE_RECEIVER_STREAM, core, UINT32_MAX, WseEventKind::TASK_DONE, sender->ref, 0, count, event_time_ns(2)
-            );
-            // Only an off-Core successor needs a chip-wide completion word.
-            publish_target(executor_stream(core) + core_count, sender->ref, 0, sender->completion);
-        } else {
-            ++ready_conditions;
-        }
+        ++ready_conditions;
         __atomic_store_n(&slot.ready, slot.target, __ATOMIC_RELEASE);
         changed.notify_all();
     }
@@ -526,18 +510,12 @@ struct WseRun {
                            .pass();
     }
 
-    const WseCommPlan *communication(uint32_t core, const wse::Work &work) const {
-        // Rowless controls never dispatch. Only transfer rows have no kernel entry.
-        if (work.task->entry) return nullptr;
-        return reinterpret_cast<const WseCommPlan *>(local(core).base + work.parameters_offset);
-    }
-
     void retire_block(uint32_t core, wse::Work &work, uint64_t generation) {
         auto &task = *work.task;
         const uint32_t stream = executor_stream(core);
         const uint64_t retire_begin = event_time_ns(3);
         // Only this Task's later rows on this Core can consume its Core-local subscriptions.
-        if (sa.context && task.entry && work.tick == task.last_tick) sa.depart(sa.context, task.ref, core);
+        if (sa.context && work.tick == task.last_tick) sa.depart(sa.context, task.ref, core);
         if (work.has_notify) {
             // Check the producer's byte contract after every participant has returned,
             // before publishing Block or Task completion.
@@ -559,12 +537,7 @@ struct WseRun {
         auto &ended =
             record(stream, core, UINT32_MAX, WseEventKind::BLOCK_END, task.ref, work.block, 0, event_time_ns(2));
         stamp_work(ended, work, UINT32_MAX, generation);
-        if (const auto *comm = communication(core, work); comm && comm->kind == WseCommKind::WRITE_WITH_NOTIFY) {
-            auto &slot = subscription(comm->counter());
-            slot.sender = &task;
-            slot.target = comm->target;
-            publish_arrival(comm->dst_core, comm->counter_id);
-        } else if (work.retirement == wse::Retirement::TRACE) {
+        if (work.retirement == wse::Retirement::TRACE) {
             if (--leaf_blocks[task.ref] == 0) complete_task(core, task, &work);
         } else if (work.retirement == wse::Retirement::COMPLETE &&
                    contribute(stream, task.ref, work.block, task.completion)) {
@@ -631,8 +604,7 @@ struct WseRun {
         events(cores * WSE_PE_PER_CORE + cores),
         calendar_sync{binding.memory.runtime_base, binding.memory.reserve},
         calendar_offset(binding.memory.capacity - binding.memory.reserve),
-        // A receiver callback may run concurrently with its Core's executor.
-        sync_records(level >= 2 ? cores * WSE_PE_PER_CORE + 2 * cores : 0) {
+        sync_records(level >= 2 ? cores * WSE_PE_PER_CORE + cores : 0) {
         dispatch.reserve(cores);
         observer_context = binding.observer_context;
         observe_event = binding.observe;
@@ -669,7 +641,7 @@ struct WseRun {
             throw std::invalid_argument("invalid WSE calendar boundaries");
         const auto *pools = descriptor_table<WsePoolPlan>(*d, d->pool_offset, d->pool_count);
         const wse::SimCounterBindings counters(pools, d->pool_count, cores);
-        std::vector<std::vector<uint32_t>> counter_owners(cores);
+        std::vector<uint32_t> counter_counts(cores);
         // Physical ranges protect the simulated words from ordinary tensor accesses.
         std::map<uint64_t, uint64_t> counter_ranges;
         for (uint64_t i = 0; i < d->pool_count; ++i) {
@@ -678,11 +650,9 @@ struct WseRun {
             if (pool.base < region.base || pool.base + pool.bytes > region.runtime_base)
                 throw std::invalid_argument("WSE counter pool outside destination Core");
             if (!pool.counter_count) continue;
-            counter_owners[pool.core].assign(pool.counter_count, UINT32_MAX);
+            counter_counts[pool.core] = pool.counter_count;
             counter_ranges.emplace(pool.base + pool.bytes, counters.address({pool.core, 0}));
         }
-        descriptor_table<WseCommPlan>(*d, d->comm_offset, d->comm_count);
-        uint64_t expected_comm = 0;
         uint64_t expected_rows = 0;
         for (uint32_t ref = 0; ref < count; ++ref) {
             const auto &plan = source_plans[ref];
@@ -694,32 +664,7 @@ struct WseRun {
                 throw std::invalid_argument("invalid WSE synchronous SPMD task");
             if (plan.mode == WseKernelMode::SINGLE_THREAD && !plan.entry)
                 throw std::invalid_argument("invalid WSE SINGLE_THREAD task " + std::to_string(ref));
-            if (plan.comm_index) {
-                ++expected_comm;
-                if (plan.comm_index != expected_comm || expected_comm > d->comm_count || plan.entry ||
-                    plan.blocks != 1 || plan.has_predicate || plan.group_count)
-                    throw std::invalid_argument("invalid WSE communication Task");
-            }
-            const auto comm = counters.bind(d->communication(plan));
-            if (plan.comm_index && (comm.kind == WseCommKind::NONE || comm.kind > WseCommKind::WRITE_WITH_NOTIFY))
-                throw std::invalid_argument("invalid WSE communication kind");
-            if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                const auto bytes = wse::write_notify_bytes(comm.transfer);
-                auto &owner = counter_owners[comm.dst_core][comm.counter_id];
-                const bool fresh = owner == UINT32_MAX;
-                if (!dma_ports || fresh != (comm.generation == 0) || (fresh && comm.target != bytes))
-                    throw std::invalid_argument("invalid WSE communication Core, DMA port or counter");
-                if (!fresh) {
-                    const auto &last = d->communication(source_plans[owner]);
-                    const auto *waits = descriptor_table<uint32_t>(*d, plan.waits_offset, plan.wait_count);
-                    if (owner != comm.previous || comm.generation != last.generation + 1 ||
-                        last.target > UINT32_MAX - bytes || comm.target != last.target + bytes || !plan.wait_count ||
-                        std::find(waits, waits + plan.wait_count, owner) == waits + plan.wait_count)
-                        throw std::invalid_argument("unordered WSE notification rounds");
-                }
-                owner = ref;
-            }
-            if (wse::has_calendar_row(plan)) {
+            if (plan.entry) {
                 if (plan.host_done || !plan.blocks || plan.block_plan_count != plan.blocks)
                     throw std::invalid_argument("WSE requires a placement for every kernel Block");
                 expected_rows += plan.blocks;
@@ -727,7 +672,6 @@ struct WseRun {
                 throw std::invalid_argument("WSE control nodes cannot carry Block placements");
             }
         }
-        if (expected_comm != d->comm_count) throw std::invalid_argument("WSE communication count mismatch");
         if (expected_rows != d->calendar_row_count) throw std::invalid_argument("WSE calendar Block count mismatch");
         ImageBuilder image(storage, cores);
         std::vector<TaskCalendar> calendar(count);
@@ -740,11 +684,11 @@ struct WseRun {
                 throw std::invalid_argument("invalid WSE Core calendar range");
             auto *c = image.objects<wse::CoreControl>(core, 1, WseSectionKind::CORE_CONTROL);
             core_controls.push_back(c);
-            c->counter_count = counter_owners[core].size();
+            c->counter_count = counter_counts[core];
             if (c->counter_count) {
                 c->counter_base = counters.address({core, 0});
                 c->subscriptions =
-                    image.objects<wse::NotifySlot>(core, c->counter_count, WseSectionKind::COMMUNICATION);
+                    image.objects<wse::NotifySlot>(core, c->counter_count, WseSectionKind::NOTIFICATIONS);
             }
             c->base = storage[core].base;
             c->head = 0;
@@ -776,14 +720,10 @@ struct WseRun {
                 if (row.task >= count || row.tick == UINT32_MAX || (i > begin && row.tick <= rows[i - 1].tick))
                     throw std::invalid_argument("invalid WSE calendar row" + row_location());
                 const auto &plan = source_plans[row.task];
-                if (!wse::has_calendar_row(plan) || plan.host_done || plan.blocks > INT16_MAX ||
-                    row.block >= plan.blocks)
+                if (!plan.entry || plan.host_done || plan.blocks > INT16_MAX || row.block >= plan.blocks)
                     throw std::invalid_argument("invalid WSE calendar Block" + row_location());
                 const auto *blocks = descriptor_table<WseBlockPlan>(*d, plan.block_plans_offset, plan.block_plan_count);
                 const auto &placement = blocks[row.block];
-                if (plan.comm_index && (placement.thread_num != 1 || placement.group_count ||
-                                        placement.tensor_count != 2 || placement.scalar_count))
-                    throw std::invalid_argument("invalid WSE communication row");
                 if (placement.core_id != core || placement.group_count != plan.group_count ||
                     !wse::valid_block_placement(placement, plan.mode))
                     throw std::invalid_argument(
@@ -791,15 +731,6 @@ struct WseRun {
                         " mode=" + wse_kernel_mode_name(plan.mode)
                     );
                 auto &task = calendar[row.task];
-                const auto &comm = d->communication(plan);
-                if (comm.reclaim_before != UINT32_MAX) {
-                    const auto next = comm.reclaim_before;
-                    if (comm.kind != WseCommKind::WRITE_WITH_NOTIFY || next <= row.task || next >= count ||
-                        !source_plans[next].entry || source_plans[next].blocks != 1 || owners[next] != core ||
-                        !calendar[next].row_by_block.empty())
-                        throw std::invalid_argument("invalid WSE output ring writer");
-                    calendar[next].reclaim_output = true;
-                }
                 if (task.row_by_block.empty()) task.row_by_block.resize(plan.blocks, UINT32_MAX);
                 if (task.row_by_block[row.block] != UINT32_MAX)
                     throw std::invalid_argument("duplicate WSE calendar Block" + row_location());
@@ -876,15 +807,12 @@ struct WseRun {
         for (uint64_t i = 0; i < d->notify_count; ++i) {
             const auto &n = notifications[i];
             counters.address(n.counter);  // Validate the logical ID before indexing its subscription.
-            auto &owner = counter_owners[n.counter.core][n.counter.id];
             auto &slot = subscription(n.counter);
             if (!d->pool_count || !dma_ports || !n.bytes || n.producer >= count || !source_plans[n.producer].entry ||
                 n.block >= source_plans[n.producer].blocks || n.leader > i)
                 throw std::invalid_argument("invalid WSE Tensor notification");
             if (n.leader == i) {
-                if (owner != UINT32_MAX || n.target < n.bytes)
-                    throw std::invalid_argument("invalid WSE Tensor counter");
-                owner = n.producer;
+                if (slot.target || n.target < n.bytes) throw std::invalid_argument("invalid WSE Tensor counter");
                 ++local(n.counter.core).pending_arrivals;
             } else {
                 const auto &leader = notifications[n.leader];
@@ -903,7 +831,7 @@ struct WseRun {
         auto check_counter_alias = [&](uint64_t address, uint64_t bytes) {
             const auto it = counter_ranges.upper_bound(address);
             if (it != counter_ranges.end() && it->second < address + bytes)
-                throw std::invalid_argument("WSE communication counter overlaps a Task operand");
+                throw std::invalid_argument("WSE notification counter overlaps a Task operand");
         };
         uint64_t expected = 0;
         for (uint64_t ref = 0; ref < count; ++ref) {
@@ -934,10 +862,6 @@ struct WseRun {
                     if (!allocation_count || member.device_id == allocations[0].device_id) continue;
                     publish_peer(member.device_id, member.core_id);
                 }
-            }
-            const auto comm = counters.bind(d->communication(source));
-            if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                ++local(comm.dst_core).pending_arrivals;
             }
             if (calendar[ref].needs_word || source.sync_start || source.group_count) {
                 const auto target = calendar[ref].multi_core ? source.blocks : 1u;
@@ -1001,7 +925,7 @@ struct WseRun {
                 task->mode = source.mode;
                 task->completion = done[ref];
                 const auto need_wait = [&](uint32_t pred) {
-                    return !wse::has_calendar_row(source) || calendar[pred].local_source != core;
+                    return !source.entry || calendar[pred].local_source != core;
                 };
                 task->predecessor_count = std::count_if(waits, waits + source.wait_count, need_wait);
                 task->predecessors =
@@ -1010,10 +934,7 @@ struct WseRun {
                 for (uint32_t i = 0; i < source.wait_count; ++i) {
                     const auto pred = waits[i];
                     if (!need_wait(pred)) continue;
-                    const auto &send = d->communication(source_plans[pred]);
-                    if (send.kind == WseCommKind::WRITE_WITH_NOTIFY && send.dst_core == core)
-                        *next++ = {&local(core).subscriptions[send.counter_id].ready, send.target, 0u};
-                    else *next++ = done[pred];
+                    *next++ = done[pred];
                 }
                 if (predicate) {
                     task->has_predicate = true;
@@ -1026,7 +947,7 @@ struct WseRun {
             // Controls advance at their predecessors' join. Kernel rows must be
             // reachable in both the Core order and the whole-task wait order.
             auto &task_calendar = calendar[ref];
-            if (!wse::has_calendar_row(source)) {
+            if (!source.entry) {
                 const auto owner = owners[ref];
                 auto *task = make_local_task(owner);
                 auto *&tail = control_tails[owner];
@@ -1075,7 +996,6 @@ struct WseRun {
                 work.block = b;
                 work.retirement =
                     task_calendar.multi_core || row == task_calendar.last_row ? retirement : wse::Retirement::NONE;
-                work.reclaim_output = task_calendar.reclaim_output;
                 const auto &ids = checks.empty() ? no_checks : checks[row];
                 if (binding.ready_checks) binding.ready_checks[row] = ids.size();
                 if (!ids.empty()) {
@@ -1156,25 +1076,6 @@ struct WseRun {
                     validate_storage(tensor.buffer.addr, tensor.buffer.size);
                     check_counter_alias(address, bytes);
                 }
-                if (source.comm_index) {
-                    if (child) throw std::invalid_argument("WSE communication rows require a direct HBG");
-                    wse::validate_comm_row(comm, core, storage, cores, image.at<Tensor>(core, work.tensors_offset));
-                    work.parameters_offset = image.allocate<WseCommPlan>(core, 1, WseSectionKind::COMMUNICATION);
-                    *image.at<WseCommPlan>(core, work.parameters_offset) = comm;
-                    auto &control = local(core);
-                    if (comm.kind == WseCommKind::WRITE_WITH_NOTIFY && !control.managed_dma) {
-                        const auto &port = control.global.dma;
-                        if (!port.engine || !port.submit || !port.test || !port.wait_source || !port.has_tickets)
-                            throw std::invalid_argument("WSE communication row has no DMA port");
-                        control.managed_dma = image.objects<wse::ManagedDma>(core, 1, WseSectionKind::COMMUNICATION);
-                        auto &managed = *control.managed_dma;
-                        managed.raw = port;
-                        managed.core = core;
-                        managed.run = this;
-                        control.global.dma = managed.kernel_port();
-                    }
-                    continue;
-                }
                 const auto slots = work.scalar_count + (work.has_notify ? work.tensor_count : 0);
                 work.parameters_offset = image.allocate<uint64_t>(core, slots, WseSectionKind::SCALARS);
                 if (work.has_notify) {
@@ -1252,8 +1153,7 @@ struct WseRun {
         event.block = block;
         event.kind = kind;
         event.monotonic_ns = timestamp;
-        event.receiver = stream == WSE_RECEIVER_STREAM;
-        auto &records = event.receiver ? receiver_events : events[stream];
+        auto &records = events[stream];
         records.push_back(event);
         return records.back();
     }
@@ -1301,99 +1201,6 @@ struct WseRun {
         }
     }
 };
-
-bool wse::ManagedDma::reap(uint32_t pe, uint32_t task) {
-    bool pending = false;
-    for (auto &slot : tickets[pe]) {
-        if (!slot.event.id || (task != UINT32_MAX && slot.task != task)) continue;
-        if (!raw.test(raw.engine, slot.event)) {
-            pending = true;
-            continue;
-        }
-        raw.wait_source(raw.engine, slot.event);
-        run->record(
-            core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_RELEASED, slot.task, slot.segment, slot.event.id,
-            run->event_time_ns(1)
-        );
-        slot.event = {};
-    }
-    return pending;
-}
-
-bool wse::ManagedDma::has_kernel_tickets(uint32_t pe) {
-    // Kernel submission drains managed tickets before acquiring a slot.
-    // Any pending managed ticket therefore excludes kernel ownership.
-    return !reap(pe) && raw.has_tickets(raw.engine, pe);
-}
-
-// Between rows the Core owns all PE slots. Only wait for sends that
-// still read the slot about to be overwritten.
-void wse::ManagedDma::reclaim_output(uint32_t writer) {
-    for (uint32_t pe = 0; pe < PE_PER_CORE; ++pe)
-        for (const auto &slot : tickets[pe])
-            if (slot.event.id && slot.reclaim_before == writer) drain(pe, slot.task);
-}
-
-void wse::ManagedDma::issue(uint32_t pe, uint32_t task, const WseCommPlan &plan) {
-    if (has_kernel_tickets(pe))
-        throw std::logic_error("consume kernel DMA tickets before a managed transfer on the same PE");
-    uint32_t index = 0;
-    for_each_write_notify_segment(plan.transfer, [&](const DmaTransfer &segment) {
-        while (!run->failed) {
-            reap(pe);
-            for (auto &slot : tickets[pe]) {
-                if (slot.event.id) continue;
-                if (run->failed) throw RunAborted{};
-                slot = {raw.submit(raw.engine, pe, segment), task, index++, plan.reclaim_before};
-                run->record(
-                    core * PE_PER_CORE + pe, core, pe, WseEventKind::COMM_SUBMITTED, task, slot.segment, slot.event.id,
-                    run->event_time_ns(1)
-                );
-                return;
-            }
-        }
-        throw RunAborted{};
-    });
-}
-
-void wse::ManagedDma::drain(uint32_t pe, uint32_t task) {
-    if (pe >= PE_PER_CORE) throw std::invalid_argument("invalid WSE kernel DMA PE");
-    // Poll only live tickets. A cancelled PE can leave while the engine
-    // drains the accepted prefix during unbind, before SRAM is released.
-    while (!run->failed)
-        if (!reap(pe, task)) return;
-    throw RunAborted{};
-}
-
-// A collective requires an idle PE and may use both slots. Hand over
-// the entire set only at the first DMA operation or collective preflight.
-// Compute without DMA does not wait for outstanding source tickets.
-wse::DmaPort wse::ManagedDma::kernel_port() {
-    return {
-        this,
-        [](void *self, uint32_t pe, const DmaTransfer &t) {
-            auto &port = *static_cast<ManagedDma *>(self);
-            check_dma_pe(port.core, pe);
-            check_sram_reads();
-            port.drain(pe);
-            return port.raw.submit(port.raw.engine, pe, t);
-        },
-        [](void *self, DmaEvent event) {
-            const auto &port = static_cast<ManagedDma *>(self)->raw;
-            return port.test(port.engine, event);
-        },
-        [](void *self, DmaEvent event) {
-            const auto &port = static_cast<ManagedDma *>(self)->raw;
-            port.wait_source(port.engine, event);
-        },
-        [](void *self, uint32_t pe) {
-            auto &port = *static_cast<ManagedDma *>(self);
-            check_dma_pe(port.core, pe);
-            port.drain(pe);
-            return port.raw.has_tickets(port.raw.engine, pe);
-        }
-    };
-}
 
 extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *regions, size_t region_count,
@@ -1478,10 +1285,6 @@ extern "C" uint64_t wse_completed_tasks(const WseRun *run) {
 }
 extern "C" const WseEvent *wse_run_events(const WseRun *run, uint32_t worker, uint64_t *count) {
     if (!run || !count) return nullptr;
-    if (worker == WSE_RECEIVER_STREAM) {
-        *count = run->receiver_events.size();
-        return run->receiver_events.data();
-    }
     if (worker != UINT32_MAX && worker >= run->events.size()) return nullptr;
     const auto &stream = worker == UINT32_MAX ? run->host_events : run->events[worker];
     *count = stream.size();
@@ -1494,19 +1297,6 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_invoke_pe_k
 ) {
     asm volatile("" : : "r"(owner), "r"(core), "r"(pe), "r"(task), "r"(block) : "memory");
     reinterpret_cast<void (*)(int64_t *)>(entry)(args);
-    asm volatile("" : : : "memory");
-}
-
-// One completed local transfer is a PE operation outside any kernel.
-// The memory collector observes this boundary instead of instrumenting libc.
-extern "C" __attribute__((visibility("default"), noinline)) void
-wse_copy_local_rows(uint32_t task, const wse::DmaTransfer &t) {
-    asm volatile("" : : "r"(task) : "memory");
-    for (uint64_t row = 0; row < t.rows; ++row)
-        std::memcpy(
-            reinterpret_cast<void *>(t.dst + row * t.dst_stride_bytes),
-            reinterpret_cast<const void *>(t.src + row * t.src_stride_bytes), t.row_bytes
-        );
     asm volatile("" : : : "memory");
 }
 
@@ -1566,21 +1356,14 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             }
             run->begin_block(worker, core, *work, generation);
         }
-        auto &local = run->local(core);
-        if (local.managed_dma) local.managed_dma->reap(pe);
-        if (const auto *comm = run->communication(core, *work)) {
-            if (comm->kind == WseCommKind::WRITE_WITH_NOTIFY) {
-                local.managed_dma->issue(pe, plan.ref, *comm);
-            } else if (comm->kind == WseCommKind::LOCAL_COPY) {
-                wse_copy_local_rows(plan.ref, comm->transfer);
-            }
-        } else if (work->execute) {
+        wse::ReusableBarrier *barrier = nullptr;
+        if (work->execute) {
             const uint64_t prepare_begin = run->event_time_ns(3);
             int64_t args[SPMD_GLOBAL_CONTEXT_INDEX + 1]{};
             LocalContext context{};
             run->fill_kernel_args(core, *work, args, context);
-            auto &barrier = *run->block_barriers.at({plan.ref, work->block});
-            context.block_group = {&barrier, rank, work->thread_num, [](void *p, uint32_t member) {
+            barrier = run->block_barriers.at({plan.ref, work->block}).get();
+            context.block_group = {barrier, rank, work->thread_num, [](void *p, uint32_t member) {
                                        static_cast<wse::ReusableBarrier *>(p)->sync(member);
                                    }};
             run->record_phase(worker, core, pe, WseEventKind::PREPARE_ARGUMENTS, *work, prepare_begin, generation);
@@ -1602,15 +1385,13 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             );
             run->stamp_work(ended, *work, rank, generation);
             run->check_kernel_status(context);
-            const auto &dma = local.global.dma;
-            // Direct port submissions also own tickets. Inspect the PE without
-            // draining an unrelated managed send on a compute-only row.
-            if (dma.engine) {
-                const bool outstanding = local.managed_dma ? local.managed_dma->has_kernel_tickets(pe) :
-                                                             (!dma.has_tickets || dma.has_tickets(dma.engine, pe));
-                if (outstanding) throw std::runtime_error("WSE kernel must consume its DMA tickets before returning");
-            }
-            if (work->thread_num > 1) barrier.depart(rank);
+        }
+        // A PE may report its exit only after consuming every ticket issued by this row.
+        const auto &dma = run->local(core).global.dma;
+        if (dma.engine && (!dma.has_tickets || dma.has_tickets(dma.engine, pe)))
+            throw std::runtime_error("WSE kernel must consume its DMA tickets before returning");
+        if (barrier) {
+            if (work->thread_num > 1) barrier->depart(rank);
             if (work->group_count) run->groups.depart(run->groups.context, plan.ref, core, pe);
         }
         {
@@ -1630,7 +1411,6 @@ static void execute_pe_worker(WseRun *run, uint32_t worker) {
             if (!slot.remaining) slot.block_done.notify_one();
         }
     }
-    if (auto *dma = run->local(core).managed_dma) dma->drain(pe);
     std::unique_lock lock(run->mutex);
     if (run->failed) throw RunAborted{};
     if (!run->stop) {
@@ -1787,7 +1567,6 @@ static void execute_core_loop(WseRun *run, uint32_t core) {
         run->evaluate_block(work);
         if (work.has_notify) std::fill_n(run->core_dispatch(core).issued_bytes.begin(), work.tensor_count, 0u);
         lock.unlock();
-        if (work.reclaim_output) home.managed_dma->reclaim_output(task.ref);
         if (!work.execute) {
             run->begin_block(stream, core, work, generation);
         } else if (task.mode == WseKernelMode::MULTI_THREAD) {

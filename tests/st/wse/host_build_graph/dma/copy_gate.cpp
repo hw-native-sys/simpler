@@ -12,9 +12,13 @@
 #include <poll.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+
+static std::atomic<bool> gated{false};
 
 // Hold Core 6 before it dequeues the transfer. A compiler can inline memcpy.
 // Both Device processes inherit the gate, so leave its release byte readable.
@@ -30,7 +34,9 @@ extern "C" int pthread_setname_np(pthread_t thread, const char *name) noexcept {
     const auto *gate = std::getenv("SIMPLER_DMA_TEST_GATE_FD");
     if (gate && pthread_equal(thread, pthread_self()) && std::strcmp(name, "wse-dma-6") == 0) {
         pollfd fd{std::atoi(gate), POLLIN, 0};
+        gated = true;
         if (poll(&fd, 1, 90000) != 1 || !(fd.revents & POLLIN)) _exit(91);
+        gated = false;
     }
     return status;
 }
@@ -47,4 +53,25 @@ extern "C" void wse_dma_submitted(bool complete) {
     const auto *arrival = std::getenv("SIMPLER_DMA_TEST_ARRIVAL_FD");
     const uint64_t pid = complete ? 0 : getpid();
     if (!arrival || write(std::atoi(arrival), &pid, sizeof(pid)) != sizeof(pid)) _exit(92);
+}
+
+// A fresh process watches the single managed send on Core 6, PE 0.
+using HasTickets = bool (*)(void *, uint32_t);
+static std::atomic<HasTickets> has_tickets{nullptr};
+static void *engine;
+
+extern "C" void wse_watch_dma(void *owner, HasTickets query) {
+    engine = owner;
+    has_tickets.store(query, std::memory_order_release);
+}
+
+extern "C" int wse_dma_state() {
+    const auto query = has_tickets.load(std::memory_order_acquire);
+    if (!query || !gated) return 0;
+    try {
+        return query(engine, 0) ? 1 : 0;
+    } catch (const std::logic_error &error) {
+        // After joining execution threads, unbind closes admission before waiting for pending copies.
+        return std::strcmp(error.what(), "WSE DMA port is unavailable") == 0 ? 2 : -1;
+    }
 }

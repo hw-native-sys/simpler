@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Abort an independent communication row with a live prefix of DMA descriptors."""
+"""Abort an independent copy kernel with a live prefix of DMA descriptors."""
 
 import subprocess
 from pathlib import Path
@@ -40,6 +40,7 @@ def test_partial_delivery(tmp_path, st_platform):
             f"-I{root / 'common/platform/sim/sim_context'}",
             f"-I{root / 'wse/platform/sim/host'}",
             str(Path(__file__).with_name("partial.cpp")),
+            str(Path(__file__).parents[1] / "kernels/copy.cpp"),
             *(str(path) for path in libraries),
             *(f"-Wl,-rpath,{path.parent}" for path in libraries),
             "-o",
@@ -51,4 +52,5 @@ def test_partial_delivery(tmp_path, st_platform):
     result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=45, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "injected DMA submission failure" in result.stderr
+    assert "kernel must consume its DMA tickets" in result.stderr
     assert "peer cancelled" in result.stderr

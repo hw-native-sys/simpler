@@ -17,7 +17,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const uint32_t shape[]{512};
     const TensorCreateInfo info(shape, 1, DataType::UINT8);
     const auto mode = args.scalar<int32_t>(0);
-    const auto packet = rt_wse_tensor(6, info, DepMode::DATA_DRIVEN);
+    const auto packet = rt_wse_tensor(6, info, mode == 3 ? DepMode::AUTO : DepMode::DATA_DRIVEN);
     CoreTaskArgs receive;
     receive.add_input(args.tensor(0).ref(), args.tensor(0).ref());
     receive.add_output(packet);
@@ -25,14 +25,16 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     rt_submit_wse_task(0, receive, {.placement = {{2}}});
 
     const auto first = rt_wse_tensor(6, info);
-    TaskId first_send{};
+    TaskId previous_send{};
     for (int i = 0; i < 3; ++i) {
         const auto work = !i ? first : rt_wse_tensor(6, info);
         const auto &input = i ? args.tensor(i).ref() : packet;
         CoreTaskArgs writer, forward;
         writer.add_input(packet, input);
         writer.add_output(work);
-        writer.add_scalar(mode > 1 && i == 1 ? mode : 0, 0);
+        writer.add_scalar(0, 0);
+        // In AUTO, order each new writer after the previous reader of its slot.
+        if (mode == 3 && i) writer.set_dependencies(&previous_send, 1);
         rt_submit_wse_task(0, writer, {.placement = {{6}}});
         // A delayed first send leaves two live outputs at the second writer.
         if (mode < 0 && !i) continue;
@@ -40,15 +42,13 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
             CoreTaskArgs delayed;
             delayed.add_input(first);
             delayed.add_output(args.tensor(3).ref());
-            rt_submit_wse_comm_task(delayed);
+            rt_submit_wse_task(1, delayed, {.placement = {{6}}});
         }
         forward.add_input(work);
         forward.add_output(args.tensor(i + 3).ref());
-        // Order the two sends in the gate case. Computing the second
-        // output is independent of the first send's completion.
-        if (mode > 1 && i == 1) forward.set_dependencies(&first_send, 1);
-        // The next writer on PE 0 also needs to reclaim a send issued on PE 3.
-        const auto sent = rt_submit_wse_comm_task(forward, {.pe = i == 1 ? 3u : 0u}).task_id();
-        if (!i) first_send = sent;
+        // Only the second send has an explicit control dependency.
+        if (mode == 2 && i == 1) forward.set_dependencies(&previous_send, 1);
+        // A later writer on PE 0 can reuse the source after PE 3 returns.
+        previous_send = rt_submit_wse_task(1, forward, {.placement = {{6, {i == 1 ? 3u : 0u}}}}).task_id();
     }
 }

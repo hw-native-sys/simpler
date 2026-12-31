@@ -26,7 +26,7 @@ extern "C" void kernel_entry(int64_t *args) {
         return;
     }
     if (mode) {
-        const auto ticket = wse::dma_with_notify(args, out, input.buffer.addr, 512);
+        const auto ticket = wse::dma_with_notify_async(args, out, input.buffer.addr, 512);
         if (mode < 0) return;
         wse::dma_wait_source(args, ticket);
     } else {

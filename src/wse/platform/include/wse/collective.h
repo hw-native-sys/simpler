@@ -187,11 +187,10 @@ inline void broadcast(const int64_t *args, const CollectiveGroup<N> &group, cons
     if (!rank) detail::tile_copy(data, base[rank] + local.src_offset, width);
     for (unsigned k = children; k-- > 0;) {
         const auto peer = rank ^ (1u << k);
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].dst_offset, data, 1, width, width, width,
                    base[peer] + buffers[peer].notify_offset}
         );
-        dma_wait_source(args, ticket);
     }
 }
 
@@ -223,10 +222,9 @@ inline void scatter(const int64_t *args, const CollectiveGroup<N> &group, const 
         const auto blocks = detail::subtree(peer, n);
         const auto bytes = blocks * width;
         const auto to = base[peer] + (blocks > 1 ? buffers[peer].scratch_offset : buffers[peer].dst_offset);
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {to, data + (peer - rank) * width, 1, bytes, bytes, bytes, base[peer] + buffers[peer].notify_offset}
         );
-        dma_wait_source(args, ticket);
     }
 }
 
@@ -260,9 +258,7 @@ inline void gather(const int64_t *args, const CollectiveGroup<N> &group, const B
         const auto k = detail::levels(bit);
         const auto to = base[peer] + (peer ? buffers[peer].scratch_offset : buffers[peer].dst_offset) + bit * width;
         const auto bytes = width * detail::subtree(rank, n);
-        auto ticket =
-            dma_submit(args, {to, data, 1, bytes, bytes, bytes, base[peer] + buffers[peer].notify_offset + 4ull * k});
-        dma_wait_source(args, ticket);
+        dma_copy_sync(args, {to, data, 1, bytes, bytes, bytes, base[peer] + buffers[peer].notify_offset + 4ull * k});
     }
 }
 
@@ -293,11 +289,10 @@ reduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers, u
     if (rank) {
         const auto bit = rank & (0u - rank), peer = rank ^ bit;
         const auto k = detail::levels(bit);
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].scratch_offset + k * width, data, 1, width, width, width,
                    base[peer] + buffers[peer].notify_offset + 4ull * k}
         );
-        dma_wait_source(args, ticket);
     } else detail::tile_copy(base[rank] + local.dst_offset, data, width);
 }
 
@@ -321,11 +316,10 @@ inline void allgather(const int64_t *args, const CollectiveGroup<N> &group, cons
     // Odd members send their input to the representative and await their final result.
     if (rank < 2 * extra && (rank & 1)) {
         const auto peer = rank - 1;
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].dst_offset + rank * width, base[rank] + local.src_offset, 1, width, width,
                    width, base[peer] + buffers[peer].notify_offset + 4ull * (steps)}
         );
-        dma_wait_source(args, ticket);
         dma_wait_notify(
             args, detail::subscribe_next(args, base[rank] + local.notify_offset, full, local.counter_count)
         );
@@ -348,7 +342,7 @@ inline void allgather(const int64_t *args, const CollectiveGroup<N> &group, cons
         const auto peer_bytes = detail::boundary(away + bit, extra) * width - theirs;
         auto sub =
             detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, peer_bytes, local.counter_count);
-        auto ticket = dma_submit(
+        auto ticket = dma_copy_async(
             args, {base[peer] + buffers[peer].dst_offset + mine, data + mine, 1, own_bytes, own_bytes, own_bytes,
                    base[peer] + buffers[peer].notify_offset + 4ull * k}
         );
@@ -357,11 +351,10 @@ inline void allgather(const int64_t *args, const CollectiveGroup<N> &group, cons
     }
     if (lane < extra) {
         const auto peer = rank + 1;
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args,
             {base[peer] + buffers[peer].dst_offset, data, 1, full, full, full, base[peer] + buffers[peer].notify_offset}
         );
-        dma_wait_source(args, ticket);
     }
 }
 
@@ -388,12 +381,11 @@ inline void reduce_scatter(
     // Odd members send their input to the representative and await their final result.
     if (rank < 2 * extra && (rank & 1)) {
         const auto peer = rank - 1;
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].scratch_offset + detail::rs_blocks(n, lane, steps) * width,
                    base[rank] + local.src_offset, 1, full, full, full,
                    base[peer] + buffers[peer].notify_offset + 4ull * (steps)}
         );
-        dma_wait_source(args, ticket);
         dma_wait_notify(
             args, detail::subscribe_next(args, base[rank] + local.notify_offset, width, local.counter_count)
         );
@@ -417,7 +409,7 @@ inline void reduce_scatter(
         const auto peer_bytes = detail::boundary(away + bit, extra) * width - theirs;
         auto sub =
             detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, own_bytes, local.counter_count);
-        auto ticket = dma_submit(
+        auto ticket = dma_copy_async(
             args, {base[peer] + buffers[peer].scratch_offset + detail::rs_blocks(n, other, k) * width, data + theirs, 1,
                    peer_bytes, peer_bytes, peer_bytes, base[peer] + buffers[peer].notify_offset + 4ull * k}
         );
@@ -428,11 +420,10 @@ inline void reduce_scatter(
     detail::tile_copy(base[rank] + local.dst_offset, data + rank * width, width);
     if (lane < extra) {
         const auto peer = rank + 1;
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].dst_offset, data + peer * width, 1, width, width, width,
                    base[peer] + buffers[peer].notify_offset}
         );
-        dma_wait_source(args, ticket);
     }
 }
 
@@ -459,11 +450,10 @@ allreduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers
 
     if (rank >= active) {
         const auto peer = rank - active;
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].scratch_offset + offsets[steps], base[rank] + local.src_offset, 1, width,
                    width, width, base[peer] + buffers[peer].notify_offset + 4ull * (2 * steps)}
         );
-        dma_wait_source(args, ticket);
         dma_wait_notify(
             args, detail::subscribe_next(args, base[rank] + local.notify_offset, width, local.counter_count)
         );
@@ -496,7 +486,7 @@ allreduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers
             detail::subscribe_next(args, base[rank] + local.notify_offset + 4ull * k, keep.bytes, local.counter_count);
         DmaEvent ticket{};
         if (give.bytes)
-            ticket = dma_submit(
+            ticket = dma_copy_async(
                 args, {base[peer] + buffers[peer].scratch_offset + offsets[k], data + give.begin, 1, give.bytes,
                        give.bytes, give.bytes, base[peer] + buffers[peer].notify_offset + 4ull * k}
             );
@@ -513,7 +503,7 @@ allreduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers
         );
         DmaEvent ticket{};
         if (keep.bytes)
-            ticket = dma_submit(
+            ticket = dma_copy_async(
                 args, {base[peer] + buffers[peer].dst_offset + keep.begin, data + keep.begin, 1, keep.bytes, keep.bytes,
                        keep.bytes, base[peer] + buffers[peer].notify_offset + 4ull * slot}
             );
@@ -525,11 +515,10 @@ allreduce(const int64_t *args, const CollectiveGroup<N> &group, const B &buffers
     }
     if (rank < extra) {
         const auto peer = rank + active;
-        auto ticket = dma_submit(
+        dma_copy_sync(
             args, {base[peer] + buffers[peer].dst_offset, data, 1, width, width, width,
                    base[peer] + buffers[peer].notify_offset}
         );
-        dma_wait_source(args, ticket);
     }
 }
 
@@ -562,7 +551,7 @@ inline void alltoall(const int64_t *args, const CollectiveGroup<N> &group, const
             while (pending)
                 dma_wait_source(args, tickets[--pending]);
         tickets[pending++] =
-            dma_submit(args, {to, from, 1, a.bytes, a.bytes, a.bytes, base[d] + buffers[d].notify_offset});
+            dma_copy_async(args, {to, from, 1, a.bytes, a.bytes, a.bytes, base[d] + buffers[d].notify_offset});
     }
     while (pending)
         dma_wait_source(args, tickets[--pending]);
@@ -598,7 +587,7 @@ inline void allgatherv(
             while (pending)
                 dma_wait_source(args, tickets[--pending]);
         tickets[pending++] =
-            dma_submit(args, {to, from, 1, a.bytes, a.bytes, a.bytes, base[d] + buffers[d].notify_offset});
+            dma_copy_async(args, {to, from, 1, a.bytes, a.bytes, a.bytes, base[d] + buffers[d].notify_offset});
     }
     while (pending)
         dma_wait_source(args, tickets[--pending]);
@@ -669,7 +658,7 @@ inline void alltoallv(
             while (pending)
                 dma_wait_source(args, tickets[--pending]);
         tickets[pending++] =
-            dma_submit(args, {base + a.dst_offset, from, 1, a.bytes, a.bytes, a.bytes, base + a.notify_offset});
+            dma_copy_async(args, {base + a.dst_offset, from, 1, a.bytes, a.bytes, a.bytes, base + a.notify_offset});
     }
     while (pending)
         dma_wait_source(args, tickets[--pending]);

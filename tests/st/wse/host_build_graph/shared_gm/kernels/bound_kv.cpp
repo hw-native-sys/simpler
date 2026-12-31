@@ -24,7 +24,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *output = reinterpret_cast<int32_t *>(address(args[1]));
     auto *observation = reinterpret_cast<uint64_t *>(address(args[2]));
     if (args[4] == 3) {
-        auto event = wse::dma_submit(
+        auto event = wse::dma_copy_async(
             args, {reinterpret_cast<uint64_t>(output), reinterpret_cast<uint64_t>(source), 1, words * 4, 0, 0}
         );
         auto probe = reinterpret_cast<void (*)(bool)>(dlsym(RTLD_DEFAULT, "wse_dma_submitted"));

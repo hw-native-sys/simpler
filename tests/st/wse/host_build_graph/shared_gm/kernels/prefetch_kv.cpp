@@ -34,7 +34,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *source = data(args[0]);
     auto *home = data(args[1]);
     auto *staging = data(args[2]);
-    auto event = wse::dma_submit(
+    auto event = wse::dma_copy_async(
         args,
         {reinterpret_cast<uint64_t>(staging), reinterpret_cast<uint64_t>(source), 1, WORDS * sizeof(int32_t), 0, 0}
     );
