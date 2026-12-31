@@ -203,7 +203,6 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
         216: (4, placement, 3),
         221: (4, placement, 7),
         26: (0, dense[:64], 1),
-        101: (5, dense, 2),
         234: (6, dense, 2),
     }
     for start in starts:
@@ -217,6 +216,10 @@ def check_attention_tasks(graph, kernels, rounds, device, *, placement=DEFAULT_C
             ordered(stage[-1], ids[start + len(order)])
         for i, (role, tid) in enumerate(zip(order, stage, strict=True)):
             runs = intervals[tid]
+            if role == 101:
+                assert tasks[start + i]["block_num"] == len(dense)
+                task_barrier.check_wo_calls(runs, by_task[tid], device, dense, tid, group=(5, 2))
+                continue
             assert len(runs) == 4 * tasks[start + i]["block_num"] == len({endpoint(a) for a, _ in runs})
             if role == 231:
                 assert all(a["core_id"] == placement[interleaved_owner(a["block_idx"])] for a, _ in runs)

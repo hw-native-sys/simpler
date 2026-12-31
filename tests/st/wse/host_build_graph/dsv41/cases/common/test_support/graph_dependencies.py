@@ -427,6 +427,47 @@ def check_directory(raw, records, sources, destinations):
             assert root.address.base + offset == ep.address.base, "wrong Indexer physical endpoint or shard order"
 
 
+WO_KERNELS = (101, 247)
+
+
+def _check_wo_members(events, device, cores, task_id):
+    expected = [(str(task_id), device, block, core) for block, core in enumerate(cores)]
+    assert sorted((str(e["task_id"]), e["device_id"], e["block_idx"], e["core_id"]) for e in events) == expected
+
+
+def check_wo_barriers(rounds, device, cores, *, group=None):
+    """All Blocks join startup. Only the 80 owners join the explicit Group."""
+    assert len(set(cores)) == len(cores) >= 80
+    assert rounds
+    groups = []
+    epochs = []
+    task_id = rounds[0]["arrivals"][0]["task_id"]
+    for barrier in rounds:
+        first = barrier["arrivals"][0]
+        assert barrier["complete"] and first["kind"] in ("startup", "group")
+        members = cores
+        if first["kind"] == "group":
+            groups.append(first["group_id"])
+            epochs.append(first["epoch"])
+            members = cores[:80]
+        for phase in ("arrivals", "releases"):
+            _check_wo_members(barrier[phase].values(), device, members, task_id)
+    assert len(rounds) == len(groups) + 1 and len(set(groups)) == 1
+    assert len(groups) in (2, 4) and (len(cores) == 80 or len(groups) == 4)
+    assert sorted(epochs) == list(range(min(epochs), min(epochs) + len(epochs)))
+    if group is not None:
+        assert groups == [group[0]] * group[1]
+
+
+def check_wo_calls(calls, rounds, device, cores, task_id, *, group=None):
+    """One kernel invocation runs on each WO Core, including send-only Blocks."""
+    for events in zip(*calls, strict=True):
+        _check_wo_members(events, device, cores, task_id)
+    assert len(calls) == len(cores)
+    selected = [r for r in rounds if str(r["arrivals"][0]["task_id"]) == str(task_id)]
+    check_wo_barriers(selected, device, cores, group=group)
+
+
 def _members(devices, cores):
     return {(device, core, pe) for device in devices for core in cores for pe in range(4)}
 
@@ -686,10 +727,17 @@ def _check_dispatch(binding, layer, path, expected):
         assert begin["device_id"] == device
         task, cores = tasks[str(begin["task_id"])]
         assert cores[begin["block_idx"]] == begin["core_id"]
+        if task == 101:
+            records[task].append((begin, end))
+            continue
         assert endpoint(begin) == endpoint(end)
         actual[task, begin["core_id"], begin["pe_id"]] += 1
         records[task].append((begin, end))
-    assert actual == Counter((task, core, pe) for task, cores in tasks.values() for core in cores for pe in range(4))
+    (wo_task,) = (tid for tid, (kernel, _) in tasks.items() if kernel == 101)
+    check_wo_calls(records[101], rounds, device, expected[101], wo_task)
+    assert actual == Counter(
+        (task, core, pe) for task, cores in tasks.values() if task != 101 for core in cores for pe in range(4)
+    )
     # L2 checks its own groups and publication delay in test_l2_c2_full._check_dispatch.
     for barrier in rounds:
         assert barrier["complete"]
@@ -767,11 +815,23 @@ def check_chain(binding, submission=None):  # noqa: PLR0912 -- whole-chain submi
         assert begin["device_id"] == device
         role, cores = tasks[str(begin["task_id"])]
         assert cores[begin["block_idx"]] == begin["core_id"]
+        if role[1] in WO_KERNELS:
+            boundaries[role].append((begin, end))
+            continue
         assert endpoint(begin) == endpoint(end)
         actual[role, begin["core_id"], begin["pe_id"]] += 1
         if role[1] in (136, 201):
             boundaries[role].append((begin, end))
-    assert actual == Counter((role, core, pe) for role, cores in tasks.values() for core in cores for pe in range(4))
+    for tid, (role, cores) in tasks.items():
+        if role[1] in WO_KERNELS:
+            check_wo_calls(boundaries[role], rounds, device, cores, tid)
+    assert actual == Counter(
+        (role, core, pe)
+        for role, cores in tasks.values()
+        if role[1] not in WO_KERNELS
+        for core in cores
+        for pe in range(4)
+    )
     group_rounds = defaultdict(list)
     for barrier in rounds:
         assert barrier["complete"]
