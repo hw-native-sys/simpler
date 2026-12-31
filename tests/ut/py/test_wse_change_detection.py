@@ -27,6 +27,8 @@ _WSE_PYTHON = "python/simpler/wse/_arena.py"
 
 _WSE_TOOL = "simpler_setup/tools/wse/memory_report.html"
 _SHARED_CONVERTER = "simpler_setup/tools/swimlane_converter.py"
+_A2A3_SWIMLANE = "tests/st/a2a3/tensormap_and_ringbuffer/dfx/chip_swimlane"
+_A5_SWIMLANE = "tests/st/a5/tensormap_and_ringbuffer/dfx/chip_swimlane"
 
 
 def _detect(tmp_path, files=None, *, base_sha=None):
@@ -72,6 +74,8 @@ def _detect(tmp_path, files=None, *, base_sha=None):
             for path in ("notify.py", "notify_gate.cpp", "process.py")
         ],
         ("tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/control.py", (True, False, False), (True, False)),
+        (f"{_A2A3_SWIMLANE}/test_chip_swimlane.py", (True, False, False), (True, True)),
+        (f"{_A5_SWIMLANE}/test_chip_swimlane_mixed.py", (False, True, False), (True, True)),
         ("tests/st/a5/kernel_capture_extra/test_scene.py", (False, True, False), (True, False)),
         (
             "tests/st/a5/kernel_capture/native/capture_graph.h\nsrc/a5/runtime.cpp",
@@ -210,6 +214,13 @@ def _selected_jobs(flags):
         (f"{_WSE_PYTHON}\npython/simpler/device_memory.py", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),
+        (f"{_A2A3_SWIMLANE}/test_chip_swimlane.py", "a2a3,a5", "", ""),
+        (f"{_A5_SWIMLANE}/test_chip_swimlane_mixed.py", "a2a3,a5", "", ""),
+        (f"{_A2A3_SWIMLANE}/__init__.py\n{_A5_SWIMLANE}/__init__.py", "a2a3,a5", "", ""),
+        (f"{_A5_SWIMLANE}/__init__.py\n{_WSE_PY_UT}", "a2a3,a5,wse", "", ""),
+        (f"{_A2A3_SWIMLANE}/__init__.py\ntests/ut/py/a5/hardware/test_device.py", "a2a3,a5", "a5", ""),
+        (f"{_A5_SWIMLANE}/kernels/aiv/kernel.cpp", "", "", ""),
+        ("tests/st/a5/host_build_graph/dfx/chip_swimlane/test_chip_swimlane.py", "", "", ""),
         (_A5_PREFETCH_KERNEL, "a5", "", ""),
         (f"{_A5_PREFETCH_KERNEL}\n{_WSE_PY_UT}", "a5,wse", "", ""),
         (f"{_A5_PREFETCH_KERNEL}\ntests/st/a5/host_build_graph/vector_example/test_vector_example.py", "a5", "a5", ""),
