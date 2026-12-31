@@ -25,6 +25,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const int32_t waves = args.scalar<int32_t>(2);
     rt_set_outer_calendar_hash(simpler::hbg::config_hash(static_cast<int32_t>(scenario), waves));
     const bool handoff = scenario == Scenario::WindowHandoff;
+    const bool mix_side = scenario == Scenario::MixWithSide;
     const bool vector = scenario == Scenario::Aiv;
     if (clusters < 2 || clusters > capacity) {
         rt_report_fatal(SIMPLER_ERROR_INVALID_ARGS, "unexpected cluster count %d", clusters);
@@ -33,7 +34,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
 
     const auto &out = args.tensor(0).ref();
     TaskId side{};
-    if (scenario == Scenario::AicFanin || handoff) {
+    if (scenario == Scenario::AicFanin || handoff || mix_side) {
         CoreTaskArgs task;
         task.add_no_dep(out);
         task.add_scalar(kSideWave);
@@ -41,12 +42,23 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         task.add_scalar(capacity);
         task.add_scalar(1);
         task.add_scalar(static_cast<int32_t>(scenario));
+        if (mix_side) {
+            // An independent predicate keeps the Calendar in GM. All other lanes
+            // have exactly one window of MIX calls on the cached run.
+            CoreTaskPredicate gate{};
+            gate.operand.tensor = &out;
+            gate.operand.ndims = 1;
+            gate.operand.indices[0] = 2 * kSlotWords;
+            gate.op = PredicateOp::EQ;
+            gate.target = -1;
+            task.set_predicate(gate);
+        }
         side = rt_submit_aiv_task(1, task).task_id();
     }
 
     TaskId previous{};
     for (int32_t wave = 0; wave < waves; ++wave) {
-        const bool mix = scenario == Scenario::Mix || (handoff && wave > kHandoffWaitWave);
+        const bool mix = scenario == Scenario::Mix || mix_side || (handoff && wave > kHandoffWaitWave);
         MixedKernels kernels;
         kernels.aic_kernel_id = vector ? INVALID_KERNEL_ID : 0;
         if (mix || vector) kernels.aiv0_kernel_id = 1;
