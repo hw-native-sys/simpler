@@ -9,19 +9,23 @@
 
 """Generation and Target capture probes for the resident graph."""
 
+import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 
+from tests.st.wse.host_build_graph.dsv41.cases.common.golden import tolerances
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.backbone import fixture, with_index_history
 from tests.st.wse.host_build_graph.dsv41.cases.common.golden.numerics import bf16
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.inputs import LI_GROUPS, physical_core_id
 from tests.st.wse.host_build_graph.dsv41.cases.common.test_support.native_validation import read
+from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.golden import Reference
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.inputs import make_inputs
 from tests.st.wse.host_build_graph.dsv41.cases.multilayers.l0_l39.test_l0_l39 import (  # noqa: F401
     _backbone_worker,
+    _matched_reference,
     audit_receivers,
     audit_sram,
     chain_fixtures,
@@ -37,6 +41,10 @@ pytestmark = [
     pytest.mark.runtime("host_build_graph"),
     pytest.mark.device_count(1),
 ]
+
+FEATURE_TAPS = (36, 37, 38)
+FEATURE_WIDTH = 5120
+LOCAL_NRMS_LIMIT = 0.008
 
 
 def _long_history(step, root):
@@ -101,11 +109,12 @@ def test_selection_generations(wse_backbone_worker, st_device_ids, tmp_path):
 
 
 def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
-    """Exercise the rescan branch and check every captured residual before release."""
+    """Exercise the rescan branch and check captured residuals against CPU Golden."""
     steps = tuple(schedule()[i] for i in (0, 2, 20, 36, 37, 38, 39))
     worker = wse_backbone_worker
     remote = np.zeros((8, 3, 5120), np.float32)
-    samples = ((make_inputs(s, tmp_path / f"l{s.layer}"), remote) for s in steps)
+    inputs = [make_inputs(s, tmp_path / f"l{s.layer}") for s in steps]
+    samples = ((sample, remote) for sample in inputs)
     x = bf16(np.random.default_rng(73).standard_normal((8, 4, 5120), dtype=np.float32))
     mix = np.zeros((8, 4), np.float32)
     mix[:, 0] = 1
@@ -127,18 +136,61 @@ def test_backbone_with_hidden(wse_backbone_worker, st_device_ids, tmp_path):
         audit_receivers(tmp_path / "dispatch", model)
         actual, pre, f = model.target_outputs()
         assert model.args.tensor_count() == 2601
-        for step in steps[-4:]:
+        assert program.hidden.FEATURE_LAYERS == FEATURE_TAPS
+        assert f.shape == (8, len(FEATURE_TAPS) * FEATURE_WIDTH) and f.dtype == np.float32
+        assert np.isfinite(f).all()
+        boundaries = {}
+        for step in steps:
             current = np.concatenate(
                 [read(worker, e, "bf16", (8, 4, 64)) for e in model.endpoints(step.layer, "Combine.x")], axis=2
             )
+            current_pre = read(worker, model.endpoints(step.layer, "Combine.pre_mix")[0], "<f4", (8, 4))
+            boundaries[step.layer] = (current, current_pre)
             if step.layer == 39:
                 np.testing.assert_array_equal(actual, current)
-                np.testing.assert_array_equal(
-                    pre, read(worker, model.endpoints(step.layer, "Combine.pre_mix")[0], "<f4", (8, 4))
+                np.testing.assert_array_equal(pre, current_pre)
+            elif step.layer in FEATURE_TAPS:
+                start = (step.layer - 36) * FEATURE_WIDTH
+                np.testing.assert_array_equal(f[:, start : start + FEATURE_WIDTH], bf16(current.mean(axis=1)))
+        local = Reference()
+        local.boundary = (x, mix)
+        metrics = {}
+        failures = []
+        cpu_taps = {}
+        for step, sample in zip(steps, inputs, strict=True):
+            expected, _ = _matched_reference(local, step, model, sample, remote)
+            cpu_x = expected["x"].reshape(80, 8, 4, 64).transpose(1, 2, 0, 3).reshape(8, 4, 5120)
+            if step.layer in FEATURE_TAPS:
+                start = (step.layer - 36) * FEATURE_WIDTH
+                device_tap = f[:, start : start + FEATURE_WIDTH]
+                cpu_tap = bf16(cpu_x.mean(axis=1))
+                cpu_taps[step.layer] = cpu_tap
+                label = f"L{step.layer}.feature"
+                result = tolerances.measure_chain(device_tap, cpu_tap, tolerances.HC_BF16, max_nrms=LOCAL_NRMS_LIMIT)
+                metrics[label] = result
+                if not result["passed"]:
+                    failures.append(f"{label}: nrms={result.get('nrms')}, max_abs={result.get('max_abs')}")
+            elif step.layer == 39:
+                result_x = tolerances.measure_chain(actual, cpu_x, tolerances.HC_BF16, max_nrms=LOCAL_NRMS_LIMIT)
+                result_pre = tolerances.measure_chain(
+                    pre, expected["pre_mix"], max_nrms=LOCAL_NRMS_LIMIT, max_abs_limit=0.002
                 )
-            else:
-                start = (step.layer - 36) * 5120
-                np.testing.assert_array_equal(f[:, start : start + 5120], bf16(current.mean(axis=1)))
+                metrics["L39.x"] = result_x
+                metrics["L39.pre_mix"] = result_pre
+                if not result_x["passed"]:
+                    failures.append(f"L39.x: nrms={result_x.get('nrms')}, max_abs={result_x.get('max_abs')}")
+                if not result_pre["passed"]:
+                    failures.append(f"L39.pre_mix: nrms={result_pre.get('nrms')}, max_abs={result_pre.get('max_abs')}")
+            local.boundary = boundaries[step.layer]
+        cpu_f = np.concatenate([cpu_taps[layer] for layer in FEATURE_TAPS], axis=1)
+        result_f = tolerances.measure_chain(f, cpu_f, tolerances.HC_BF16, max_nrms=LOCAL_NRMS_LIMIT)
+        metrics["F"] = result_f
+        if not result_f["passed"]:
+            failures.append(f"F: nrms={result_f.get('nrms')}, max_abs={result_f.get('max_abs')}")
+        report = dict(passed=not failures, failures=failures, metrics=metrics)
+        print("Hidden capture metrics", {label: value.get("nrms") for label, value in metrics.items()})
+        (tmp_path / "capture_hidden.json").write_text(json.dumps(report, allow_nan=False) + "\n")
+        assert not failures, "Captured Target feature precision failed: " + "; ".join(failures)
     assert model.closed
 
 

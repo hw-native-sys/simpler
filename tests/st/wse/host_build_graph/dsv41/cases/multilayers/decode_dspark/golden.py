@@ -29,7 +29,7 @@ def prepare(root, *, first_mismatch=False):
     seq = Reference()
     seq.boundary = embedding(ids, table, 8)
     samples = []
-    features = []
+    features = {}
     for step in schedule():
         # Bound the residual update across forty independent random projections.
         sample = make_inputs(step, root / f"l{step.layer}", wo_exponent=120)
@@ -37,9 +37,10 @@ def prepare(root, *, first_mismatch=False):
         remote, _ = seq.advance(step, sample)
         samples.append((sample, remote))
         if step.layer in (36, 37, 38):
-            features.append(bf16(seq.boundary[0].mean(axis=1)))
+            features[step.layer] = bf16(seq.boundary[0].mean(axis=1))
+    assert tuple(features) == (36, 37, 38)
     x, pre = seq.boundary
-    f = np.concatenate(features, axis=1)
+    f = np.concatenate([features[layer] for layer in (36, 37, 38)], axis=1)
     head = gamma, classifier(x, pre, gamma, first_mismatch=first_mismatch)
     predictions, h, z = reference_head(x, pre, *head, target=True)
     fixed = (129279, 42, 8, 29, 6, 33, 90, 17) if first_mismatch else (17, 42, 8, 29, 6, 33, 90, 129279)
@@ -53,5 +54,15 @@ def prepare(root, *, first_mismatch=False):
         ids,
         samples,
         dict(embedding=table, head=head, draft=weights),
-        dict(predictions=predictions, emitted=emitted, features=f, h=h, z=z, draft=expected),
+        dict(
+            predictions=predictions,
+            emitted=emitted,
+            feature_taps=features,
+            features=f,
+            x=x,
+            pre_mix=pre,
+            h=h,
+            z=z,
+            draft=expected,
+        ),
     )
