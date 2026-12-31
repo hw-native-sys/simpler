@@ -73,6 +73,22 @@ struct SdmaScript {
 
 SdmaScript g_sdma;
 
+enum Pipe { PIPE_MTE3, PIPE_S };
+
+void set_flag(Pipe from, Pipe to, uint32_t id) {
+    EXPECT_EQ(from, PIPE_MTE3);
+    EXPECT_EQ(to, PIPE_S);
+    EXPECT_EQ(id, 1u);
+    g_sdma.steps.push_back("set");
+}
+
+void wait_flag(Pipe from, Pipe to, uint32_t id) {
+    EXPECT_EQ(from, PIPE_MTE3);
+    EXPECT_EQ(to, PIPE_S);
+    EXPECT_EQ(id, 1u);
+    g_sdma.steps.push_back("wait");
+}
+
 }  // namespace
 
 namespace pto {
@@ -91,6 +107,7 @@ struct AsyncCompletionRecord {
 struct AsyncSession {
     DmaEngine engine{DmaEngine::SDMA};
     uint8_t valid{0};
+    uint32_t syncId{0};
     __gm__ uint8_t *contextGm{nullptr};
     struct {
         struct {
@@ -111,8 +128,9 @@ struct AsyncEvent {
 };
 
 template <typename ScratchTile>
-bool BuildAsyncSession(ScratchTile &, __gm__ uint8_t *workspace, AsyncSession &session, uint32_t) {
+bool BuildAsyncSession(ScratchTile &, __gm__ uint8_t *workspace, AsyncSession &session, uint32_t sync_id) {
     session.engine = DmaEngine::SDMA;
+    session.syncId = sync_id;
     session.contextGm = workspace;
     session.cfg.sdma.queueNum = g_sdma.queue_num;
     session.valid = g_sdma.build_ok ? 1 : 0;
@@ -246,6 +264,10 @@ struct QuietWriter : FakeWriter {
 };
 
 struct CountingWriter : FakeWriter {
+    void publish() {
+        g_sdma.steps.push_back("publish");
+        FakeWriter::publish();
+    }
     bool reserve(uint32_t upper_bound, CompletionReservation &reservation) {
         g_sdma.steps.push_back("reserve");
         return FakeWriter::reserve(upper_bound, reservation);
@@ -712,6 +734,13 @@ TEST(AsyncProtocol, SdmaRecordsFollowThePostResult) {
 
 TEST(AsyncProtocol, SdmaTputCompletesSynchronously) {
     g_sdma.reset();
+    CountingWriter empty;
+    const auto zero = submit_tput(empty, 0);
+    EXPECT_EQ(zero.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
+    EXPECT_EQ(zero.submitted_count, 0u);
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"publish"}));
+
+    g_sdma.reset();
     CountingWriter writer;
     const auto synchronous = submit_tput(writer, 4);
     EXPECT_EQ(synchronous.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
@@ -720,7 +749,7 @@ TEST(AsyncProtocol, SdmaTputCompletesSynchronously) {
     EXPECT_EQ(writer.fail_count, 0);
     EXPECT_EQ(writer.publish_count, 1);
     EXPECT_TRUE(writer.tokens.empty());
-    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post"}));
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post", "set", "wait", "publish"}));
 
     g_sdma.reset();
     g_sdma.handle = 8;
@@ -734,5 +763,5 @@ TEST(AsyncProtocol, SdmaTputCompletesSynchronously) {
     ASSERT_EQ(recorded.tokens.size(), 1u);
     EXPECT_EQ(recorded.tokens[0].completion_type, static_cast<int32_t>(CompletionType::SDMA_EVENT_RECORD));
     EXPECT_EQ(recorded.tokens[0].backend_cookie, 3u);
-    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post", "reserve"}));
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post", "reserve", "publish"}));
 }

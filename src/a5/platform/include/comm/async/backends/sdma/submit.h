@@ -102,6 +102,10 @@ inline __aicore__ SubmitResult submit_with_session(
 
     if (synchronous_tput) {
         if (!event.postFailed && event.handle == 0) {
+            // The inline copy orders MTE3 against MTE2 for scratch reuse. Wait for the
+            // last GM store on the scalar pipe before publishing completion.
+            set_flag(PIPE_MTE3, PIPE_S, session.syncId);
+            wait_flag(PIPE_MTE3, PIPE_S, session.syncId);
             publish(writer);
             return {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 1, 0};
         }
