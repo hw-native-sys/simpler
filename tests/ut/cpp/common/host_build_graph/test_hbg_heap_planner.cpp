@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -31,6 +32,7 @@
 
 namespace {
 
+using simpler::hbg::HeapPlacementStrategy;
 using simpler::hbg::HeapPlanOptions;
 using simpler::hbg::HeapPlanStats;
 using simpler::hbg::IndirectTensorInput;
@@ -458,11 +460,21 @@ TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget
         bool early_dispatch;
         uint64_t max_checks;
         bool expect_hit;
+        HeapPlacementStrategy strategy{HeapPlacementStrategy::GREEDY};
     };
     // Bounded multi-slot LRU keeps {false, false, 0} cached across the intervening early-dispatch bind (i=4 -> i=5).
     const Bind binds[] = {
-        {true, false, 0, false}, {true, false, 0, true},  {false, false, 0, false}, {false, false, 0, true},
-        {false, true, 0, false}, {false, false, 0, true}, {false, false, 1, false}, {false, false, 0, true},
+        {true, false, 0, false},
+        {true, false, 0, true},
+        {false, false, 0, false},
+        {false, false, 0, true},
+        {false, true, 0, false},
+        {false, false, 0, true},
+        {false, false, 1, false},
+        {false, false, 0, true},
+        {false, false, 0, false, HeapPlacementStrategy::CONFLICT_SEARCH},
+        {false, false, 0, true, HeapPlacementStrategy::CONFLICT_SEARCH},
+        {false, false, 0, true},
     };
     static uint64_t repeat_epoch = 0;
     const uint64_t host_cap = simpler::hbg::kDefaultHeapPlannerMaxHostBytes + (repeat_epoch++);
@@ -480,6 +492,7 @@ TEST_F(HbgHeapPlannerTest, RepeatedBindUsesCurrentCompletionEdgesAndSearchBudget
         HeapPlanOptions options{/*respect_early_dispatch=*/true};
         options.max_host_bytes = host_cap;
         options.max_conflict_checks = bind.max_checks;
+        options.strategy = bind.strategy;
         HeapPlanStats stats{};
         ASSERT_TRUE(plan(stats, options));
         EXPECT_EQ(stats.placement_cache_hit, bind.expect_hit);
@@ -1233,6 +1246,89 @@ TEST_F(HbgHeapPlannerTest, PackGraphHeapCompactsSequentialSubTasks) {
     EXPECT_EQ(buffers[0].new_offset, 0u);
     EXPECT_EQ(buffers[1].new_offset, 0u);
     EXPECT_EQ(buffers[2].new_offset, 0u);
+}
+
+TEST_F(HbgHeapPlannerTest, ConflictSearchRecoversTheTwoSlotLayout) {
+    std::vector<simpler::hbg::HeapBuffer> buffers(4);
+    const std::vector<std::vector<int32_t>> users{{1}, {4}, {2, 5}, {0, 3}};
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        buffers[i].vaddr = i * kBufferBytes;
+        buffers[i].vsize = (4 - i) * kBufferBytes / 4;
+        buffers[i].users = users[i];
+    }
+    const std::vector<std::vector<int32_t>> chain{{}, {0}, {1}, {2}, {3}, {4}};
+    std::vector<uint8_t> flags(6);
+    uint64_t peak = 0;
+    const auto search = [&](uint64_t checks = 0) {
+        return simpler::hbg::pack_graph_heap(
+            buffers, chain, flags, peak, checks, true, HeapPlacementStrategy::CONFLICT_SEARCH
+        );
+    };
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, chain, flags, peak));
+    EXPECT_EQ(peak, 2304u);
+    ASSERT_TRUE(search());
+    EXPECT_EQ(peak, 1792u);
+    EXPECT_EQ(buffers[0].new_offset, 0u);
+    EXPECT_EQ(buffers[1].new_offset, 1024u);
+    EXPECT_EQ(buffers[2].new_offset, 0u);
+    EXPECT_EQ(buffers[3].new_offset, 1024u);
+
+    // Enough checks to pack once, but not to build the whole conflict graph.
+    ASSERT_TRUE(search(6));
+    EXPECT_EQ(peak, 2304u);
+
+    // Early dispatch leaves A unordered with B.
+    flags[2] = ED_FLAG_CANDIDATE;
+    ASSERT_TRUE(search());
+    EXPECT_EQ(peak, 2560u);
+}
+
+TEST_F(HbgHeapPlannerTest, ConflictSearchPacksEveryDeclarationOrderOfAChain) {
+    const std::vector<std::vector<int32_t>> chain{{}, {0}, {1}, {2}, {3}};
+    std::vector<int32_t> order{0, 1, 2, 3};
+    do {
+        std::vector<simpler::hbg::HeapBuffer> buffers(order.size());
+        for (size_t i = 0; i < order.size(); ++i) {
+            buffers[i].vaddr = i * kBufferBytes;
+            buffers[i].vsize = kBufferBytes;
+            buffers[i].users = {order[i], order[i] + 1};
+        }
+        uint64_t peak = 0;
+        ASSERT_TRUE(
+            simpler::hbg::pack_graph_heap(
+                buffers, chain, std::vector<uint8_t>(chain.size()), peak, 0, true,
+                HeapPlacementStrategy::CONFLICT_SEARCH
+            )
+        );
+        EXPECT_EQ(peak, 2 * kBufferBytes);
+        for (size_t i = 1; i < order.size(); ++i)
+            EXPECT_EQ(buffers[i].new_offset == buffers[0].new_offset, order[i] % 2 == order[0] % 2);
+    } while (std::next_permutation(order.begin(), order.end()));
+}
+
+TEST_F(HbgHeapPlannerTest, ConflictSearchProtectsFixedAndPinnedBuffers) {
+    // The 1152-byte buffer can omit 896 bytes of padding at the very top.
+    std::vector<simpler::hbg::HeapBuffer> buffers(16);
+    for (size_t i = 0; i < buffers.size(); ++i) {
+        buffers[i].vaddr = i * 2048;
+        buffers[i].vsize = 2048;
+        buffers[i].pinned = true;
+    }
+    buffers[14].vsize = 1152;
+    buffers[15].vsize = 1024;
+    uint64_t peak = 0;
+    ASSERT_TRUE(
+        simpler::hbg::pack_graph_heap(buffers, {{}}, {0}, peak, 0, true, HeapPlacementStrategy::CONFLICT_SEARCH)
+    );
+    EXPECT_EQ(peak, 14 * 2048 + 1024 + 1152);
+    for (const auto &a : buffers) {
+        EXPECT_LE(a.new_offset + a.aligned_size, peak);
+        for (const auto &b : buffers)
+            if (&a != &b)
+                EXPECT_TRUE(
+                    a.new_offset + a.aligned_size <= b.new_offset || b.new_offset + b.aligned_size <= a.new_offset
+                );
+    }
 }
 
 TEST_F(HbgHeapPlannerTest, GraphHeapRestoresAllOffsetsWhenPlacementBudgetRunsOut) {
