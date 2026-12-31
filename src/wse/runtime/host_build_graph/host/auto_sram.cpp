@@ -13,13 +13,14 @@
 #include <array>
 #include <iterator>
 #include <limits>
+#include <set>
 #include <stdexcept>
 #include <string>
-#include "host_build_graph/host/heap_planner.h"
 #include "submission.h"
 #include "calendar_plan.h"
 #include "sram_access.h"
 #include "hardware_defaults.h"
+#include "host_build_graph/host/heap_planner.h"
 #include "sim_counter_bindings.h"
 
 namespace wse {
@@ -27,6 +28,7 @@ namespace {
 using View = simpler::hbg::Tensor;
 using simpler::hbg::HeapBuffer;
 using Fanins = std::vector<std::vector<int32_t>>;
+using simpler::hbg::HeapPlacementStrategy;
 constexpr uint64_t logical_base = HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY;
 
 void require(bool condition, const char *reason) {
@@ -621,6 +623,23 @@ void AutoSram::bind_counters(WseLaunchRecords &records) {
     }
 }
 
+namespace {
+// Distinct roots used by one Block event must fit together, before padding.
+uint64_t payload_lower_bound(const std::vector<HeapBuffer> &buffers) {
+    std::map<int32_t, uint64_t> event_bytes;
+    uint64_t bound = 0;
+    for (const auto &buf : buffers) {
+        for (auto event : buf.users) {
+            auto &bytes = event_bytes[event];
+            bytes += buf.aligned_size;
+            bound = std::max(bound, bytes);
+        }
+    }
+    return bound;
+}
+
+}  // namespace
+
 void AutoSram::prepare(OrchestratorState &orch, WseLaunchRecords &records, int32_t count) {
     Fanins fanins(count);
     for (int32_t i = 0; i < count; ++i) {
@@ -663,14 +682,38 @@ bool AutoSram::Layout::place(
 ) {
     const SramOrder order(tasks, calendar, records);
     const bool retry = !records.local_order.empty();
+    std::set<uint32_t> reorder;
+    std::string conflict;
+    order.for_each_round_conflict(records, [&](uint32_t task, uint32_t block, const WseTensorNotify &n) {
+        const auto core = tasks[task].block_cores[block];
+        // A remote writer may wait on a local Task currently scheduled before
+        // the reader. Only the rebuilt calendar can prove the full path.
+        if (!retry && local_order(records, tasks[task], task, core) == LocalOrder::CHAIN) {
+            for (auto t = task + 1; t <= n.producer; ++t) {
+                if (local_order(records, tasks[t], t, core) == LocalOrder::EXCLUDED) continue;
+                reorder.insert(core);
+                return;
+            }
+        }
+        if (conflict.empty()) {
+            // A capacity retry on another Core can change the path to this writer.
+            conflict = "open WSE Tensor round: reader task=" + std::to_string(task) +
+                       " block=" + std::to_string(block) + " may overlap writer task=" + std::to_string(n.producer) +
+                       " block=" + std::to_string(n.block);
+        }
+    });
+    for (auto core : reorder)
+        require(order_core(records, tasks, core), "open WSE Tensor round cannot be ordered locally");
     records.storage.clear();
     std::map<uint32_t, std::vector<uint64_t>> roots_by_core;
     for (auto &[key, root] : roots) {
         if (root.users.empty()) continue;
         roots_by_core[root.core].push_back(key);
     }
+    Fanins task_fanins;
     for (const auto &pool : records.pools) {
         const auto core = pool.core;
+        if (reorder.count(core)) continue;
         const auto counter_bytes = SimCounterBindings::bytes(pool.counter_count);
         std::vector<HeapBuffer> buffers;
         const auto &keys = roots_by_core[core];
@@ -703,17 +746,40 @@ bool AutoSram::Layout::place(
         if (buffers.empty()) continue;
         const auto capacity = pool.bytes - counter_bytes;
         const auto fanins = project_accesses(buffers, order.fanins);
-        uint64_t peak = 0;
-        auto pack = [&] {
+        uint64_t peak = UINT64_MAX;
+        auto pack = [&](std::vector<HeapBuffer> &candidate, const Fanins &graph, HeapPlacementStrategy strategy) {
+            uint64_t bytes = 0;
             require(
-                simpler::hbg::pack_graph_heap(buffers, fanins, std::vector<uint8_t>(fanins.size()), peak),
+                simpler::hbg::pack_graph_heap(
+                    candidate, graph, std::vector<uint8_t>(graph.size()), bytes,
+                    simpler::hbg::kDefaultHeapPlannerMaxConflictChecks, true, strategy
+                ),
                 "invalid WSE lifetime graph"
             );
+            if (bytes >= peak) return;
+            peak = bytes;
             for (size_t i = 0; i < keys.size(); ++i)
-                roots.at(keys[i]).offset = buffers[i].new_offset;
+                roots.at(keys[i]).offset = candidate[i].new_offset;
         };
-        pack();
-        if (peak > capacity && order_by_first_use(buffers)) pack();
+        pack(buffers, fanins, HeapPlacementStrategy::CONFLICT_SEARCH);
+        // Whole-Task completion orders every Block in the successor. Its layout
+        // stays valid on any calendar. A partial search can miss that layout.
+        if (keys.size() > simpler::hbg::kHeapConflictSearchWidth) {
+            if (task_fanins.empty())
+                for (const auto &task : tasks)
+                    task_fanins.emplace_back(task.waits.begin(), task.waits.end());
+            auto whole = buffers;
+            for (size_t i = 0; i < keys.size(); ++i) {
+                auto &buf = whole[i];
+                buf.users.clear();
+                for (const auto &use : roots.at(keys[i]).users)
+                    buf.users.push_back(use.task);
+            }
+            const auto projected = project_accesses(whole, task_fanins);
+            pack(whole, projected, HeapPlacementStrategy::GREEDY);
+        }
+        if (peak > capacity && order_by_first_use(buffers))
+            pack(buffers, fanins, HeapPlacementStrategy::CONFLICT_SEARCH);
         if (peak > capacity && !retry && order_core(records, tasks, core)) continue;
         if (peak > capacity) {
             std::string live;
@@ -723,9 +789,12 @@ bool AutoSram::Layout::place(
                         " bytes=" + std::to_string(root.bytes) + " tasks=" + std::to_string(root.users.front().task) +
                         ".." + std::to_string(root.users.back().task);
             }
+            const auto bound = payload_lower_bound(buffers);
             throw std::length_error(
                 "WSE SRAM exhausted Core " + std::to_string(core) + " available=" + std::to_string(capacity) +
-                " peak=" + std::to_string(peak) + " alignment=" + std::to_string(PACKED_OUTPUT_ALIGN) + live
+                " peak=" + std::to_string(peak) + " alignment=" + std::to_string(PACKED_OUTPUT_ALIGN) +
+                " lower_bound=" + std::to_string(bound) +
+                (bound > capacity ? " reason=capacity" : " reason=no-fitting-layout") + live
             );
         }
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -740,12 +809,7 @@ bool AutoSram::Layout::place(
         }
     }
     if (!retry && !records.local_order.empty()) return false;
-    order.for_each_round_conflict(records, [](uint32_t task, uint32_t block, const WseTensorNotify &n) {
-        throw std::invalid_argument(
-            "open WSE Tensor round: reader task=" + std::to_string(task) + " block=" + std::to_string(block) +
-            " may overlap writer task=" + std::to_string(n.producer) + " block=" + std::to_string(n.block)
-        );
-    });
+    if (!conflict.empty()) throw std::invalid_argument(conflict);
     auto bind_view = [&](View &v) {
         auto it = roots.find(v.buffer.addr);
         if (it != roots.end()) {

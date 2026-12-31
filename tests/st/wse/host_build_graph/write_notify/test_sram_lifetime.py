@@ -11,6 +11,7 @@
 import json
 import os
 from contextlib import ExitStack
+from itertools import permutations
 from pathlib import Path
 
 import pytest
@@ -106,6 +107,8 @@ def test_managed_landing_slots(tmp_path, st_platform, st_device_ids, capfd, drai
                     worker.submit(handle, args).wait(timeout=60)
                 error = drain_host_log(capfd)
                 assert "WSE SRAM exhausted Core 0" in error
+                if mode == 9:
+                    assert "lower_bound=512 reason=no-fitting-layout" in error
                 continue
             worker.copy_to(out, bytearray(size))
             worker.submit(handle, args, capture_config(tmp_path)).wait(timeout=60)
@@ -177,6 +180,126 @@ def test_block_reuse(tmp_path, st_platform, st_device_ids, capacity, capfd):
                 _, *events = map(json.loads, (tmp_path / "wse_events.jsonl").read_text().splitlines())
                 _check_reclaim(events, 1, 2)
         memory.free_local([src, out, remote])
+
+
+@pytest.mark.parametrize(
+    "capacity, peak, sizes",
+    [
+        pytest.param(1792, 1792, (1024, 256, 512), id="tight"),
+        pytest.param(4096, 1792, (1024, 256, 512), id="roomy"),
+        pytest.param(9344, 9280, (1024, 256, 1024), id="task-bound"),
+        pytest.param(9216, 9280, (1024, 256, 1024), id="rejected"),
+        pytest.param(10240, 9728, (1024, 384, 384), id="six-sends"),
+        pytest.param(2560, 2176, (1152, 512, 512), id="two-sends"),
+    ],
+)
+def test_mixed_size_heap(tmp_path, st_platform, st_device_ids, capfd, capacity, peak, sizes):
+    """Compare layouts with mixed buffer sizes and both local and remote copies."""
+    six_sends = sizes[1] == 384
+    remote = sizes[0] == 1152 or six_sends
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "heap_layout.cpp",
+        [D.IN, D.OUT, D.OUT],
+        [("copy.cpp", [D.IN, D.OUT])],
+        pools=((0, capacity), (2, 128)) if remote else ((0, capacity),),
+    )
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        handle = worker.register(program)
+        memory = worker.device_memory()
+        cores = (0, 2, 2) if remote else (0, 0, 0)
+        bufs = [memory.alloc_local([c], shape=(n,), dtype=DataType.UINT8)[0] for c, n in zip(cores, sizes)]
+        data = bytearray(i % 251 for i in range(sizes[0]))
+        worker.copy_to(bufs[0], data)
+        if capacity < peak:
+            with pytest.raises(RunPreparationRefused):
+                worker.submit(handle, byte_args(bufs)).wait(timeout=60)
+            error = capfd.readouterr().err
+            assert f"available={capacity} peak={peak} " in error
+            assert "reason=no-fitting-layout" in error
+            assert not worker._run_local_allocations
+            memory.free_local(bufs)
+            return
+        worker.submit(handle, byte_args(bufs), capture_config(tmp_path)).wait(timeout=60)
+        end = 768 if six_sends else 1024
+        for out, expected in zip(bufs[1:], (data[: sizes[1]], data[end - sizes[2] : end])):
+            actual = bytearray(out.nbytes)
+            worker.copy_from(actual, out)
+            assert actual == expected
+        report = json.loads((tmp_path / "wse_sram.json").read_bytes())
+        pool = next(p for p in report["hbg_layout"] if p["core"] == 0)
+        assert pool["pool_bytes"] == pool["pool_reserved"] == capacity
+        assert {r["peak"] for r in report["intermediates"]} == {peak}
+        if remote:
+            tmp, *copies = report["intermediates"]
+            assert all(root["offset"] != tmp["offset"] for root in copies)
+        elif sizes[2] == 512:
+            cal = json.loads((tmp_path / "calendar.json").read_bytes())
+            assert cal["waits"] == [[], [], [1], [0], [3], [2]]
+        memory.free_local(bufs)
+
+
+@pytest.mark.parametrize(
+    "count, capacity, size",
+    [(3, 2048, 1024), (3, 2052, 512), (4, 1024, 1024), (4, 2048, 1024), (4, 3072, 1024)],
+    ids=["two-sends", "small-landing", "chain-too-small", "chain-tight", "chain-roomy"],
+)
+def test_heap_declaration_order(tmp_path, st_platform, st_device_ids, capfd, drain_host_log, count, capacity, size):
+    """The two sends and the four-root copy chain each fit two slots in every declaration order."""
+    remote = count == 3
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "heap_order.cpp",
+        [D.IN, D.OUT, D.SCALAR, D.SCALAR],
+        [("copy.cpp", [D.IN, D.OUT])],
+        pools=((0, capacity), (2, 8)),
+    )
+    with scenes.dma_worker(st_platform, st_device_ids[0], gated=False) as (worker, _):
+        handle = worker.register(program)
+        memory = worker.device_memory()
+        bufs = [
+            memory.alloc_local([c], shape=(size,), dtype=DataType.UINT8)[0]
+            for c in (2 if size == 512 else 0, 2 if remote else 0)
+        ]
+        for run, order in enumerate(permutations(range(count))):
+            path = tmp_path / str(run)
+            path.mkdir()
+            data = bytearray((i + run) % 251 for i in range(size))
+            worker.copy_to(bufs[0], data)
+            key = sum(slot << (2 * i) for i, slot in enumerate(order))
+            args = byte_args(bufs, key, count)
+            actual = bytearray(size)
+            if capacity < 2048:
+                sentinel = bytearray([0xA5] * size)
+                worker.copy_to(bufs[1], sentinel)
+                with pytest.raises(RunPreparationRefused):
+                    worker.submit(handle, args, capture_config(path)).wait(timeout=60)
+                error = drain_host_log(capfd)
+                assert "available=1024 peak=2048 " in error
+                assert "lower_bound=2048 reason=capacity" in error
+                assert not worker._run_local_allocations and not (path / "wse_events.jsonl").exists()
+                worker.copy_from(actual, bufs[1])
+                assert actual == sentinel
+                continue
+            worker.submit(handle, args, capture_config(path)).wait(timeout=60)
+            worker.copy_from(actual, bufs[1])
+            assert actual == data
+            roots = json.loads((path / "wse_sram.json").read_bytes())["intermediates"]
+            assert {r["peak"] for r in roots} == {1024 + size}
+            if not remote:
+                a, b, c, d = (roots[i]["offset"] for i in order)
+                assert a == c and b == d and a != b
+                cal = json.loads((path / "calendar.json").read_bytes())
+                assert cal["waits"] == [[], [0], [1], [2], [3]]
+                continue
+            tmp, a, b = (roots[i] for i in order)
+            assert tmp["landing"] == (size == 512)
+            assert tmp["offset"] != a["offset"] == b["offset"]
+            _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
+            _check_reclaim(events, 2, 3)
+        memory.free_local(bufs)
 
 
 @pytest.mark.parametrize("wide, peak", [(False, 1536), (True, 2560)])

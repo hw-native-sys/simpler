@@ -453,15 +453,30 @@ A copy kernel reads its source until it consumes its DMA tickets. Block exit
 covers all of them. The next row on that Core may reuse the source after all
 other readers finish. A Ready wait on the destination alone cannot prove this.
 
+For a fixed calendar, WSE tries greedy placement and searches for a smaller
+peak. Above eight live roots, the search moves only the eight with the highest
+end addresses. The Host also compares a greedy layout based on Task completion
+in that case. The payload peak excludes counters. The Worker still reserves
+the configured pool.
+
 Under pressure the Host tries placing equal-sized buffers in first-use order.
-If the pool still overflows, the Host can rebuild the calendar once.
-It orders Tasks confined to the affected Core by submission. A single-Block
+If the pool still overflows or local readers could overlap the next round,
+the Host can rebuild the calendar once. It checks rounds even with spare space.
+It orders Tasks confined to the affected Core by submission. This can place a
+reader before a local Task that the next remote writer waits for. The Host
+must still prove that every reader finishes before that writer starts. A single-Block
 Task sharing a barrier with other Tasks on this Device can follow a local
 predecessor only if the Group permits that order. The Host skips any such
 edge that would reverse a barrier dependency. Cross-Device Groups do not
 participate. The Host rechecks lifetimes and rounds without adding Device waits.
 
 If no safe layout fits or the calendar contains a cycle, preparation fails.
+On refusal, `peak` reports the smallest payload found on that calendar.
+`lower_bound` sums distinct root sizes at the busiest Block event, excluding
+padding between roots. If the bound exceeds capacity, the reason is
+`capacity`. Otherwise `no-fitting-layout` means the planner found no fit
+and the bound cannot establish a capacity shortfall.
+
 On any execution failure,
 the runtime wakes DMA waiters and stops new submissions. The engine drains
 accepted requests before the graph releases storage.

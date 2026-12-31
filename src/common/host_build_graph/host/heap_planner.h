@@ -31,6 +31,12 @@ struct HeapBuffer {
     std::vector<int32_t> users;
 };
 
+// Both strategies use the same completion lifetimes and add no dependencies.
+// Conflict search tries to reduce the peak by moving up to eight live buffers,
+// starting with the highest end addresses. A tight check budget skips the search.
+enum class HeapPlacementStrategy : uint8_t { GREEDY, CONFLICT_SEARCH };
+inline constexpr uint32_t kHeapConflictSearchWidth = 8;
+
 struct HeapPlanOptions {
     // The raw fallback's required span includes the caller's device alignment.
     static HeapPlanOptions for_bind(uint64_t raw_required_bytes, uint64_t device_capacity);
@@ -41,6 +47,7 @@ struct HeapPlanOptions {
     // Exceeding either bound falls back cleanly to the original bump layout.
     uint64_t max_host_bytes{kDefaultHeapPlannerMaxHostBytes};
     uint64_t max_conflict_checks{kDefaultHeapPlannerMaxConflictChecks};
+    HeapPlacementStrategy strategy{HeapPlacementStrategy::GREEDY};
 };
 
 struct HeapPlanStats {
@@ -71,7 +78,8 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
     const std::vector<uint8_t> &ed_flags, uint64_t &peak_out,
-    uint64_t max_conflict_checks = kDefaultHeapPlannerMaxConflictChecks, bool respect_early_dispatch = true
+    uint64_t max_conflict_checks = kDefaultHeapPlannerMaxConflictChecks, bool respect_early_dispatch = true,
+    HeapPlacementStrategy strategy = HeapPlacementStrategy::GREEDY
 );
 
 // Perform exact pure-DAG tensor-heap lifetime analysis and physical offset reuse on a
