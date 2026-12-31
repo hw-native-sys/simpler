@@ -100,7 +100,7 @@ def _usage(ranges, capacity, reserve):
 
 
 def audit_reuse(values, calendar):
-    """Prove each overlapping reuse follows every prior user in the completion DAG."""
+    """Prove each new access follows every old Block via Task completion or local execution order."""
     ancestors = []
     for task, waits in enumerate(calendar["waits"]):
         parents = set(waits)
@@ -109,26 +109,40 @@ def audit_reuse(values, calendar):
             parents.update(ancestors[parent])
         ancestors.append(parents)
 
+    # A Core retires Blocks in row order. Neither ticks nor Tensor Ready imply remote completion.
+    positions = {}
+    for core, rows in enumerate(calendar["cores"]):
+        for index, row in enumerate(rows):
+            key = row["task"], row["block"]
+            assert key not in positions
+            positions[key] = core, index
+
     # Both QR slices retain the root base, including the scale view at byte 10240.
     accesses = {v["address"]: set() for v in values}
     for task in calendar["bindings"]:
-        for block in task["blocks"]:
+        for rank, block in enumerate(task["blocks"]):
             for view in block["views"]:
                 if view["base"] in accesses:
-                    accesses[view["base"]].add(task["task"])
+                    core, index = positions[task["task"], rank]
+                    assert core == block["core"]
+                    accesses[view["base"]].add((task["task"], core, index))
 
     slots = {}
     for v in sorted(values, key=lambda item: item["first_task"]):
         first, last = v["first_task"], v["last_task"]
         remaining = accesses[v["address"]]
-        users = {task for task in remaining if first <= task <= last}
-        assert first < last and {first, last} <= users, (v, users)
+        users = {access for access in remaining if first <= access[0] <= last}
+        assert first < last and {first, last} <= {task for task, _, _ in users}, (v, users)
         remaining.difference_update(users)
         prior = slots.setdefault(v["core"], [])
         for other, readers in prior:
             if other["offset"] < v["offset"] + v["reserved"] and v["offset"] < other["offset"] + other["reserved"]:
-                missing = readers - ancestors[first]
-                assert not missing, f"Core {v['core']} task {first} reuses SRAM before tasks {sorted(missing)} complete"
+                for task, core, index in users:
+                    for old, source, previous in readers:
+                        assert old in ancestors[task] or (source == core and previous < index), (
+                            f"Task {task} on Core {core} row {index} reuses SRAM on Core {v['core']} "
+                            f"before task {old} on Core {source} row {previous} completes"
+                        )
         prior.append((v, users))
     assert not any(accesses.values()), "receiver access outside its recorded lifetime"
 
