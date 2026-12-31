@@ -57,9 +57,7 @@ jobs:
     env:
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: ${{ inputs.scheduler_timeout_ms }}
-      # Simulation devices are virtual, so the only cost of running one is host
-      # CPU and concurrency is bounded by the machine. The self-hosted pool has
-      # hundreds of threads; the 4-vCPU hosted runner Daily uses does not.
+      # Limit concurrency on hosted macOS runners with fewer CPU threads.
       ST_MAX_PARALLEL: ${{ inputs.setup_variant == 'github' && '1' || '16' }}
     steps:
       - name: Checkout target
