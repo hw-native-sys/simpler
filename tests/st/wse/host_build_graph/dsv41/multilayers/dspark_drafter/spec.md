@@ -57,7 +57,7 @@ All allocations remain live through the final wait and validation.
 The Host checks every layer's Gate selection against the preloaded
 unweighted remote returns. A failure rejects the whole result. The
 standalone case also reads the three windows, layer outputs and Draft
-head h and z. Only the attention test requests the SWA intermediates.
+head h and z. The attention test and `test_three_layers` request the SWA intermediates.
 
 ## Accuracy and isolation
 
@@ -80,9 +80,13 @@ To isolate the effect of WO-B, keep n=8, Anchor 29 and seed 41095 fixed.
 Construct F by rounding the [8,15360] standard normal sample from NumPy's
 default RNG with seed 979 to BF16. Run `inputs.fixture(29, f, 8, seed=41095,
 wo_exponent=118)`, then repeat with `wo_exponent=120`. Compare each run to
-its own CPU recurrence. The higher-gain input is an open precision issue.
-It exceeds the 1% score limit and is tracked separately from the full
-decode fixture, which obtains F and the Anchor from Target.
+its own CPU recurrence. The Draft deployment selects the compensated WO
+variant: WO-A and the 64-rank WO-B reduction both use TwoSum to preserve
+low bits that plain FP32 accumulation would drop. This improves agreement
+with the FP64 reference at downstream MX32 boundaries but does not
+guarantee agreement. `test_three_layers` runs the `n=8` 118 control and
+the 120 high-gain case in one deployment; the measured worst score-row
+relative L2 is below 0.07%, with PAD zero.
 
 For a local check, record the seven valid SWA outputs, WO outputs and
 residuals after the final wait. Feed the captured SWA results through

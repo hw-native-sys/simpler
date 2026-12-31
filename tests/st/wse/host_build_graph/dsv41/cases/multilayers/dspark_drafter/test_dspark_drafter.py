@@ -191,6 +191,61 @@ def _check_rejections(worker, prepared):
             worker.submit(entry, bad, CallConfig()).wait(timeout=300)
 
 
+def _stage_metrics(actual, expected):
+    """Per-row error metrics for a resident stage tensor."""
+    actual = np.asarray(actual)
+    expected = np.asarray(expected)
+    if actual.shape != expected.shape:
+        return dict(shape=list(actual.shape), expected_shape=list(expected.shape), finite=False)
+    finite = bool(np.isfinite(actual).all())
+    if not finite:
+        return dict(shape=list(actual.shape), finite=False)
+    if len(actual) == 0:
+        return dict(shape=list(actual.shape), finite=True, nrms=[], max_abs=[])
+    error = (actual.astype(np.float64) - expected.astype(np.float64)).reshape(len(actual), -1)
+    reference = expected.astype(np.float64).reshape(len(expected), -1)
+    lengths = np.linalg.norm(reference, axis=1)
+    norms = np.linalg.norm(error, axis=1)
+    nrms = norms / np.where(lengths > 0, lengths, 1.0)
+    return dict(
+        shape=list(actual.shape),
+        finite=True,
+        nrms=nrms.tolist(),
+        max_abs=np.max(np.abs(error), axis=1).tolist(),
+    )
+
+
+def _write_stage_diagnostics(actual, expected, weights, n, path):
+    """Persist enough stage data to locate the first high-gain divergence."""
+    report = dict(
+        n=n,
+        c_exact=bool(np.array_equal(actual["c"], expected["c"])),
+        h=_stage_metrics(actual["h"], expected["h"]),
+        z=_stage_metrics(actual["z"], expected["z"]),
+        logits=_stage_metrics(actual["logits"], expected["logits"]),
+        layers=[],
+    )
+    for index, (record, ref) in enumerate(zip(actual["layers"], expected["layers"], strict=True)):
+        slots = weights["layers"][index]["attention"]["slots"]
+        keep = np.ones(256, bool)
+        keep[slots[16:]] = False
+        keys = ("swa", "wo", "attention_coeff", "post_z", "xffn", "ffn_coeff", "x", "pre_mix", "weights")
+        if "local" in record and "local" in ref:
+            keys += ("local", "shared")
+        stages = {key: _stage_metrics(record[key], ref[key]) for key in keys}
+        report["layers"].append(
+            dict(
+                layer=index,
+                choices_exact=bool(np.array_equal(record["choices"], ref["choices"])),
+                history_exact=bool(np.array_equal(record["history"], ref["history"][slots[: 8 + n]])),
+                window_exact=bool(np.array_equal(record["window"][keep], ref["history"][keep])),
+                stages=stages,
+            )
+        )
+    path.write_text(json.dumps(report, allow_nan=False) + "\n")
+    return report
+
+
 def _check(actual, expected, weights, n, worker, device, folder):
     assert len(actual["application_bytes"]) == 120
     assert max(actual["application_bytes"].values()) <= worker.device_memory().get_base_addr(coreid=0).nbytes
@@ -249,6 +304,8 @@ def test_three_layers(capture, draft_worker, st_device_ids, tmp_path):
             capture.output_prefix = str(folder)
             with single_run(worker):
                 actual = program.run(request, block, weights, config=capture, diagnostics=True)
+            if n == 8:
+                _write_stage_diagnostics(actual, expected, weights, 8, folder / "high_gain_diagnostics.json")
             _check(actual, expected, weights, n, worker, st_device_ids[0], folder)
             if n == 4:
                 middle = weights["layers"][1]["attention"]
@@ -263,6 +320,16 @@ def test_three_layers(capture, draft_worker, st_device_ids, tmp_path):
                 for before, after in zip(actual["layers"], restored["layers"], strict=True):
                     np.testing.assert_array_equal(before["window"], after["window"])
                     np.testing.assert_array_equal(after["history_counters"], np.full((40, 2), 2048))
+        high_weights, high_expected = inputs.fixture(29, f, 8, seed=41095, wo_exponent=120)
+        high_block = program.prepare(29, f, 8)
+        high_folder = tmp_path / "high-gain-120"
+        capture.output_prefix = str(high_folder)
+        with single_run(worker):
+            high_actual = program.run(request, high_block, high_weights, config=capture, diagnostics=True)
+        _write_stage_diagnostics(
+            high_actual, high_expected, high_weights, 8, high_folder / "high_gain_diagnostics.json"
+        )
+        _check(high_actual, high_expected, high_weights, 8, worker, st_device_ids[0], high_folder)
         compile_entry.assert_called_once()
         register.assert_called_once()
     assert not worker._fixed_allocations

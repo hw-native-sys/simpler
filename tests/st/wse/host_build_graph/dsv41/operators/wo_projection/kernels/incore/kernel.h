@@ -315,14 +315,32 @@ static void wo_entry(int64_t *args) {
                 auto *base = projection < 64 ? ws + layout::Rows + r * 2048 : bytes(args[3 + r / 16]) + (r % 16) * 2048;
                 return reinterpret_cast<float *>(base) + half;
             };
-            Sum total;
+            Sum total, correction;
             Memory first(rows(0));
             pto::TLOAD(total, first);
+            if constexpr (Compensated) pto::TEXPANDS(correction, 0.0f);
             for (unsigned r = 1; r < 64; ++r) {
                 Sum next;
                 Memory value(rows(r));
                 pto::TLOAD(next, value);
-                pto::TADD(total, total, next);
+                if constexpr (Compensated) {
+                    Sum result, panel_hi, sum_hi, sum_lo, panel_lo, error;
+                    pto::TADD(result, total, next);
+                    pto::TSUB(panel_hi, result, total);
+                    pto::TSUB(sum_hi, result, panel_hi);
+                    pto::TSUB(sum_lo, total, sum_hi);
+                    pto::TSUB(panel_lo, next, panel_hi);
+                    pto::TADD(error, sum_lo, panel_lo);
+                    pto::TADD(correction, correction, error);
+                    total = result;
+                } else {
+                    pto::TADD(total, total, next);
+                }
+            }
+            if constexpr (Compensated) {
+                Sum combined;
+                pto::TADD(combined, total, correction);
+                total = combined;
             }
             pto::VecTileM32<__bf16, 32, 32, 8, 32> rounded;
             pto::TCVT(rounded, total);

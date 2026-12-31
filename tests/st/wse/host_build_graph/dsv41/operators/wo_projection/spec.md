@@ -35,7 +35,9 @@ uses TwoSum and adds the correction before rounding to BF16.
 The caller binds the chosen variant. MX32 quantization feeds WO-B
 through shared tile registers. After the partial-store barrier, PE 0
 distributes each row in 256-byte pieces to the 80 owners. The receiving
-PE pair sums ranks 0 through 63 in FP32 and rounds once to BF16.
+PE pair sums ranks 0 through 63 in FP32 and rounds once to BF16. The
+compensated variant uses TwoSum across those ordered partials before the
+final BF16 rounding; the standard variant keeps direct FP32 order.
 The result must remain live through the HC read. In the backbone,
 the WO reduction owners rotate within columns 10 through 29, while HC
 remains on columns 0 through 19. The attention output is U8[1024] there

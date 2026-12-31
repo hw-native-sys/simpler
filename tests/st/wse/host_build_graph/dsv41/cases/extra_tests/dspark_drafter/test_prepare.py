@@ -52,7 +52,7 @@ def test_draft_failure_isolation(monkeypatch, tmp_path, failure):
     context.__exit__ = Mock(return_value=False)
     columns = SimpleNamespace(layout=[], signature=[], args=object(), used={})
     monkeypatch.setattr(draft, "SramBinding", lambda w: context)
-    monkeypatch.setattr(draft, "_bind", lambda *_: (columns, (), (), {}))
+    monkeypatch.setattr(draft, "_bind", lambda *_, **__: (columns, (), (), {}))
     monkeypatch.setattr(draft, "build", Mock(return_value=[]))
     monkeypatch.setattr(draft, "_compile", Mock(return_value=object()))
     if failure == "close":

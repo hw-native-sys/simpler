@@ -73,7 +73,7 @@ def wo_hc_children(*, build_dir, compensated_wo_a=True, compiled=None):
     from ..wo_input import program as pack  # noqa: PLC0415
     from ..wo_projection import program as wo  # noqa: PLC0415
 
-    # Slot 101 binds either WO-A variant for the lifetime of this graph.
+    # Slot 101 binds either WO variant for the lifetime of this graph.
     root = Path(build_dir)
     return [
         (26, pack.build_field_core(build_dir=root / "pack")),
