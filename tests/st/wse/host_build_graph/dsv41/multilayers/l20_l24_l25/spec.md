@@ -46,10 +46,10 @@ including sender-only Blocks.
 
 | Layer | Tasks | Default blocks | Remapped blocks | Producer and consumer |
 | ----- | ----: | -------------: | --------------: | --------------------- |
-| L20 | 23 | 1952 | 2012 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
-| L24 | 21 | 1864 | 1916 | K138 rescores the L20 candidates, K134 reads the new selection |
-| L25 | 17 | 1480 | 1528 | K134 uses the accepted L24 selection and L20 pool |
-| Full chain | 61 | 5296 | 5456 | One Host submission, one Device dispatch and one final wait |
+| L20 | 23 | 1952 | 2010 | K60 and K132 update the caches, K138 publishes selections and candidate replicas, K134 reads selected records |
+| L24 | 21 | 1864 | 1912 | K138 rescores the L20 candidates, K134 reads the new selection |
+| L25 | 17 | 1480 | 1526 | K134 uses the accepted L24 selection and L20 pool |
+| Full chain | 61 | 5296 | 5448 | One Host submission, one Device dispatch and one final wait |
 
 | Producer and data | Producer device layout | Consumer and access method |
 | ----------------- | ---------------------- | -------------------------- |
@@ -75,8 +75,8 @@ x and pre-mix only after the preceding Combine barrier.
 
 The single L20 activation case uses the same call sequence through its
 first Combine, with 8 history positions and 1,919 tensors. The three-layer
-remap test swaps Cores 0 and 119 in the WO and Gate placements and
-permutes the expert owners while keeping HC on its original Cores.
+remap test swaps Cores 0 and 119 for Gate, then permutes that mapping
+for WO by layer. FFN owners also move. HC retains its original Cores.
 That placement has 2,471 tensors. WO attention uses 1,024 bytes per
 layer and rank on that path. The default placement keeps BF16[8,64].
 
