@@ -102,7 +102,6 @@ struct CalendarRangeHeader {
     uint32_t has_deferred_tasks{0};
     uint32_t lanes_offset{0};
     uint32_t boundary_count{0};
-    uint32_t boundary_arrivals_offset{0};
     uint32_t boundary_graphs_offset{0};  // One entry per boundary: 1-based Graph invocation, or 0.
     uint32_t graph_order_offset{0};      // Graph invocation ranks in phase execution order.
     uint32_t source_bytes{0};
@@ -262,6 +261,17 @@ inline uint32_t calendar_window_length(const CalendarExecutionRow &row) {
 #endif
     if (!percounter_window_row(row)) return 0;
     return 1 + ((row.mix_delta >> CALENDAR_WINDOW_SHIFT) & CALENDAR_WINDOW_MASK);
+}
+
+// Only private preparation may pass a MIX release. A new input protocol
+// must not publish a signal or an SSBUF arrival before the previous acquire.
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr bool calendar_can_delay_mix_wait(uint16_t flags, uint16_t waits) {
+    constexpr uint16_t input =
+        CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE;
+    return (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) && !(flags & input) && !waits;
 }
 
 #if !defined(__CCE_AICORE__)

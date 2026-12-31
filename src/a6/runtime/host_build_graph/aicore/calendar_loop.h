@@ -26,7 +26,7 @@ percounter_calendar_table(const __gm__ uint8_t *image, uint64_t bytes, uint32_t 
 inline constexpr uint32_t CALENDAR_EXIT_POLL_INTERVAL = 256;
 
 template <typename Ready>
-inline __aicore__ bool percounter_calendar_wait(const LaneConfig &cfg, Ready ready, const uint32_t &retry_cycles = 0) {
+inline __aicore__ bool percounter_calendar_wait(const LaneConfig &cfg, Ready ready) {
     uint32_t pending = 0;
     while (!ready()) {
         ++pending;
@@ -37,15 +37,8 @@ inline __aicore__ bool percounter_calendar_wait(const LaneConfig &cfg, Ready rea
             }
             return false;
         }
-#if defined(__CCE_AICORE__)
-        if (retry_cycles != 0 && pending > 2) {
-            const uint64_t retry_start = get_sys_cnt_aicore();
-            while (get_sys_cnt_aicore() - retry_start < retry_cycles) {}
-        }
-#endif
         SPIN_WAIT_HINT();
     }
-    (void)retry_cycles;
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) cfg.scalar->poll_loops += pending;
     }
@@ -101,7 +94,8 @@ inline __aicore__ bool percounter_calendar_wait_exit(
 
 inline __aicore__ bool percounter_calendar_enter(
     const LaneConfig &cfg, const __gm__ CalendarLocalJoin *join, const __gm__ CalendarWait *waits, uint32_t wait_count,
-    uint32_t row_ordinal, uint32_t leader_flags, uint32_t compact_join, uint64_t entry, bool &inputs_ordered
+    uint32_t sequence_base, uint32_t row_ordinal, uint32_t leader_flags, uint32_t compact_join, uint64_t entry,
+    bool &inputs_ordered
 ) {
     const auto record_inputs_ready = [&]() __aicore__ {
         percounter_record_task_event(
@@ -135,7 +129,8 @@ inline __aicore__ bool percounter_calendar_enter(
     // satisfies an observer still polling an older arrival or release.
     const uint32_t lead = leader_flags & CALENDAR_JOIN_LANE_MASK;
     if (lead != lane) {
-        const uint32_t release = (compact_join ? compact_join >> CALENDAR_JOIN_PAYLOAD_SHIFT : join->arrive[lead]);
+        const uint32_t release =
+            sequence_base + (compact_join ? compact_join >> CALENDAR_JOIN_PAYLOAD_SHIFT : join->arrive[lead]);
         const uint64_t begin = percounter_l2_clock();
         if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
                 return percounter_ssbuf_load_field(&signal->release[lead]) >= release;
@@ -147,12 +142,12 @@ inline __aicore__ bool percounter_calendar_enter(
         );
         return true;
     }
-    const uint32_t release = (compact_join ? row_ordinal : join->arrive[lane]);
+    const uint32_t release = sequence_base + (compact_join ? row_ordinal : join->arrive[lane]);
     const auto wait_local = [&]() __aicore__ {
         if ((leader_flags & CALENDAR_JOIN_RELEASE_ONLY) != 0) return true;
         const uint32_t ordinal = compact_join ? (compact_join >> CALENDAR_JOIN_PAYLOAD_SHIFT) : join->arrive[peer];
         if (ordinal == 0) return true;
-        const uint32_t token = ordinal;
+        const uint32_t token = sequence_base + ordinal;
         const uint64_t begin = percounter_l2_begin(cfg);
         const bool arrived = percounter_calendar_wait(cfg, [&]() __aicore__ {
             return percounter_ssbuf_load_field(&signal->arrive[peer]) >= token;
@@ -281,18 +276,19 @@ inline __aicore__ void percounter_advance_calendar_barrier(
         );
     } else {
         percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::HardwareBarrier);
-        percounter_record_barrier_interval(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, begin);
+        percounter_record_handoff_interval(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, begin);
     }
 }
 
-inline __aicore__ bool percounter_calendar_follow(const LaneConfig &cfg, uint32_t token, bool cube) {
+inline __aicore__ bool
+percounter_calendar_follow(const LaneConfig &cfg, uint32_t token, uint32_t sequence_base, bool cube) {
     const uint32_t slot = token >> CALENDAR_RELAY_SLOT_SHIFT;
     const uint32_t position = token & ((1U << CALENDAR_RELAY_SLOT_SHIFT) - 1);
     if (slot > CALENDAR_RELAY_EXIT_SLOT || (!cube && slot != CALENDAR_RELAY_EXIT_SLOT) || !position) return false;
     const auto *progress = cube ? &cfg.ssbuf->vector_progress[slot] : &cfg.ssbuf->cube_exit;
     const uint64_t begin = percounter_l2_begin(cfg);
     if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
-            return percounter_ssbuf_load_field(progress) >= position;
+            return percounter_ssbuf_load_field(progress) >= sequence_base + position;
         }))
         return false;
     percounter_confirm_l2_wait(
@@ -301,10 +297,265 @@ inline __aicore__ bool percounter_calendar_follow(const LaneConfig &cfg, uint32_
     return true;
 }
 
+static __attribute__((noinline)) __aicore__ bool percounter_calendar_predicate(
+    const LaneConfig &cfg, const __gm__ CalendarExecutionExtra &extra, SchedulerPredicateResult &result
+) {
+    const auto evaluate = [&]() __aicore__ {
+        const auto reference = percounter_gm_read_immutable_word(&extra.predicate_address);
+        if (reference == 0) return SchedulerPredicateResult::MALFORMED;
+        return scheduler_evaluate_task_predicate(
+            reinterpret_cast<__gm__ SchedulerDispatchPredicate *>(cfg.argument_base + reference)
+        );
+    };
+    if (!extra.shared_predicate) {
+        result = evaluate();
+        return true;
+    }
+    constexpr uint64_t verdict_bits = 2;
+    constexpr uint64_t verdict_mask = (uint64_t{1} << verdict_bits) - 1;
+    static_assert(
+        static_cast<uint64_t>(SchedulerPredicateResult::PASS) == 0 &&
+        static_cast<uint64_t>(SchedulerPredicateResult::FAIL) == 1 &&
+        static_cast<uint64_t>(SchedulerPredicateResult::MALFORMED) == 2 &&
+        static_cast<uint64_t>(SchedulerPredicateResult::MALFORMED) + 1 == verdict_mask
+    );
+    static_assert(
+        ((uint64_t{AICORE_LIFECYCLE_GENERATION_MASK} + 1U) << verdict_bits) >> verdict_bits ==
+        uint64_t{AICORE_LIFECYCLE_GENERATION_MASK} + 1U
+    );
+    if (extra.task_id >= cfg.task_count || cfg.run_generation == 0 ||
+        cfg.run_generation > (UINT64_MAX >> verdict_bits)) {
+        result = SchedulerPredicateResult::MALFORMED;
+        return true;
+    }
+
+    // Each launch derives a nonzero run_generation from its START lifecycle word
+    // (wrapping across the 31-bit START range), while zeroed counter uploads start at 0.
+    // Comparing generation prefixes by inequality refreshes stale verdicts across both
+    // ordinary rebinds and captured image replays without relying on monotonicity.
+    const uint64_t claim = cfg.run_generation << verdict_bits;
+    auto *counters = reinterpret_cast<__gm__ PercounterCounter *>(
+        reinterpret_cast<__gm__ uint8_t *>(cfg.control) + cfg.control->counters_offset
+    );
+    auto &slot = counters[extra.task_id].calendar_predicate_decision;
+    uint64_t observed = percounter_gm_read(slot);
+    if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+            if ((observed & ~verdict_mask) != claim) {
+                // Elect the first ready row. Block 0 need not be the first
+                // placed row, including on a worker with more than one block.
+                const uint64_t prior = percounter_gm_compare_exchange(slot, observed, claim);
+                if (prior == observed) {
+                    observed = claim + 1 + static_cast<uint64_t>(evaluate());
+                    percounter_gm_store(slot, observed);
+                } else {
+                    observed = prior;
+                }
+            } else if (observed == claim) {
+                observed = percounter_gm_read(slot);
+            }
+            return (observed & ~verdict_mask) == claim && (observed & verdict_mask) != 0;
+        }))
+        return false;
+    const uint64_t encoded = observed & verdict_mask;
+    result = encoded >= 1 && encoded <= verdict_mask ? static_cast<SchedulerPredicateResult>(encoded - 1) :
+                                                       SchedulerPredicateResult::MALFORMED;
+    return true;
+}
+
+// Binding reads only immutable dispatch fields. Argument references are
+// relative to the current launch and are resolved only after START.
+struct CalendarBoundCall {
+    uint64_t function;
+    uint64_t reference;
+    uint64_t bind_begin;
+    uint64_t bind_end;
+};
+
+struct CalendarCallWindow {
+    CalendarBoundCall calls[CALENDAR_WINDOW_SIZE];
+    uint32_t first{0};
+    uint32_t count{0};
+    uint32_t replica{0};
+    bool startup{false};
+
+    inline __aicore__ bool contains(uint32_t index) const { return index - first < count; }
+};
+
+// Preload the dispatch lines together, then bind only the published suffix
+// of this worker's phase. Speculation never updates block IDs or emits a
+// signal. A failed lookahead leaves error reporting to the owning row.
+static __attribute__((noinline)) __aicore__ void percounter_bind_window(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarExecutionRow *rows,
+    uint32_t remaining, uint32_t first, uint32_t count, uint64_t displacement, bool startup, CalendarCallWindow &window
+) {
+    window.count = 0;
+    if (!count || count > CALENDAR_WINDOW_SIZE || count > remaining) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto &row = rows[i];
+        if ((row.flags & (CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE)) ||
+            (count > 1 && !percounter_window_row(row)) || (i + 1 < count && (row.flags & CALENDAR_EXEC_NEXT_SYNC_ALL)))
+            return;
+        const uint64_t offset = displacement + calendar_dispatch_offset(row.dispatch_and_barriers);
+        if (offset > UINT32_MAX || !percounter_calendar_table<CalendarDispatch>(image, bytes, offset, 1)) return;
+#if defined(__CCE_AICORE__)
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(image) + offset), 0);
+#endif
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        auto &call = window.calls[i];
+        call.bind_begin = percounter_l2_begin(cfg);
+        const auto offset = displacement + calendar_dispatch_offset(rows[i].dispatch_and_barriers);
+        const auto *dispatch = reinterpret_cast<const __gm__ CalendarDispatch *>(image + offset);
+        call.function = dispatch->kernel_entry;
+        call.reference = dispatch->args_address;
+        if (!call.function || !call.reference) return;
+#if defined(__CCE_AICORE__)
+        if (!i || call.function != window.calls[i - 1].function) percounter_preload_calendar_entry(call.function);
+        if (!startup) percounter_prefetch_arguments(cfg.argument_words(call.reference), dispatch->prefetch_word);
+#endif
+        call.bind_end = percounter_l2_begin(cfg);
+    }
+    window.first = first;
+    window.count = count;
+    window.startup = startup;
+}
+
+#if defined(__CCE_AICORE__)
+// The replica map is published at START. Predict a local copy for a
+// fully Host-bound lane and discard it if the physical mapping differs.
+static __attribute__((noinline)) __aicore__ void percounter_stage_launch_window(
+    const LaneConfig &cfg, const PercounterLaneBinding &binding, uint32_t worker, CalendarCallWindow &window
+) {
+    const auto *header = binding.calendar;
+    if (!header || !binding.valid_task_count || binding.profiling_level || binding.args_dump_enabled ||
+        binding.task_timing_slots || !header->barrier_count || header->graph_order_offset || header->boundary_count ||
+        header->patch_offset || header->has_deferred_tasks || header->execution_bytes != header->source_bytes ||
+        header->source_bytes > binding.calendar_bytes || worker >= header->worker_count)
+        return;
+    const auto *image = reinterpret_cast<const __gm__ uint8_t *>(header);
+    const uint32_t bytes = header->source_bytes;
+    const auto *lanes =
+        percounter_calendar_table<CalendarLane>(image, bytes, header->lanes_offset, header->worker_count);
+    const uint32_t clusters = header->worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+    if (!lanes || !clusters || header->worker_count > PLATFORM_MAX_CORES ||
+        header->worker_count != clusters * PLATFORM_CORES_PER_BLOCKDIM)
+        return;
+    const auto &lane = lanes[worker];
+    if (!(lane.flags & CALENDAR_LANE_PLAIN_CALLS) || lane.diagnostics_offset || !lane.dispatch_replica_stride ||
+        !lane.row_count || lane.row_count > CALENDAR_WINDOW_SIZE || lane.row_count != lane.business_end)
+        return;
+    const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, lane.rows_offset, lane.row_count);
+    if (!rows || calendar_window_length(*rows) != lane.row_count) return;
+    const uint32_t die = get_physical_core_id() / PLATFORM_CORE_IDS_PER_DIE;
+    const uint32_t replica = (worker % clusters) * CALENDAR_DISPATCH_REPLICAS / clusters;
+    if (die >= PLATFORM_NUM_DIES || replica / (CALENDAR_DISPATCH_REPLICAS / PLATFORM_NUM_DIES) != die) return;
+    window.replica = replica;
+    percounter_bind_window(
+        cfg, image, bytes, rows, lane.row_count, 0, lane.row_count, uint64_t{replica} * lane.dispatch_replica_stride,
+        true, window
+    );
+}
+#endif
+
+inline __aicore__ bool percounter_plain_lane(const LaneConfig &cfg, const __gm__ CalendarLane &lane) {
+    return (lane.flags & CALENDAR_LANE_PLAIN_CALLS) && !lane.diagnostics_offset && !cfg.task_timing_slots &&
+           !cfg.args_dump_enabled && !cfg.pmu_reg_base && !cfg.profile;
+}
+
+// Recorded-window capture reads the fixed-size L2 records directly. The
+// standalone exporter accepts a larger stride when the entire lane fits.
+inline __aicore__ bool percounter_can_write_window_l2(const LaneConfig &cfg, uint32_t rows) {
+    if constexpr (!TaskProfileCompilation<>::enabled) return false;
+    return cfg.profile_level == 2 && cfg.profile_buffer && cfg.task_events && cfg.task_records &&
+           cfg.profile_task_count && *cfg.profile_task_count == 0 &&
+           !SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW) &&
+           uint64_t{rows} * sizeof(PercounterWindowTiming) <=
+               uint64_t{cfg.profile_buffer->task_capacity} * sizeof(PercounterL2TaskTiming) &&
+           cfg.task_event_count + 12ULL * rows + 8 <= cfg.task_event_capacity;
+}
+
+struct CalendarSyncState {
+    bool issued{false};
+    uint32_t received{0};
+    uint32_t graphs_entered{0};
+    uint32_t graphs_visible{0};
+    bool prepare_aborted{false};
+    uint64_t boundary_credit{0};
+    __gm__ PercounterGraphPrepare *prepare{nullptr};
+};
+
+inline __aicore__ bool
+percounter_calendar_wait_graph_ready(const LaneConfig &cfg, uint32_t target_step, CalendarSyncState &boundaries) {
+    if (target_step <= boundaries.graphs_visible) return true;
+    auto *ready = &boundaries.prepare->cluster_ready[cfg.cluster_index].state;
+    const uint64_t required = uint64_t{target_step} << PERCOUNTER_GRAPH_READY_STEP_SHIFT;
+    uint64_t observed = percounter_gm_read(*ready);
+    if (__builtin_expect(observed < required, false)) {
+        if ((observed & PERCOUNTER_GRAPH_READY_FAILED) != 0) return false;
+        if constexpr (task_profile_compiled) {
+            if (cfg.task_events != nullptr && cfg.control->test_hold_ready_step == target_step &&
+                percounter_gm_read(boundaries.prepare->test_hold_waiter_observed) == 0)
+                percounter_gm_store<false>(boundaries.prepare->test_hold_waiter_observed, uint64_t{1});
+        }
+        // Abort preserves the published prefix. Every lane must still join its HWTS barriers.
+        if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+                observed = percounter_gm_read(*ready);
+                return observed >= required || (observed & PERCOUNTER_GRAPH_READY_FAILED) != 0;
+            })) {
+            // The lifecycle EXIT read can follow a stale GM sample of the final prefix.
+            percounter_memory_barrier();
+            observed = percounter_gm_read(*ready);
+        }
+        if (observed < required) return false;
+    }
+    // A published prefix includes lane rows, dispatch replicas, waits and argument copies.
+    percounter_observe_data_cache(ready);
+    boundaries.graphs_visible = static_cast<uint32_t>(observed >> PERCOUNTER_GRAPH_READY_STEP_SHIFT);
+    return true;
+}
+
+inline __aicore__ void percounter_issue_boundary(const LaneConfig &cfg, CalendarSyncState &state, uint32_t boundary) {
+    percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+    state.issued = true;
+    if (state.boundary_credit) percounter_soc_sram_increment(state.boundary_credit);
+    percounter_record_task_event(
+        cfg, PercounterTaskEventKind::SyncAllIssued, boundary, percounter_task_event_clock(cfg)
+    );
+}
+
+// Every lane, including idle lanes, participates in each phase boundary.
+// The exit lane settles the phase's HSCB targets before issuing the MIX barrier.
+static __attribute__((noinline)) __aicore__ bool percounter_calendar_boundary(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRangeHeader &header,
+    const __gm__ CalendarExecutionRow &row, CalendarSyncState &boundaries
+) {
+    const uint32_t boundary = ++boundaries.received;
+    ProfileScope scope(cfg.scalar, ProfilePhase::BoundarySync, boundary);
+    if (!boundaries.prepare || boundary > header.boundary_count || row.mix_delta != boundary ||
+        !percounter_calendar_wait_exit(cfg, image, bytes, row.dispatch_and_barriers, row.wait_count, boundary))
+        return false;
+    if (calendar_row_is_graph_entry_sync(row.flags)) {
+        if (++boundaries.graphs_entered > cfg.control->graph_invocation_count) return false;
+        if (!percounter_calendar_wait_graph_ready(cfg, boundaries.graphs_entered, boundaries)) {
+            boundaries.prepare_aborted = true;
+            return false;
+        }
+    }
+    if (!boundaries.issued) percounter_issue_boundary(cfg, boundaries, boundary);
+    boundaries.issued = false;
+    percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+    percounter_memory_barrier();
+    percounter_record_task_event(
+        cfg, PercounterTaskEventKind::SyncAllReceived, boundary, percounter_task_event_clock(cfg)
+    );
+    return true;
+}
+
 inline __aicore__ bool percounter_calendar_execute_lane(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarLane &lane,
-    bool has_barriers
+    const __gm__ CalendarRangeHeader &header, CalendarSyncState &boundaries, CalendarCallWindow &window
 ) {
+    const bool has_barriers = header.barrier_count != 0;
     const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, lane.rows_offset, lane.row_count);
     const auto *diagnostics =
         lane.diagnostics_offset ?
@@ -316,18 +567,42 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         return false;
 
     const bool cube = cfg.cluster_lane == 0;
+    const bool prepare = percounter_plain_lane(cfg, lane) && (!cfg.profile_level || cfg.window_records);
+    if (!prepare || window.replica != cfg.dispatch_replica) window.count = 0;
+    const auto stage = [&](uint32_t index, uint32_t count) __aicore__ {
+        if (!window.contains(index))
+            percounter_bind_window(
+                cfg, image, bytes, rows + index, lane.row_count - index, index, count, displacement, false, window
+            );
+    };
     bool preissued = false;
+    bool block_prepared = false;
+    uint32_t phase_begin = 0;
+    uint32_t sequence_base = 0;
     for (uint32_t i = 0; i < lane.row_count; ++i) {
         const uint64_t row_begin = percounter_task_event_clock(cfg);
         const auto &row = rows[i];
         const uint16_t flags = row.flags;
+        if (calendar_row_is_sync_all(flags)) {
+            if (!percounter_calendar_boundary(cfg, image, bytes, header, row, boundaries)) return false;
+            sequence_base = uint32_t{row.block_index} | (uint32_t{row.block_count} << 16);
+            phase_begin = i + 1;
+            continue;
+        }
+        const uint32_t row_ordinal = i - phase_begin + 1;
+        const uint32_t sequence = sequence_base + row_ordinal;
         const uint32_t tagged = row.dispatch_and_barriers;
-        constexpr uint16_t hwts = CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_COMPLETION_BARRIER |
-                                  CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+        constexpr uint16_t hwts =
+            CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_COMPLETION_BARRIER | CALENDAR_EXEC_INPUT_FOLLOWER;
         const uint32_t entry_tag = tagged & CALENDAR_BARRIER_TAG_MASK;
         const uint32_t exit_tag = (tagged >> CALENDAR_BARRIER_EXIT_SHIFT) & CALENDAR_BARRIER_TAG_MASK;
-        if ((flags & (CALENDAR_EXEC_PREDICATE | CALENDAR_EXEC_WINDOW | CALENDAR_EXEC_NEXT_SYNC_ALL)) ||
-            calendar_row_is_sync_all(flags) || (!has_barriers && (flags & hwts)) ||
+        if ((!has_barriers && (flags & hwts)) ||
+            (!has_barriers && !boundaries.prepare && (flags & CALENDAR_EXEC_BARRIER_ONLY_COMPLETION)) ||
+            ((flags & CALENDAR_EXEC_WINDOW) &&
+             (row.wait_count ||
+              (flags & (CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE)) ||
+              calendar_window_length(row) > CALENDAR_WINDOW_SIZE ||
+              calendar_window_length(row) > lane.row_count - i)) ||
             ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) != (entry_tag != 0) ||
             ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0) != (exit_tag != 0))
             return false;
@@ -348,6 +623,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         const uint64_t entry = percounter_order_entry(dispatch->profile_task_id, row.block_index, row.block_count);
 
         const bool control = (flags & CALENDAR_EXEC_CONTROL) != 0;
+        const bool predicated = (flags & CALENDAR_EXEC_PREDICATE) != 0;
         auto *row_event = percounter_record_task_event(
             cfg, PercounterTaskEventKind::RowBegin, entry, profile_compiled ? row_begin : 0
         );
@@ -359,17 +635,45 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                 cfg.profile_completion_event = 0;
             }
         }
+        auto *timing = cfg.window_records ? cfg.window_records + *cfg.profile_task_count : nullptr;
+        if (timing) {
+            timing->bind_begin = 0;
+            timing->wait_begin = 0;
+        }
+        if (prepare && percounter_window_row(row) && (has_barriers || calendar_window_length(row) > 1))
+            stage(i, calendar_window_length(row));
+        const bool staged = window.contains(i);
         CalendarKernelCall call{};
-        if (!control && !percounter_prepare_kernel_call(
-                            cfg, *dispatch, extra, row.block_index, row.block_count, flags, entry, call
-                        ))
-            return false;
+        const auto bind_call = [&]() __aicore__ {
+            if (staged) {
+                const auto &bound = window.calls[i - window.first];
+                call.kernel = reinterpret_cast<PercounterKernelFunc>(bound.function);
+                call.arguments = reinterpret_cast<__gm__ int64_t *>(cfg.argument_words(bound.reference));
+#if defined(__CCE_AICORE__)
+                if (window.startup)
+                    percounter_prefetch_arguments(cfg.argument_words(bound.reference), dispatch->prefetch_word);
+#endif
+                if (timing) {
+                    timing->bind_begin = bound.bind_begin;
+                    timing->bind_end = bound.bind_end;
+                }
+            } else {
+                const auto begin = percounter_l2_begin(cfg);
+                if (!percounter_prepare_kernel_call(cfg, *dispatch, extra, flags, entry, call)) return false;
+                percounter_record_handoff_interval(cfg, PercounterTaskEventKind::HandoffLoadBinding, entry, begin);
+            }
+            if (!block_prepared) percounter_set_local_block(cfg, row.block_index, row.block_count);
+            block_prepared = false;
+            return true;
+        };
+        if (!control && !predicated && !bind_call()) return false;
 
         // A partial wave can mark a relay or a collective return on an
         // otherwise empty join. Compact joins use the same bits for ordinals.
         const uint32_t raw = row.mix_delta;
         const uint32_t actions = (flags & CALENDAR_ROW_AUX) ? raw & CALENDAR_ROW_ACTIONS : 0;
-        const uint32_t delta = (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) ? 0 : raw & ~actions;
+        const uint32_t payload = (flags & CALENDAR_EXEC_WINDOW) ? raw & UINT16_MAX : raw & ~actions;
+        const uint32_t delta = (flags & CALENDAR_EXEC_ZERO_MIX_DELTA) ? 0 : payload;
         const bool follower = (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
         const bool joined = delta && !follower;
         const uint32_t compact = joined && (delta & CALENDAR_JOIN_TAG) ? delta : 0;
@@ -384,33 +688,52 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             if ((leader & CALENDAR_JOIN_LANE_MASK) >= PLATFORM_CORES_PER_BLOCKDIM) return false;
             const uint32_t local = cfg.cluster_lane;
             if (!(leader & CALENDAR_JOIN_RELEASE_ONLY) && (leader & CALENDAR_JOIN_LANE_MASK) != local)
-                percounter_ssbuf_store_release(&cfg.ssbuf->mix.arrive[local], compact ? i + 1 : join->arrive[local]);
+                percounter_ssbuf_store_release(
+                    &cfg.ssbuf->mix.arrive[local], sequence_base + (compact ? row_ordinal : join->arrive[local])
+                );
         }
         if (entry_tag) {
             const bool prefix = (tagged & CALENDAR_MIX_PREFIX) != 0;
             if (prefix) {
                 percounter_advance_calendar_barrier(
-                    cfg, percounter_calendar_prefix(tagged, cube), CALENDAR_RELAY_PREFIX_SLOT, i + 1, actions, entry,
+                    cfg, percounter_calendar_prefix(tagged, cube), CALENDAR_RELAY_PREFIX_SLOT, sequence, actions, entry,
                     preissued, false
                 );
             }
             percounter_advance_calendar_barrier(
-                cfg, calendar_decode_barrier(entry_tag, cube, true), CALENDAR_RELAY_ENTRY_SLOT, i + 1, actions, entry,
-                preissued && !prefix, !prefix && !control && !joined && !follower && !wait_count
+                cfg, calendar_decode_barrier(entry_tag, cube, true), CALENDAR_RELAY_ENTRY_SLOT, sequence, actions,
+                entry, preissued && !prefix, !prefix && !control && !joined && !follower && !wait_count
             );
             preissued = false;
         }
         bool inputs_ordered = false;
         if (follower) {
-            if (wait_count || !percounter_calendar_follow(cfg, delta, cube)) return false;
+            if (wait_count || !percounter_calendar_follow(cfg, delta, sequence_base, cube)) return false;
         } else if ((joined || wait_count) &&
                    !percounter_calendar_enter(
-                       cfg, join, waits, wait_count, i + 1, leader, compact, entry, inputs_ordered
+                       cfg, join, waits, wait_count, sequence_base, row_ordinal, leader, compact, entry, inputs_ordered
                    )) {
             return false;
         }
         if (row_event != nullptr) row_event->detail = get_sys_cnt_aicore();
 
+        bool skip = control;
+        if (predicated) {
+            SchedulerPredicateResult verdict{};
+            if (!control && !percounter_calendar_predicate(cfg, *extra, verdict)) return false;
+            if (control || verdict == SchedulerPredicateResult::MALFORMED) {
+                percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra->task_id);
+                return false;
+            }
+            skip = verdict == SchedulerPredicateResult::FAIL;
+            if (!skip && !bind_call()) return false;
+            inputs_ordered = false;
+        }
+        const bool capture = cfg.args_dump_enabled && !control;
+        if (capture && !calendar_args_dump_boundary(cfg, extra->task_id, ArgsDumpStage::BEFORE_DISPATCH)) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra->task_id);
+            return false;
+        }
         __gm__ CalendarTiming *sample = nullptr;
         if (diagnostics && diagnostics[i].sample_offset) {
             sample = const_cast<__gm__ CalendarTiming *>(
@@ -424,27 +747,25 @@ inline __aicore__ bool percounter_calendar_execute_lane(
 #if defined(__CCE_AICORE__) && defined(__DAV_CUBE__)
             if (follower && (actions & CALENDAR_ROW_COLLECT)) set_intra_block(PIPE_FIX, CALENDAR_CUBE_TO_VECTOR);
 #endif
-            percounter_record_completion(cfg, entry, control, !barrier_only, at_kernel_return);
+            percounter_record_completion(cfg, entry, skip, !barrier_only, at_kernel_return);
         };
         const auto exit_kind = calendar_decode_barrier(exit_tag, cube, false);
         bool completion_signaled = false;
         const auto signal_exit = [&]() __aicore__ {
+            // Task bookkeeping can separate the completion checkpoint from the HWTS signal.
             const uint64_t signal_begin = percounter_task_event_clock(cfg);
             percounter_signal_calendar_barrier(exit_kind);
-            percounter_record_barrier_interval(cfg, PercounterTaskEventKind::HandoffSignalBarrier, entry, signal_begin);
+            percounter_record_handoff_interval(cfg, PercounterTaskEventKind::HandoffSignalBarrier, entry, signal_begin);
         };
-        if (control) {
+        if (skip) {
             percounter_memory_barrier();
             if (sample) {
-                // A control row runs no kernel. Zero would mark the entire sample as incomplete.
+                // A skipped row still needs a complete timing sample.
                 const uint64_t cycles = get_sys_cnt_aicore();
                 sample->start = cycles;
                 sample->end = cycles;
             }
         } else {
-            if (cfg.args_dump_enabled &&
-                !calendar_args_dump_boundary(cfg, extra->task_id, ArgsDumpStage::BEFORE_DISPATCH))
-                return false;
             const auto on_return = [&]() __aicore__ {
                 if (cfg.args_dump_enabled) return;
 #if defined(__DAV_VEC__)
@@ -458,29 +779,65 @@ inline __aicore__ bool percounter_calendar_execute_lane(
                 publish_completion(true);
             };
             if (!percounter_run_task(cfg, call, *dispatch, entry, sample, inputs_ordered, on_return)) return false;
-            if (cfg.args_dump_enabled &&
-                !calendar_args_dump_boundary(cfg, extra->task_id, ArgsDumpStage::AFTER_COMPLETION))
-                return false;
         }
-        if (control || cfg.args_dump_enabled) publish_completion(false);
+        if (capture && !calendar_args_dump_boundary(cfg, extra->task_id, ArgsDumpStage::AFTER_COMPLETION)) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra->task_id);
+            return false;
+        }
+        if (skip || cfg.args_dump_enabled) publish_completion(false);
+        const bool successor = i + 1 < lane.row_count && !(flags & CALENDAR_EXEC_NEXT_SYNC_ALL);
         if (exit_tag) {
             if (!completion_signaled) signal_exit();
+            // A cross-engine handoff must reach the receiving peer immediately.
+            // For a local exit we can prepare a private call while HWTS runs.
+            if (prepare && successor && calendar_can_prepare_successor(exit_kind)) {
+                const auto &next = rows[i + 1];
+                if (!calendar_resume_window(exit_kind, cube, next)) {
+                    stage(i + 1, 1);
+                    if (exit_kind == CalendarBarrierKind::Mix && window.contains(i + 1) &&
+                        calendar_can_delay_mix_wait(next.flags, next.wait_count)) {
+                        percounter_set_local_block(cfg, next.block_index, next.block_count);
+                        block_prepared = true;
+                    }
+                }
+            }
             const uint64_t wait_begin = percounter_task_event_clock(cfg);
             percounter_wait_calendar_barrier(exit_kind);
-            percounter_publish_barrier_progress(cfg, exit_kind, CALENDAR_RELAY_EXIT_SLOT, i + 1, actions);
-            percounter_record_barrier_interval(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, wait_begin);
+            percounter_publish_barrier_progress(cfg, exit_kind, CALENDAR_RELAY_EXIT_SLOT, sequence, actions);
+            if (timing && staged) {
+                timing->wait_begin = wait_begin;
+                timing->wait_end = percounter_l2_clock();
+            } else {
+                percounter_record_handoff_interval(cfg, PercounterTaskEventKind::HandoffWaitBarrier, entry, wait_begin);
+            }
         }
-        // Start the next receive while binding the successor. A prefix is
-        // the first generation and must be consumed before its entry.
-        if (has_barriers && !cfg.task_timing_slots && !cfg.args_dump_enabled && i + 1 < lane.row_count &&
-            (rows[i + 1].flags & CALENDAR_EXEC_BARRIER_RECEIVE)) {
-            const uint32_t next = rows[i + 1].dispatch_and_barriers;
-            const auto kind = calendar_decode_barrier(next & CALENDAR_BARRIER_TAG_MASK, cube, true);
-            if (kind == CalendarBarrierKind::None) return false;
-            percounter_signal_calendar_barrier(
-                (next & CALENDAR_MIX_PREFIX) ? percounter_calendar_prefix(next, cube) : kind
-            );
-            preissued = true;
+        if (prepare && (flags & CALENDAR_EXEC_NEXT_SYNC_ALL) && i + 1 < lane.row_count) {
+            const auto &sync = rows[i + 1];
+            // A Graph entry belongs to the next publication. Only an ordinary
+            // boundary with no outstanding exit targets can be issued early.
+            if (calendar_row_is_sync_all(sync.flags) && !calendar_row_is_graph_entry_sync(sync.flags) &&
+                !sync.wait_count && boundaries.received < header.boundary_count &&
+                sync.mix_delta == boundaries.received + 1) {
+                percounter_issue_boundary(cfg, boundaries, boundaries.received + 1);
+                if (!(sync.flags & CALENDAR_EXEC_NEXT_SYNC_ALL) && i + 2 < lane.row_count &&
+                    (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR))
+                    stage(i + 2, 1);
+            }
+        }
+        // A prefix is the first generation and must be consumed before its entry.
+        if (successor && !cfg.task_timing_slots && !cfg.args_dump_enabled) {
+            const auto &next = rows[i + 1];
+            if (has_barriers && (next.flags & CALENDAR_EXEC_BARRIER_RECEIVE)) {
+                const uint32_t tagged_next = next.dispatch_and_barriers;
+                const auto kind = calendar_decode_barrier(tagged_next & CALENDAR_BARRIER_TAG_MASK, cube, true);
+                if (kind == CalendarBarrierKind::None) return false;
+                percounter_signal_calendar_barrier(
+                    (tagged_next & CALENDAR_MIX_PREFIX) ? percounter_calendar_prefix(tagged_next, cube) : kind
+                );
+                preissued = true;
+            }
+            if (prepare && (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR))
+                stage(i + 1, percounter_window_row(next) ? calendar_window_length(next) : 1);
         }
         if (sample) dcci(sample, SINGLE_CACHE_LINE, CACHELINE_OUT);
         percounter_record_task_event(
@@ -488,12 +845,14 @@ inline __aicore__ bool percounter_calendar_execute_lane(
         );
         percounter_commit_task_timing(cfg);
     }
+    if (boundaries.received != header.boundary_count) return false;
     if (diagnostics) percounter_memory_barrier();
     return percounter_calendar_wait_exit(cfg, image, bytes, lane.exit_wait_offset, lane.exit_wait_count);
 }
 
-inline __aicore__ void
-percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarRangeHeader *calendar, uint64_t capacity) {
+inline __aicore__ void percounter_calendar_loop(
+    LaneConfig &cfg, const __gm__ CalendarRangeHeader *calendar, uint64_t capacity, CalendarCallWindow &window
+) {
     if (!calendar || capacity < sizeof(CalendarRangeHeader)) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
@@ -504,9 +863,40 @@ percounter_calendar_loop(const LaneConfig &cfg, const __gm__ CalendarRangeHeader
     const auto *lanes = percounter_calendar_table<CalendarLane>(image, bytes, calendar->lanes_offset, workers);
     const uint32_t barriers = calendar->barrier_count;
     if (bytes > capacity || workers != cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM || cfg.worker_id >= workers ||
-        !lanes || calendar->boundary_count || calendar->graph_order_offset || calendar->has_deferred_tasks ||
+        !lanes || calendar->has_deferred_tasks ||
         (barriers &&
-         !percounter_calendar_table<CalendarBarrierKind>(image, bytes, calendar->barrier_kinds_offset, barriers)) ||
-        !percounter_calendar_execute_lane(cfg, image, bytes, lanes[cfg.worker_id], barriers != 0))
+         !percounter_calendar_table<CalendarBarrierKind>(image, bytes, calendar->barrier_kinds_offset, barriers))) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return;
+    }
+    CalendarSyncState boundaries{};
+    uint64_t credit = 0;
+    if (calendar->graph_order_offset != 0) {
+        const uint64_t offset = cfg.control->graph_prepare_offset;
+        const uint64_t limit = cfg.control->calendar_offset;
+        credit = percounter_soc_sram_add_address(calendar->progress_notify);
+        if (!credit || static_cast<uint32_t>(cfg.cluster_index) >= SCHEDULER_CLUSTER_CAPACITY ||
+            offset < sizeof(PercounterControl) || offset % alignof(PercounterGraphPrepare) || offset > limit ||
+            sizeof(PercounterGraphPrepare) > limit - offset) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return;
+        }
+        boundaries.prepare = scheduler_state_at<PercounterGraphPrepare>(cfg.control, offset);
+        if (calendar->initial_graph_invocation != 0) boundaries.graphs_entered = 1;
+        if (cfg.worker_id + 1 == workers) boundaries.boundary_credit = credit;
+    }
+    const auto &lane = lanes[cfg.worker_id];
+    if (percounter_plain_lane(cfg, lane) && percounter_can_write_window_l2(cfg, lane.row_count)) {
+        cfg.profile_buffer->window_l2 = 1;
+        cfg.window_records = reinterpret_cast<__gm__ PercounterWindowTiming *>(cfg.task_records);
+    }
+    if (!percounter_calendar_execute_lane(cfg, image, bytes, lane, *calendar, boundaries, window)) {
+        if (!boundaries.prepare_aborted) percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return;
+    }
+    // A single Graph with no phase boundaries still owes one retirement credit per lane.
+    if (credit) {
+        percounter_memory_barrier();
+        percounter_soc_sram_increment(credit);
+    }
 }

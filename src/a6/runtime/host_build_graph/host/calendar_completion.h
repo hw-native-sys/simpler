@@ -54,7 +54,8 @@ public:
                 return false;
             for (int32_t pred : phase.fanins[task])
                 if (pred < 0 || static_cast<uint32_t>(pred) >= task) return false;
-            if (!skip_counter.empty() && skip_counter[task]) continue;
+            // Folded Graph tasks keep their local IDs but have no row to issue a Record.
+            if (shape.inline_completed || (!skip_counter.empty() && skip_counter[task])) continue;
             const uint64_t credits = uint64_t{static_cast<uint32_t>(shape.block_num)} * shape.subtask_count;
             const bool deferred = shape.active_mask != 0 && shape.may_defer;
             const uint32_t slot = find_ancestor(phase, slots, visited, task, credits, deferred);

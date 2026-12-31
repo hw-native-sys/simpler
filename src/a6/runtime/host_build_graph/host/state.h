@@ -365,15 +365,17 @@ inline int publish_calendar_state(
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         TaskInput &input = inputs[t];
         input.inline_completed = inline_completed[t] != 0;
-        if (input.graph_invocation >= 0 || slot.task_attrs.has_predicate() || slot.may_defer) {
-            LOG_ERROR(
-                "A6 HBG requires ordinary synchronous tasks (task=%zu, graph=%d, predicate=%d, may_defer=%d)", t,
-                input.graph_invocation, slot.task_attrs.has_predicate(), slot.may_defer
-            );
+        if (slot.may_defer) {
+            log_unsupported(total_tasks, "deferred completion", task_id);
             return PTO_RUNTIME_ERR_UNSUPPORTED;
         }
-        if (!input.inline_completed) {
+        if (input.graph_invocation >= 0) {
+            const auto &body = graph.templates[graph.invocations[input.graph_invocation].template_index];
+            block_total += body.executable_blocks;
+            mix_task_count += body.mix_task_count;
+        } else if (!input.inline_completed) {
             input.sync_start = slot.task_attrs.requires_sync_start();
+            input.has_predicate = slot.task_attrs.has_predicate();
             input.barrier_resources_available = true;
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
@@ -391,7 +393,7 @@ inline int publish_calendar_state(
             input.subtask_count = __builtin_popcount(active_mask);
             mix_task_count += input.is_mix;
         }
-        block_total += static_cast<uint64_t>(input.block_num);
+        if (input.graph_invocation < 0) block_total += static_cast<uint64_t>(input.block_num);
         const TaskPayload &payload = slot.to_payload();
         input.fanin_count = payload.fanin_count;
         if (dfx_enabled) {
@@ -945,8 +947,8 @@ inline int publish_calendar_state(
         LOG_ERROR("A6 HBG calendar: state layout overflow");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // Partial waves use local relay flags even for a pure Cube or Vector plan.
-    layout.requires_mix_init |= calendar.barrier_count != 0;
+    // Partial waves use local relays. Graph boundaries synchronize all lanes, including idle ones.
+    layout.requires_mix_init |= calendar.barrier_count != 0 || calendar_header.boundary_count != 0;
     constexpr uint64_t alignment = 128;
     if (calendar_header.execution_bytes > SIZE_MAX - alignment ||
         layout.total_size > SIZE_MAX - alignment - calendar_header.execution_bytes)
@@ -978,7 +980,7 @@ inline int publish_calendar_state(
     };
     for (size_t id = 0; id < task_count; ++id) {
         const auto &input = inputs[id];
-        if (input.inline_completed || input.active_mask == 0) continue;
+        if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
         if (plan.launch_image) continue;
         const auto &payload = task_image::payload(image.data, device_segments, id);
         if ((payload.tensor_count || payload.scalar_count) && !reserve_copies(id, payload.tensor_count))
@@ -1097,6 +1099,21 @@ inline int publish_calendar_state(
         return true;
     };
     auto *counters = region_at<PercounterCounter>(host_base, layout.counters_offset);
+    // Resolve body kernels on every bind, using the same callable table as outer tasks.
+    body_id = task_count;
+    for (const auto &invocation : graph.invocations) {
+        for (const auto &task : graph.templates[invocation.template_index].tasks) {
+            auto &counter = counters[body_id++];
+            for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
+                if ((task.active_mask & (1U << role)) == 0) continue;
+                const auto kernel = task.kernel_ids[role];
+                counter.kernel_ids[role] = kernel;
+                counter.function_addresses[role] =
+                    scheduler_resolve_callable_entry(runtime->get_function_bin_addr(kernel), address_space);
+                if (counter.function_addresses[role] == 0) return PTO_RUNTIME_ERR_INTERNAL;
+            }
+        }
+    }
     const auto *arguments_base = uploaded_sm == nullptr ?
                                      nullptr :
                                      reinterpret_cast<const DispatchPayload *>(
@@ -1105,7 +1122,7 @@ inline int publish_calendar_state(
     auto *host_bytes = static_cast<uint8_t *>(host_base);
     for (size_t id = 0; id < task_count; ++id) {
         const auto &input = inputs[id];
-        if (input.inline_completed || input.active_mask == 0) continue;
+        if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
         const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
         if (payload.tensor_count < 0 || payload.scalar_count < 0) return PTO_RUNTIME_ERR_INTERNAL;
         const uint32_t tensors = static_cast<uint32_t>(payload.tensor_count);
@@ -1116,9 +1133,16 @@ inline int publish_calendar_state(
             // The descriptor pool precedes the vectors. Both remain in this launch's image.
             const uint64_t storage = host_image + device_segments.storage;
             arguments_address = reinterpret_cast<uint64_t>(payload.scalar_data() - tensors) - storage;
+            if (input.has_predicate)
+                counters[id].predicate_address = reinterpret_cast<uint64_t>(&payload.predicate) - storage;
         } else if (plan.launch_image) {
             arguments_address = external.graph_storage + id * sizeof(CalendarTaskBinding);
+            if (input.has_predicate)
+                counters[id].predicate_address = arguments_address + offsetof(CalendarBoundArgs, predicate);
         } else {
+            if (input.has_predicate &&
+                !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
+                return PTO_RUNTIME_ERR_INTERNAL;
             arguments = arguments_base + id;
             if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
         }

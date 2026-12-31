@@ -20,7 +20,9 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace simpler::percounter {
 namespace {
@@ -32,6 +34,7 @@ struct ProfileOwner {
     std::vector<int64_t> folded_task_indices;
     std::vector<int64_t> inline_completed_task_indices;
     std::string graph_instances;
+    std::string graph_kernel_ids;
     std::string task_id_ranges;
     // Worker, followed by the boundary ordinal (zero for final lane exit).
     std::map<std::pair<uint32_t, uint32_t>, std::vector<std::pair<uint32_t, uint32_t>>> exit_targets;
@@ -297,16 +300,10 @@ bool export_timing(const ProfileOwner &owner, uint64_t recording_key) {
                 if (t.bind_begin == 0) continue;
                 const auto key = t.row.timing.entry;
                 emit_task_event(worker, {t.bind_begin, key, t.bind_end, PercounterTaskEventKind::HandoffLoadBinding});
-                if (t.wait_begin) {
-                    if (t.signal_end)
-                        emit_task_event(
-                            worker, {t.row.completion_event >> 2, key, t.signal_end,
-                                     PercounterTaskEventKind::HandoffSignalBarrier}
-                        );
+                if (t.wait_begin)
                     emit_task_event(
                         worker, {t.wait_begin, key, t.wait_end, PercounterTaskEventKind::HandoffWaitBarrier}
                     );
-                }
             }
         } else {
             for (const auto &row : read_records<PercounterL2TaskTiming>(owner, task_offset, header.task_committed))
@@ -559,29 +556,56 @@ void retain_profile_state(
     const GraphPlanInput &graph_plan
 ) {
     if (layout.profiling_level == 0 || (layout.profiling_level == 1 && invocations.empty())) return;
-    std::ostringstream graphs;
+    std::string graphs;
+    std::string kernel_ids;
     if (layout.profiling_level <= 2 && !invocations.empty()) {
-        graphs << '[';
+        // Each row holds [shell, definition, template_index] independently of the optional kernel tables.
+        const auto prefix = ",\"callable/" + std::to_string(runtime->callable_content_hash()) + '/';
+        graphs += '[';
         for (size_t i = 0; i < invocations.size(); ++i) {
             const auto &inv = invocations[i];
-            if (i != 0) graphs << ',';
-            graphs << "{\"shell\":" << inv.shell_task_id << ",\"definition\":\"callable/"
-                   << runtime->callable_content_hash() << '/';
+            if (i != 0) graphs += ',';
+            graphs += '[';
+            graphs += std::to_string(inv.shell_task_id);
+            graphs += prefix;
             const auto hint = hints.find(static_cast<int32_t>(inv.shell_task_id));
             if (hint == hints.end()) {
-                graphs << "template/" << inv.template_index;
+                graphs += "template/" + std::to_string(inv.template_index);
             } else {
                 const auto id = hint->second.graph_id;
                 Dl_info info{};
                 // Generated Graph functions are private to the loaded orchestration image.
                 if (hint->second.id_source == simpler::hbg::GraphIdSource::Function &&
                     dladdr(reinterpret_cast<const void *>(id), &info) && info.dli_fbase)
-                    graphs << "body/" << (id - reinterpret_cast<uintptr_t>(info.dli_fbase));
-                else graphs << "id/" << id;
+                    graphs += "body/" + std::to_string(id - reinterpret_cast<uintptr_t>(info.dli_fbase));
+                else graphs += "id/" + std::to_string(id);
             }
-            graphs << "\"}";
+            graphs += "\",";
+            graphs += std::to_string(inv.template_index);
+            graphs += ']';
         }
-        graphs << ']';
+        graphs += ']';
+
+        // One slot table per template, including control rows to preserve local IDs.
+        kernel_ids += '[';
+        for (size_t index = 0; index < graph_plan.template_count; ++index) {
+            if (index != 0) kernel_ids += ',';
+            const auto &tasks = graph_plan.templates[index].tasks;
+            kernel_ids += '[';
+            for (size_t local = 0; local < tasks.size(); ++local) {
+                if (local != 0) kernel_ids += ',';
+                const auto &ids = tasks[local].kernel_ids;
+                kernel_ids += '[';
+                // The trace has three logical slots. A6 has no second Vector lane.
+                for (size_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot) {
+                    if (slot != 0) kernel_ids += ',';
+                    kernel_ids += std::to_string(slot < ids.size() ? ids[slot] : -1);
+                }
+                kernel_ids += ']';
+            }
+            kernel_ids += ']';
+        }
+        kernel_ids += ']';
     }
     std::ostringstream mapping;
     if (!invocations.empty()) {
@@ -597,8 +621,17 @@ void retain_profile_state(
         }
         mapping << ']';
     }
-    ProfileOwner owner{api,          device,        layout, folded_task_indices, inline_completed_task_indices,
-                       graphs.str(), mapping.str(), {}};
+    ProfileOwner owner{
+        api,
+        device,
+        layout,
+        folded_task_indices,
+        inline_completed_task_indices,
+        std::move(graphs),
+        std::move(kernel_ids),
+        mapping.str(),
+        {}
+    };
     if (layout.profiling_level >= 2) {
         std::unordered_map<uint32_t, uint32_t> completion_tasks;
         for (const auto &patch : calendar.waits)
@@ -635,18 +668,16 @@ bool publish_calendar_profiling(Runtime *runtime, uint64_t recording_key) {
         owner = it->second;
     }
     if (owner.layout.profiling_level >= 2 && !export_timing(owner, recording_key)) return false;
-    // The retained collector marks missing metadata when its budget is full.
-    // Reserve that budget for timing records before offering optional labels.
-    if (!owner.graph_instances.empty())
-        owner.api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::GraphInstances, owner.graph_instances.data(), owner.graph_instances.size(),
-            recording_key
-        );
-    if (owner.layout.profiling_level == 1 && !owner.task_id_ranges.empty())
-        owner.api->publish_chip_swimlane_extension(
-            ChipSwimlaneExtensionSection::CalendarTaskIdRanges, owner.task_id_ranges.data(),
-            owner.task_id_ranges.size(), recording_key
-        );
+    using Section = ChipSwimlaneExtensionSection;
+    const auto publish = [&](Section section, const std::string &payload) {
+        return owner.api->publish_chip_swimlane_extension(section, payload.data(), payload.size(), recording_key);
+    };
+    // Member names require both the task identity and the Graph invocation.
+    if (owner.layout.profiling_level == 1 && !owner.task_id_ranges.empty() &&
+        !publish(Section::CalendarTaskIdRanges, owner.task_id_ranges))
+        return true;
+    if (!owner.graph_instances.empty() && publish(Section::GraphInstances, owner.graph_instances))
+        publish(Section::GraphKernelIds, owner.graph_kernel_ids);
     return true;
 }
 

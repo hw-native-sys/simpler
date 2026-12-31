@@ -64,6 +64,7 @@ struct LaneConfig {
     mutable uint32_t profile_row_index{0};
     mutable PercounterWaitObservation profile_wait{};
     mutable uint64_t profile_completion_event{0};
+    __gm__ PercounterWindowTiming *window_records{nullptr};
 
     uint32_t *profile_task_count{nullptr};
     uint32_t *task_dropped{nullptr};
@@ -139,7 +140,9 @@ inline __aicore__ void percounter_commit_task_timing(const LaneConfig &cfg) {
         if (index < cfg.profile_buffer->task_capacity) {
             auto *record = cfg.task_records + index;
             if (cfg.profile_level == 2) {
-                auto &l2 = reinterpret_cast<__gm__ PercounterL2TaskTiming *>(cfg.task_records)[index];
+                auto &l2 = cfg.window_records ?
+                               cfg.window_records[index].row :
+                               reinterpret_cast<__gm__ PercounterL2TaskTiming *>(cfg.task_records)[index];
                 record = &l2.timing;
                 l2.l2_row_begin = cfg.profile_row_begin;
                 l2.completion_event = cfg.profile_completion_event;
@@ -215,7 +218,7 @@ inline __aicore__ uint64_t percounter_l2_begin(const LaneConfig &cfg) {
     return 0;
 }
 
-inline __aicore__ void percounter_record_barrier_interval(
+inline __aicore__ void percounter_record_handoff_interval(
     const LaneConfig &cfg, PercounterTaskEventKind kind, uint64_t entry, uint64_t begin
 ) {
     if constexpr (task_profile_compiled) {
@@ -356,7 +359,7 @@ inline __aicore__ void percounter_set_local_block(const LaneConfig &cfg, uint32_
 
 inline __aicore__ bool percounter_prepare_kernel_call(
     const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, const __gm__ CalendarExecutionExtra *extra,
-    uint32_t block, uint32_t blocks, uint16_t row_flags, uint64_t entry, CalendarKernelCall &call
+    uint16_t row_flags, uint64_t entry, CalendarKernelCall &call
 ) {
     ProfileScope scope(cfg.scalar, ProfilePhase::LoadBinding, entry);
     const uint64_t function = dispatch.kernel_entry;
@@ -386,7 +389,6 @@ inline __aicore__ bool percounter_prepare_kernel_call(
         if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS)
             call.timing_slot = cfg.task_timing_slots + timing_slot;
     }
-    percounter_set_local_block(cfg, block, blocks);
     return true;
 }
 
@@ -554,7 +556,7 @@ inline __aicore__ void percounter_prepare_lane_context(
 template <bool Empty>
 inline __aicore__ AicoreWorkWindow run_percounter_lane(
     __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify,
-    const PercounterLaneBinding &binding, LaneConfig &cfg
+    const PercounterLaneBinding &binding, LaneConfig &cfg, CalendarCallWindow &window
 ) {
     // Host-built configuration is already cached, and AICPU's topology sector at
     // the tail of PercounterControl is untouched before START; use cached loads here.
@@ -628,7 +630,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         if (cfg.profile_head != nullptr) cfg.profile = &profile;
     }
     setup_scope.close();
-    percounter_calendar_loop(cfg, binding.calendar, binding.calendar_bytes);
+    percounter_calendar_loop(cfg, binding.calendar, binding.calendar_bytes, window);
     percounter_commit_task_timing(cfg);
     if (cfg.profile != nullptr) percounter_flush_stream_records(&profile);
     if (cfg.task_timing_slots != nullptr) {
@@ -797,11 +799,17 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     dsb((mem_dsb_t)0);
 
     LaneConfig cfg{};
+    CalendarCallWindow window;
     uint32_t launch_signal = 0;
     PercounterLaneBinding binding{};
     if (valid_control) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
-        if constexpr (!Empty) binding = percounter_prepare_lane_binding(control, block_idx, previous);
+        if constexpr (!Empty) {
+            binding = percounter_prepare_lane_binding(control, block_idx, previous);
+#if defined(__CCE_AICORE__)
+            if (!control->graph_invocation_count) percounter_stage_launch_window(cfg, binding, block_idx, window);
+#endif
+        }
     }
 
     // The rejection slots are available even when the calendar control is malformed.
@@ -834,7 +842,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
             work_window = {};
             percounter_publish_lane_error(control, SchedulerGraphResult::INVALID_ARGUMENTS);
         } else {
-            work_window = run_percounter_lane<Empty>(control, block_idx, core_type, lifecycle, binding, cfg);
+            work_window = run_percounter_lane<Empty>(control, block_idx, core_type, lifecycle, binding, cfg, window);
         }
         // Normal completion already retired all work and trailing barriers on
         // this lane; derive the EXIT word directly from START to avoid a

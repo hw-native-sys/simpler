@@ -27,14 +27,19 @@ struct OneshotMonitor {
     simpler::percounter::PercounterControl *control{nullptr};
     SharedMemoryHeader *header{nullptr};
     const simpler::percounter::CalendarRangeHeader *calendar{nullptr};
+    simpler::percounter::PercounterGraphPrepare *graph_prepare{nullptr};
     simpler::percounter::CalendarProgressWatchdog watchdog;
     size_t last_remaining{SIZE_MAX};
     int32_t last_retired{0};
+    uint64_t last_published_step{0};
+    uint32_t last_assembled_cut{0};
     uint32_t polls{0};
 
     // The shared header holds the first error before any participant claims cleanup.
     void abort_latched_run() {
         if (!lifecycle->claim_oneshot_abort()) return;
+        if (graph_prepare != nullptr)
+            simpler::percounter::calendar_abort_pending_graph_prepare(control, *graph_prepare);
         lifecycle->complete_oneshot_abort();
     }
 
@@ -55,9 +60,13 @@ struct OneshotMonitor {
 
     bool abort_if_failed() {
         if (lifecycle->oneshot_teardown_deadline() != 0) return true;
-        if (header->sched_error_code.load(std::memory_order_acquire) == SIMPLER_ERROR_NONE &&
-            simpler::percounter::percounter_check_lane_error(control, *header, 0, 0, calendar) == 0)
-            return false;
+        if (header->sched_error_code.load(std::memory_order_acquire) == SIMPLER_ERROR_NONE) {
+            if (graph_prepare != nullptr && simpler::percounter::calendar_prepare_failed(*graph_prepare)) {
+                simpler::percounter::percounter_report_graph_prepare_error(*graph_prepare, header);
+            } else if (simpler::percounter::percounter_check_lane_error(control, *header, 0, 0, calendar) == 0) {
+                return false;
+            }
+        }
         abort_latched_run();
         return true;
     }
@@ -71,6 +80,31 @@ struct OneshotMonitor {
         if (!watchdog.stalled(*calendar, get_sys_cnt_aicpu())) return true;
         trigger_timeout_abort();
         return false;
+    }
+
+    bool step_prepare(bool made_progress) {
+        if (lifecycle->oneshot_teardown_deadline() != 0) return false;
+        if (!made_progress) SPIN_WAIT_HINT();
+        if ((++polls & 63U) != 0) {
+            if (made_progress) watchdog.reset();
+            return true;
+        }
+        bool tracked_progress = made_progress;
+        if (graph_prepare != nullptr) {
+            const uint64_t published = __atomic_load_n(&graph_prepare->published_step, __ATOMIC_ACQUIRE);
+            const uint32_t assembled = __atomic_load_n(&graph_prepare->assembled_lane_cut, __ATOMIC_ACQUIRE);
+            if (published != last_published_step || assembled != last_assembled_cut) {
+                last_published_step = published;
+                last_assembled_cut = assembled;
+                tracked_progress = true;
+            }
+        }
+        return check_abort_or_progress(tracked_progress);
+    }
+
+    void finish_prepare() {
+        (void)abort_if_failed();
+        watchdog.reset();
     }
 
     static uint64_t poll_callback(void *context, size_t remaining, uint64_t current_deadline) {
@@ -139,10 +173,30 @@ void AicpuExecutor::run_oneshot_partition(Runtime *runtime, int32_t thread_idx, 
     auto *control = simpler::percounter::percounter_control(runtime);
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const auto *calendar = simpler::percounter::calendar_header_at(control);
-    OneshotMonitor monitor{
-        &aicore_lifecycle_, control, header, calendar,
-        simpler::percounter::CalendarProgressWatchdog(*control, scheduler_timeout_cycles())
-    };
+    auto *graph_prepare =
+        control->graph_invocation_count != 0 && simpler::percounter::valid_calendar_graph_prepare_region(control) ?
+            simpler::percounter::percounter_region<simpler::percounter::PercounterGraphPrepare>(
+                control, control->graph_prepare_offset
+            ) :
+            nullptr;
+    OneshotMonitor monitor{&aicore_lifecycle_,
+                           control,
+                           header,
+                           calendar,
+                           graph_prepare,
+                           simpler::percounter::CalendarProgressWatchdog(*control, scheduler_timeout_cycles())};
+
+    if (prepare_graphs_) {
+        uint64_t prepared = 0;
+        uint64_t written = 0;
+        while (simpler::percounter::calendar_graph_prepare_step(runtime, control, thread_idx, &prepared, &written)) {
+            const bool made_progress = (prepared != 0 || written != 0);
+            prepared = 0;
+            written = 0;
+            if (!monitor.step_prepare(made_progress)) break;
+        }
+        monitor.finish_prepare();
+    }
 
     uint64_t poll_end = 0;
     *shutdown_rc = aicore_lifecycle_.finish_shutdown_partition(
@@ -153,7 +207,7 @@ void AicpuExecutor::run_oneshot_partition(Runtime *runtime, int32_t thread_idx, 
     *run_rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
 }
 
-// Service diagnostics until shutdown.
+// Materialize pending Graphs in parallel with AICore execution, then service diagnostics until shutdown.
 void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
     AicpuPhaseTimer sched_timer(device_phase::Sched, thread_idx);
     sched_timer.start();
@@ -161,6 +215,28 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
     auto *timing = simpler::percounter::percounter_aicpu_timing(control, thread_idx);
     const bool poll_swimlane = is_chip_swimlane_enabled() && runtime->dev.chip_swimlane_level == 1;
     uint32_t checks = 0;
+    if (prepare_graphs_ && control != nullptr) {
+        if (timing != nullptr && timing->graph_prepare_start_cycles == 0)
+            timing->graph_prepare_start_cycles = get_sys_cnt_aicpu();
+        uint64_t prepared = 0;
+        uint64_t written = 0;
+        while (!shutdown_ready_.load(std::memory_order_acquire) &&
+               simpler::percounter::calendar_graph_prepare_step(runtime, control, thread_idx, &prepared, &written)) {
+            service_args_dump(thread_idx);
+            if (poll_swimlane && ++checks == 64) {
+                checks = 0;
+                chip_swimlane_aicpu_poll_self_scheduled_cores(
+                    thread_idx, aicpu_thread_num_, runtime->get_worker_count()
+                );
+            }
+        }
+        if (timing != nullptr) {
+            timing->graph_tasks_prepared += prepared;
+            timing->calendar_bytes_written += written;
+            if (prepared != 0 || written != 0 || timing->graph_prepare_end_cycles == 0)
+                timing->graph_prepare_end_cycles = get_sys_cnt_aicpu();
+        }
+    }
     if (timing != nullptr) timing->shutdown_start_cycles = get_sys_cnt_aicpu();
     while (!shutdown_ready_.load(std::memory_order_acquire)) {
         service_args_dump(thread_idx);
@@ -178,5 +254,5 @@ void AicpuExecutor::await_shutdown(Runtime *runtime, int32_t thread_idx) {
 }
 
 int32_t AicpuExecutor::settle_run_error(Runtime *runtime) {
-    return simpler::percounter::percounter_settle_run_error(runtime);
+    return simpler::percounter::percounter_settle_run_error(runtime, prepare_graphs_);
 }

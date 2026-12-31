@@ -42,10 +42,11 @@ bool emit_template(
     uint32_t joins_offset = 0;
 
     result.binding_indexes.resize(phase.tasks.size());
-    result.plain_workers.assign(workers, schedule.empty());
+    result.plain_workers.assign(workers, true);
     result.polls_task_fanins.resize(phase.tasks.size());
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
         result.binding_indexes[task].fill(UINT32_MAX);
+        if (phase.tasks[task].inline_completed) continue;
         const auto mask = phase.tasks[task].active_mask;
         for (uint32_t role = 0; role < calendar_detail::lane_count; ++role) {
             if ((mask & (1U << role)) || (mask == 0 && role == 1))
@@ -171,12 +172,32 @@ bool emit_template(
                     observers[producer] = CompletionObserver::BarrierOnly;
             }
         }
-        // All lanes have now contributed their independent counter waits.
-        for (uint32_t i = 0; i < rows.size(); ++i) {
-            if (observers[percounter_order_task_id(rows[i].entry)] != CompletionObserver::BarrierOnly) continue;
+    }
+    if (phase.phase_exit_sync) {
+        // An explicit phase rendezvous observes synchronous exits without a DONE counter.
+        for (size_t task = 0; task < observers.size(); ++task)
+            if (observers[task] == CompletionObserver::PhaseExit && !phase.tasks[task].may_defer)
+                observers[task] = CompletionObserver::BarrierOnly;
+    }
+    // A window may start at any row after an input wait. Compute its
+    // bounded suffix within this worker and phase, before Graph relocation.
+    for (uint32_t worker = 0; worker < workers; ++worker) {
+        uint32_t following = 0;
+        for (uint32_t end = indices[worker + 1]; end > indices[worker];) {
+            const uint32_t i = --end;
             const uint32_t offset = result.rows_offset + i * sizeof(CalendarExecutionRow);
             auto row = image.load<CalendarExecutionRow>(offset);
-            row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+            if (observers[percounter_order_task_id(rows[i].entry)] == CompletionObserver::BarrierOnly)
+                row.flags |= CALENDAR_EXEC_BARRIER_ONLY_COMPLETION;
+            if (calendar_can_bind(row)) {
+                if (!(row.flags & (CALENDAR_EXEC_COMPLETION_BARRIER | CALENDAR_EXEC_BARRIER_ONLY_COMPLETION)))
+                    following = 0;
+                row.flags |= CALENDAR_EXEC_WINDOW;
+                row.mix_delta |= std::min(following, CALENDAR_WINDOW_SIZE - 1) << CALENDAR_WINDOW_SHIFT;
+                ++following;
+            } else {
+                following = 0;
+            }
             image.store(offset, row);
         }
     }

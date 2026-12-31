@@ -17,7 +17,7 @@ BUILD_CONFIG = {
     },
     "aicpu": {
         "include_dirs": ["aicpu", "runtime", "common", "..", SHARED],
-        "source_dirs": ["aicpu", "runtime", f"{SHARED}/aicpu", f"{SHARED}/shared/assert"],
+        "source_dirs": ["aicpu", "runtime", f"{SHARED}/device", f"{SHARED}/aicpu", f"{SHARED}/shared/assert"],
     },
     "host": {
         "include_dirs": ["host/image", "host", "runtime", "common", "..", SHARED],
