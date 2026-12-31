@@ -17,8 +17,7 @@
  * type in the orchestration framework).
  */
 
-#ifndef SRC_COMMON_TASK_INTERFACE_DATA_TYPE_H_
-#define SRC_COMMON_TASK_INTERFACE_DATA_TYPE_H_
+#pragma once
 
 #include <cstddef>
 #include <cstdint>
@@ -106,40 +105,31 @@ static_assert(sizeof(DataType) == 1, "DataType must stay 1 byte");
 __attribute__((cce_host, cce_aicore))
 #endif
 inline uint64_t get_element_size(DataType dtype) {
-    // Order must match the enum definition exactly
-    constexpr uint64_t data_type_size[static_cast<int>(DataType::DATA_TYPE_NUM)] = {
-        4,  // case DataType::FLOAT32
-        2,  // DataType::FLOAT16
-        4,  // DataType::INT32
-        2,  // DataType::INT16
-        1,  // DataType::INT8
-        1,  // DataType::UINT8
-        2,  // DataType::BFLOAT16
-        8,  // DataType::INT64
-        8,  // DataType::UINT64
-        2,  // DataType::UINT16
-        4,  // DataType::UINT32
-        1,  // DataType::BOOL
-        1,  // DataType::FP8E4M3FN (A5 only)
-        1,  // DataType::FP8E8M0 (A5 only)
-        1,  // DataType::FP4E2M1 (A5 only)
-        1,  // DataType::FP8E5M2 (A5 only)
-    };
-    // Every DataType occupies at least one byte, so a zero entry means the list is
-    // shorter than the enum: a brace-initializer that runs out value-initializes the
-    // remaining slots instead of failing to compile.
-    static_assert(
-        [](const auto &sizes) {
-            for (const auto size : sizes) {
-                if (size == 0) return false;
-            }
-            return true;
-        }(data_type_size),
-        "data_type_size needs one non-zero entry per DataType, in enum order"
-    );
-    // Bounds-checked: `dtype` is a raw u8 on the wire, so a decoder can hand this any value.
-    const auto index = static_cast<std::size_t>(dtype);
-    return index < sizeof(data_type_size) / sizeof(data_type_size[0]) ? data_type_size[index] : 0;
+    static_assert(static_cast<int>(DataType::DATA_TYPE_NUM) == 16, "update switch when adding DataType");
+    switch (dtype) {
+    case DataType::FLOAT32:
+    case DataType::INT32:
+    case DataType::UINT32:
+        return 4;
+    case DataType::FLOAT16:
+    case DataType::INT16:
+    case DataType::BFLOAT16:
+    case DataType::UINT16:
+        return 2;
+    case DataType::INT8:
+    case DataType::UINT8:
+    case DataType::BOOL:
+    case DataType::FP8E4M3FN:  // A5 only
+    case DataType::FP8E8M0:    // A5 only
+    case DataType::FP4E2M1:    // A5 only
+    case DataType::FP8E5M2:    // A5 only
+        return 1;
+    case DataType::INT64:
+    case DataType::UINT64:
+        return 8;
+    default:
+        return 0;
+    }
 }
 
 /**
@@ -295,5 +285,3 @@ PTO_DEVICE_FUNC inline T from_u64(uint64_t bits) {
     c.u = bits;
     return c.v;
 }
-
-#endif  // SRC_COMMON_TASK_INTERFACE_DATA_TYPE_H_
