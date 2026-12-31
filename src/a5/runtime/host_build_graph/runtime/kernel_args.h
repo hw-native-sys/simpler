@@ -13,9 +13,9 @@
 
 #include <stdint.h>
 
-#include "arg_direction.h"
 #include "host_build_graph/constants.h"
 
-inline constexpr bool kernel_argument_counts_valid(uint32_t tensors, uint32_t scalars) {
-    return tensors <= MAX_TENSOR_ARGS && scalars <= MAX_SCALAR_ARGS;
+// A5 bounds each vector by its containing image or execution pool.
+inline constexpr bool kernel_argument_counts_valid(int32_t tensors, int32_t scalars) {
+    return tensors >= 0 && scalars >= 0;
 }

@@ -27,9 +27,14 @@ inline uint64_t scheduler_resolve_callable_entry(uint64_t object, SchedulerCalla
     return object > UINT64_MAX - offset ? 0 : object + offset;
 }
 
+struct SchedulerWideDumpSignature {
+    const CoreCallable *callable{nullptr};
+    const uint64_t *words{nullptr};
+};
+
 inline bool scheduler_resolve_dump_signature(
     const Runtime &runtime, SchedulerCallableAddressSpace space, const int32_t *kernel_ids, uint64_t active_mask,
-    ArgsDumpSignature &signature
+    ArgsDumpSignature &signature, SchedulerWideDumpSignature *wide = nullptr
 ) {
     // A MIX task has one argument vector. Preserve all active IDs but use the
     // widest signature, with the first active role winning ties.
@@ -41,10 +46,25 @@ inline bool scheduler_resolve_dump_signature(
         const int32_t id = kernel_ids[role];
         const uint64_t object = runtime.get_function_bin_addr(id);
         if (!object || object % alignof(CoreCallable)) return false;
-        const auto sig =
-            signatures ? signatures[id] : ArgsDumpSignature::encode(*reinterpret_cast<const CoreCallable *>(object));
-        if (sig.count < 0 || sig.count > CORE_MAX_TENSOR_ARGS) return false;
-        if (sig.count > signature.count) signature = sig;
+        const auto *core = signatures ? nullptr : reinterpret_cast<const CoreCallable *>(object);
+        const auto count = signatures ? signatures[id].count : core->sig_count();
+        if (count < 0 || (!wide && count > CORE_MAX_TENSOR_ARGS)) return false;
+        if (count <= signature.count) continue;
+        if (count <= CORE_MAX_TENSOR_ARGS) {
+            signature = signatures ? signatures[id] : ArgsDumpSignature::encode(*core);
+            if (signature.count < 0) return false;
+            continue;
+        }
+        signature = {};
+        signature.count = count;
+        wide->callable = core;
+        if (signatures) {
+            const auto *words = runtime.callable_signature_words();
+            const uint32_t offset = signatures[id].word_offset;
+            if (!words || offset > words->size() || args_dump_signature_words(count) > words->size() - offset)
+                return false;
+            wide->words = words->data() + offset;
+        }
     }
     return signature.count >= 0;
 }

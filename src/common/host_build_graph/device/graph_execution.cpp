@@ -380,9 +380,10 @@ bool materialize_task(
     payload.tensor_count = source.tensor_count;
     payload.scalar_count = source.scalar_count;
     payload.dump_metadata = source.dump_metadata;
-    if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
-        source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 || source.scalar_offset < 0 ||
-        source.tensor_count > recorded_graph.tensor_arg_count ||
+    const bool has_vector = execution.argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS;
+    if (source.tensor_count < 0 || source.scalar_count < 0 ||
+        (!has_vector && (source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count > MAX_SCALAR_ARGS)) ||
+        source.tensor_offset < 0 || source.scalar_offset < 0 || source.tensor_count > recorded_graph.tensor_arg_count ||
         source.scalar_count > recorded_graph.scalar_arg_count ||
         source.tensor_offset > recorded_graph.tensor_arg_count - source.tensor_count ||
         source.scalar_offset > recorded_graph.scalar_arg_count - source.scalar_count) {
@@ -391,7 +392,6 @@ bool materialize_task(
     // Scalar-only layouts use the Graph's scalar span. Kernel-vector
     // layouts write Scalars directly after this task's Tensor pointers.
     // Dependencies belong to the Graph CSR, not a payload fanin region.
-    const bool has_vector = execution.argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS;
     KernelArgumentVector args{};
     if (has_vector) {
         if (!arguments.reserve(execution.task_argument_pool, args, source.tensor_count, source.scalar_count))
@@ -423,6 +423,7 @@ bool materialize_task(
             )) {
             return false;
         }
+        if (!ref.valid()) return false;
         if (!ref.inherited()) {
             if (!graph_image_load_element<uint64_t>(
                     image, object, recorded_graph.off_scalars, recorded_graph.scalar_arg_count, scalar_index,
@@ -566,25 +567,17 @@ bool graph_execution_materialize_body(GraphExecution &execution, const GraphImag
         return false;
     const auto &graph = object.graph;
 
-    // Tensor and Scalar spans must partition their respective recorded arrays.
-    int32_t tensor_end = 0;
-    int32_t scalar_end = 0;
-    KernelArgumentPool layout{static_cast<uint64_t>(graph.kernel_argument_words)};
+    GraphArgumentPartition layout(graph);
     for (int32_t i = 0; i < graph.task_count; ++i) {
         GraphSubTask task{};
         if (!graph_image_load_element(image, object, graph.off_sub_tasks, graph.task_count, i, &task) ||
-            task.tensor_offset != tensor_end || task.tensor_count < 0 ||
-            task.tensor_count > graph.tensor_arg_count - tensor_end || task.scalar_offset != scalar_end ||
-            task.scalar_count < 0 || task.scalar_count > graph.scalar_arg_count - scalar_end ||
-            !layout.reserve(task.tensor_count, task.scalar_count))
+            !layout.consume(graph, task))
             return false;
-        tensor_end += task.tensor_count;
-        scalar_end += task.scalar_count;
     }
-    if (tensor_end != graph.tensor_arg_count || scalar_end != graph.scalar_arg_count || !layout.full()) return false;
+    if (!layout.complete(graph)) return false;
 
     int32_t tensors_written = 0;
-    KernelArgumentPool arguments{layout.capacity, static_cast<uint64_t>(execution.consumed_argument_words)};
+    KernelArgumentPool arguments{layout.words.capacity, static_cast<uint64_t>(execution.consumed_argument_words)};
     for (int32_t i = 0; i < execution.task_count; ++i) {
         auto *storage = new (&execution.task_at(i)) ChipTaskStorage;
         if (!materialize_task(*execution.outer_slot, execution, image, object, i, storage, tensors_written, arguments))

@@ -89,6 +89,7 @@ extern "C" bool dep_gen_host_graph_active();
 extern "C" int dep_gen_host_graph_emit(const char *deps_json_path);
 
 using OnboardNativeRunContext = NativeRunContext<DeviceRunnerBase>;
+static constexpr auto kCoreSignaturePolicy = core_signature_policy(SIMPLER_PLATFORM_NAME, SIMPLER_RUNTIME_NAME);
 // Phase entry points validate raw caller storage before beginning object
 // lifetime, so the on-storage magic must remain the leading bytes.
 static_assert(__builtin_offsetof(OnboardNativeRunContext, magic) == 0, "native-run magic must lead runtime storage");
@@ -1228,7 +1229,6 @@ static int record_callable_on_runner(
 ) {
     *needs_aicpu_register = false;
     const auto *chip_callable = static_cast<const ChipCallable *>(callable);
-    if (const int rc = validate_kernel_callable_header(chip_callable); rc != 0) return rc;
     const bool disable_pgo = chip_callable->calendar_pgo_disabled();
     if (disable_pgo && !simpler_callable_calendar_pgo_opt_out_supported()) return PTO_RUNTIME_ERR_UNSUPPORTED;
     CallableArtifacts artifacts;
@@ -1379,7 +1379,7 @@ static int register_callable_auto_id(
     *out_callable_id = -1;
     int rc = validate_kernel_prepare_callable_args(ctx, 0, callable, callable_size);
     if (rc != 0) return rc;
-    rc = validate_kernel_callable_image(callable, callable_size);
+    rc = validate_kernel_callable_image(callable, callable_size, CHIP_MAX_SIGNATURE_ARGS, kCoreSignaturePolicy);
     if (rc != 0) return rc;
     auto *runner = static_cast<DeviceRunnerBase *>(ctx);
     const bool kernel = runner->execution_mode_latch().is_kernel();
@@ -1425,6 +1425,10 @@ int simpler_register_callable_v2(
 
 int simpler_register_callable(DeviceContextHandle ctx, int32_t callable_id, const void *callable) {
     if (ctx == NULL || callable == NULL) return PTO_RUNTIME_ERR_INTERNAL;
+    const int rc = validate_kernel_callable_header(
+        static_cast<const ChipCallable *>(callable), CHIP_MAX_SIGNATURE_ARGS, kCoreSignaturePolicy
+    );
+    if (rc != 0) return rc;
     auto *runner = static_cast<DeviceRunnerBase *>(ctx);
     std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());
     return register_callable_locked(ctx, callable_id, callable, "simpler_register_callable");
@@ -3937,7 +3941,7 @@ int simpler_kernel_mode_prepare_callable(
 ) {
     int rc = validate_kernel_prepare_callable_args(ctx, callable_id, callable, callable_size);
     if (rc != 0) return rc;
-    rc = validate_kernel_callable_image(callable, callable_size);
+    rc = validate_kernel_callable_image(callable, callable_size, CHIP_MAX_SIGNATURE_ARGS, kCoreSignaturePolicy);
     if (rc != 0) return rc;
     auto *runner = static_cast<DeviceRunnerBase *>(ctx);
     std::lock_guard<std::mutex> lock(runner->callable_registration_mutex());

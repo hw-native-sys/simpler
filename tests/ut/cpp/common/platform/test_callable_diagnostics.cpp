@@ -43,8 +43,9 @@ protected:
     static std::vector<uint8_t> callable() {
         const uint8_t first[] = {1, 2, 3, 4};
         const uint8_t second[124] = {5, 6, 7, 8};
+        const std::vector<ArgDirection> directions(33, ArgDirection::IN);
         std::vector<uint8_t> children[] = {
-            make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, first, sizeof(first), 256),
+            make_core_callable(directions.data(), directions.size(), first, sizeof(first), 256),
             make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, second, sizeof(second), 4),
         };
         const int32_t ids[] = {17, 3};
@@ -78,22 +79,22 @@ TEST_F(CallableDiagnosticsTest, DefaultTimingReportsImagePlacementAndChildLayout
     );
     EXPECT_NE(
         output.find(
-            "alloc_bytes=19019 upload_bytes=18764 header_bytes=16560 signature_bytes=1536 "
+            "alloc_bytes=18667 upload_bytes=18412 header_bytes=16560 signature_bytes=1536 "
             "orchestration_bytes=4 children=2"
         ),
         std::string::npos
     );
     EXPECT_NE(
         output.find(
-            "func_id=17 child_offset=18240 child_padding=140 text_offset=18432 text_align=256 "
-            "code_begin=0x104900 code_end_exclusive=0x104904 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
+            "func_id=17 child_offset=18112 child_padding=12 text_offset=18176 text_align=256 "
+            "code_begin=0x104800 code_end_exclusive=0x104804 code_bytes=4 code_fnv1a64=0xbe7a5e775165785d"
         ),
         std::string::npos
     );
     EXPECT_NE(
         output.find(
-            "func_id=3 child_offset=18448 child_padding=12 text_offset=18640 text_align=16 "
-            "code_begin=0x1049d0 code_end_exclusive=0x104a4c code_bytes=124"
+            "func_id=3 child_offset=18224 child_padding=11 text_offset=18288 text_align=16 "
+            "code_begin=0x104870 code_end_exclusive=0x1048ec code_bytes=124"
         ),
         std::string::npos
     );

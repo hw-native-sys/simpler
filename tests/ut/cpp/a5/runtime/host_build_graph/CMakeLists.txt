@@ -26,8 +26,10 @@ a5_hbg_case(test_dma_workspace.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     DEFINES __CPU_SIM)
 
 a5_hbg_case(test_hbg_args_dump_service.cpp
-    INCLUDES ${A5_HBG_DIR}/aicpu
+    INCLUDES ${A5_HBG_DIR}/aicpu ${A5_HBG_DIR}/host
     SOURCES
+        ${HBG_COMMON_SHARED_DIR}/runtime.cpp
+        ${HBG_COMMON_SHARED_DIR}/shared_memory.cpp
         ${SIMPLER_REPO_ROOT}/src/common/host_build_graph/aicpu/args_dump_service.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp)
 

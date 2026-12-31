@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include "host/kernel_entry_validation.h"
 
 namespace {
@@ -229,6 +231,85 @@ TEST(KernelEntryValidation, CallableImageRejectsTruncatedVariableTail) {
     ASSERT_GT(image.size(), sizeof(ChipCallable));
     EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size()), 0);
     EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size() - 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
+TEST(KernelEntryValidation, CoreImageUsesValidatedByteDirectionsAndPreservesExplicitFactoryBounds) {
+    const ArgDirection bad = static_cast<ArgDirection>(257);
+    EXPECT_THROW(make_core_callable(&bad, 1, kBinary, sizeof(kBinary)), std::invalid_argument);
+    EXPECT_THROW(make_core_callable(&bad, -1, kBinary, sizeof(kBinary)), std::invalid_argument);
+    EXPECT_THROW(make_core_callable(nullptr, 0, kBinary, UINT32_MAX), std::invalid_argument);
+    const uint64_t too_many = uint64_t{1} << 32;
+    EXPECT_THROW(make_core_callable(&bad, too_many, nullptr, 0), std::invalid_argument);
+    EXPECT_THROW(make_core_callable(nullptr, 0, kBinary, too_many), std::invalid_argument);
+    const ArgDirection directions[] = {ArgDirection::IN, ArgDirection::SCALAR};
+    EXPECT_THROW(make_callable<1>(directions, 2, kBinary, sizeof(kBinary)), std::invalid_argument);
+    auto child = make_callable<2>(directions, 2, kBinary, sizeof(kBinary));
+    ASSERT_EQ(child.size(), 64 + sizeof(kBinary) + 2);
+    child.pop_back();
+    const int32_t id = 9;
+    EXPECT_THROW(make_chip_callable(nullptr, 0, "orch", nullptr, 0, &id, &child, 1, ""), std::invalid_argument);
+}
+
+TEST(KernelEntryValidation, OnlyA5HostBuildGraphAcceptsWideCoreSignatures) {
+    const int32_t ids[] = {5, 7};
+    for (const auto &[tensors, scalars] : {std::pair{33, 5}, {1, 17}, {17, 16}, {41, 5}, {32, 0}, {16, 16}}) {
+        SCOPED_TRACE(tensors);
+        SCOPED_TRACE(scalars);
+        std::vector<ArgDirection> sig(tensors, ArgDirection::IN);
+        sig.insert(sig.end(), scalars, ArgDirection::SCALAR);
+        const std::vector<uint8_t> children[] = {
+            make_core_callable(nullptr, 0, kBinary, sizeof(kBinary)),
+            make_core_callable(sig.data(), sig.size(), kBinary, sizeof(kBinary)),
+        };
+        const auto image = make_chip_callable(nullptr, 0, "orch", nullptr, 0, ids, children, 2, "");
+        const auto *chip = reinterpret_cast<const ChipCallable *>(image.data());
+        ASSERT_NO_THROW(validate_chip_callable_buffer(image.data(), image.size()));
+        const int fixed = sig.size() > 32 || scalars > 16 ? PTO_RUNTIME_ERR_INVALID_ARGUMENT : 0;
+        EXPECT_EQ(validate_kernel_callable_header(chip), fixed);
+        EXPECT_EQ(validate_kernel_callable_image(image.data(), image.size()), fixed);
+        const auto check = [&](const char *platform, const char *runtime, int expected) {
+            SCOPED_TRACE(platform);
+            SCOPED_TRACE(runtime);
+            const auto policy = core_signature_policy(platform, runtime);
+            EXPECT_EQ(validate_kernel_callable_header(chip, CHIP_MAX_SIGNATURE_ARGS, policy), expected);
+            EXPECT_EQ(validate_kernel_callable_image(chip, image.size(), CHIP_MAX_SIGNATURE_ARGS, policy), expected);
+        };
+        for (const char *platform : {"a5", "a5sim"}) {
+            check(platform, "host_build_graph", 0);
+            check(platform, "tensormap_and_ringbuffer", fixed);
+        }
+        for (const char *platform : {"a2a3", "a2a3sim", "a6", "wsesim"})
+            check(platform, "host_build_graph", fixed);
+    }
+}
+
+TEST(KernelEntryValidation, CoreDirectionTailMustFitBeforeSuccessorCcuOrImageEnd) {
+    const int32_t ids[] = {0, 2};
+    const std::vector<ArgDirection> sig(65, ArgDirection::INOUT);
+    const auto child = make_core_callable(sig.data(), sig.size(), kBinary, sizeof(kBinary));
+    const std::vector<uint8_t> children[] = {child, child};
+    const auto validate = [](const void *raw, size_t size) {
+        return validate_kernel_callable_image(raw, size, CHIP_MAX_SIGNATURE_ARGS, CoreSignaturePolicy::Variable);
+    };
+    auto image = make_chip_callable(nullptr, 0, "orch", nullptr, 0, ids, children, 2, "");
+    ASSERT_EQ(validate(image.data(), image.size()), 0);
+    for (size_t missing : {1u, 65u, 66u, 70u})
+        EXPECT_EQ(validate(image.data(), image.size() - missing), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    image.back() = 4;
+    EXPECT_EQ(validate(image.data(), image.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    image.back() = static_cast<uint8_t>(ArgDirection::INOUT);
+    auto *chip = reinterpret_cast<ChipCallable *>(image.data());
+    auto &first = const_cast<CoreCallable &>(chip->child(0));
+    for (int32_t count : {-1, INT32_MAX, 77}) {
+        first.sig_count_ = count;
+        EXPECT_EQ(validate(image.data(), image.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    }
+    auto with_ccu = make_chip_callable(nullptr, 0, "orch", nullptr, 0, ids, children, 1, "", {{1, 2, 3}});
+    ASSERT_EQ(validate(with_ccu.data(), with_ccu.size()), 0);
+    chip = reinterpret_cast<ChipCallable *>(with_ccu.data());
+    --chip->ccu_modules_offset_;
+    ++chip->ccu_modules_size_;
+    EXPECT_EQ(validate(with_ccu.data(), with_ccu.size()), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
 }
 
 TEST(KernelEntryValidation, CallableImageRejectsOutOfRangeChildMetadata) {

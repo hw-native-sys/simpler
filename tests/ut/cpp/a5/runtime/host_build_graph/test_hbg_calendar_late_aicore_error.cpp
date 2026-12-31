@@ -866,12 +866,91 @@ TEST_F(CalendarInvocation, GraphTensorCopiesUsePacketRelativeVectorAddresses) {
         ASSERT_EQ(dispatch.args_address, address - base);
         const auto prefetch = calendar_decode_argument_prefetch(dispatch.prefetch_word);
         EXPECT_EQ(prefetch.tensor_distance, r ? 128U : 192U);
-        EXPECT_EQ(prefetch.tensor_bytes, 128U);
-        EXPECT_EQ(prefetch.argument_bytes, 64U);
+        EXPECT_EQ(prefetch.tensor_count, 1U);
+        EXPECT_EQ(prefetch.argument_count, 2U);
         const auto *args = reinterpret_cast<const uint64_t *>(base + dispatch.args_address);
         ASSERT_EQ(args[0], address - (r ? 128 : 192));
         EXPECT_EQ(std::memcmp(reinterpret_cast<const void *>(args[0]), execution->task_tensor_pool + 1, 128), 0);
         EXPECT_EQ(args[1], 18U);
+    }
+}
+
+TEST_F(CalendarInvocation, WideGraphBindsAllReplicasInEachInvocation) {
+    auto recorded = make_test_graph_image(0x1234, 0x1000);
+    Graph header = *reinterpret_cast<const Graph *>(recorded.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(recorded.data() + header.off_sub_tasks);
+    tasks[0].tensor_count = tasks[1].tensor_offset = 33;
+    tasks[0].scalar_count = tasks[1].scalar_offset = 5;
+    tasks[1].tensor_count = 48;
+    tasks[1].scalar_count = 17;
+    header.tensor_arg_count = 81;
+    header.scalar_arg_count = 22;
+    header.kernel_argument_words = 40 + 72;
+    header.off_tensors =
+        append_section(recorded, std::vector<simpler::hbg::TensorData>(81, make_test_tensor(0, TaskId::make_param(0))));
+    std::vector<uint64_t> values(22);
+    for (uint32_t i = 0; i < 22; ++i)
+        values[i] = UINT64_MAX - i;
+    header.off_scalars = append_section(recorded, values);
+    std::vector<GraphScalarInheritance> inheritance(22, GraphScalarInheritance::self_value());
+    inheritance.back() = GraphScalarInheritance::from_boundary(0);
+    header.off_scalar_inheritance = append_section(recorded, inheritance);
+    size_t bytes = 0;
+    ASSERT_TRUE(graph_execution_storage_bytes(2, 81, 22, 1, &bytes));
+    header.execution_storage_bytes = bytes;
+    header.total_bytes = recorded.size();
+    std::memcpy(recorded.data(), &header, sizeof(header));
+    const TestGraphImageObject object(recorded);
+    GraphImageValue decoded{};
+    ASSERT_TRUE(graph_image_decode_framed(object.view(), object.image_offset(), &decoded));
+    HostGraphTemplate body{};
+    ASSERT_EQ(read_graph_tasks(object.view(), decoded, 3, &body).status, TemplateStatus::OK);
+    ASSERT_EQ(body.argument_bytes, 3 * (4544 + 6720));
+    std::unique_ptr<OuterHeap> heaps[2];
+    alignas(128) uint8_t copies[2][3 * (4544 + 6720)]{};
+    image.tasks[1].bindings[0] = 0;
+    const auto base = reinterpret_cast<uint64_t>(shells);
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+        heaps[rank] = std::make_unique<OuterHeap>(recorded, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+        auto *execution = heaps[rank]->initialize_execution(object, 0x2000 + rank * 64, 17 + rank);
+        ASSERT_NE(execution, nullptr);
+        ASSERT_TRUE(graph_execution_materialize_body(*execution, heaps[rank]->image()));
+        auto &binding = image.bindings[rank];
+        binding.task_count = 2;
+        binding.argument_bytes = body.argument_bytes;
+        binding.argument_base = reinterpret_cast<uint64_t>(copies[rank]);
+        CalendarGraphWriter writer{
+            image.calendar, binding, calendar_execution_at(&image.control), image.counters + kTaskCount,
+            kTaskCount,     nullptr
+        };
+        const uint64_t *entry = image.entries;
+        for (uint32_t local = 0; local < 2; ++local)
+            ASSERT_EQ(
+                bind_calendar_graph_task(&image.control, writer, *execution, local, base, entry, image.entries + 2),
+                SchedulerGraphResult::OK
+            );
+        ASSERT_TRUE(writer.write_exits());
+        graph_execution_publish_materialized(*execution);
+    }
+    for (uint32_t rank = 0; rank < 2; ++rank) {
+        const auto copy_base = image.bindings[rank].argument_base + 3 * 4544;
+        for (uint32_t r = 0; r < 4; ++r) {
+            const auto &dispatch = image.dispatches[rank][r];
+            const auto address = base + dispatch.args_address;
+            if (r) ASSERT_EQ(address, copy_base + (r - 1) * 6720 + 48 * 128);
+            const auto *args = reinterpret_cast<const uint64_t *>(address);
+            const auto hint = calendar_decode_argument_prefetch(dispatch.prefetch_word);
+            EXPECT_EQ(hint.argument_count, 65U);
+            EXPECT_EQ(hint.tensor_count, 48U);
+            EXPECT_EQ(hint.tensor_distance, r ? 48 * 128 : 48 * 128 + 320);
+            for (uint32_t i = 0; i < 48; ++i) {
+                ASSERT_EQ(args[i], address - hint.tensor_distance + i * 128);
+                EXPECT_EQ(reinterpret_cast<const simpler::hbg::Tensor *>(args[i])->buffer.addr, 0x2000 + rank * 64);
+            }
+            for (uint32_t i = 0; i < 16; ++i)
+                EXPECT_EQ(args[48 + i], values[5 + i]);
+            EXPECT_EQ(args[64], 17 + rank);
+        }
     }
 }
 
@@ -1489,6 +1568,7 @@ TEST(CalendarLaunchBinding, RestoresWorkspaceAndBorrowsCalendarAndSinks) {
         sizeof(HbgExecutionImage) + runtime.dev.sm_image_bytes + sizeof(HbgImageReference);
     auto &bootstrap = runtime.dev.scheduler_bootstrap;
     bootstrap.packet_calendar_offset = sizeof(header) + offsetof(Packet, data);
+    bootstrap.packet_working_bytes = sizeof(header);
     bootstrap.packet_requires_mix_init = 1;
     uint32_t done = 0;
     packet.data.init(reinterpret_cast<uint64_t>(&header.tasks.initial_storage), done, 1);
@@ -1728,6 +1808,7 @@ TEST_F(OneshotRun, CancelledGraphPacketDrainsUrmaOnlyWithCurrentBinding) {
         auto &bootstrap = runtime.dev.scheduler_bootstrap;
         bootstrap.worker_context_base = reinterpret_cast<uint64_t>(&workspace.state.control);
         bootstrap.packet_calendar_offset = sizeof(header_storage) + offsetof(Packet, launch);
+        bootstrap.packet_working_bytes = sizeof(header_storage);
         if (!binds) launch.state_bytes = 1;
         queue.report = {};
         g_run_clock = [&, previous = lifecycle, ticks = uint64_t{0}]() mutable {
@@ -1829,6 +1910,7 @@ TEST_F(OneshotRun, EntryOwnerValidatesOrderWithoutPublishingOrConsumingALane) {
         SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&control),
         reinterpret_cast<uint64_t>(&lifecycle)
     );
+    runtime.dev.scheduler_bootstrap.packet_working_bytes = sizeof(workspace);
     graph_image.invocations[0].prep_state = PERCOUNTER_GRAPH_PREP_MATERIALIZED;
     progress_word = 91;
     executor.prepare_calendar_launch(&runtime, true);
@@ -1856,7 +1938,8 @@ TEST_F(OneshotRun, EntryOwnerValidatesOrderWithoutPublishingOrConsumingALane) {
 
 TEST_F(OneshotRun, FallbackBindsOrdinaryVectorsAfterGraphShells) {
     using namespace simpler::percounter;
-    constexpr uint32_t wide_tasks = 65536 / MAX_TENSOR_ARGS;
+    constexpr uint32_t wide_tasks = 2000;
+    constexpr uint32_t width = 33;
     constexpr uint32_t count = wide_tasks + 4;
     const auto offsets = sm_layout::segment_offsets(count);
     AlignedStorage mirror(offsets.end);
@@ -1866,14 +1949,15 @@ TEST_F(OneshotRun, FallbackBindsOrdinaryVectorsAfterGraphShells) {
     auto *scalars = reinterpret_cast<uint64_t *>(source + offsets.scalar_pool);
     auto *source_header = new (source) SharedMemoryHeader{};
     source_header->tasks.total_tasks = count;
-    for (int i = 0; i < MAX_TENSOR_ARGS; ++i)
+    for (uint32_t i = 0; i < width; ++i)
         new (&tensors[i]) simpler::hbg::Tensor{};
     for (uint32_t i = 0; i < count; ++i) {
         auto &task = *new (&tasks[i]) ChipTaskStorage{};
         if (i == 1) task.slot.task_kind = TaskKind::GRAPH;
         if (i == 1 || i == 2) continue;
         task.slot.active_mask = LaneMask::aic();
-        task.payload.tensor_count = i < 4 ? 1 : MAX_TENSOR_ARGS;
+        task.payload.tensor_count = i < 4 ? 1 : width;
+        task.payload.scalar_count = i < 4 ? 0 : 24;
         task.payload.bind_regions(tensors, scalars + (i == 3 ? 8 : 0), nullptr);
     }
     tasks[0].slot.task_attrs.set_predicate();
@@ -1882,11 +1966,14 @@ TEST_F(OneshotRun, FallbackBindsOrdinaryVectorsAfterGraphShells) {
     tasks[3].payload.scalar_count = 1;
     scalars[5] = 41;
     scalars[8] = 73;
-    const sm_layout::BindUsage usage{count, 0, MAX_TENSOR_ARGS, 16};
+    scalars[23] = UINT64_MAX;
+    const sm_layout::BindUsage usage{count, 0, width, 24};
     const auto layout = task_image::layout(source, count, usage, true);
     ASSERT_FALSE(layout.relocatable());
     ASSERT_EQ(layout.graph_count, 1U);
-    ASSERT_EQ(layout.fallback_argument_words, 16 + 8 + 65536U);
+    ASSERT_EQ(layout.tensor_slots, 66002U);
+    ASSERT_EQ(layout.argument_words, 16 + 24 * wide_tasks);
+    ASSERT_EQ(layout.fallback_argument_words, 16 + 8 + 64 * wide_tasks);
     const auto working_bytes = calendar_working_bytes(1, layout.fallback_argument_words);
     AlignedStorage workspace(working_bytes + 64, 0xcc);
     auto *header = static_cast<SharedMemoryHeader *>(workspace.data());
@@ -1912,6 +1999,9 @@ TEST_F(OneshotRun, FallbackBindsOrdinaryVectorsAfterGraphShells) {
         const auto maintain = [](const void *, size_t) {};
         ASSERT_EQ(restore_calendar_execution_image(launch, packet_size, maintain, maintain), 0);
         control.fallback_argument_words = layout.fallback_argument_words;
+        runtime.dev.scheduler_bootstrap.packet_working_bytes = working_bytes - 1;
+        EXPECT_FALSE(bind_packet_arguments(&runtime, &control));
+        runtime.dev.scheduler_bootstrap.packet_working_bytes = working_bytes;
         ASSERT_TRUE(bind_packet_arguments(&runtime, &control));
         EXPECT_EQ(shell->payload.image_arguments, &header->tasks.initial_storage[1].payload);
         const auto *words = reinterpret_cast<const uint64_t *>(base);
@@ -1920,6 +2010,22 @@ TEST_F(OneshotRun, FallbackBindsOrdinaryVectorsAfterGraphShells) {
         EXPECT_EQ(reinterpret_cast<const DispatchPredicate *>(base + 128 - sizeof(DispatchPredicate))->target, 19);
         EXPECT_EQ(words[16], reinterpret_cast<uint64_t>(data + layout.tensor_pool));
         EXPECT_EQ(words[17], 73U);
+        EXPECT_EQ(
+            words[24 + (wide_tasks - 1) * 64 + 32],
+            reinterpret_cast<uint64_t>(data + layout.tensor_pool) + 32 * sizeof(simpler::hbg::Tensor)
+        );
+        EXPECT_EQ(words[24 + (wide_tasks - 1) * 64 + 56], UINT64_MAX);
+        auto &last = reinterpret_cast<ChipTaskStorage *>(data + layout.storage)[count - 1].payload;
+        auto *last_scalars = last.scalar_data();
+        last.bind_regions(reinterpret_cast<simpler::hbg::Tensor *>(data + layout.end), last_scalars, nullptr);
+        EXPECT_FALSE(bind_packet_arguments(&runtime, &control));
+        last.bind_regions(reinterpret_cast<simpler::hbg::Tensor *>(data + layout.tensor_pool), last_scalars, nullptr);
+        auto &boundary = reinterpret_cast<ChipTaskStorage *>(data + layout.storage)[1].payload;
+        boundary.scalar_count = 1;
+        boundary.bind_regions(nullptr, reinterpret_cast<uint64_t *>(data + layout.end), nullptr);
+        EXPECT_FALSE(bind_packet_arguments(&runtime, &control));
+        boundary.scalar_count = 0;
+        boundary.bind_regions(nullptr, nullptr, nullptr);
         for (int delta : {-8, 8}) {
             control.fallback_argument_words = layout.fallback_argument_words + delta;
             EXPECT_FALSE(bind_packet_arguments(&runtime, &control));
@@ -1960,6 +2066,7 @@ TEST_F(OneshotRun, RelocatedGraphInitSkipsPacketScanUntilOwnerPrepares) {
         SCHEDULER_CALENDAR_BOOTSTRAP_PROTOCOL, reinterpret_cast<uint64_t>(&graph_image.control),
         reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(graph_image.control.rejected_exit)
     );
+    runtime.dev.scheduler_bootstrap.packet_working_bytes = sizeof(workspace);
 
     ASSERT_NO_FATAL_FAILURE(start_prepared());
     EXPECT_EQ(executor.early_graph_state_.load(), AicpuExecutor::kEarlyGraph);
@@ -2333,6 +2440,7 @@ TEST_F(OneshotRun, AbortedLaunchRetainsPacketUntilLateAckThenReusesItForNextSubm
             reinterpret_cast<uint64_t>(&lifecycle), reinterpret_cast<uint64_t>(control.rejected_exit)
         );
         runtime.dev.scheduler_bootstrap.packet_calendar_offset = offsetof(Packet, data) - offsetof(Packet, header);
+        runtime.dev.scheduler_bootstrap.packet_working_bytes = sizeof(header_storage);
         packet.header.tasks.total_tasks = 2;
         packet.arguments[0] = argument;
         packet.tasks[0].payload.scalar_count = 1;

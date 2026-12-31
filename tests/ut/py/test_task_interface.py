@@ -3489,11 +3489,68 @@ class TestCoreCallable:
 class TestChipCallable:
     HEADER_SIZE = 16560
 
+    @pytest.mark.parametrize("platform", ["a2a3", "a2a3sim", "a6", "wsesim"])
+    def test_explicit_fixed_target_rejects_wide_core(self, platform):
+        child = CoreCallable.build(signature=[ArgDirection.IN] * 33 + [ArgDirection.SCALAR] * 5, binary=b"code")
+        with pytest.raises(ValueError, match=r"func_id=7.*38.*33.*5.*32.*32.*16"):
+            ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[(7, child)], platform=platform)
+
+    def test_from_bytes_does_not_infer_core_limits_from_parent_capacity(self):
+        child = CoreCallable.build(signature=[ArgDirection.IN] + [ArgDirection.SCALAR] * 16, binary=b"code")
+        chip = ChipCallable.build(
+            signature=[], func_name="orch", binary=b"orch", children=[(7, child)], platform="wsesim"
+        )
+        raw = bytearray(ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()))
+        raw[-17] = ArgDirection.SCALAR.value
+        assert ChipCallable.from_bytes(bytes(raw)).child(0).sig(0) == ArgDirection.SCALAR
+
     def _make_child(self, sig, binary):
         return CoreCallable.build(
             signature=sig,
             binary=binary,
         )
+
+    @pytest.mark.parametrize(("tensors", "scalars"), [(33, 5), (1, 17), (41, 5), (48, 17), (65, 17)])
+    def test_core_signature_round_trip(self, tensors, scalars):
+        directions = [ArgDirection.IN, ArgDirection.OUT, ArgDirection.INOUT]
+        signature = [directions[i % 3] for i in range(tensors)] + [ArgDirection.SCALAR] * scalars
+        code = b"first"
+        first = self._make_child(signature, code)
+        other = self._make_child([ArgDirection.OUT], b"last")
+        chip = ChipCallable.build(
+            signature=[], func_name="orch", binary=b"orch", children=[(5, first), (3, other)], ccu_modules=[b"ccu"]
+        )
+        raw = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+        restored = ChipCallable.from_bytes(raw)
+        assert restored.ccu_modules == [b"ccu"]
+        assert restored.child(1).sig(0) == ArgDirection.OUT
+        child = restored.child(0)
+        assert child.binary_size == len(code)
+        assert child.sig_count == len(signature)
+        assert [child.sig(i) for i in range(child.sig_count)] == signature
+        payload = code + bytes(d.value for d in signature)
+        assert ctypes.string_at(child.buffer_ptr(), child.buffer_size())[64:] == payload
+        offset = self.HEADER_SIZE + chip.child_offset(0) + 64
+        assert raw[offset : offset + len(payload)] == payload
+        corrupt = bytearray(raw)
+        corrupt[offset + len(payload) - 1] = 4
+        with pytest.raises(ValueError, match="direction"):
+            ChipCallable.from_bytes(bytes(corrupt))
+
+    def test_input_cache_proof_updates_only_the_core_header(self):
+        text = bytes.fromhex("2d af 13 94 d6")
+        footer = bytes.fromhex("48 43 50 31 02 01 02 02 0e d2 44 41 60 c5 85 75 01 04 08 00 10 00 00 00") + bytes(16)
+        sig = [ArgDirection.IN] * 64 + [ArgDirection.OUT]
+        child = self._make_child(sig, text)
+        chip = ChipCallable.build(signature=[], func_name="orch", binary=b"orch", children=[(2, child)])
+        before = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+        annotated = chip._with_input_cache_proofs(lambda code: code + footer)
+        expected = bytearray(before)
+        offset = self.HEADER_SIZE + chip.child_offset(0)
+        expected[offset + 24 : offset + 64] = footer
+        assert ctypes.string_at(annotated.buffer_ptr(), annotated.buffer_size()) == expected
+        assert ctypes.string_at(chip.buffer_ptr(), chip.buffer_size()) == before
+        assert annotated.child(0).sig(64) == ArgDirection.OUT
 
     @pytest.mark.parametrize("child_count", [1025, 1427, ChipCallable.MAX_CHILDREN - 1, ChipCallable.MAX_CHILDREN])
     def test_large_child_count(self, child_count):
@@ -3587,7 +3644,7 @@ class TestChipCallable:
             platform=platform,
         )
         expected_aligns = [16, 256, 64, 4096]
-        core_binary_offset = 192
+        core_binary_offset = 64
         for i, expected_align in enumerate(expected_aligns):
             assert chip.child(i).binary_align == expected_align
             assert chip.child_offset(i) % 16 == 0

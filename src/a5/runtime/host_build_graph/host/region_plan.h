@@ -92,7 +92,8 @@ struct HostBodyTask {
     bool has_predicate;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
-    CalendarArgumentPrefetch prefetch{};
+    int32_t tensor_count{};
+    int32_t scalar_count{};
     bool may_defer{false};
     bool phase_anchor{false};
 };

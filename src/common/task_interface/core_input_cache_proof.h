@@ -34,7 +34,7 @@ inline constexpr uint8_t CORE_INPUT_CACHE_AIV = 2;
 inline constexpr uint8_t CORE_INPUT_CACHE_BOTH = CORE_INPUT_CACHE_AIC | CORE_INPUT_CACHE_AIV;
 
 // The compiler appends this footer to an extracted A5 image. CoreCallable packing moves
-// it into the aligned child header, outside the executable image. Legacy headers contain zeroes.
+// it into the aligned child header, outside the executable image.
 struct CoreInputCacheProof {
     uint32_t magic;
     CoreInputCacheMode mode;

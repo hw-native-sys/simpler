@@ -97,18 +97,23 @@ const CoreInputCacheProof *Runtime::get_function_input_cache_proof(int func_id) 
     return proof.mode == CoreInputCacheMode::UNKNOWN ? nullptr : &proof;
 }
 
-void Runtime::set_host_callable_table(const uint64_t *objects, uint32_t length, const ArgsDumpSignature *signatures) {
+void Runtime::set_host_callable_table(
+    const uint64_t *objects, uint32_t length, const ArgsDumpSignature *signatures,
+    const std::vector<uint64_t> *signature_words
+) {
     clear_callable_tables();
     if (objects == nullptr || length == 0) return;
     host_.callable_table_host_ = objects;
     host_.callable_table_len_ = length;
     host_.callable_signatures_ = signatures;
+    host_.callable_signature_words_ = signature_words;
 }
 
 void Runtime::clear_callable_tables() {
     host_.callable_table_host_ = nullptr;
     host_.callable_table_len_ = 0;
     host_.callable_signatures_ = nullptr;
+    host_.callable_signature_words_ = nullptr;
     host_.callable_input_cache_proofs_ = nullptr;
 }
 

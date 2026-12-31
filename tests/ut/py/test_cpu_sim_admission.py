@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Prebuilt CPU kernels are admitted only by a matching simulator family."""
+"""CPU simulator registration checks the kernel family and argument signature."""
 
 import json
 import subprocess
@@ -14,9 +14,11 @@ import sys
 from pathlib import Path
 
 import pytest
+from simpler.task_interface import ArgDirection, ChipCallable, CoreCallable, _ChipWorker, _initialize_chip_runtime
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.runtime_builder import RuntimeBuilder
 
 _ROOT = Path(__file__).resolve().parents[3]
 _RUN = r"""
@@ -59,10 +61,10 @@ def admission_artifacts(tmp_path_factory):
     source = path / "kernel.cpp"
     # Rejected artifacts must never register hooks or execute their kernel entry.
     source.write_text(
-        "#include <cstdio>\n"
+        "#include <cstdio>\n#include <cstdint>\n"
         f'static void record() {{ if (auto *f = std::fopen({json.dumps(str(marker))}, "a")) '
         '{ std::fputs("called", f); std::fclose(f); } }\n'
-        'extern "C" void kernel_entry() { record(); }\n'
+        'extern "C" void kernel_entry(int64_t*) { record(); }\n'
         'extern "C" void pto_sim_register_hooks(void*, void*) { record(); }\n'
     )
     isa_root = ensure_pto_isa_root()
@@ -112,3 +114,44 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
         [0, "called"],
         [0, "called"],
     ]
+
+
+@pytest.mark.parametrize("arch", ["a5", "a2a3", "wse"])
+def test_wide_signatures_at_both_registration_entries(arch, admission_artifacts):
+    path, marker = admission_artifacts
+    platform = arch + "sim"
+    bins = RuntimeBuilder(platform).get_binaries("host_build_graph")
+    if arch == "wse":
+        compiler = KernelCompiler(platform)
+        kernel = compiler.compile_incore(str(path / "kernel.cpp"), core_type="")
+        orch = compiler.compile_orchestration("host_build_graph", str(path / "orch.cpp"))
+    else:
+        kernel = (path / f"{arch}.so").read_bytes()
+        orch = (path / f"orch-{arch}.so").read_bytes()
+
+    def image(tensors, scalars):
+        signature = [ArgDirection.IN] * tensors + [ArgDirection.SCALAR] * scalars
+        child = CoreCallable.build(signature=signature, binary=kernel)
+        return ChipCallable.build(signature=[], func_name="admission_orchestration", binary=orch, children=[(7, child)])
+
+    worker = _ChipWorker()
+    _initialize_chip_runtime(worker, 0, bins)
+    try:
+        for tensors, scalars in ((33, 5), (1, 17)):
+            marker.unlink(missing_ok=True)
+            target = image(tensors, scalars)
+            if arch != "a5":
+                with pytest.raises(RuntimeError, match="code -1004"):
+                    worker.register_callable(7, target)
+                with pytest.raises(RuntimeError, match="code -1004"):
+                    worker.register_callable(target)
+                assert not marker.exists()
+                target = image(16, 16)
+            worker.register_callable(7, target)
+            assert worker.register_callable(target) == 0
+            if arch != "wse":
+                assert marker.read_text() == "called"
+            worker.unregister_callable(0)
+            worker.unregister_callable(7)
+    finally:
+        worker.finalize()

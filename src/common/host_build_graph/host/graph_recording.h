@@ -177,6 +177,9 @@ struct GraphRecording {
     // and reserved to the sub-task cap by graph_recording_reserve_storage so it pays no
     // growth either.
     std::vector<uint64_t> scalars;
+    // Optional per-task selection and scalar types, borrowed until graph_end.
+    // An empty table uses the inline metadata in each RecordedSubTask.
+    std::vector<ArgsDumpSourceView> dump_sources;
     // The wire form directly: recording resolves an inherited slot into a boundary
     // parameter index as it classifies, so there is no host-side kind left to translate.
     std::vector<GraphScalarInheritance> scalar_inheritance;

@@ -1284,6 +1284,7 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     }
     payload.predicate = DispatchPredicate{};
     payload.dump_metadata = {};
+    payload.dump_source_offset = 0;
     payload.reset_execution_state();
     ORCH_STEP_LAP(g_orch_args_ns);
     orch->inline_completed_tasks++;

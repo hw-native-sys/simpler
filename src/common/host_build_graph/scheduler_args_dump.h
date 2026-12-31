@@ -32,6 +32,8 @@ struct alignas(64) SchedulerArgsDumpHeader {
     uint64_t total_size;
     uint64_t dump_level;
     uint64_t initialized_count;
+    uint64_t metadata_offset;
+    uint64_t metadata_bytes;
 };
 
 // The mutable cache line is accessed only by GM atomics after publication.
@@ -53,13 +55,39 @@ struct alignas(64) SchedulerArgsDumpTask {
     uint64_t argument_region_bytes;
     uint64_t output_tensor_mask;
     int32_t kernel_id[3];
-    uint16_t tensor_count;
-    uint16_t scalar_count;
+    uint16_t active_mask;
+    uint16_t expected_participants;
     ArgsDumpTaskMetadata dump_metadata;
-    uint64_t active_mask;
-    uint64_t expected_participants;
+    uint32_t tensor_count;
+    uint32_t scalar_count;
+    uint64_t metadata_offset;
     ArgsDumpSignature signature;
 };
+
+// A wide task owns a single complete row in the image:
+// [output bits][packed directions][selection bits][ambiguity bits][scalar types].
+inline __aicore__ uint64_t scheduler_args_dump_metadata_bytes(uint32_t tensors, uint32_t scalars, int32_t count) {
+    const uint64_t arguments = static_cast<uint64_t>(tensors) + scalars;
+    if (arguments <= ARGS_DUMP_ARG_MASK_BITS && scalars <= CORE_MAX_SCALAR_ARGS && count <= CORE_MAX_TENSOR_ARGS)
+        return 0;
+    return (args_dump_mask_words(tensors) + args_dump_signature_words(count)) * sizeof(uint64_t) +
+           args_dump_source_bytes(tensors, scalars);
+}
+
+inline __aicore__ const __gm__ uint64_t *
+scheduler_args_dump_outputs(const __gm__ SchedulerArgsDumpHeader *image, const __gm__ SchedulerArgsDumpTask *task) {
+    if (task->tensor_count > INT32_MAX || task->scalar_count > INT32_MAX || task->signature.count < 0) return nullptr;
+    const uint64_t bytes =
+        scheduler_args_dump_metadata_bytes(task->tensor_count, task->scalar_count, task->signature.count);
+    const uint64_t offset = task->metadata_offset;
+    if (!bytes) return offset == 0 ? &task->output_tensor_mask : nullptr;
+    if (image->metadata_offset < sizeof(*image) || offset < image->metadata_offset || offset % sizeof(uint64_t) ||
+        image->metadata_offset > image->total_size ||
+        image->metadata_bytes > image->total_size - image->metadata_offset || bytes > image->metadata_bytes ||
+        offset - image->metadata_offset > image->metadata_bytes - bytes)
+        return nullptr;
+    return reinterpret_cast<const __gm__ uint64_t *>(reinterpret_cast<const __gm__ uint8_t *>(image) + offset);
+}
 
 // A selected output snapshot cannot precede deferred completion. The existing
 // async context check refuses the request before a kernel can submit work.
@@ -158,6 +186,7 @@ static inline __aicore__ bool scheduler_args_dump_observe_ack(
 static_assert(sizeof(SchedulerArgsDumpHeader) == 128);
 static_assert(sizeof(SchedulerArgsDumpTask) == 192);
 static_assert(offsetof(SchedulerArgsDumpTask, task_id) == 64);
+static_assert(offsetof(SchedulerArgsDumpTask, dump_metadata) == 128);
 static_assert(sizeof(SchedulerArgsDumpRequest) == 64);
 static_assert(sizeof(SchedulerArgsDumpAck) == 64);
 static_assert(
@@ -180,6 +209,8 @@ struct SchedulerArgsDumpLayout {
     uint64_t acknowledgements_offset{0};
     uint64_t observed_ticks_offset{0};
     uint64_t pending_workers_offset{0};
+    uint64_t metadata_offset{0};
+    uint64_t metadata_bytes{0};
     uint64_t total_size{0};
 };
 
@@ -192,7 +223,8 @@ inline bool scheduler_args_dump_reserve_array(
 }
 
 inline bool scheduler_args_dump_plan_layout(
-    uint64_t task_count, uint64_t selected_count, uint64_t worker_count, bool enabled, SchedulerArgsDumpLayout *layout
+    uint64_t task_count, uint64_t selected_count, uint64_t worker_count, bool enabled, SchedulerArgsDumpLayout *layout,
+    uint64_t metadata_bytes = 0
 ) {
     if (layout == nullptr || selected_count > task_count || task_count > INT32_MAX ||
         worker_count > SCHEDULER_WORKER_CAPACITY)
@@ -206,6 +238,7 @@ inline bool scheduler_args_dump_plan_layout(
     next.task_count = task_count;
     next.selected_count = selected_count;
     next.worker_count = worker_count;
+    next.metadata_bytes = metadata_bytes;
     uint64_t cursor = sizeof(SchedulerArgsDumpHeader);
     if (!scheduler_args_dump_reserve_array(
             &cursor, task_count, sizeof(uint32_t), alignof(uint32_t), &next.task_indices_offset
@@ -227,6 +260,7 @@ inline bool scheduler_args_dump_plan_layout(
         !scheduler_args_dump_reserve_array(
             &cursor, worker_count, sizeof(uint32_t), alignof(uint32_t), &next.pending_workers_offset
         ) ||
+        !scheduler_layout_reserve(&cursor, metadata_bytes, alignof(SchedulerArgsDumpHeader), &next.metadata_offset) ||
         !scheduler_layout_checked_align(cursor, alignof(SchedulerArgsDumpHeader), &next.total_size))
         return false;
     *layout = next;
@@ -254,6 +288,8 @@ inline bool scheduler_args_dump_init_image(
     header->acknowledgements_offset = layout.acknowledgements_offset;
     header->observed_ticks_offset = layout.observed_ticks_offset;
     header->pending_workers_offset = layout.pending_workers_offset;
+    header->metadata_offset = layout.metadata_offset;
+    header->metadata_bytes = layout.metadata_bytes;
     header->total_size = layout.total_size;
     header->dump_level = static_cast<uint64_t>(level);
     auto *indices = reinterpret_cast<uint32_t *>(bytes + layout.task_indices_offset);

@@ -700,10 +700,10 @@ inline SchedulerGraphResult bind_calendar_graph_task(
 ) {
     const auto &child = execution.task_at(local);
     const auto &payload = child.payload;
+    if (!kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count))
+        return SchedulerGraphResult::INVALID_ARGUMENTS;
     auto *args = execution.kernel_arguments(local);
-    const auto tensors = static_cast<uint32_t>(payload.tensor_count);
-    const auto scalars = static_cast<uint32_t>(payload.scalar_count);
-    if (!args || tensors > MAX_TENSOR_ARGS || scalars > MAX_SCALAR_ARGS) return SchedulerGraphResult::INVALID_ARGUMENTS;
+    if (!args) return SchedulerGraphResult::INVALID_ARGUMENTS;
     if (control->args_dump_offset != 0 &&
         !bind_calendar_args_dump_child(
             percounter_region<void>(control, control->args_dump_offset), writer.task_base + local, child, &execution,
@@ -711,10 +711,7 @@ inline SchedulerGraphResult bind_calendar_graph_task(
         ))
         return SchedulerGraphResult::INVALID_ARGUMENTS;
     const auto original = reinterpret_cast<uint64_t>(args);
-    const auto *descriptors = tensors ? payload.tensor_data() : nullptr;
-    const auto distance = tensors ? original - reinterpret_cast<uint64_t>(descriptors) : 0;
-    if (distance > UINT32_MAX) return SchedulerGraphResult::INVALID_ARGUMENTS;
-    const auto prefetch = calendar_argument_prefetch(tensors, scalars, static_cast<uint32_t>(distance));
+    const auto distance = payload.tensor_count ? original - reinterpret_cast<uint64_t>(payload.tensor_data()) : 0;
     const bool active = !child.slot.active_mask.is_empty();
     // The Host verified the aggregate dimensions. Check each mapped task
     // against its concrete payload as the owner writes it, before Ready.
@@ -747,7 +744,7 @@ inline SchedulerGraphResult bind_calendar_graph_task(
     // Coherent GM writes become visible together at the owner's release publication.
     return writer.write_task(
                local, reinterpret_cast<uint64_t>(&payload.predicate) - argument_base,
-               active ? original - argument_base : 0, copies, prefetch, resolve
+               active ? original - argument_base : 0, copies, distance, payload, resolve
            ) ?
                SchedulerGraphResult::OK :
                status;
@@ -939,6 +936,17 @@ inline bool valid_packet_pool_span(
     return static_cast<uint64_t>(count) <= (pool_bytes - (addr - pool_base)) / elem_size;
 }
 
+inline bool valid_packet_arguments(uintptr_t pool_base, uint64_t pool_bytes, const TaskPayload &payload) {
+    return !payload.image_arguments &&
+           valid_packet_pool_span(
+               pool_base, pool_bytes, payload.tensor_data(), payload.tensor_count, sizeof(simpler::hbg::Tensor),
+               alignof(simpler::hbg::Tensor)
+           ) &&
+           valid_packet_pool_span(
+               pool_base, pool_bytes, payload.scalar_data(), payload.scalar_count, sizeof(uint64_t), alignof(uint64_t)
+           );
+}
+
 // bind_packet_arguments validates the task table before any owner starts.
 // An appended Calendar and its seed are outside the argument pools.
 inline bool bind_relocated_graph_shell(
@@ -947,20 +955,13 @@ inline bool bind_relocated_graph_shell(
     const auto &source = initial[shell_task_id];
     cache_invalidate_range(&source, sizeof(source));
     const auto &payload = source.payload;
-    if (source.slot.task_kind != TaskKind::GRAPH || payload.image_arguments != nullptr) return false;
+    if (source.slot.task_kind != TaskKind::GRAPH) return false;
     const uint64_t task_bytes = static_cast<uint64_t>(runtime->dev.host_total_tasks) * sizeof(ChipTaskStorage);
     const uintptr_t pool_base = reinterpret_cast<uintptr_t>(initial) + task_bytes;
     const uint64_t calendar = runtime->dev.scheduler_bootstrap.packet_calendar_offset;
     const uint64_t end = calendar ? calendar : runtime->dev.sm_image_bytes;
     const uint64_t pool_bytes = end - sizeof(SharedMemoryHeader) - task_bytes;
-    if (!valid_packet_pool_span(
-            pool_base, pool_bytes, payload.tensor_data(), payload.tensor_count, sizeof(simpler::hbg::Tensor),
-            alignof(simpler::hbg::Tensor)
-        ) ||
-        !valid_packet_pool_span(
-            pool_base, pool_bytes, payload.scalar_data(), payload.scalar_count, sizeof(uint64_t), alignof(uint64_t)
-        ))
-        return false;
+    if (!valid_packet_arguments(pool_base, pool_bytes, payload)) return false;
     if (payload.tensor_count != 0)
         cache_invalidate_range(
             payload.tensor_data(), static_cast<size_t>(payload.tensor_count) * sizeof(simpler::hbg::Tensor)

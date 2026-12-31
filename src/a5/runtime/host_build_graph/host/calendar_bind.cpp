@@ -73,7 +73,8 @@ CalendarWait range_completion_wait(const PercounterCounter &counter, uint32_t ta
 
 bool bind_calendar_to_buffer(
     const CalendarImage &calendar, const PercounterLayout &layout, void *host, std::byte *host_calendar,
-    size_t calendar_upload, const std::vector<uint64_t> &mapping, size_t first_notification
+    size_t calendar_upload, const std::vector<uint64_t> &mapping, size_t first_notification,
+    const ChipTaskStorage *tasks
 ) {
     if (host == nullptr || host_calendar == nullptr || calendar_upload < sizeof(CalendarHeader) ||
         calendar_upload != calendar.header.source_bytes)
@@ -165,9 +166,14 @@ bool bind_calendar_to_buffer(
         dispatch.kernel_entry = counter.function_addresses[patch.role];
         dispatch.kernel_id = static_cast<uint32_t>(counter.kernel_ids[patch.role]);
         dispatch.args_address = counter.arguments_address;
+        const TaskPayload *copy_payload = nullptr;
+        if (counter.first_argument_copy_address) {
+            if (!tasks || patch.global_task >= layout.table_task_count) return false;
+            copy_payload = &tasks[patch.global_task].payload;
+        }
         emit_calendar_dispatches(
             host_calendar + patch.offset, stride, patch.offset + inline_delta, execution_stride, dispatch,
-            has_inline_wait, counter.prefetch, counter.first_argument_copy_address
+            has_inline_wait, counter.prefetch, counter.first_argument_copy_address, copy_payload
         );
     }
     for (const auto &patch : image.extras) {

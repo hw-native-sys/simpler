@@ -293,6 +293,30 @@ void AicpuExecutor::prepare_calendar(Runtime *runtime, int32_t tidx, int32_t nth
     (void)percounter_report_graph_prepare_error(progress, header);
 }
 
+// Validate the entire capture layout once, before binding any task or releasing START.
+static bool valid_dump_image(simpler::percounter::PercounterControl *control) {
+    using namespace simpler::percounter;
+    const auto offset = control->args_dump_offset;
+    if (offset < sizeof(*control) || offset % alignof(SchedulerArgsDumpHeader) || offset > control->image_bytes ||
+        sizeof(SchedulerArgsDumpHeader) > control->image_bytes - offset)
+        return false;
+    const auto *image = percounter_region<SchedulerArgsDumpHeader>(control, offset);
+    cache_invalidate_range(image, sizeof(*image));
+    rmb();
+    SchedulerArgsDumpLayout layout{};
+    return image->selected_count && image->initialized_count == image->selected_count &&
+           image->total_size <= control->image_bytes - offset &&
+           scheduler_args_dump_plan_layout(
+               image->task_count, image->selected_count, image->worker_count, true, &layout, image->metadata_bytes
+           ) &&
+           layout.total_size == image->total_size && layout.metadata_offset == image->metadata_offset &&
+           layout.task_indices_offset == image->task_indices_offset && layout.tasks_offset == image->tasks_offset &&
+           layout.requests_offset == image->requests_offset &&
+           layout.acknowledgements_offset == image->acknowledgements_offset &&
+           layout.observed_ticks_offset == image->observed_ticks_offset &&
+           layout.pending_workers_offset == image->pending_workers_offset;
+}
+
 // RTS has already relocated ordinary vectors. Relocated Graph shells bind on
 // their materialization owner; ArgsDump references and launches beyond the RTS
 // table limit still bind eagerly before START.
@@ -301,49 +325,46 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
     const bool direct = runtime->dev.image_section.bytes != 0 && runtime->dev.host_total_tasks > 0;
     const bool relocated = control->argument_base_field != 0;
-    if (header == nullptr) return !direct && !relocated;
+    const uint64_t fallback_words = control->fallback_argument_words;
+    if (header == nullptr) return !direct && !relocated && !fallback_words;
+    if (reinterpret_cast<uintptr_t>(header) % alignof(SharedMemoryHeader)) return false;
     cache_invalidate_range(header, sizeof(*header));
     const auto *tasks = header->tasks.initial_storage;
-    if (tasks == nullptr) return !direct && !relocated;
+    if (tasks == nullptr) return !direct && !relocated && !fallback_words;
     if (relocated && control->argument_base_field != reinterpret_cast<uint64_t>(&header->tasks.initial_storage))
         return false;
     const uint64_t count = control->graph_storage_count;
     const uint64_t calendar = runtime->dev.scheduler_bootstrap.packet_calendar_offset;
     const uint64_t bytes = calendar ? calendar : runtime->dev.sm_image_bytes;
+    const uint64_t shell_slots = control->graph_invocation_count;
+    const uint64_t working_bytes = calendar_working_bytes(shell_slots, fallback_words);
     if (header->tasks.total_tasks != runtime->dev.host_total_tasks ||
         count != static_cast<uint64_t>(runtime->dev.host_total_tasks) || bytes < sizeof(*header) ||
-        count > (bytes - sizeof(*header)) / sizeof(*tasks) ||
+        calendar > runtime->dev.sm_image_bytes ||
+        bytes - sizeof(*header) > UINTPTR_MAX - reinterpret_cast<uintptr_t>(tasks) ||
+        reinterpret_cast<uintptr_t>(tasks) % alignof(ChipTaskStorage) ||
+        count > (bytes - sizeof(*header)) / sizeof(*tasks) || shell_slots > count || (relocated && fallback_words) ||
+        working_bytes == 0 || working_bytes > runtime->dev.scheduler_bootstrap.packet_working_bytes ||
+        working_bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(header) ||
         control->graph_storage_address != reinterpret_cast<uint64_t>(header + 1))
         return false;
     if (relocated && !control->args_dump_offset) return true;
+    if (control->args_dump_offset && !valid_dump_image(control)) return false;
     auto *shells = reinterpret_cast<ChipTaskStorage *>(header + 1);
-    const uint64_t shell_slots = control->graph_invocation_count;
-    if (shell_slots > count) return false;
     uint64_t shell_index = 0;
     auto *arguments = reinterpret_cast<uint64_t *>(shells + shell_slots);
     const auto pool_base = reinterpret_cast<uintptr_t>(tasks + count);
     const auto pool_bytes = bytes - sizeof(*header) - count * sizeof(*tasks);
-    if (control->fallback_argument_words >
-        count * kernel_argument_words(MAX_TENSOR_ARGS, MAX_SCALAR_ARGS, CALENDAR_PREDICATE_WORDS))
-        return false;
-    KernelArgumentPool pool{control->fallback_argument_words};
+    KernelArgumentPool pool{fallback_words};
     cache_invalidate_range(tasks, bytes - sizeof(*header));
     for (uint64_t i = 0; i < count; ++i) {
         const auto &source = tasks[i];
         if (source.slot.task_kind == TaskKind::GRAPH) {
-            if (shell_index == shell_slots) return false;
+            if (shell_index == shell_slots || !valid_packet_arguments(pool_base, pool_bytes, source.payload))
+                return false;
             bind_calendar_graph_shell(shells[shell_index++], source);
         } else if (!relocated && !source.slot.active_mask.is_empty()) {
-            const auto &payload = source.payload;
-            if (payload.image_arguments ||
-                !valid_packet_pool_span(
-                    pool_base, pool_bytes, payload.tensor_data(), payload.tensor_count, sizeof(simpler::hbg::Tensor),
-                    alignof(simpler::hbg::Tensor)
-                ) ||
-                !valid_packet_pool_span(
-                    pool_base, pool_bytes, payload.scalar_data(), payload.scalar_count, sizeof(uint64_t),
-                    alignof(uint64_t)
-                ) ||
+            if (!valid_packet_arguments(pool_base, pool_bytes, source.payload) ||
                 !bind_calendar_launch_arguments(pool, arguments, source))
                 return false;
         }
@@ -354,7 +375,7 @@ static bool bind_packet_arguments(Runtime *runtime, simpler::percounter::Percoun
             return false;
     }
     if (!pool.full() || shell_index != shell_slots) return false;
-    cache_flush_range(shells, shell_slots * sizeof(*shells) + control->fallback_argument_words * sizeof(uint64_t));
+    cache_flush_range(shells, working_bytes - sizeof(*header));
     wmb();
     return true;
 }

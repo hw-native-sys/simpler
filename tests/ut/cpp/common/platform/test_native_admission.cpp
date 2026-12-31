@@ -7806,6 +7806,42 @@ TEST_F(NativeAdmissionTest, UnfencedFrameworkLaunchDrainsEachStreamOnlyOnce) {
     EXPECT_FALSE(runner.native_runs_outstanding());
 }
 
+TEST_F(NativeAdmissionTest, OnlyA5HbgRegistersWideChildSignatures) {
+    FrameworkCompletionRunner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    runner.qualify_registration_transport();
+    std::ifstream input(NATIVE_OBSERVATION_ORCH_PATH, std::ios::binary);
+    const std::vector<uint8_t> binary{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    ASSERT_FALSE(binary.empty());
+    std::array<ArgDirection, 38> directions;
+    directions.fill(ArgDirection::IN);
+    directions[32] = ArgDirection::INOUT;
+    std::fill(directions.begin() + 33, directions.end(), ArgDirection::SCALAR);
+    const uint8_t code[] = {1, 2, 3, 4};
+    auto core = make_core_callable(directions.data(), directions.size(), code, sizeof(code), CALLABLE_CHILD_ALIGN);
+    const int32_t kernel = 37;
+    auto image = make_chip_callable(
+        nullptr, 0, "framework_observation_orch", binary.data(), binary.size(), &kernel, &core, 1, ""
+    );
+
+    const bool supported = std::string_view(SIMPLER_PLATFORM_NAME) == "a5sim" &&
+                           std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+    const auto expected = supported ? 0 : PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    const size_t uploads = control().uploads.size();
+    int32_t id = -1;
+    EXPECT_EQ(simpler_register_callable_v2(&runner, image.data(), image.size(), &id), expected);
+    EXPECT_EQ(simpler_register_callable(&runner, 7, image.data()), expected);
+    EXPECT_EQ(simpler_kernel_mode_prepare_callable(&runner, 8, image.data(), image.size()), expected);
+    EXPECT_EQ(runner.has_callable(7), supported);
+    EXPECT_EQ(runner.has_callable(8), supported);
+    if (supported) {
+        ASSERT_GE(id, 0);
+        EXPECT_TRUE(runner.has_callable(id));
+    } else {
+        EXPECT_EQ(control().uploads.size(), uploads);
+    }
+}
+
 TEST_F(NativeAdmissionTest, AllThreeFreshCallableEntriesAfterTransferUseOnlyTheirControlStream) {
     FrameworkCompletionRunner runner;
     ASSERT_EQ(initialize_capture_runner(runner), 0);

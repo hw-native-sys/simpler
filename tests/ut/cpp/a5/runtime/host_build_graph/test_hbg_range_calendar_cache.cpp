@@ -176,7 +176,7 @@ void check_bind(CalendarImage &reference, CalendarImage &cached, uint32_t run) {
             counter.function_addresses[role] = base + 4 * id + role;
         counter.arguments_address = base + 8 * id;
         counter.predicate_address = base + 16 * id;
-        counter.prefetch = {64 * run, 64, 128};
+        counter.prefetch = {64 * run, 2, 1};
     }
     cached_host = reference_host;
     std::vector<uint64_t> notifications(reference.load<CalendarHeader>(0).notify_slots_count);
@@ -540,7 +540,10 @@ TEST_F(RangeCalendarCacheTest, SingleGraphPublishesInitialInvocationWithoutExtra
             entry = 0x8000 + role * 64;
             return true;
         };
-        ASSERT_TRUE(writer.write_task(0, 0, 0x2400, first_copy, {512, 128, 128}, resolve));
+        TaskPayload payload{};
+        payload.tensor_count = 512;
+        payload.scalar_count = 7673;
+        ASSERT_TRUE(writer.write_task(0, 0, 0x2400, first_copy, 0x20000, payload, resolve));
         const auto &mix = writer.task(0);
         for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
             ASSERT_LT(mix.bindings[role], writer.graph.binding_count);
@@ -554,8 +557,8 @@ TEST_F(RangeCalendarCacheTest, SingleGraphPublishesInitialInvocationWithoutExtra
                 EXPECT_EQ(record.profile_task_id, 1U);
                 EXPECT_EQ(record.done_add_cmd, a5_soc_sram_add_address(tables.counters[1].completion_notify_address));
                 EXPECT_EQ(record.extra_offset, writer.graph.auxiliary + mix.extra);
-                EXPECT_EQ(record.args_address, copy ? first_copy + (r - 1) * 256 : 0x2400);
-                EXPECT_EQ(record.prefetch_word, (128ULL << 48) | (128ULL << 32) | (copy ? 128 : 512));
+                EXPECT_EQ(record.args_address, copy ? first_copy + (r - 1) * 131072 : 0x2400);
+                EXPECT_EQ(record.prefetch_word, (512ULL << 48) | (8185ULL << 32) | (copy ? 65536 : 131072));
             }
         }
     }
@@ -680,9 +683,27 @@ TEST_F(RangeCalendarCacheTest, MixedTimingPreservesEntryBarriersOnUntimedPhaseIn
     ASSERT_NO_FATAL_FAILURE(check_run(TASK_TIMING_SLOT_NONE, TASK_TIMING_SLOT_NONE));
 }
 
+TEST_F(RangeCalendarCacheTest, GraphDiagnosticsKeepExactCountsBeyondPrefetchSaturation) {
+    BodyTaskShape shape{1, false, false, 1, 1};
+    const int32_t offsets[]{0, 0};
+    HostGraphTemplate body;
+    CalendarDfxReference reference;
+    for (uint32_t run = 0; run < 2; ++run) {
+        shape.scalar_count = 65536 + run;
+        ASSERT_EQ(
+            build_graph_template(&shape, 1, offsets, nullptr, 0, clusters * PLATFORM_CORES_PER_BLOCKDIM, &body).status,
+            TemplateStatus::OK
+        );
+        EXPECT_EQ(body.argument_bytes, 3U * (524288 + run * 64));
+        const auto difference = check_graph_structure(reference, clusters, body);
+        ASSERT_EQ(difference.has_value(), run != 0);
+        if (difference) EXPECT_STREQ(difference->field, "scalar_count");
+    }
+}
+
 TEST_F(RangeCalendarCacheTest, FirstArgumentCopyAddressRebindsAllReplicasDeterministically) {
     ASSERT_NO_FATAL_FAILURE(encode());
-    for (uint32_t run = 0; run < 2; ++run) {
+    for (uint32_t run = 0; run < 4; ++run) {
         CalendarImage reference, actual;
         ASSERT_TRUE(build_calendar(inputs, graphs(), outer_count, clusters, &reference, pmu));
         ASSERT_TRUE(assemble(actual));
@@ -694,6 +715,15 @@ TEST_F(RangeCalendarCacheTest, FirstArgumentCopyAddressRebindsAllReplicasDetermi
         layout.control_offset = offsetof(BindTables, control);
         layout.counters_offset = offsetof(BindTables, counters);
         const uint64_t base = 0x10000 + run * 0x10000;
+        layout.table_task_count = outer_count;
+        std::vector<ChipTaskStorage> tasks(outer_count);
+        const uint32_t tensors = run < 2 ? 1 : 0;
+        const uint32_t scalars = run < 2 ? 8 * run : 65534 + run;
+        const uint32_t distance = tensors ? 128 + 64 * run : 0;
+        for (auto &task : tasks) {
+            task.payload.tensor_count = tensors;
+            task.payload.scalar_count = scalars;
+        }
         for (size_t id = 0; id < layout.task_count; ++id) {
             auto &counter = reference_host.counters[id];
             for (size_t role = 0; role < 3; ++role) {
@@ -701,17 +731,18 @@ TEST_F(RangeCalendarCacheTest, FirstArgumentCopyAddressRebindsAllReplicasDetermi
                 counter.kernel_ids[role] = 100 * run + 4 * id + role;
             }
             counter.arguments_address = base + 0x1000 + 64 * id;
-            counter.first_argument_copy_address = base + 0x4000 + 0x400 * id + 128;
+            counter.first_argument_copy_address = base + 0x4000 + 0x200000 * id + 128 * tensors;
             counter.predicate_address = base + 0x8000 + 16 * id;
-            counter.prefetch = calendar_argument_prefetch(1, run ? 8 : 0, 128 + 64 * run);
+            counter.prefetch = calendar_argument_prefetch(tensors, scalars, distance);
+            EXPECT_EQ(counter.prefetch.argument_count, run < 2 ? 1 + 8 * run : UINT16_MAX);
         }
         actual_host = reference_host;
         std::vector<uint64_t> notifications(reference.load<CalendarHeader>(0).notify_slots_count);
         for (size_t i = 0; i < notifications.size(); ++i)
             notifications[i] = base + 0xc000 + i * 32;
 
-        ASSERT_TRUE(bind_calendar(reference, layout, &reference_host, notifications));
-        ASSERT_TRUE(bind_calendar(actual, layout, &actual_host, notifications));
+        ASSERT_TRUE(bind_calendar(reference, layout, &reference_host, notifications, tasks.data()));
+        ASSERT_TRUE(bind_calendar(actual, layout, &actual_host, notifications, tasks.data()));
         expect_same_image(reference, actual);
 
         bool checked_ordinary = false;
@@ -723,17 +754,17 @@ TEST_F(RangeCalendarCacheTest, FirstArgumentCopyAddressRebindsAllReplicasDetermi
             EXPECT_EQ(base_record.prefetch_word, calendar_argument_prefetch_word(counter.prefetch));
             EXPECT_EQ(base_record.kernel_id, counter.kernel_ids[patch.role]);
             auto expected_replica_prefetch = counter.prefetch;
-            expected_replica_prefetch.tensor_distance = expected_replica_prefetch.tensor_bytes;
+            expected_replica_prefetch.tensor_distance = tensors * 128;
             const uint64_t expected_prefetch_word = calendar_argument_prefetch_word(expected_replica_prefetch);
-            const uint32_t copy_bytes = run ? 256 : 192;
+            constexpr uint32_t copy_bytes[]{192, 256, 524288, 524352};
             for (uint32_t replica = 1; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
                 const uint32_t offset = patch.offset + replica * actual.header.outer_stride;
                 const auto rep = actual.load<CalendarDispatch>(offset);
                 EXPECT_EQ(rep.kernel_entry, base_record.kernel_entry);
                 EXPECT_EQ(rep.done_add_cmd, base_record.done_add_cmd);
                 EXPECT_EQ(rep.prefetch_word, expected_prefetch_word);
-                const auto descriptor_base = base + 0x4000 + 0x400 * patch.global_task;
-                EXPECT_EQ(rep.args_address, descriptor_base + 128 + (replica - 1) * copy_bytes);
+                const auto descriptor_base = base + 0x4000 + 0x200000 * patch.global_task;
+                EXPECT_EQ(rep.args_address, descriptor_base + tensors * 128 + (replica - 1) * copy_bytes[run]);
                 EXPECT_EQ(rep.kernel_id, base_record.kernel_id);
             }
         }
@@ -994,6 +1025,12 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
     layout.control_offset = offsetof(BindTables, control);
     layout.counters_offset = offsetof(BindTables, counters);
     ASSERT_LE(layout.task_count, ref_host.counters.size());
+    layout.table_task_count = outer_count;
+    std::vector<ChipTaskStorage> tasks(outer_count);
+    for (auto &task : tasks) {
+        task.payload.tensor_count = 2;
+        task.payload.scalar_count = 7;
+    }
     for (size_t id = 0; id < layout.task_count; ++id) {
         auto &counter = ref_host.counters[id];
         for (size_t role = 0; role < 3; ++role) {
@@ -1002,7 +1039,7 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
         }
         counter.arguments_address = 0x90000ULL + id * 0x200ULL;
         counter.predicate_address = 0xA0000ULL + id * 0x40ULL;
-        counter.prefetch = {512, 128, 256};
+        counter.prefetch = {512, 9, 2};
         // Give even-indexed ordinary tasks argument replicas and odd-indexed ones none.
         counter.first_argument_copy_address = (id % 2 == 0) ? (0xD0000ULL + id * 0x1000ULL + 256) : 0ULL;
     }
@@ -1014,16 +1051,18 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
 
     // Bind in-place on a clone vs bind_calendar_to_buffer onto a separate destination buffer.
     CalendarImage inplace = source;
-    ASSERT_TRUE(bind_calendar(inplace, layout, &ref_host, notifications));
+    ASSERT_TRUE(bind_calendar(inplace, layout, &ref_host, notifications, tasks.data()));
 
     std::vector<std::byte> dest_buf = source.bytes;
     auto worker_grant = notifications;
     worker_grant.insert(worker_grant.begin(), 0x10000ULL);
     worker_grant.push_back(0);
-    ASSERT_TRUE(bind_calendar_to_buffer(source, layout, &buf_host, dest_buf.data(), dest_buf.size(), worker_grant, 1));
+    ASSERT_TRUE(bind_calendar_to_buffer(
+        source, layout, &buf_host, dest_buf.data(), dest_buf.size(), worker_grant, 1, tasks.data()
+    ));
     EXPECT_EQ(worker_grant.front(), 0x10000ULL);
     EXPECT_FALSE(bind_calendar_to_buffer(
-        source, layout, &buf_host, dest_buf.data(), dest_buf.size(), worker_grant, worker_grant.size() + 1
+        source, layout, &buf_host, dest_buf.data(), dest_buf.size(), worker_grant, worker_grant.size() + 1, tasks.data()
     ));
 
     // Source image bytes must remain completely untouched.
@@ -1060,7 +1099,7 @@ TEST_F(RangeCalendarCacheTest, BindCalendarToBufferParityAcrossReplicasInlineAnd
             const auto descriptor_base = 0xD0000ULL + patch.global_task * 0x1000ULL;
             const auto expected = copy ? descriptor_base + 256 + (r - 1) * 384 : counter.arguments_address;
             EXPECT_EQ(record.args_address, expected);
-            EXPECT_EQ(record.prefetch_word, (256ULL << 48) | (128ULL << 32) | (copy ? 256 : 512));
+            EXPECT_EQ(record.prefetch_word, (2ULL << 48) | (9ULL << 32) | (copy ? 256 : 512));
         }
     }
 }

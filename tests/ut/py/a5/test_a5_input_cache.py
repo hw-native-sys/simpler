@@ -45,6 +45,14 @@ def test_mte_and_bypass_only_still_require_real_tensor_slots(monkeypatch):
     assert struct.unpack_from("<4sBBBB", footer) == (b"HCP1", 1, 0, 2, 2)
 
 
+@pytest.mark.parametrize("slot", [32, 48, 49, 64, 512])
+def test_high_scalar_load_is_not_a_proven_descriptor(monkeypatch, slot):
+    load = f"LD_IO.b64 X3, [X0], #{8 * slot}, #0"
+    footer = _package(monkeypatch, [load, "RET"])
+    assert struct.unpack_from("<4sBBBB", footer) == (b"HCP1", 1, 0, 0, 2)
+    assert _package(monkeypatch, [load, "LD_IO.b32 X4, [X3], #0, #0", "RET"]) == b""
+
+
 def test_scaled_view_covers_scalar_read_write_and_register_index(monkeypatch):
     footer = _package(
         monkeypatch,

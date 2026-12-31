@@ -774,9 +774,8 @@ int create_scheduler_state(
         if (!plan.launch_image && !inline_dispatch_task && (payload.tensor_count || payload.scalar_count)) {
             if (!kernel_argument_counts_valid(payload.tensor_count, payload.scalar_count))
                 return PTO_RUNTIME_ERR_INTERNAL;
-            const auto prefetch =
-                simpler::percounter::calendar_argument_prefetch(payload.tensor_count, payload.scalar_count, 0);
-            const auto bytes = simpler::percounter::calendar_argument_copy_region_bytes(prefetch);
+            const auto bytes =
+                simpler::percounter::calendar_argument_copy_region_bytes(payload.tensor_count, payload.scalar_count);
             if (bytes > UINT64_MAX - lookup.argument_bytes) return PTO_RUNTIME_ERR_INTERNAL;
             lookup.argument_bytes += bytes;
         }
@@ -805,11 +804,12 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
-    // Only Graph invocations need a writable shell in a packet launch.
+    // Packet launches reserve compact Graph shells followed by any writable fallback vectors.
     const uint64_t working_bytes =
         plan.launch_image ?
             simpler::percounter::calendar_working_bytes(plan.packet.graph_count, plan.packet.fallback_argument_words) :
             image_bytes;
+    if (!working_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     SharedMemoryHandle host_sm_handle;
@@ -828,7 +828,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
 
     const BindPhaseMark sm_phase = bind_phase_begin();
     void *device_arena = api->acquire_pooled_runtime_arena();
-    if (device_arena == nullptr) {
+    if (device_arena == nullptr || working_bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(device_arena)) {
         LOG_ERROR("%s", "host-orch: failed to acquire the pooled runtime arena");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -876,6 +876,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         STRACE_DETAIL("chip.run.bind.calendar");
         if (const int rc = create_scheduler_state(runtime, api, host_sm_handle, plan, heap_rebase); rc != 0) return rc;
     }
+    if (plan.launch_image) runtime->dev.scheduler_bootstrap.packet_working_bytes = working_bytes;
     for (const auto &input : plan.indirect_inputs) {
         *input.slot = sm_layout::rebased_heap_addr(input.view_address, heap_rebase);
     }

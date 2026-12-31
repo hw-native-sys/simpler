@@ -407,6 +407,7 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
 // exact size. required_heap comes from the fill, which is the pass that walks the
 // tasks in order.
 std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
+    const auto &dump_sources = recording.dump_sources;
     // The boundary's tensor count is bounded above by the fixed boundary and not at all below.
     // GRAPH_MAX_TENSOR_ARGS is the cap `GraphTaskArgs` is sized to, so this states the same
     // contract `rt_graph_args_cacheable` admits a submission under; the two have to agree,
@@ -417,7 +418,14 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     // nothing here indexes one. The only reader of a boundary tensor on this path is a body
     // tensor whose owner names a parameter, and `graph_capture_boundary` stamps a PARAM
     // owner once per boundary tensor — so a boundary of none produces no such owner.
-    if (recording.unsupported || recording.task_count == 0 || recording.task_count > SUB_TASK_MAX_NUM ||
+    if (recording.unsupported || recording.task_count <= 0 || recording.task_count > SUB_TASK_MAX_NUM ||
+        static_cast<size_t>(recording.task_count) > recording.tasks.size() ||
+        (!dump_sources.empty() && dump_sources.size() != static_cast<size_t>(recording.task_count)) ||
+        recording.task_tensor_cursor < 0 ||
+        static_cast<size_t>(recording.task_tensor_cursor) > GRAPH_RECORD_TENSOR_POOL_ELEMS ||
+        (recording.task_tensor_cursor && !recording.task_tensor_pool) || recording.scalars.size() > INT32_MAX ||
+        recording.scalars.size() != recording.scalar_inheritance.size() ||
+        recording.internal_fanins.size() > INT32_MAX ||
         recording.bound_boundary().params.tensor_count() > GRAPH_MAX_TENSOR_ARGS) {
         return std::nullopt;
     }
@@ -430,37 +438,34 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     KernelArgumentPool arguments{INT32_MAX};
     // task_count, not tasks.size(): the array keeps the slots a longer body left behind,
     // and those are not part of this recording.
-    // The flat arrays a recorded task indexes into. Each is grown only by the recorder,
-    // bounded by SUB_TASK_MAX_NUM times a per-task constant, so its length is an
-    // int32 and every range test below stays in the offsets' own domain.
     const int32_t recorded_scalars = static_cast<int32_t>(recording.scalars.size());
-    const int32_t recorded_scalar_inheritance = static_cast<int32_t>(recording.scalar_inheritance.size());
     const int32_t recorded_fanins = static_cast<int32_t>(recording.internal_fanins.size());
+    size_t image_bytes = sizeof(Graph);
     for (int32_t i = 0; i < recording.task_count; ++i) {
         const RecordedSubTask &source = recording.tasks[i];
-        // Negative first, so every count and offset below is a valid length by the time
-        // it is compared and each remaining-span subtraction is non-negative. The
-        // running-total tests bound each accumulator at the width its Graph field
-        // carries rather than at the accumulator's own.
-        if (source.tensor_count < 0 || source.scalar_count < 0 || source.fanin_count < 0 || source.scalar_offset < 0 ||
-            source.fanin_offset < 0 || source.tensor_count > INT32_MAX - total_tensors ||
-            source.scalar_count > INT32_MAX - total_scalars || source.fanin_count > INT32_MAX - total_fanins ||
-            source.scalar_offset > recorded_scalars || source.scalar_count > recorded_scalars - source.scalar_offset ||
-            source.scalar_offset > recorded_scalar_inheritance ||
-            source.scalar_count > recorded_scalar_inheritance - source.scalar_offset ||
-            source.fanin_offset > recorded_fanins || source.fanin_count > recorded_fanins - source.fanin_offset) {
-            return std::nullopt;
-        }
-        if (source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count > MAX_SCALAR_ARGS ||
+        if (source.tensor_offset != total_tensors || source.scalar_offset != total_scalars || source.tensor_count < 0 ||
+            source.tensor_count > recording.task_tensor_cursor - total_tensors || source.scalar_count < 0 ||
+            source.scalar_count > recorded_scalars - total_scalars || source.fanin_count < 0 ||
+            source.fanin_offset < 0 || source.fanin_count > INT32_MAX - total_fanins ||
+            source.fanin_offset > recorded_fanins || source.fanin_count > recorded_fanins - source.fanin_offset ||
             !arguments.reserve(source.tensor_count, source.scalar_count))
             return std::nullopt;
+        if (!dump_sources.empty() && dump_sources[i].mask_words) {
+            const auto bytes = args_dump_source_bytes(source.tensor_count, source.scalar_count);
+            if (!args_dump_source_matches(source.tensor_count, source.scalar_count, dump_sources[i]) ||
+                bytes > UINT32_MAX - image_bytes)
+                return std::nullopt;
+            image_bytes += bytes;
+        }
         total_tensors += source.tensor_count;
         total_scalars += source.scalar_count;
         total_fanins += source.fanin_count;
         root_count += source.fanin_count == 0 ? 1 : 0;
         predicate_count += source.predicate_index >= 0 ? 1 : 0;
     }
-    if (predicate_count > UINT16_MAX) return std::nullopt;
+    if (total_tensors != recording.task_tensor_cursor || total_scalars != recorded_scalars ||
+        predicate_count > UINT16_MAX)
+        return std::nullopt;
 
     Graph recorded_graph{};
     recorded_graph.graph_key = recording.graph_key;
@@ -484,7 +489,6 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     }
     recorded_graph.execution_storage_bytes = static_cast<uint32_t>(execution_storage_bytes);
 
-    size_t image_bytes = sizeof(Graph);
     if (!graph_layout_section<int32_t>(recording.task_count + 1, &image_bytes, &recorded_graph.off_fanout_offsets) ||
         !graph_layout_section<uint16_t>(total_fanins, &image_bytes, &recorded_graph.off_fanout_indices) ||
         !graph_layout_section<int32_t>(recording.task_count + 1, &image_bytes, &recorded_graph.off_fanin_offsets) ||
@@ -513,7 +517,11 @@ std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
 bool graph_pack_image(
     const GraphRecording &recording, Graph recorded_graph, std::byte *image, bool respect_early_dispatch
 ) {
-    if (image == nullptr) return false;
+    const auto &dump_sources = recording.dump_sources;
+    if (!image || recorded_graph.task_count != recording.task_count ||
+        (!dump_sources.empty() && dump_sources.size() != static_cast<size_t>(recording.task_count)) ||
+        recorded_graph.off_fanout_offsets > recorded_graph.total_bytes)
+        return false;
     always_assert(
         reinterpret_cast<uintptr_t>(image) % GRAPH_IMAGE_OBJECT_ALIGN == 0 &&
         "a Graph image base must carry the alignment its section offsets assume"
@@ -537,6 +545,7 @@ bool graph_pack_image(
         graph_image_section<GraphScalarInheritance>(image, recorded_graph.off_scalar_inheritance);
     auto *predicates = graph_image_section<GraphPredicate>(image, recorded_graph.off_predicates);
     uint64_t required_heap = 0;
+    uint32_t dump_cursor = sizeof(Graph);
     size_t tensor_cursor = 0;
     size_t scalar_cursor = 0;
     size_t fanin_cursor = 0;
@@ -612,6 +621,14 @@ bool graph_pack_image(
         task.tensor_offset = static_cast<int32_t>(tensor_cursor);
         task.scalar_offset = static_cast<int32_t>(scalar_cursor);
         task.dump_metadata = source.dump_metadata;
+        if (!dump_sources.empty() && dump_sources[i].mask_words) {
+            if (!write_args_dump_source(
+                    image, recorded_graph.off_fanout_offsets, dump_cursor, source.tensor_count, source.scalar_count,
+                    dump_sources[i], task.dump_source_offset
+                ))
+                return false;
+            dump_cursor += args_dump_source_bytes(source.tensor_count, source.scalar_count);
+        }
         task.predicate_slot = 0;
         if (source.predicate_index >= 0) {
             if (static_cast<size_t>(source.predicate_index) >= recording.predicates.size()) return false;
@@ -647,8 +664,9 @@ bool graph_pack_image(
                 inheritance.inherited() ? 0 : recording.scalars[source.scalar_offset + scalar_index];
         }
     }
-    if (tensor_cursor != total_tensors || scalar_cursor != total_scalars || fanin_cursor != total_fanins ||
-        root_cursor != root_count || predicate_cursor != predicate_count) {
+    if (dump_cursor != recorded_graph.off_fanout_offsets || tensor_cursor != total_tensors ||
+        scalar_cursor != total_scalars || fanin_cursor != total_fanins || root_cursor != root_count ||
+        predicate_cursor != predicate_count) {
         return false;
     }
     recorded_graph.required_heap = required_heap;

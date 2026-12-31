@@ -37,6 +37,7 @@
 
 #include <cassert>
 #include <cstring>
+#include <vector>
 
 #include "assert_compat.h"
 #include "host_build_graph/runtime_types.h"
@@ -386,6 +387,45 @@ struct BindUsage {
     uint64_t tensor_elems;
     uint64_t scalar_elems;
 };
+
+// After the last argument reservation the unused scalar tail belongs to the
+// Host mirror. Calendar selection consumes it before the mirror is released.
+inline bool pack_dump_sources(
+    SharedMemoryHandle &mirror, uint64_t capacity, const BindUsage &used, const std::vector<ArgsDumpSourceView> &sources
+) {
+    if (!mirror.header || mirror.header != mirror.sm_base || capacity > INT32_MAX || used.submitted_tasks > capacity ||
+        used.submitted_tasks != sources.size())
+        return false;
+    const auto extents = mirror_extents(capacity);
+    const auto segments = segment_offsets(extents);
+    if (segments.end > mirror.sm_size || segments.end > INT32_MAX || used.scalar_elems > extents.scalar_elems ||
+        used.tensor_elems > extents.tensor_elems || used.fanin_elems > extents.fanin_elems)
+        return false;
+    auto *tasks = mirror.header->tasks.task_storage;
+    const uint64_t begin = segments.scalar_pool + used.scalar_elems * sizeof(uint64_t);
+    uint64_t remaining = segments.end - begin;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        if (!sources[i].mask_words) continue;
+        const auto &payload = tasks[i].payload;
+        const uint64_t bytes = args_dump_source_bytes(payload.tensor_count, payload.scalar_count);
+        if (bytes > remaining || !args_dump_source_matches(payload.tensor_count, payload.scalar_count, sources[i]))
+            return false;
+        remaining -= bytes;
+    }
+    uint32_t offset = static_cast<uint32_t>(begin);
+    for (size_t i = 0; i < sources.size(); ++i) {
+        auto &payload = tasks[i].payload;
+        payload.dump_source_offset = 0;
+        if (!sources[i].mask_words) continue;
+        if (!write_args_dump_source(
+                mirror.sm_base, segments.end, offset, payload.tensor_count, payload.scalar_count, sources[i],
+                payload.dump_source_offset
+            ))
+            return false;
+        offset += args_dump_source_bytes(payload.tensor_count, payload.scalar_count);
+    }
+    return true;
+}
 
 inline ImageExtents image_extents(const BindUsage &used) noexcept {
     const uint64_t pitch = live_slot_pitch(used.submitted_tasks);

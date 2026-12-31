@@ -9,25 +9,8 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-// Contract test for DeviceRunner::upload_chip_callable_buffer.
-//
-// The previous per-fid `upload_kernel_binary` path mutated the caller's
-// ChipCallable buffer in-place via const_cast to fill resolved_addr_; the
-// new single-shot upload path stages a host scratch instead and leaves the
-// caller bytes untouched. That invariant is load-bearing: chip-child
-// processes share the ChipCallable buffer through COW pages, so any
-// in-place write triggers a private copy (onboard) or rewrites bytes still
-// shared with the parent (sim).
-//
-// This test pins the contract: any compliant implementation must
-//   (1) compute total_size from header + max(binary_end_in_storage, child_offset +
-//       binary_data_offset + binary_size over children),
-//   (2) leave the caller buffer bytewise identical after the call,
-//   (3) write each child's fix-up address to the scratch only.
-//
-// The test reproduces the upload-side arithmetic locally so it does not
-// require linking a full DeviceRunner. If a future implementation moves
-// the fix-up back into the caller buffer, item (2) will fail here.
+// Chip workers share callable images across processes. Only the upload
+// scratch may hold the resolved device addresses.
 
 #include <cstdint>
 #include <cstring>
@@ -37,7 +20,7 @@
 
 #include "callable.h"
 #include "chip_callable_layout.h"
-#include "utils/fnv1a_64.h"
+#include "worker/callable_artifacts.h"
 #include "wse/chip_arg_limits.h"
 
 namespace {
@@ -67,61 +50,44 @@ std::vector<uint8_t> build_test_chip_callable() {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// Caller buffer must be bytewise identical before and after the upload-side
-// arithmetic — this is the core anti-COW invariant.
-// ---------------------------------------------------------------------------
 TEST(ChipCallableUploadImmutable, CallerBufferUnchangedAfterScratchFixup) {
-    auto chip_buf = build_test_chip_callable();
+    const uint8_t code[] = {1, 2, 3, 4, 5};
+    std::vector<ArgDirection> sig(65, ArgDirection::IN);
+    sig[32] = ArgDirection::OUT;
+    sig[64] = ArgDirection::INOUT;
+    sig.insert(sig.end(), 17, ArgDirection::SCALAR);
+    const std::vector<uint8_t> children[] = {
+        make_core_callable(sig.data(), sig.size(), code, sizeof(code), 256),
+        make_core_callable(sig.data(), sig.size(), code, sizeof(code), 4096),
+    };
+    const int32_t ids[] = {5, 7};
+    auto chip_buf = make_chip_callable(nullptr, 0, "orch", code, sizeof(code), ids, children, 2, "");
+    const auto original = chip_buf;
     const auto *callable = reinterpret_cast<const ChipCallable *>(chip_buf.data());
-    ASSERT_EQ(callable->child_count(), 2);
-
-    // Recompute total_size exactly as DeviceRunner::upload_chip_callable_buffer does.
-    constexpr size_t kHeaderSize = offsetof(ChipCallable, storage_);
-    size_t storage_used = callable->binary_end_in_storage();
-    for (int32_t i = 0; i < callable->child_count(); ++i) {
-        const CoreCallable &c = callable->child(i);
-        size_t end = static_cast<size_t>(callable->child_offset(i)) + CoreCallable::binary_data_offset() +
-                     static_cast<size_t>(c.binary_size());
-        if (end > storage_used) storage_used = end;
-    }
-    const size_t total_size = kHeaderSize + storage_used;
-    ASSERT_LE(total_size, chip_buf.size()) << "Computed total_size must fit inside the make_callable allocation";
-
-    // Hash the caller buffer *before* the upload-side fix-up.
-    const uint64_t caller_hash_before = simpler::common::utils::fnv1a_64(chip_buf.data(), chip_buf.size());
-
-    // Mirror onboard's fix-up path: copy to scratch, patch each child's
-    // resolved_addr_ to a synthetic device address, never touch the caller.
-    std::vector<uint8_t> scratch(total_size);
-    std::memcpy(scratch.data(), chip_buf.data(), total_size);
+    const auto layout = compute_chip_callable_layout(callable);
+    ASSERT_EQ(layout.total_size, chip_buf.size());
+    ASSERT_EQ(chip_buf.size(), sizeof(ChipCallable) + callable->child_offset(1) + 64 + 5 + 82);
+    ASSERT_NO_THROW(RegisteredCallableArtifacts::capture_unsized(callable));
+    EXPECT_THROW(RegisteredCallableArtifacts::capture(callable, chip_buf.size() - 1), std::invalid_argument);
+    std::vector<uint8_t> scratch(layout.total_size);
+    copy_chip_callable_image(callable, layout.total_size, scratch.data());
     constexpr uint64_t kFakeChipDev = 0x10000ULL;
+    patch_chip_callable_scratch_for_device(callable, layout, kFakeChipDev, scratch.data());
+    EXPECT_EQ(chip_buf, original);
+    const auto *patched = reinterpret_cast<const ChipCallable *>(scratch.data());
+    EXPECT_TRUE(chip_callable_scratch_entries_are_aligned(patched));
     for (int32_t i = 0; i < callable->child_count(); ++i) {
-        const uint32_t off = callable->child_offset(i);
-        auto *child_in_scratch = reinterpret_cast<CoreCallable *>(scratch.data() + kHeaderSize + off);
-        const uint64_t child_dev = kFakeChipDev + kHeaderSize + off;
-        child_in_scratch->set_resolved_addr(child_dev + CoreCallable::binary_data_offset());
+        EXPECT_EQ(callable->child(i).resolved_addr(), 0u);
+        const auto &child = patched->child(i);
+        EXPECT_EQ(child.resolved_addr(), kFakeChipDev + sizeof(ChipCallable) + callable->child_offset(i) + 64);
+        EXPECT_EQ(child.sig(32), ArgDirection::OUT);
+        EXPECT_EQ(child.sig(64), ArgDirection::INOUT);
+        EXPECT_EQ(child.sig(81), ArgDirection::SCALAR);
     }
-
-    // (1) Caller bytes unchanged.
-    const uint64_t caller_hash_after = simpler::common::utils::fnv1a_64(chip_buf.data(), chip_buf.size());
-    EXPECT_EQ(caller_hash_before, caller_hash_after) << "Upload must not mutate the caller's ChipCallable buffer";
-
-    // (2) Caller-side resolved_addr_ on every child must still be the
-    //     initial value written by make_callable. If a future implementation
-    //     reintroduces in-place const_cast, this is the assertion that fires.
-    for (int32_t i = 0; i < callable->child_count(); ++i) {
-        EXPECT_EQ(callable->child(i).resolved_addr(), 0u)
-            << "child " << i << " resolved_addr_ on caller side must be untouched";
-    }
-
-    // (3) Scratch-side resolved_addr_ matches the documented formula.
-    for (int32_t i = 0; i < callable->child_count(); ++i) {
-        const uint32_t off = callable->child_offset(i);
-        const auto *child_in_scratch = reinterpret_cast<const CoreCallable *>(scratch.data() + kHeaderSize + off);
-        const uint64_t expected = kFakeChipDev + kHeaderSize + off + CoreCallable::binary_data_offset();
-        EXPECT_EQ(child_in_scratch->resolved_addr(), expected) << "child " << i << " scratch resolved_addr_ mismatch";
-    }
+    chip_buf.back() = static_cast<uint8_t>(ArgDirection::IN);
+    const auto changed = compute_chip_callable_layout(callable);
+    EXPECT_NE(layout.content_hash, changed.content_hash);
+    EXPECT_EQ(layout.aicore_image_hash, changed.aicore_image_hash);
 }
 
 TEST(ChipCallableUploadImmutable, SignatureBlockPrecedesOrchestrationAtFixedCapacity) {

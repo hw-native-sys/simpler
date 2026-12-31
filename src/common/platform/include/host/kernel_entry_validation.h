@@ -13,10 +13,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string_view>
 
 #include "call_config.h"
 #include "callable.h"
 #include "callable_protocol.h"
+#include "common/unified_log.h"
 #include "kernel_pipeline_contract.h"
 #include "runtime_c_api.h"
 #include "task_args.h"
@@ -25,8 +27,8 @@
  * Structural argument validation shared by every host-runtime component's
  * kernel-mode entries. Both platform c_api implementations (onboard and sim)
  * route through these checks, so a stub and a real implementation accept and
- * reject exactly the same arguments. Validation is side-effect free.
- * Logging stays with the callers.
+ * reject exactly the same arguments. Registration reports unsupported
+ * signatures before any kernel is uploaded.
  */
 
 /* A binary buffer and its size describe one object, so they are valid only
@@ -82,29 +84,51 @@ inline int validate_kernel_prepare_callable_args(
     return 0;
 }
 
-// Pointer-only registration has no byte length. Check the wire header before
-// interpreting its signature or following any storage offsets.
-inline int validate_kernel_callable_header(const ChipCallable *callable, int max_signature = CHIP_MAX_SIGNATURE_ARGS) {
+enum class CoreSignaturePolicy { Fixed, Variable };
+
+inline constexpr CoreSignaturePolicy core_signature_policy(std::string_view platform, std::string_view runtime) {
+    return (platform == "a5" || platform == "a5sim") && runtime == "host_build_graph" ? CoreSignaturePolicy::Variable :
+                                                                                        CoreSignaturePolicy::Fixed;
+}
+
+inline int validate_kernel_child_signatures(const ChipCallable &callable, CoreSignaturePolicy policy) {
+    if (policy == CoreSignaturePolicy::Variable) return 0;
     try {
-        validate_chip_callable_header(callable, max_signature);
-        validate_callable_signature(*callable);
-    } catch (...) {
+        validate_fixed_child_signatures(callable);
+    } catch (const std::invalid_argument &error) {
+        LOG_ERROR("%s", error.what());
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
     return 0;
 }
 
-/* Validate the complete canonical flexible-array image before any code reads
-   a child header or hashes/uploads bytes beyond the fixed ChipCallable header. */
-inline int validate_kernel_callable_image(
-    const void *callable_image, size_t callable_size, int max_signature = CHIP_MAX_SIGNATURE_ARGS
+// The pointer-only API requires a complete caller-owned image. Check its
+// fixed header before interpreting the signature or following any offsets.
+inline int validate_kernel_callable_header(
+    const ChipCallable *callable, int max_signature = CHIP_MAX_SIGNATURE_ARGS,
+    CoreSignaturePolicy policy = CoreSignaturePolicy::Fixed
 ) {
     try {
-        validate_chip_callable_buffer(callable_image, callable_size, max_signature);
+        validate_chip_callable_header(callable, max_signature);
+        validate_chip_callable_storage(callable, UINT32_MAX);
+        return validate_kernel_child_signatures(*callable, policy);
     } catch (...) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    return 0;
+}
+
+/* Validate the complete canonical flexible-array image before any code reads
+   a child header or hashes/uploads bytes beyond the fixed ChipCallable header. */
+inline int validate_kernel_callable_image(
+    const void *callable_image, size_t callable_size, int max_signature = CHIP_MAX_SIGNATURE_ARGS,
+    CoreSignaturePolicy policy = CoreSignaturePolicy::Fixed
+) {
+    try {
+        validate_chip_callable_buffer(callable_image, callable_size, max_signature);
+        return validate_kernel_child_signatures(*static_cast<const ChipCallable *>(callable_image), policy);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
 }
 
 // Kernel callers own tensor placement. HOST/NONE remains available to a

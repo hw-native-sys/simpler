@@ -439,6 +439,7 @@ struct TaskPayload {
     // region deltas. Resolved at submit; evaluated by the scheduler at dispatch.
     alignas(64) DispatchPredicate predicate;
     ArgsDumpTaskMetadata dump_metadata;
+    uint32_t dump_source_offset{0};  // Selection data relative to the source mirror, zero for inline metadata.
 
     // --- Argument region access ---
     // Each accessor resolves its delta once and hands back the region's first
@@ -538,6 +539,7 @@ struct TaskPayload {
         // directly without calling init().
         predicate = DispatchPredicate{};
         dump_metadata = {};
+        dump_source_offset = 0;
 #if SIMPLER_DFX
         dump_metadata.dump_arg_mask = args.dump_arg_mask();
         dump_metadata.dump_arg_flags = args.dump_arg_index_ambiguous_mask();
