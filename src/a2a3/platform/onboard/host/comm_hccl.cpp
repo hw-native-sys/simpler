@@ -102,6 +102,12 @@ struct HostWindow {
     bool registered = false;
 };
 
+struct GlobalIpcHandle {
+    uint64_t shareable_handle = 0;
+    int32_t device_id = -1;
+    uint32_t reserved = 0;
+};
+
 // Each rank owns its local Host backing and its local and peer device mappings.
 struct DomainAllocation {
     ~DomainAllocation();
@@ -112,6 +118,8 @@ struct DomainAllocation {
     bool release_failed = false;
     VmmWindow local_window;
     std::optional<aclrtMemFabricHandle> exported_fabric_handle;
+    std::optional<GlobalIpcHandle> global_ipc;
+    std::vector<GlobalIpcHandle> ipc_peers;
     std::vector<VmmWindow> peer_windows;
     std::vector<HostWindow> host_windows;
     size_t host_window_size = 0;
@@ -669,8 +677,8 @@ read_ipc_announce(const std::string &path, uint32_t expected_rank, IpcAnnounceFi
     return false;
 }
 
-static bool
-enable_ipc_peer_access(int log_rank, int local_rank, int32_t device_id, const std::vector<IpcAnnounceFile> &peers) {
+template <typename Peer>
+static void request_ipc_peer_access(int log_rank, int local_rank, const std::vector<Peer> &peers) {
     for (size_t p = 0; p < peers.size(); ++p) {
         if (static_cast<int>(p) == local_rank) continue;
         const aclError status = aclrtDeviceEnablePeerAccess(peers[p].device_id, 0);
@@ -681,31 +689,55 @@ enable_ipc_peer_access(int log_rank, int local_rank, int32_t device_id, const st
             );
         }
     }
+}
 
+template <typename Peer>
+static bool check_ipc_peer_access(
+    int log_rank, int local_rank, int32_t device_id, const std::vector<Peer> &peers, bool require_confirmation
+) {
     for (size_t p = 0; p < peers.size(); ++p) {
         if (static_cast<int>(p) == local_rank) continue;
+        int32_t status_peer_id = peers[p].device_id;
+        if constexpr (std::is_same_v<Peer, GlobalIpcHandle>) {
+            // Direct MPI announces the ACL user ID for EnablePeerAccess. PeerAccessStatus takes a physical peer ID.
+            const aclError rc = aclrtGetPhyDevIdByLogicDevId(peers[p].device_id, &status_peer_id);
+            if (rc != ACL_SUCCESS || status_peer_id < 0) {
+                LOG_ERROR(
+                    "[comm rank %d] ipc: physical ID lookup failed for peer_dev=%d -> %d", log_rank, peers[p].device_id,
+                    static_cast<int>(rc)
+                );
+                return false;
+            }
+        }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (true) {
             int32_t enabled = 0;
-            const aclError status = aclrtDevicePeerAccessStatus(device_id, peers[p].device_id, &enabled);
+            const aclError status = aclrtDevicePeerAccessStatus(device_id, status_peer_id, &enabled);
             if (status != ACL_SUCCESS) {
                 LOG_ERROR(
                     "[comm rank %d] ipc: PeerAccessStatus(local_dev=%d peer_dev=%d) -> %d", log_rank, device_id,
-                    peers[p].device_id, static_cast<int>(status)
+                    status_peer_id, static_cast<int>(status)
                 );
                 return false;
             }
             if (enabled == 1) break;
             if (std::chrono::steady_clock::now() >= deadline) {
                 LOG_WARN(
-                    "[comm rank %d] ipc: P2P status unconfirmed peer=%zu peer_dev=%d", log_rank, p, peers[p].device_id
+                    "[comm rank %d] ipc: P2P status unconfirmed peer=%zu peer_dev=%d", log_rank, p, status_peer_id
                 );
+                if (require_confirmation) return false;
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
     return true;
+}
+
+static bool
+enable_ipc_peer_access(int log_rank, int local_rank, int32_t device_id, const std::vector<IpcAnnounceFile> &peers) {
+    request_ipc_peer_access(log_rank, local_rank, peers);
+    return check_ipc_peer_access(log_rank, local_rank, device_id, peers, false);
 }
 
 // Announce file path shares the `barrier_<prefix>_..._<rank>.ready` shape so
@@ -2321,8 +2353,9 @@ extern "C" int comm_global_domain_prepare(
     CommGlobalDomainDescriptor *descriptor_out, uint64_t *local_window_base_out
 ) try {
     if (domain_id == 0 || rank_count == 0 || rank_count > COMM_MAX_RANK_NUM || domain_rank >= rank_count ||
-        window_size == 0 || profile != COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC || descriptor_out == nullptr ||
-        local_window_base_out == nullptr) {
+        window_size == 0 ||
+        (profile != COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC && profile != COMM_GLOBAL_DOMAIN_PROFILE_A2A3_IPC) ||
+        descriptor_out == nullptr || local_window_base_out == nullptr) {
         return -1;
     }
     std::lock_guard<std::mutex> lock(global_domain_allocations_mutex);
@@ -2338,33 +2371,48 @@ extern "C" int comm_global_domain_prepare(
     owner->rank = static_cast<int>(domain_rank);
     owner->nranks = static_cast<int>(rank_count);
     auto &allocation = global_domain_allocations.emplace(domain_id, std::move(owner)).first->second;
-    aclError status = create_local_fabric_window(device_id, window_size, &allocation->local_window, true);
+    const bool ipc = profile == COMM_GLOBAL_DOMAIN_PROFILE_A2A3_IPC;
+    auto &window = allocation->local_window;
+    aclError status = ipc ? create_local_ipc_window(device_id, window_size, &window, true) :
+                            create_local_fabric_window(device_id, window_size, &window, true);
     if (status != ACL_SUCCESS) {
-        LOG_ERROR("[global domain rank %u] create local Fabric window -> %d", domain_rank, static_cast<int>(status));
-        return -1;
-    }
-
-    aclrtMemFabricHandle fabric_handle{};
-    status = export_fabric_window(allocation->local_window, &fabric_handle);
-    if (status != ACL_SUCCESS) {
-        LOG_ERROR("[global domain rank %u] export Fabric handle -> %d", domain_rank, static_cast<int>(status));
-        return -1;
-    }
-    status =
-        aclrtMemset(allocation->local_window.base, allocation->local_window.size, 0, allocation->local_window.size);
-    if (status != ACL_SUCCESS) {
-        LOG_ERROR("[global domain rank %u] zero local Fabric window -> %d", domain_rank, static_cast<int>(status));
-        return -1;
+        LOG_ERROR("[global domain rank %u] create local window -> %d", domain_rank, static_cast<int>(status));
+        return static_cast<int>(status);
     }
 
     CommGlobalDomainDescriptor descriptor{};
     descriptor.version = COMM_GLOBAL_DOMAIN_VERSION;
-    descriptor.profile = COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC;
+    descriptor.profile = profile;
     descriptor.domain_rank = domain_rank;
     descriptor.rank_count = rank_count;
-    descriptor.mapping_size = allocation->local_window.size;
-    descriptor.handle_size = sizeof(fabric_handle);
-    std::memcpy(descriptor.handle, &fabric_handle, sizeof(fabric_handle));
+    descriptor.mapping_size = window.size;
+    if (ipc) {
+        auto &handle = allocation->global_ipc.emplace();
+        handle.device_id = device_id;
+        status = export_ipc_window(window, &handle.shareable_handle);
+        descriptor.handle_size = sizeof(handle);
+        std::memcpy(descriptor.handle, &handle, sizeof(handle));
+    } else {
+        aclrtMemFabricHandle handle{};
+        status = export_fabric_window(window, &handle);
+        if (status == ACL_ERROR_RT_FEATURE_NOT_SUPPORT) {
+            LOG_INFO(
+                "[global domain rank %u] Fabric V2 export unsupported -> %d", domain_rank, static_cast<int>(status)
+            );
+            return COMM_GLOBAL_DOMAIN_FABRIC_UNSUPPORTED;
+        }
+        descriptor.handle_size = sizeof(handle);
+        std::memcpy(descriptor.handle, &handle, sizeof(handle));
+    }
+    if (status != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] export profile %u -> %d", domain_rank, profile, static_cast<int>(status));
+        return static_cast<int>(status);
+    }
+    status = zero_local_window(window);
+    if (status != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] zero local window -> %d", domain_rank, static_cast<int>(status));
+        return static_cast<int>(status);
+    }
 
     *descriptor_out = descriptor;
     *local_window_base_out = reinterpret_cast<uint64_t>(allocation->local_window.base);
@@ -2374,6 +2422,38 @@ extern "C" int comm_global_domain_prepare(
     return -1;
 } catch (...) {
     LOG_ERROR("[global domain] prepare unknown exception");
+    return -1;
+}
+
+extern "C" int comm_global_domain_enable_ipc_peers(
+    uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count
+) try {
+    std::lock_guard<std::mutex> lock(global_domain_allocations_mutex);
+    const auto it = global_domain_allocations.find(domain_id);
+    if (it == global_domain_allocations.end() || !it->second->global_ipc || !descriptors) return -1;
+    auto &allocation = *it->second;
+    if (descriptor_count != static_cast<size_t>(allocation.nranks) || !allocation.ipc_peers.empty() ||
+        allocation.release_failed)
+        return -1;
+
+    std::vector<GlobalIpcHandle> peers(descriptor_count);
+    for (size_t rank = 0; rank < descriptor_count; ++rank) {
+        const auto &descriptor = descriptors[rank];
+        if (descriptor.version != COMM_GLOBAL_DOMAIN_VERSION ||
+            descriptor.profile != COMM_GLOBAL_DOMAIN_PROFILE_A2A3_IPC || descriptor.domain_rank != rank ||
+            descriptor.rank_count != descriptor_count || descriptor.mapping_size != allocation.local_window.size ||
+            descriptor.handle_size != sizeof(GlobalIpcHandle))
+            return -1;
+        std::memcpy(&peers[rank], descriptor.handle, sizeof(GlobalIpcHandle));
+        if (peers[rank].device_id < 0 || peers[rank].reserved != 0) return -1;
+    }
+    if (std::memcmp(&peers[allocation.rank], &*allocation.global_ipc, sizeof(GlobalIpcHandle)) != 0) return -1;
+    // The coordinator joins every enable request before any rank checks P2P or imports.
+    request_ipc_peer_access(allocation.rank, allocation.rank, peers);
+    allocation.ipc_peers = std::move(peers);
+    return 0;
+} catch (...) {
+    LOG_ERROR("[global domain] IPC peer setup failed");
     return -1;
 }
 
@@ -2391,15 +2471,25 @@ extern "C" int comm_global_domain_import(
         return -1;
     }
 
+    const bool ipc = allocation->global_ipc.has_value();
+    if (ipc && (allocation->ipc_peers.size() != descriptor_count ||
+                !check_ipc_peer_access(
+                    allocation->rank, allocation->rank, allocation->global_ipc->device_id, allocation->ipc_peers, true
+                )))
+        return -1;
     std::vector<const CommGlobalDomainDescriptor *> rank_order(descriptor_count, nullptr);
     for (size_t i = 0; i < descriptor_count; ++i) {
         const auto &descriptor = descriptors[i];
         if (descriptor.version != COMM_GLOBAL_DOMAIN_VERSION ||
-            descriptor.profile != COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC ||
+            descriptor.profile != (ipc ? COMM_GLOBAL_DOMAIN_PROFILE_A2A3_IPC : COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC) ||
             descriptor.rank_count != static_cast<uint32_t>(allocation->nranks) ||
             descriptor.domain_rank >= static_cast<uint32_t>(allocation->nranks) ||
             descriptor.mapping_size != allocation->local_window.size ||
-            descriptor.handle_size != sizeof(aclrtMemFabricHandle) || rank_order[descriptor.domain_rank] != nullptr) {
+            descriptor.handle_size != (ipc ? sizeof(GlobalIpcHandle) : sizeof(aclrtMemFabricHandle)) ||
+            rank_order[descriptor.domain_rank] != nullptr ||
+            (ipc &&
+             std::memcmp(descriptor.handle, &allocation->ipc_peers[descriptor.domain_rank], sizeof(GlobalIpcHandle)) !=
+                 0)) {
             return -1;
         }
         rank_order[descriptor.domain_rank] = &descriptor;
@@ -2418,11 +2508,23 @@ extern "C" int comm_global_domain_import(
         }
         uint64_t window_addr = reinterpret_cast<uint64_t>(allocation->local_window.base);
         if (rank != static_cast<uint32_t>(allocation->rank)) {
-            aclrtMemFabricHandle fabric_handle{};
-            std::memcpy(&fabric_handle, descriptor->handle, sizeof(fabric_handle));
             peer_windows.emplace_back();
             auto &peer_window = peer_windows.back();
-            aclError status = import_fabric_window(fabric_handle, descriptor->mapping_size, &peer_window, true);
+            aclError status;
+            if (ipc) {
+                status = import_ipc_window(
+                    allocation->global_ipc->device_id, allocation->ipc_peers[rank].shareable_handle,
+                    descriptor->mapping_size, &peer_window, true
+                );
+                LOG_INFO(
+                    "[global domain rank %d] VMM IPC import peer rank %u -> %d", allocation->rank, rank,
+                    static_cast<int>(status)
+                );
+            } else {
+                aclrtMemFabricHandle fabric_handle{};
+                std::memcpy(&fabric_handle, descriptor->handle, sizeof(fabric_handle));
+                status = import_fabric_window(fabric_handle, descriptor->mapping_size, &peer_window, true);
+            }
             if (status != ACL_SUCCESS) {
                 LOG_ERROR(
                     "[global domain rank %d] import peer rank %u -> %d", allocation->rank, rank,

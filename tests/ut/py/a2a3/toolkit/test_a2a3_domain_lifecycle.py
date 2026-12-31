@@ -104,6 +104,23 @@ def test_a2a3_domain_lifecycle(a2a3_lifecycle_binary, transport, scenario):
     subprocess.run([str(a2a3_lifecycle_binary), transport, scenario], check=True, timeout=5)
 
 
+@pytest.mark.parametrize(
+    "transport,scenario",
+    [
+        ("fabric", "global_success"),
+        ("ipc", "global_success"),
+        ("ipc", "global_remapped_peer"),
+        ("ipc", "global_peer_lookup_error"),
+        ("fabric", "global_alloc_error"),
+        ("fabric", "global_export_error"),
+        ("fabric", "global_import_error"),
+        ("ipc", "global_import_error"),
+    ],
+)
+def test_a2a3_global_domain(a2a3_lifecycle_binary, transport, scenario):
+    subprocess.run([str(a2a3_lifecycle_binary), transport, scenario], check=True, timeout=5)
+
+
 def test_a2a3_fallback_stops_when_cleanup_reports_an_error_after_consumption(a2a3_lifecycle_binary):
     subprocess.run([str(a2a3_lifecycle_binary), "ipc", "fallback_cleanup"], check=True, timeout=5)
 

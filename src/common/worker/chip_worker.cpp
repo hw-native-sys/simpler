@@ -565,6 +565,8 @@ void ChipWorker::init(
         comm_prepare_ccu_run_fn_ = module->optional<CommPrepareCcuRunFn>("comm_prepare_ccu_run");
         comm_control_ccu_run_fn_ = module->optional<CommControlCcuRunFn>("comm_control_ccu_run");
         comm_global_domain_prepare_fn_ = module->required<CommGlobalDomainPrepareFn>("comm_global_domain_prepare");
+        comm_global_domain_enable_ipc_peers_fn_ =
+            module->optional<CommGlobalDomainEnableIpcPeersFn>("comm_global_domain_enable_ipc_peers");
         comm_global_domain_import_fn_ = module->required<CommGlobalDomainImportFn>("comm_global_domain_import");
         comm_global_domain_release_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_release");
         comm_global_domain_unmap_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_unmap");
@@ -1152,6 +1154,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_prepare_ccu_run_fn_ = nullptr;
     comm_control_ccu_run_fn_ = nullptr;
     comm_global_domain_prepare_fn_ = nullptr;
+    comm_global_domain_enable_ipc_peers_fn_ = nullptr;
     comm_global_domain_import_fn_ = nullptr;
     comm_global_domain_release_fn_ = nullptr;
     comm_global_domain_unmap_fn_ = nullptr;
@@ -3763,6 +3766,11 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
     int rc = comm_global_domain_prepare_fn_(
         domain_id, domain_rank, rank_count, window_size, profile, &descriptor, &local_window_base
     );
+    if (profile == COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC && rc == COMM_GLOBAL_DOMAIN_FABRIC_UNSUPPORTED) {
+        throw FabricExportUnsupported(
+            "aclrtMemExportToShareableHandleV2 returned ACL_ERROR_RT_FEATURE_NOT_SUPPORT (207000)"
+        );
+    }
     if (rc != 0) {
         throw std::runtime_error("comm_global_domain_prepare failed with code " + std::to_string(rc));
     }
@@ -3779,6 +3787,21 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
     const auto *begin = reinterpret_cast<const uint8_t *>(&descriptor);
     std::vector<uint8_t> descriptor_bytes(begin, begin + sizeof(descriptor));
     return {std::move(descriptor_bytes), local_window_base, static_cast<size_t>(descriptor.mapping_size)};
+}
+
+void ChipWorker::comm_global_domain_enable_ipc_peers(uint64_t domain_id, const std::vector<uint8_t> &descriptors) {
+    require_comm_cleanup_confirmed();
+    const auto found = global_domains_.find(domain_id);
+    if (found == global_domains_.end() || found->second.phase != GlobalDomain::Phase::Prepared ||
+        !comm_global_domain_enable_ipc_peers_fn_ ||
+        descriptors.size() != found->second.ranks * sizeof(CommGlobalDomainDescriptor)) {
+        throw std::runtime_error("Global CommDomain IPC requires a prepared domain and a complete descriptor table");
+    }
+    if (comm_global_domain_enable_ipc_peers_fn_(
+            domain_id, reinterpret_cast<const CommGlobalDomainDescriptor *>(descriptors.data()), found->second.ranks
+        ) != 0) {
+        throw std::runtime_error("Global CommDomain IPC peer access failed");
+    }
 }
 
 uint64_t ChipWorker::comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors) {

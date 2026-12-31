@@ -2869,6 +2869,7 @@ NB_MODULE(_task_interface, m) {
     nb::exception<UnadmittedAllocationError>(m, "_UnadmittedAllocationError", PyExc_MemoryError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
     nb::exception<ChipRunCancelledBeforeLaunch>(m, "_ChipRunCancelledBeforeLaunch", PyExc_RuntimeError);
+    nb::exception<FabricExportUnsupported>(m, "_FabricExportUnsupported", PyExc_RuntimeError);
     nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
     nb::exception<CommTeardownDeferred>(m, "CommTeardownDeferred", PyExc_RuntimeError);
     nb::exception<RegionVmmReleaseUnconfirmed>(m, "_RegionVmmReleaseUnconfirmed", PyExc_RuntimeError);
@@ -5735,6 +5736,14 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("domain_id"), nb::arg("domain_rank"), nb::arg("rank_count"), nb::arg("window_size"),
             nb::arg("profile"), "Create a Global CommDomain local window and return its transport descriptor."
+        )
+        .def(
+            "comm_global_domain_enable_ipc_peers",
+            [](ChipWorker &self, uint64_t domain_id, nb::bytes descriptors) {
+                const auto *begin = reinterpret_cast<const uint8_t *>(descriptors.c_str());
+                self.comm_global_domain_enable_ipc_peers(domain_id, {begin, begin + descriptors.size()});
+            },
+            nb::arg("domain_id"), nb::arg("descriptors")
         )
         .def(
             "comm_global_domain_import",

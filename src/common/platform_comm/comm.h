@@ -114,6 +114,7 @@ typedef enum CommGlobalDomainProfile {
     COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM = 1,
     COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC = 2,
     COMM_GLOBAL_DOMAIN_PROFILE_A5_FABRIC = 3,
+    COMM_GLOBAL_DOMAIN_PROFILE_A2A3_IPC = 4,
 } CommGlobalDomainProfile;
 
 typedef struct CommGlobalDomainDescriptor {
@@ -470,19 +471,23 @@ int comm_defer_destroy_vote(CommHandle h);
 int comm_abort_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
 
 /**
- * Create one local window for a Global CommDomain and export its transport
- * descriptor. This operation has no
- * HCCL or filesystem bootstrap dependency.
- *
- * The caller relays the descriptor through its control plane. It later
- * passes
- * the complete rank-ordered table to comm_global_domain_import(). A live
- * domain_id is unique within one
- * ChipWorker process.
+ * Only a rejected A2/A3 Fabric V2 export may return this status. The
+ * coordinator must unmap and release the attempt before any IPC retry.
+ */
+enum { COMM_GLOBAL_DOMAIN_FABRIC_UNSUPPORTED = -10 };
+
+/**
+ * Create and export one local window without a filesystem or HCCL bootstrap.
+ * The caller relays descriptors and owns rollback, including failed prepares.
  */
 int comm_global_domain_prepare(
     uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile,
     CommGlobalDomainDescriptor *descriptor_out, uint64_t *local_window_base_out
+);
+
+/** A2/A3 IPC only. All ranks must enable peer access before the first import. */
+int comm_global_domain_enable_ipc_peers(
+    uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count
 );
 
 /**

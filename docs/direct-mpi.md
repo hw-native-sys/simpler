@@ -81,6 +81,11 @@ predecessor has launched and the runtime has confirmed native preparation.
 With staging-capable L2 children, a nested L3 can also negotiate
 [two requests from L4](direct-mpi/protocol.md#two-l4-requests-to-the-same-l3).
 
+On A2/A3, the L3 first tries Fabric V2 for a Device domain without workspaces.
+If export reports 207000 and the selected L2s share the L3 host, the
+[whole domain can retry with VMM IPC](comm-domain.md#unified-creation-and-reuse).
+Task dispatch and control still use Direct MPI.
+
 On real A5 devices in one superpod, global Device domains map HBM windows
 through Fabric V2. Local mailbox domains use IPC for peer mappings.
 [Domain teardown](comm-domain.md#unified-creation-and-reuse) keeps owner

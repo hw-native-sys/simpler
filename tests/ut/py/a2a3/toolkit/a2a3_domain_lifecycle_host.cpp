@@ -64,6 +64,10 @@ std::unordered_map<aclrtDrvMemHandle, std::shared_ptr<PhysicalAllocation>> physi
 std::unordered_map<uint64_t, std::weak_ptr<PhysicalAllocation>> exported_resources;
 uint64_t last_exported = 0;
 bool fabric_supported = true;
+bool export_error = false;
+bool allocation_unsupported = false;
+int ipc_peer_requests = 0;
+int32_t ipc_peer_physical_id = 1;
 int unsupported_attempts = 0;
 std::weak_ptr<PhysicalAllocation> unsupported_resource;
 bool fail_context_upload = false;
@@ -82,7 +86,7 @@ int fail_device_alloc_call = -1;
 bool fail_device_memset = false;
 bool reject_explicit_access = false;
 int explicit_access_calls = 0;
-enum class PeerFailure { NONE, IMPORT, RESERVE, MAP };
+enum class PeerFailure { NONE, LOOKUP, IMPORT, RESERVE, MAP };
 PeerFailure peer_failure = PeerFailure::NONE;
 bool peer_reserve_pending = false;
 int peer_import_calls = 0;
@@ -127,8 +131,12 @@ extern "C" aclError aclrtGetDevice(int32_t *id) {
     *id = 0;
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtGetPhyDevIdByLogicDevId(int32_t, int32_t *physical) {
-    *physical = static_cast<int32_t>(getpid());
+extern "C" aclError aclrtGetPhyDevIdByLogicDevId(int32_t device, int32_t *physical) {
+    if (device == 1 && peer_failure == PeerFailure::LOOKUP) {
+        ++injected_peer_failures;
+        return ACL_ERROR_FAILURE;
+    }
+    *physical = device == 1 ? ipc_peer_physical_id : static_cast<int32_t>(getpid());
     return ACL_SUCCESS;
 }
 extern "C" aclError aclrtHostMemMapCapabilities(uint32_t, aclrtHacType engine, aclrtHostMemMapCapability *capability) {
@@ -161,6 +169,7 @@ extern "C" aclError aclrtMemset(void *out, size_t, int32_t value, size_t bytes) 
     return ACL_SUCCESS;
 }
 extern "C" aclError aclrtMallocPhysical(aclrtDrvMemHandle *out, size_t, const aclrtPhysicalMemProp *, uint64_t) {
+    if (allocation_unsupported) return ACL_ERROR_RT_FEATURE_NOT_SUPPORT;
     *out = reinterpret_cast<aclrtDrvMemHandle>(new int(1));
     physical_resources.emplace(*out, std::make_shared<PhysicalAllocation>());
     ++physical_handles;
@@ -236,13 +245,19 @@ extern "C" aclError aclrtMemImportFromShareableHandle(uint64_t exported, int32_t
     peer_reserve_pending = true;
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtDeviceEnablePeerAccess(int32_t, uint32_t) { return ACL_SUCCESS; }
-extern "C" aclError aclrtDevicePeerAccessStatus(int32_t, int32_t, int32_t *status) {
+extern "C" aclError aclrtDeviceEnablePeerAccess(int32_t peer, uint32_t) {
+    assert(peer == 1);
+    ++ipc_peer_requests;
+    return ACL_SUCCESS;
+}
+extern "C" aclError aclrtDevicePeerAccessStatus(int32_t local, int32_t peer, int32_t *status) {
+    assert(local == 0 && peer == ipc_peer_physical_id);
     *status = 1;
     return ACL_SUCCESS;
 }
 extern "C" aclError
 aclrtMemExportToShareableHandleV2(aclrtDrvMemHandle handle, uint64_t, aclrtMemSharedHandleType, void *out) {
+    if (export_error) return ACL_ERROR_FAILURE;
     if (!fabric_supported) {
         unsupported_resource = physical_resources.at(handle);
         ++unsupported_attempts;
@@ -715,11 +730,64 @@ static void test_barrier(const std::string &scenario) {
     std::filesystem::remove_all(dir);
 }
 
+static void test_global_domain(const std::string &scenario) {
+    constexpr auto fabric = COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC;
+    constexpr auto ipc = COMM_GLOBAL_DOMAIN_PROFILE_A2A3_IPC;
+    CommGlobalDomainDescriptor table[2]{};
+    uint64_t base = 0;
+    uint64_t ctx = 0;
+    allocation_unsupported = scenario == "global_alloc_error";
+    export_error = scenario == "global_export_error";
+    const int rc = comm_global_domain_prepare(1, 0, 2, 4096, fabric, table, &base);
+    if (allocation_unsupported || export_error) {
+        assert(rc == (allocation_unsupported ? ACL_ERROR_RT_FEATURE_NOT_SUPPORT : ACL_ERROR_FAILURE));
+        assert(unsupported_attempts == 0);
+    } else {
+        assert(rc == (fabric_supported ? 0 : COMM_GLOBAL_DOMAIN_FABRIC_UNSUPPORTED));
+        if (!fabric_supported) {
+            assert(unsupported_attempts == 1 && !unsupported_resource.expired());
+            assert(comm_global_domain_unmap(1) == 0);
+            assert(comm_global_domain_release(1) == 0 && unsupported_resource.expired());
+            assert(comm_global_domain_prepare(1, 0, 2, 4096, ipc, table, &base) == 0);
+        }
+        assert(table[0].profile == (fabric_supported ? fabric : ipc));
+        table[1] = table[0];
+        table[1].domain_rank = 1;
+        if (!fabric_supported) {
+            if (scenario == "global_remapped_peer") ipc_peer_physical_id = 5;
+            GlobalIpcHandle peer{42, 1, 0};
+            std::memcpy(table[1].handle, &peer, sizeof(peer));
+            assert(comm_global_domain_import(1, table, 2, &ctx) != 0 && peer_import_calls == 0);
+            assert(comm_global_domain_enable_ipc_peers(1, table, 2) == 0 && ipc_peer_requests == 1);
+        }
+        if (scenario == "global_peer_lookup_error") peer_failure = PeerFailure::LOOKUP;
+        if (scenario == "global_import_error") peer_failure = PeerFailure::IMPORT;
+        const int imported = comm_global_domain_import(1, table, 2, &ctx);
+        assert(ipc_peer_requests == (fabric_supported ? 0 : 1));
+        assert(peer_import_calls == (peer_failure == PeerFailure::LOOKUP ? 0 : 1));
+        if (peer_failure != PeerFailure::NONE) {
+            assert(injected_peer_failures == 1 && imported == -1 && ctx == 0);
+        } else {
+            assert(imported == 0 && ctx != 0);
+            auto *context = reinterpret_cast<CommContext *>(ctx);
+            assert(context->rankId == 0 && context->rankNum == 2 && context->windowsIn[0] == base);
+            assert(peer_mappings.count(reinterpret_cast<void *>(context->windowsIn[1])) == 1);
+        }
+    }
+    assert(comm_global_domain_unmap(1) == 0);
+    assert(comm_global_domain_release(1) == 0);
+    assert(physical_resources.empty() && mappings.empty() && global_domain_allocations.empty());
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     fabric_supported = std::string(argv[1]) == "fabric";
     reject_explicit_access = std::string(argv[2]) == "map_grants_access";
     const std::string scenario = reject_explicit_access ? "success" : argv[2];
+    if (scenario.rfind("global_", 0) == 0) {
+        test_global_domain(scenario);
+        return 0;
+    }
     if (scenario.rfind("barrier_", 0) == 0) {
         test_barrier(scenario);
         return 0;

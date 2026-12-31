@@ -85,6 +85,11 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+class FabricExportUnsupported : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class UnsupportedRuntimeOperation : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -531,6 +536,7 @@ public:
     std::tuple<std::vector<uint8_t>, uint64_t, size_t> comm_global_domain_prepare(
         uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile
     );
+    void comm_global_domain_enable_ipc_peers(uint64_t domain_id, const std::vector<uint8_t> &descriptors);
     uint64_t comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors);
     void comm_global_domain_release(uint64_t domain_id);
     void comm_global_domain_unmap(uint64_t domain_id);
@@ -727,6 +733,7 @@ private:
     using CommPrepareCcuRunFn = int (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t *);
     using CommGlobalDomainPrepareFn =
         int (*)(uint64_t, uint32_t, uint32_t, size_t, uint32_t, CommGlobalDomainDescriptor *, uint64_t *);
+    using CommGlobalDomainEnableIpcPeersFn = int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t);
     using CommGlobalDomainImportFn = int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *);
     using CommGlobalDomainReleaseFn = int (*)(uint64_t);
     using CommBarrierFn = int (*)(void *);
@@ -935,6 +942,7 @@ private:
     using CommControlCcuRunFn = int (*)(void *, uint64_t, uint32_t, uint64_t);
     CommControlCcuRunFn comm_control_ccu_run_fn_ = nullptr;
     CommGlobalDomainPrepareFn comm_global_domain_prepare_fn_ = nullptr;
+    CommGlobalDomainEnableIpcPeersFn comm_global_domain_enable_ipc_peers_fn_ = nullptr;
     CommGlobalDomainImportFn comm_global_domain_import_fn_ = nullptr;
     decltype(&comm_query_global_domain_allocation) comm_query_global_domain_allocation_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
