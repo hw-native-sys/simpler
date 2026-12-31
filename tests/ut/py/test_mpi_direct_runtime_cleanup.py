@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from simpler import WorkerSpec, remote_l3_session
+from simpler import WorkerSpec, remote_l3_session, subworker_windows
 from simpler import mpi_direct_runtime as runtime_mod
 from simpler import remote_l3_protocol as wire
 from simpler._worker_tree import resolve_launch_plan
@@ -476,6 +476,32 @@ def test_subworker_reuses_frame_without_aliasing_stage():
     sent[-1] = 0
     assert stage.control(name.READ_HOST_STAGE, chunk) == data
     stage.close()
+
+
+@pytest.mark.parametrize("reporting", [False, True])
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_subworker_domain_shutdown_failure_preserves_other_cleanup(monkeypatch, reporting, error):
+    topology = _topology(WorkerSpec(3, children=[WorkerSpec(kind="sub")]))
+    spec = topology.executor_for_rank(1)
+    channel, stage, domains = Mock(), Mock(), Mock()
+    channel.receive_frame.return_value = wire.Frame(
+        wire.FrameHeader(wire.FrameType.SHUTDOWN, 42, spec.worker_id, 0), b""
+    )
+    domains.close.side_effect = error("cannot unmap")
+    monkeypatch.setattr(runtime_mod, "_ExecutorChannel", Mock(return_value=channel))
+    monkeypatch.setattr(remote_l3_session, "_SubHostStage", Mock(return_value=stage))
+    monkeypatch.setattr(subworker_windows, "SubWorkerDomains", Mock(return_value=domains))
+    reporter = Mock() if reporting else None
+    if error is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt, match="cannot unmap"):
+            runtime_mod._run_subworker_executor(None, None, topology, 42, spec, reporter, None)
+    else:
+        assert runtime_mod._run_subworker_executor(None, None, topology, 42, spec, reporter, None) == 1
+    stage.shutdown.assert_called_once()
+    channel.close.assert_called_once()
+    if reporter is not None:
+        reporter.finish.assert_called_once()
+        assert len(reporter.finish.call_args.args[0]) == 1
 
 
 def test_subworker_releases_chunk_before_next_receive(monkeypatch):

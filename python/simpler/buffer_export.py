@@ -137,6 +137,9 @@ class _ExportLease:
 
     exported: BufferExport
     retain_confirmed: bool = False
+    retiring: bool = False
+    # The original token pins the allocation on the chip until all domain consumers retire.
+    domain_consumers: dict = field(default_factory=dict)
 
 
 class BufferExportError(RuntimeError):

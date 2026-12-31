@@ -124,6 +124,11 @@ def _collect_feature_cases(tmp_path, path, environment, platform):
     return content["cases"]
 
 
+def test_subworker_domain_requires_a_shared_a5_superpod(tmp_path):
+    (case,) = _collect_feature_cases(tmp_path, "tests/st/worker/test_subworker_domain.py", "default", "a5")
+    assert case["feature"]["allowed_skip"] == REQUIREMENTS["a5_fabric"].reason
+
+
 def test_a5_mpi_device_domain_only_requires_fabric_for_device(tmp_path):
     path = "tests/st/worker/comm_domain/test_a5_mpi_workspaces.py"
     cases = _collect_feature_cases(tmp_path, path, "default", "a5")

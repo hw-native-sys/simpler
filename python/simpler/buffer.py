@@ -1576,11 +1576,18 @@ class MappedArgs(Sequence):
     ``scalar(i)`` (uint64, in submission order), mirroring the owner-side ``TaskArgs`` scalar API.
     """
 
-    __slots__ = ("_scalars", "_tensors")
+    __slots__ = ("_domain_contexts", "_scalars", "_tensors")
 
     def __init__(self, tensors: list[MappedArg], scalars: tuple[int, ...]) -> None:
         self._tensors = list(tensors)
         self._scalars = tuple(int(s) for s in scalars)
+        self._domain_contexts = {}
+
+    def domain_context(self, index: int):
+        """Resolve an add_domain_context scalar slot for this callback only."""
+        if type(index) is not int or index not in self._domain_contexts:
+            raise ValueError("no SubWorker domain context at this scalar index")
+        return self._domain_contexts[index]
 
     def __getitem__(self, i):
         return self._tensors[i]

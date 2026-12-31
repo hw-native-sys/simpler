@@ -2240,6 +2240,19 @@ void Orchestrator::plan_sub_hosts(
         if (!sidecars.empty()) throw std::invalid_argument("Host FD arguments require an MPI SUB pool");
         return;
     }
+    for (const auto &sidecar : sidecars) {
+        if (sidecar.domain_contexts.empty()) continue;
+        if (!worker_id || members.size() != 1 || sidecars.size() != 1)
+            throw std::invalid_argument("SubWorker domain requires an explicit target");
+        const auto &args = members.front();
+        std::vector<bool> seen(args.scalar_count(), false);
+        for (const auto &binding : sidecar.domain_contexts) {
+            const auto index = binding.scalar_index;
+            if (index >= seen.size() || seen[index] || args.scalar(index) != 0)
+                throw std::invalid_argument("invalid SubWorker domain scalar slot");
+            seen[index] = true;
+        }
+    }
     if (members.empty() || members.size() > manager_->sub_count())
         throw std::invalid_argument("Direct MPI SUB group size must fit the SubWorker pool");
     const auto *target = worker_id ? manager_->get_worker_by_id(WorkerType::SUB, *worker_id) : nullptr;
@@ -2895,8 +2908,7 @@ void Orchestrator::validate_worker_eligibility(
             }
             if (!args.callable_refs().empty() && endpoint == WorkerEndpointKind::REMOTE_L2)
                 throw std::invalid_argument("chip arguments cannot carry callable references");
-            // A collective needs every member. Device lease controls run before
-            // the run submits tasks, so reject a blocked group before queuing it.
+            // A collective needs every member. Reject a blocked group before queuing it.
             if (args_count > 1) {
                 if (const char *reason = target->task_publication_blocker()) throw TaskPublicationRefused(reason);
             }

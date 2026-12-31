@@ -567,15 +567,20 @@ inline void bind_worker(nb::module_ &m) {
             "submit_sub",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                const TaskArgs &args, std::optional<int32_t> worker, std::shared_ptr<TaskCompletion> completion,
-               std::vector<std::vector<int>> fds) {
+               std::vector<std::vector<int>> fds, nb::object sidecar) {
+                auto sidecars = sub_host_sidecars(std::move(fds));
+                if (!sidecar.is_none()) {
+                    if (sidecars.empty()) sidecars.emplace_back();
+                    sidecars.front().domain_contexts = parse_remote_task_args_sidecar(sidecar).domain_contexts;
+                }
                 self.submit_sub(
                     make_callable_identity(digest, kind, target_namespace), args, worker, std::move(completion),
-                    sub_host_sidecars(std::move(fds))
+                    std::move(sidecars)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args"),
             nb::arg("worker") = nb::none(), nb::arg("completion").none() = nb::none(),
-            nb::arg("host_fds") = std::vector<std::vector<int>>{},
+            nb::arg("host_fds") = std::vector<std::vector<int>>{}, nb::arg("sidecar").none() = nb::none(),
             "Submit a SUB task by registered callable digest. Tags drive dependency inference."
         )
         .def(

@@ -161,6 +161,12 @@ A physical `WRITE` window permits a store but rejects
 an `OUTPUT` needs no upload and the callee can read its own results before
 writeback.
 
+On A5, L4 can bind a separate [SubWorker communication domain](../comm-domain.md#subworker-fabric-windows-on-a5)
+to a directed task. The task carries a domain reference and rank. The
+SubWorker resolves them against its own mapped Fabric windows. Ordinary
+tensor arguments still use Host memory. A failed callback can leave prior
+Fabric writes visible even when the staged Host output is discarded.
+
 When an L3 forwards overlapping read-only views to the same MPI SubWorker
 task, they share the underlying mapping or staged bytes. Each window retains
 its bounds and permissions. After failure, restore shared outputs before

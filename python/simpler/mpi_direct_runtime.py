@@ -947,8 +947,6 @@ def _subworker_tensors(args):
         raise ValueError("MPI SubWorker arguments cannot carry callable references")
     if args.ccu_bindings:
         raise ValueError("MPI SubWorker arguments cannot carry CCU bindings")
-    if args.domain_contexts:
-        raise ValueError("MPI SubWorker requires Host arguments")
     if len(args.tensors) != len(args.remote_desc):
         raise ValueError("MPI SubWorker descriptor count does not match tensor count")
     if len(args.inline_payload) > MAX_INLINE_PAYLOAD_BYTES:
@@ -991,7 +989,7 @@ def _subworker_fd_view(stage, tensor, desc, extent):
         return buffer.base, view[:end]
 
 
-def _execute_subworker_task(function, args, stage=None) -> bytes:
+def _execute_subworker_task(function, args, stage=None, domains=None) -> bytes:
     from ._registration_scope import check_callback_result  # noqa: PLC0415
     from .buffer import ImportedBuffer, MappedArg, MappedArgs  # noqa: PLC0415
     from .remote_l3_protocol import (  # noqa: PLC0415
@@ -1043,7 +1041,14 @@ def _execute_subworker_task(function, args, stage=None) -> bytes:
         )
         views.append(MappedArg(backing, byte_offset, tensor.shapes, tensor.strides, tensor.dtype, tag))
 
-    check_callback_result(function(MappedArgs(views, args.scalars)), "SubWorker callback")
+    mapped = MappedArgs(views, args.scalars)
+    if args.domain_contexts:
+        if domains is None:
+            raise ValueError("MPI SubWorker requires a domain table")
+        with domains.bind(mapped, args.domain_contexts):
+            check_callback_result(function(mapped), "SubWorker callback")
+    else:
+        check_callback_result(function(mapped), "SubWorker callback")
     if staged and stage is not None:
         stage.complete = True
     return b"".join(ctypes.string_at(address, size) for address, size in writebacks)
@@ -1080,6 +1085,9 @@ def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, fa
     references: dict[bytes, int] = {}
     manifest = {"session_id": session_id, "worker_id": spec.worker_id}
     label = f"MPI SubWorker worker_id={spec.public_worker_id} rank={spec.rank} host={spec.host}"
+    from .subworker_windows import SubWorkerDomains  # noqa: PLC0415
+
+    domains = SubWorkerDomains()
     stage = _SubHostStage(local=topology.deployment_host(spec.rank) == topology.deployment_host(spec.parent_rank))
 
     def process_next() -> bool:
@@ -1094,6 +1102,9 @@ def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, fa
             try:
                 if control.control_name in _STAGE_COMMANDS and control.control_version == 1:
                     result = stage.control(control.control_name, control.command_bytes)
+                elif control.control_name == ControlName.SUB_DOMAIN and control.control_version == 1:
+                    domains.control(control.command_bytes)
+                    result = b""
                 elif control.control_name == ControlName.MPI_SUB_CONTROL and control.control_version == 1:
                     data = control.command_bytes
                     command, digest = struct.unpack_from(f"<Q{CALLABLE_HASH_DIGEST_BYTES}s", data)
@@ -1135,7 +1146,7 @@ def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, fa
                 raise ValueError("CPU SubWorker expected a task")
             task = decode_task_payload(bytes(frame.payload))
             function = registry[identities[task.callable_digest]]
-            host_writeback = _execute_subworker_task(function, task.args, stage)
+            host_writeback = _execute_subworker_task(function, task.args, stage, domains)
         except Exception as exc:  # noqa: BLE001
             error = _format_remote_error(f"{label} sequence={header.sequence}", exc)
         conn.send_frame(
@@ -1152,20 +1163,27 @@ def _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, fa
             pass
     finally:
         try:
-            stage.shutdown()
-        except Exception as exc:  # noqa: BLE001
-            failures.append(cleanup_failure("MPI SubWorker Host release", exc))
-            raise
+            domains.close()
+        except BaseException as exc:
+            failures.append(cleanup_failure("MPI SubWorker domain release", exc))
+            if not isinstance(exc, Exception):
+                raise
         finally:
             try:
-                conn.close()
+                stage.shutdown()
             except Exception as exc:  # noqa: BLE001
-                failures.append(cleanup_failure("MPI SubWorker channel close", exc))
+                failures.append(cleanup_failure("MPI SubWorker Host release", exc))
                 raise
             finally:
-                if reporter is not None:
-                    reporter.finish(failures)
-    return 0
+                try:
+                    conn.close()
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(cleanup_failure("MPI SubWorker channel close", exc))
+                    raise
+                finally:
+                    if reporter is not None:
+                        reporter.finish(failures)
+    return 1 if failures else 0
 
 
 def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes are independent

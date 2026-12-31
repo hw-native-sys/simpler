@@ -187,6 +187,8 @@ enum class ControlName : uint32_t {
     TAKE_HOST_CHUNK = 53,
     ZERO_HOST_RANGE = 55,
     CHIP_CCU = 56,
+    BORROW_L3_DEVICE_EXPORT = 57,
+    SUB_DOMAIN = 58,
 };
 
 constexpr int32_t DEVICE_LEASE_RETRY = 3;

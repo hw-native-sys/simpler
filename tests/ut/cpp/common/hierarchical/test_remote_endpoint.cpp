@@ -272,6 +272,54 @@ TEST(MpiDirectTransport, DefersWithoutCreditAndReservesShutdown) {
 
 }  // namespace
 
+TEST(RemoteEndpoint, SubDomainControlOrdersConcurrentTaskAndSettlesTimeoutBeforeRunFence) {
+    using Name = remote_l3::ControlName;
+    struct Transport : FakeRemoteTransport {
+        std::function<bool()> before_reply;
+        std::optional<std::vector<uint8_t>> wait_for_lease_reply(uint64_t sequence, double) override {
+            if (!before_reply()) return std::nullopt;
+            return wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence);
+        }
+    };
+    for (const auto kind : {WorkerEndpointKind::MPI_SUB, WorkerEndpointKind::REMOTE_L3}) {
+        for (bool late : {false, true}) {
+            Ring ring;
+            ring.init(0);
+            auto transport = std::make_unique<Transport>();
+            auto *wire = transport.get();
+            wire->deferred = true;
+            RemoteL3Endpoint endpoint(0, 1, "mpi-direct", std::move(transport), kind);
+            const auto name = kind == WorkerEndpointKind::MPI_SUB ? Name::SUB_DOMAIN : Name::BORROW_L3_DEVICE_EXPORT;
+            WorkerEndpointProgress progress;
+            const auto slot = make_slot(ring, scalar_args());
+            wire->before_reply = [&] {
+                endpoint.submit_progress(&ring, {slot, 0});
+                EXPECT_FALSE(endpoint.poll_progress(progress));
+                EXPECT_EQ(remote_l3::decode_frame(wire->last_frame).header.frame_type, remote_l3::FrameType::CONTROL);
+                return !late;
+            };
+            if (late) {
+                EXPECT_THROW(endpoint.control_remote_domain(name, {1}), DeviceLeaseReplyPending);
+                const auto request = wire->last_frame;
+                EXPECT_TRUE(endpoint.poll_progress(progress));
+                EXPECT_EQ(progress.completion.outcome, EndpointOutcome::TASK_FAILURE);
+                EXPECT_EQ(request, wire->last_frame);
+                EXPECT_THROW(endpoint.control_remote_domain(name, {2}), DeviceLeaseControlNotSent);
+                wire->before_reply = [] {
+                    return true;
+                };
+                EXPECT_NO_THROW(endpoint.control_remote_domain(name, {1}));
+                EXPECT_EQ(request, wire->last_frame);
+            } else {
+                EXPECT_NO_THROW(endpoint.control_remote_domain(name, {1}));
+                EXPECT_TRUE(endpoint.poll_progress(progress));
+                EXPECT_EQ(progress.completion.outcome, EndpointOutcome::SUCCESS);
+            }
+            ring.shutdown();
+        }
+    }
+}
+
 TEST(RemoteEndpoint, TaskDispatchUsesProgressSubmissionAndPolling) {
     Ring ring;
     ring.init(1ULL << 20);

@@ -1126,7 +1126,14 @@ class Orchestrator:
                 raise ValueError(f"submit_sub requires a worker in {eligible}")
         if self._worker is not None and worker is not None:
             worker = self._worker._subworker_slot(worker)
-        _reject_remote_sidecar_args(args, kind="orch.submit_sub")
+        _require_data_args(args)
+        sidecar = _remote_sidecar_for(args) if isinstance(args, TaskArgs) else None
+        if sidecar is not None:
+            if not sidecar.domain_contexts or sidecar.inline_payload or any(sidecar.tensors):
+                raise TypeError(
+                    "RemoteTensorRef is only supported for Direct MPI NEXT_LEVEL submits, not orch.submit_sub"
+                )
+            self._bind_sub_domains(sidecar.domain_contexts, worker)
         _reject_device_args(args, kind="orch.submit_sub")
         frame = _callback_frame_for(self._worker)
         copy_only = frame.host.check_sub(args) if frame is not None else []
@@ -1135,7 +1142,28 @@ class Orchestrator:
             (args,), fds = self._worker._bind_mpi_subworker_buffers([args], self._o, [copy_only], worker)
             self._worker._record_submission_uses([args])
         _admit_task_submission(self._worker, callable_handle)
-        self._o.submit_sub(digest, kind, target_namespace, args, worker, completion, fds)
+        if sidecar is None:
+            self._o.submit_sub(digest, kind, target_namespace, args, worker, completion, fds)
+        else:
+            self._o.submit_sub(digest, kind, target_namespace, args, worker, completion, fds, sidecar)
+
+    def _bind_sub_domains(self, bindings, slot):
+        owner = self._worker
+        if owner is None or slot is None or _callback_frame_for(owner) is None:
+            raise ValueError("SubWorker domain requires a directed submission in its owner's callback")
+        live = owner.live_domains
+        for binding in bindings:
+            domain = binding.domain
+            ref = CommDomainRef(binding.owner_instance_id, binding.domain_id, binding.generation)
+            if (
+                live.get(domain.name) is not domain
+                or domain.ref != ref
+                or not domain._is_subworker_domain
+                or not 0 <= binding.domain_rank < len(domain._worker_slots)
+                or domain._worker_slots[binding.domain_rank] != slot
+            ):
+                raise ValueError("stale, foreign or misdirected SubWorker domain context")
+            owner._use_domain(domain)
 
     def submit_sub_group(self, callable_handle: Any, args_list: list):
         """Submit a group of SUB tasks (N TaskArgs → N workers, 1 DAG node)."""
@@ -1176,10 +1204,10 @@ class Orchestrator:
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
-        window_buffers: dict[int, Buffer] | None = None,
+        window_buffers: dict[int, Buffer] | dict[WorkerTopology, BufferExport] | None = None,
         bindings: dict | None = None,
     ) -> CommDomainHandle:
-        """Create a domain using L3 chip ids or L4 ``(node, chip)`` members.
+        """Create a domain over chips or direct A5 L4 SubWorkers.
 
         Creation is synchronous; L3 control must precede the first task submission.
         Buffer ``nbytes`` must be caller-padded to a multiple of 64 bytes, and
@@ -1221,6 +1249,11 @@ class Orchestrator:
         Do not combine with initializer or bindings. Order conflicting uses
         yourself and wait for domain.freed before releasing the Buffers.
 
+        On A5 L4 with Direct MPI, use direct SubWorker nodes as members and map each
+        node to a live Fabric BufferExport from its NPU's L3 in window_buffers.
+        Omit window_size, buffers and workspace_engines. Member order defines
+        ranks. Use add_domain_context and direct submit_sub to that rank.
+
         On L3 wsesim, ``bindings={name: {"source": gm_tensor, "reader_ranks": [...]}}``
         maps existing home-GM pages read-only into selected members instead of allocating.
         Reader ranks index ``members``. Sources must be contiguous, exclusive, exact
@@ -1260,7 +1293,7 @@ class Orchestrator:
         workspace_engines: WorkspaceEngines = (),
         memory_source: AddressSpace = AddressSpace.DEVICE,
         initializer: Callable[[CommDomainHandle], None] | None = None,
-        window_buffers: dict[int, Buffer] | None = None,
+        window_buffers: dict[int, Buffer] | dict[WorkerTopology, BufferExport] | None = None,
         bindings: dict | None = None,
     ) -> CommDomainHandle:
         """Return the same live handle on an exact configuration match, otherwise create it.
@@ -1421,6 +1454,8 @@ class Orchestrator:
     def _copy_domain(self, handle, rank, data, buffer, offset, *, writing):
         if self._worker is None:
             raise RuntimeError("domain copy requires an Orchestrator bound to a Worker")
+        if handle._is_subworker_domain:
+            raise ValueError("SubWorker domains do not support domain copies. Use batch_put in a SubWorker callback")
         # L4 can interleave domain copies and child submissions within its
         # own run. The copy still needs admission before it can use the domain.
         with (

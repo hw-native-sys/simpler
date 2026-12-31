@@ -1061,7 +1061,7 @@ def _task_args_snapshot_for_replay(self: TaskArgs) -> TaskArgs | None:
 
 
 def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
-    """Append a domain context scalar, resolved on the target chip at submission."""
+    """Reserve a scalar slot for a chip context or a directed SubWorker callback context."""
     if not isinstance(domain, CommDomainHandle):
         raise TypeError("add_domain_context requires a CommDomainHandle")
     domain._require_ready()
@@ -1535,9 +1535,15 @@ class CommDomainHandle:
             raise IndexError(f"domain rank {rank} is out of range")
         return self.members[rank]
 
+    @property
+    def _is_subworker_domain(self) -> bool:
+        return self._config is not None and bool(self._config.topology) and self._config.topology[0] == "sub"
+
     def local_context(self, domain_rank: int) -> ChipDomainContext:
         """Return this creator's local chip mapping; L4 creators hold no such mappings."""
         member = self.member(domain_rank)
+        if self._is_subworker_domain:
+            raise ValueError("SubWorker domains expose only callback contexts through args.domain_context()")
         context = self[member.local_worker_id]
         if context.domain_rank != member.domain_rank:
             raise KeyError(f"domain rank {domain_rank} is not mapped on this node")

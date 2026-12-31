@@ -10964,11 +10964,25 @@ class Worker:
         bindings=None,
     ):
         _check_domain_initializer_context(self, "allocate_domain")
+        if members is not None:
+            members = tuple(members)
+        if members and any(isinstance(member, WorkerTopology) and member.kind == "sub" for member in members):
+            from .subworker_domain import allocate  # noqa: PLC0415
+
+            if (
+                memory_source != AddressSpace.DEVICE
+                or window_size is not None
+                or buffers
+                or initializer is not None
+                or workspace_engines
+                or bindings is not None
+            ):
+                raise ValueError("SubWorker domains use only existing Device window_buffers and default Fabric")
+            return allocate(self, name, members, window_buffers, retain_after_run, reuse)
         window_ids = ()
         if window_buffers is not None:
             if memory_source != AddressSpace.HOST or initializer is not None or bindings is not None:
                 raise ValueError("window_buffers require Host memory and exclude initializer and bindings")
-            members = tuple(members)
             window_size, window_ids = self._domain_windows(members, window_buffers, window_size)
         if bindings is not None:
             if (
@@ -15499,6 +15513,9 @@ class Worker:
             lease = self._buffer_exports.get(exported.token)
             if lease is None or lease.exported != exported:
                 raise ValueError(f"release_export: token {exported.token} does not name a matching live export")
+            if lease.domain_consumers:
+                raise BufferError("release_export: SubWorker domain consumers are still active")
+            lease.retiring = True
             if descriptor.identity in self._mpi_device_allocations:
                 with self._child_prov_lock:
                     registered = self._child_alloc.get(descriptor.identity)
@@ -15606,6 +15623,8 @@ class Worker:
                 return
             if lease is None or lease.exported.descriptor != descriptor:
                 raise ValueError("forwarded export retirement requires a matching live token and descriptor")
+            if lease.domain_consumers:
+                raise BufferError("forwarded export retirement requires all SubWorker mappings to close")
         try:
             if retired:
                 with self._hierarchical_start_cv:

@@ -216,12 +216,6 @@ int32_t get_i32(const std::vector<uint8_t> &data, size_t &offset) {
     return static_cast<int32_t>(v);
 }
 
-double remaining_seconds(Deadline deadline, const std::string &message) {
-    auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) throw std::runtime_error(message);
-    return std::chrono::duration<double>(deadline - now).count();
-}
-
 void validate_remote_buffer_relative_range(
     const char *op_name, const RemoteBufferHandle &handle, uint64_t offset, uint64_t size
 ) {
@@ -1420,6 +1414,12 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
 
     try {
         if (stage.preparation.valid()) stage.preparation.get();
+        if (pending_lease_reply_ && !control_active_) {
+            // This task queued behind a domain control whose reply is now overdue.
+            progress.completion.outcome = EndpointOutcome::TASK_FAILURE;
+            progress.completion.error_message = kPendingLeaseTaskError;
+            return finish();
+        }
         // A successful import does not publish TASK. Even an encoded frame
         // still belongs to this endpoint until the transport accepts it.
         const bool unpublished = sub && stage.phase == StagePhase::TASK && !pending_task_.remote_owns_task;
@@ -1656,8 +1656,10 @@ bool RemoteL3Endpoint::report_submission_error(const WorkerDispatch &dispatch, c
 remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
     remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, double timeout_s
 ) {
+    const bool domain = control_name == remote_l3::ControlName::BORROW_L3_DEVICE_EXPORT ||
+                        control_name == remote_l3::ControlName::SUB_DOMAIN;
     const auto sub_deadline =
-        caps_.kind == WorkerEndpointKind::MPI_SUB ?
+        (domain || caps_.kind == WorkerEndpointKind::MPI_SUB) ?
             std::optional(deadline_from_now(timeout_s > 0.0 ? timeout_s : transport_->command_timeout_s())) :
             std::nullopt;
     std::unique_lock<std::mutex> command_lk(command_mu_);
@@ -1665,9 +1667,14 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         return (!pending_task_.occupied && !control_active_) || progress_stop_requested_;
     };
     if (sub_deadline) {
-        if (!command_cv_.wait_until(command_lk, *sub_deadline, ready))
+        if (!command_cv_.wait_until(command_lk, *sub_deadline, ready)) {
+            if (domain) throw DeviceLeaseControlNotSent("SubWorker domain timed out waiting for the command lane");
             throw std::runtime_error("MPI SubWorker control timed out waiting for the command lane");
-        (void)remaining_seconds(*sub_deadline, "MPI SubWorker control timed out before publication");
+        }
+        if (std::chrono::steady_clock::now() >= *sub_deadline) {
+            if (domain) throw DeviceLeaseControlNotSent("SubWorker domain timed out before publication");
+            throw std::runtime_error("MPI SubWorker control timed out before publication");
+        }
     } else {
         command_cv_.wait(command_lk, ready);
     }
@@ -1691,7 +1698,10 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         );
         if (host_imports_.count(import_key)) throw std::invalid_argument("duplicate Host domain import");
     }
-    const bool lease = control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
+    const bool lease = domain || control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT;
+    // L4 can submit before creating a domain. While control_active_ keeps the wire ordered,
+    // allow the scheduler to queue that task locally. Only an overdue reply blocks admission.
+    std::optional<PendingLeaseReply> domain_request;
     const bool send_command = !pending_lease_reply_;
     if (!send_command && (!lease || pending_lease_reply_->command_name != control_name ||
                           pending_lease_reply_->command_bytes != command_bytes)) {
@@ -1704,7 +1714,10 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         std::vector<uint8_t> request;
         if (send_command) {
             sequence = command_lane_.begin_command();
-            if (lease) pending_lease_reply_ = PendingLeaseReply{sequence, control_name, command_bytes};
+            if (lease) {
+                auto &request_record = domain ? domain_request : pending_lease_reply_;
+                request_record = PendingLeaseReply{sequence, control_name, command_bytes};
+            }
             remote_l3::ControlPayload control;
             control.control_name = control_name;
             control.control_version = 1;
@@ -1774,6 +1787,12 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         if (!command_lk.owns_lock()) command_lk.lock();
         control_active_ = false;
         command_cv_.notify_all();
+        if (wait_again && domain_request) {
+            pending_lease_reply_ = std::move(domain_request);
+            // Unpublished tasks cannot wait for rollback: rollback runs after their Run fence.
+            for (auto &staged : staged_tasks_)
+                staged.cancelled = true;
+        }
         if (!wait_again) pending_lease_reply_.reset();
         if (!wait_again && sequence != 0 && command_lane_.in_flight()) {
             try {
