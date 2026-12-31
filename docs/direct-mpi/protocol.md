@@ -842,6 +842,7 @@ Required Global CommDomain controls:
 
 - `COMM_INIT`
 - `ALLOC_DOMAIN`
+- `UNMAP_DOMAIN`
 - `RELEASE_DOMAIN`
 - `COPY_TO_DOMAIN`
 - `COPY_FROM_DOMAIN`
@@ -853,6 +854,22 @@ Each L2 exports its local transport descriptor during prepare. L4 assembles
 the complete rank-ordered table and sends it to every L3; each L3 forwards it
 to its L2 children for import. No domain becomes visible to a remote task
 before every node acknowledges `COMMIT`.
+
+For an L3-created A2/A3 Device domain without workspaces, an L2 whose
+Fabric V2 export reports unsupported returns a single little-endian
+`uint32` (207000) in place of the descriptor table. This exceeds the
+maximum descriptor count. A successful export on another L2 does not
+override that result. Any other prepare error aborts the transaction.
+
+If every selected L2 is on that L3's host, the L3 can retry once. It keeps
+the execution fence, collects all `UNMAP_DOMAIN` acknowledgements, then
+collects all `RELEASE_DOMAIN` acknowledgements. Only after both succeed
+does it advance the generation and send `PREPARE_EXPORT` with the internal
+`a2a3-ipc-v1` profile on the same Fabric session. `ENABLE_IPC_PEERS` sends
+the rank-ordered IPC descriptors to all L2s. Each rank requests peer
+access. After every reply, `IMPORT` checks peer access and maps the peer
+windows. The committed domain uses the same copy, context and release
+commands as a Fabric domain. An L4-created domain cannot use this retry.
 
 `RELEASE_DOMAIN` is idempotent and normally runs after the L4 DAG drain.
 An allocation marked `retain_after_run` may remain live for a later L4 run

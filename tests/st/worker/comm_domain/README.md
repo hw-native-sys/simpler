@@ -1,10 +1,11 @@
 # Communication-Domain Scene Tests
 
 Cross-architecture regression tests for communication-domain orchestration and
-deferred completion under the `tensormap_and_ringbuffer` runtime.
+deferred completion under `tensormap_and_ringbuffer` and `host_build_graph`.
 
 | Test | Platforms | Contract under test |
 | ---- | --------- | ------------------- |
+| [`test_a2a3_mpi_device.py`](test_a2a3_mpi_device.py) | a2a3 | Two co-located Direct MPI L2s read peer data on TMR and HBG, reuse the domain, release it with submitted tasks and rebuild it. The test runs without an A3 Fabric prerequisite. |
 | [`test_unified_domain.py`](test_unified_domain.py) | L3: a2a3sim, a5sim, a2a3, a5; L4: a2a3sim, a5sim | Cached/explicit L3 lookup and exact L4 reuse across runs, with deferred release until the submitted chip kernel completes. |
 | [`test_domain_tensor_remote.py`](test_domain_tensor_remote.py) | a2a3sim, a5sim | Local and Direct MPI logical views, cached reuse, revocation and explicit peer context. |
 | [`Network1 domain tensors`](../../a2a3/tensormap_and_ringbuffer/l4_network1/test_domain_tensor_network1.py) | a2a3 | The same kernel contract on local and two-host Direct MPI topologies. |

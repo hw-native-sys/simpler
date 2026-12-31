@@ -32,6 +32,7 @@ from _task_interface import (
     _REMOTE_DEVICE_LEASE_RETRY,
     _ChipRunCancelledBeforeLaunch,
     _DeviceLeaseReplyPending,
+    _FabricExportUnsupported,
     _validate_call_direction,
 )
 
@@ -85,6 +86,9 @@ from .comm_provider_control import (
     supports_mpi_delegated_region,
 )
 from .global_comm_domain import (
+    FABRIC_EXPORT_UNSUPPORTED_REPLY,
+    GLOBAL_DOMAIN_PROFILE_A2A3_IPC,
+    GLOBAL_DOMAIN_PROFILE_A3_FABRIC,
     GLOBAL_DOMAIN_PROFILE_SIM,
     NESTED_GLOBAL_DOMAIN_CONTEXT,
     NESTED_GLOBAL_DOMAIN_ID,
@@ -2654,16 +2658,27 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         )
                     elif control.control_name == ControlName.ALLOC_DOMAIN:
                         command = decode_domain_command(command_bytes)
+                        session_profile = command.profile
+                        if command.profile == GLOBAL_DOMAIN_PROFILE_A2A3_IPC:
+                            if not manifest.get("local_mpi_chip") or command.domain_id & NESTED_GLOBAL_DOMAIN_ID:
+                                raise ValueError("VMM IPC requires an L2 on the creating L3 host")
+                            session_profile = GLOBAL_DOMAIN_PROFILE_A3_FABRIC
                         if not any(
-                            init.profile == command.profile and init.members == command.members
+                            init.profile == session_profile and init.members == command.members
                             for init in global_comm_inits.values()
                         ):
                             raise RuntimeError("ALLOC_DOMAIN requires a matching COMM_INIT topology")
                         if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
                             if command.descriptors:
                                 raise ValueError("PREPARE_EXPORT must not carry descriptors")
-                            descriptors = inner_worker._prepare_global_domain_node(command, worker_id)  # noqa: SLF001
-                            result = encode_descriptor_table(descriptors)
+                            try:
+                                descriptors = inner_worker._prepare_global_domain_node(command, worker_id)  # noqa: SLF001
+                            except _FabricExportUnsupported:
+                                if inner_worker.level != 2 or command.domain_id & NESTED_GLOBAL_DOMAIN_ID:
+                                    raise
+                                result = FABRIC_EXPORT_UNSUPPORTED_REPLY
+                            else:
+                                result = encode_descriptor_table(descriptors)
                             _control_result_reply(
                                 conn,
                                 manifest,
@@ -2671,6 +2686,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                                 control.control_name,
                                 control.control_version,
                                 result,
+                            )
+                        elif command.phase is GlobalDomainPhase.ENABLE_IPC_PEERS:
+                            inner_worker._enable_global_ipc_peers(command)  # noqa: SLF001
+                            _control_result_reply(
+                                conn, manifest, header.sequence, control.control_name, control.control_version, b""
                             )
                         elif command.phase is GlobalDomainPhase.IMPORT:
                             inner_worker._import_global_domain_node(command, worker_id)  # noqa: SLF001

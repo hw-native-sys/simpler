@@ -72,10 +72,15 @@ GLOBAL_DOMAIN_MAX_ATTACHMENTS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_ATTA
 GLOBAL_DOMAIN_HANDLE_BYTES = 256
 GLOBAL_DOMAIN_DESCRIPTOR = struct.Struct("<IIIIQII256s")
 GLOBAL_DOMAIN_DESCRIPTOR_BYTES = GLOBAL_DOMAIN_DESCRIPTOR.size
+# IPC is an internal retry of an A3 Fabric session, never a deployment profile.
+GLOBAL_DOMAIN_PROFILE_A2A3_IPC = "a2a3-ipc-v1"
+# A failed export has no descriptor. This status cannot be a valid descriptor count.
+FABRIC_EXPORT_UNSUPPORTED_REPLY = struct.pack("<I", 207000)
 GLOBAL_DOMAIN_PROFILE_IDS = {
     GLOBAL_DOMAIN_PROFILE_SIM: 1,
     GLOBAL_DOMAIN_PROFILE_A3_FABRIC: 2,
     GLOBAL_DOMAIN_PROFILE_A5_FABRIC: 3,
+    GLOBAL_DOMAIN_PROFILE_A2A3_IPC: 4,
 }
 GLOBAL_DOMAIN_MAX_STRING_BYTES = 1024
 GLOBAL_DOMAIN_MAX_COPY_BYTES = 8 * 1024 * 1024
@@ -105,6 +110,7 @@ class GlobalDomainPhase(enum.IntEnum):
     IMPORT = 2
     COMMIT = 3
     ABORT = 4
+    ENABLE_IPC_PEERS = 5
 
 
 @dataclass(frozen=True)
@@ -706,9 +712,11 @@ def encode_domain_command(command: GlobalDomainCommand) -> bytes:  # noqa: PLR09
         raise ValueError("global domain buffers exceed the requested window")
     if command.descriptors:
         validate_descriptor_table(command.descriptors, rank_count=len(command.members), profile=command.profile)
-    if command.phase in (GlobalDomainPhase.IMPORT, GlobalDomainPhase.COMMIT):
+    if command.phase is GlobalDomainPhase.ENABLE_IPC_PEERS and command.profile != GLOBAL_DOMAIN_PROFILE_A2A3_IPC:
+        raise ValueError("ENABLE_IPC_PEERS requires an A2/A3 IPC domain")
+    if command.phase in (GlobalDomainPhase.ENABLE_IPC_PEERS, GlobalDomainPhase.IMPORT, GlobalDomainPhase.COMMIT):
         if len(command.descriptors) != len(command.members):
-            raise ValueError("global domain IMPORT/COMMIT requires a complete descriptor table")
+            raise ValueError(f"global domain {command.phase.name} requires a complete descriptor table")
     elif command.descriptors:
         raise ValueError("global domain PREPARE/ABORT must not carry descriptors")
     if command.owner_instance_id and (len(command.owner_instance_id) != 8 or not any(command.owner_instance_id)):

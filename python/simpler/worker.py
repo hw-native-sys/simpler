@@ -279,12 +279,14 @@ from .global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_PREPARE,
     CTRL_GLOBAL_DOMAIN_RELEASE,
     CTRL_GLOBAL_DOMAIN_UNMAP,
+    FABRIC_EXPORT_UNSUPPORTED_REPLY,
     GLOBAL_DOMAIN_BUFFER_REF_BYTES,
     GLOBAL_DOMAIN_DESCRIPTOR_BYTES,
     GLOBAL_DOMAIN_MAX_BUFFER_REFS,
     GLOBAL_DOMAIN_MAX_COPY_BYTES,
     GLOBAL_DOMAIN_MAX_RANKS,
     GLOBAL_DOMAIN_MAX_STRING_BYTES,
+    GLOBAL_DOMAIN_PROFILE_A2A3_IPC,
     GLOBAL_DOMAIN_PROFILE_A3_FABRIC,
     GLOBAL_DOMAIN_PROFILE_IDS,
     GLOBAL_DOMAIN_PROFILE_SIM,
@@ -12916,6 +12918,22 @@ class Worker:
             state.phase = GlobalDomainPhase.ABORT
             raise
 
+    def _enable_global_ipc_peers(self, command: GlobalDomainCommand) -> None:
+        state = self._global_node_domains.get(command.domain_id)
+        if (
+            self.level != 2
+            or self._chip_worker is None
+            or state is None
+            or state.phase is not GlobalDomainPhase.PREPARE_EXPORT
+            or self._global_domain_command_identity(state.command)
+            != self._global_domain_command_identity(replace(command, attachments=state.command.attachments))
+            or any(command.descriptors[rank] != desc for rank, desc in state.descriptors.items())
+        ):
+            raise RuntimeError("VMM IPC peer setup requires a matching prepared L2 domain")
+        self._chip_worker.comm_global_domain_enable_ipc_peers(
+            command.domain_id, b"".join(descriptor.encode() for descriptor in command.descriptors)
+        )
+
     def _publish_domain_view(self, view: GlobalCommDomainView) -> None:
         if self.level != 3:
             return
@@ -13310,6 +13328,50 @@ class Worker:
         if len(members) > 1 and self._orch is not None:
             self._set_comm_execution_fence(domain_id, active)
 
+    def _prepare_global_exports(
+        self, command: GlobalDomainCommand, involved_nodes: tuple[int, ...], prepared_nodes: list[int]
+    ) -> tuple[GlobalDomainDescriptor, ...] | None:
+        """Collect every export before choosing a backend. Only a local unsupported vote permits retry."""
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        by_rank: dict[int, GlobalDomainDescriptor] = {}
+        unsupported = False
+        payload = encode_domain_command(command)
+        for node in involved_nodes:
+            prepared_nodes.append(node)
+            reply = self._global_domain_control(node, ControlName.ALLOC_DOMAIN, payload)
+            if reply == FABRIC_EXPORT_UNSUPPORTED_REPLY:
+                if (
+                    self.level != 3
+                    or self._mpi_direct_session is None
+                    or command.profile != GLOBAL_DOMAIN_PROFILE_A3_FABRIC
+                    or not set(involved_nodes).issubset(self._native_comm_workers())
+                ):
+                    raise RuntimeError(f"Fabric V2 export unsupported (207000) on worker {node}, cannot use VMM IPC")
+                unsupported = True
+                continue
+            descriptors = decode_descriptor_table(reply)
+            expected = {member.domain_rank for member in command.members if member.node_worker_id == node}
+            if {descriptor.domain_rank for descriptor in descriptors} != expected:
+                raise RuntimeError("Global CommDomain prepare reply rank mismatch")
+            for descriptor in descriptors:
+                if descriptor.domain_rank in by_rank:
+                    raise RuntimeError("Global CommDomain prepare returned a duplicate rank")
+                if (
+                    descriptor.rank_count != len(command.members)
+                    or descriptor.profile_id != GLOBAL_DOMAIN_PROFILE_IDS[command.profile]
+                    or descriptor.mapping_size < command.window_size
+                ):
+                    raise RuntimeError("Global CommDomain prepare returned an inconsistent descriptor")
+                by_rank[descriptor.domain_rank] = descriptor
+        if unsupported:
+            if len({descriptor.mapping_size for descriptor in by_rank.values()}) > 1:
+                raise RuntimeError("Global CommDomain prepare mapping sizes differ")
+            return None
+        descriptors = tuple(by_rank[rank] for rank in range(len(command.members)))
+        validate_descriptor_table(descriptors, rank_count=len(command.members), profile=command.profile)
+        return descriptors
+
     def _allocate_global_domain(  # noqa: PLR0912 -- transaction validation and prepare/import/commit rollback stay ordered
         self,
         *,
@@ -13428,6 +13490,7 @@ class Worker:
 
         provenance_id = (base_command.owner_instance_id, domain_id, generation)
         prepared_nodes: list[int] = []
+        retiring_fabric = False
         handle: CommDomainHandle | None = None
         try:
             self._set_global_execution_fence(domain_id, domain_members_tuple, True)
@@ -13452,32 +13515,30 @@ class Worker:
                 ):
                     raise RuntimeError(f"Global CommDomain COMM_INIT capability mismatch on node {node_worker_id}")
 
-            descriptor_by_rank: dict[int, GlobalDomainDescriptor] = {}
-            for node_worker_id in involved_nodes:
-                prepared_nodes.append(node_worker_id)
-                reply = self._global_domain_control(
-                    node_worker_id,
-                    ControlName.ALLOC_DOMAIN,
-                    encode_domain_command(base_command),
-                )
-                for descriptor in decode_descriptor_table(reply):
-                    if descriptor.domain_rank in descriptor_by_rank:
-                        raise RuntimeError("Global CommDomain prepare returned a duplicate rank")
-                    descriptor_by_rank[descriptor.domain_rank] = descriptor
-            descriptors = tuple(descriptor_by_rank[rank] for rank in range(len(domain_members_tuple)))
-            validate_descriptor_table(descriptors, rank_count=len(domain_members_tuple), profile=profile)
-            if descriptors[0].mapping_size < window_size:
-                raise RuntimeError("Global CommDomain backend mapped less than the requested window size")
+            descriptors = self._prepare_global_exports(base_command, involved_nodes, prepared_nodes)
+            if descriptors is None:
+                # Keep the execution fence across both generations. Never replay an unconfirmed free.
+                retiring_fabric = True
+                self._reclaim_global_domain_nodes(GlobalDomainReleaseCommand(domain_id, generation), prepared_nodes)
+                prepared_nodes.clear()
+                retiring_fabric = False
+                generation += 1
+                profile = GLOBAL_DOMAIN_PROFILE_A2A3_IPC
+                base_command = replace(base_command, profile=profile, generation=generation)
+                provenance_id = (base_command.owner_instance_id, domain_id, generation)
+                descriptors = self._prepare_global_exports(base_command, involved_nodes, prepared_nodes)
+                assert descriptors is not None  # Only a Fabric export can request the retry.
 
             import_command = replace(
                 base_command, phase=GlobalDomainPhase.IMPORT, descriptors=descriptors, attachments=()
             )
-            for node_worker_id in involved_nodes:
-                self._global_domain_control(
-                    node_worker_id,
-                    ControlName.ALLOC_DOMAIN,
-                    encode_domain_command(import_command),
-                )
+            phases = [GlobalDomainPhase.IMPORT]
+            if profile == GLOBAL_DOMAIN_PROFILE_A2A3_IPC:
+                phases.insert(0, GlobalDomainPhase.ENABLE_IPC_PEERS)
+            for phase in phases:
+                payload = encode_domain_command(replace(import_command, phase=phase))
+                for node_worker_id in involved_nodes:
+                    self._global_domain_control(node_worker_id, ControlName.ALLOC_DOMAIN, payload)
             commit_command = replace(import_command, phase=GlobalDomainPhase.COMMIT)
             member_buffers = self._commit_global_domain_buffers(commit_command, involved_nodes)
             handle = CommDomainHandle(
@@ -13511,7 +13572,10 @@ class Worker:
                         self._record_device_alloc(buffer, domain_allocation_id=provenance_id)
             resources.requires_ordered_cleanup = True
             self._live_global_domains[name] = handle
-        except BaseException:
+        except BaseException as error:
+            if retiring_fabric:
+                self._record_unreclaimable(f"Global CommDomain {name!r} Fabric retirement failed", error)
+                raise
             if handle is not None and self._live_global_domains.get(name) is handle:
                 raise  # The published owner is reclaimed by _comm_domain.
             self._drop_domain_allocs(provenance_id)

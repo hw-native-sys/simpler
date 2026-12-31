@@ -95,11 +95,20 @@ rank. `member(rank).buffers[name]` provides the same logical Buffer and `.tensor
 interface at both levels. `local_context(rank)` requires a mapping on the current node.
 Legacy `handle[chip_id]` keeps chip-id semantics.
 
-On A3 or A5 hardware with Direct MPI, an L3 Device domain without workspaces
-uses Fabric across local and remote L2 ranks. A5 requires one superpod.
+On A2/A3 and A5 hardware with Direct MPI, an L3 Device domain without
+workspaces tries Fabric V2 first. A5 requires one superpod.
+On A2/A3, if a Fabric export returns `ACL_ERROR_RT_FEATURE_NOT_SUPPORT`
+(207000), the L3 can retry the entire domain with VMM IPC. Every selected
+L2 must be on the creating L3's host and support peer access. An L4 on
+another host and L2s outside the domain do not affect this decision.
+The L3 checks every prepare result and waits for all temporary windows to
+be unmapped and released before retrying. Any other error, including an
+unconfirmed release or a failed import, stops creation. This applies to
+both TMR and HBG. An IPC window has no Fabric handle for external export.
+
 Pass `args.add_domain_context(handle, rank)` so the target L2 resolves
 its own context. A temporary domain retires when its
-Run drains. A retained Fabric domain can be used in its creating Run and
+Run drains. A retained domain can be used in its creating Run and
 reused by later Runs. Order conflicting accesses across all peers.
 Each member must acknowledge unmap before
 any member releases its window.
@@ -125,7 +134,7 @@ one reply per L2, so these domains accept up to 4,096 buffers per rank.
 | ------- | ------------- | ------------------------ |
 | Mailbox Device | A `VMM_WINDOW` descriptor | L3 binds the scalar locally. The chip resolves the shared Host Buffer and copies to the device. |
 | Native Direct MPI Device with workspaces | A `REMOTE_SIDECAR` reference to the chip's `VMM_WINDOW` | The target resolves the bound context. Ordinary Buffer copies use a local Host FD mapping when available or ordered MPI chunks of up to 1 MiB. |
-| Direct MPI Fabric Device | A member reference granted at commit | The target resolves the bound context. Domain copies use bounded global-domain control operations. |
+| Direct MPI Device without workspaces | A member reference granted at commit | The target resolves the bound context. Domain copies use bounded global-domain control operations. |
 | Host source | A borrowed Host mapping | Access the window via `Buffer.shm.buf` within the slice bounds. The MPI target binds the context for the selected engine. |
 
 For L3 member metadata, `node_worker_id=-1` denotes the creator's own node.
@@ -311,7 +320,8 @@ independent worker-tree cleanup continues.
 bounds checks. They synchronously stage data without issuing an implicit run/DAG
 fence. L3 staging precedes task submission and must stay inside the
 declared slices, including when `buffer=None`. Native domains stage through
-ordinary Buffer copies. Fabric domains use the global copy path.
+ordinary Buffer copies. Direct MPI Device domains without workspaces use
+the global copy path for both Fabric and IPC.
 L4 permits bounded whole-window copies. `buffer_range(name)`
 returns the slice's window offset and byte size. `requested_window_size` preserves the request;
 `mapping_size` reports the backend's actual mapping extent. Complete buffer definitions remain available.
@@ -680,7 +690,7 @@ domain ranks in member order.
 L3 caches readiness in `_comm_base_ready`. Each chip keeps the handle from
 a successful initialization for allocation and release. Failed initialization
 leaves the previous handle unchanged. Native finalization owns teardown.
-Fabric domains use the separate global `COMM_INIT` protocol.
+Direct MPI Device domains without workspaces use the separate global `COMM_INIT` protocol.
 
 Simulator communication paths use a private directory per startup token and
 owner process group. Worker teardown scans only those owned directories after
@@ -1274,9 +1284,10 @@ joins the allocation requests and locally aborts every reported A2/A3 or A5 owne
 including failed participants. Failed initialization keeps exported physical
 memory alive until peers finish importing; its ownership flag does not publish
 a usable domain. This rollback does not use a normal release collective.
-The A2/A3 Fabric-to-IPC fallback can discard its temporary Fabric window only
-before publishing the export; failed initialization after publication keeps the
-window owned until abort.
+The native A2/A3 Fabric-to-IPC fallback discards a temporary window only
+before publishing its export. Direct MPI coordinates the retry across all
+selected L2s before any import. It follows the
+[global rollback protocol](direct-mpi/protocol.md#control-payload).
 Allocation IDs cannot be reused during an A5 communicator's lifetime. Used-ID
 bookkeeping remains until communicator close; device windows and communication
 resources do not. Python allocates fresh IDs automatically.

@@ -38,10 +38,13 @@ from simpler.global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_PREPARE,
     CTRL_GLOBAL_DOMAIN_RELEASE,
     CTRL_GLOBAL_DOMAIN_UNMAP,
+    FABRIC_EXPORT_UNSUPPORTED_REPLY,
     GLOBAL_DOMAIN_BUFFER_REF_BYTES,
     GLOBAL_DOMAIN_DESCRIPTOR_BYTES,
     GLOBAL_DOMAIN_MAX_ATTACHMENTS,
     GLOBAL_DOMAIN_MAX_BUFFERS,
+    GLOBAL_DOMAIN_PROFILE_A2A3_IPC,
+    GLOBAL_DOMAIN_PROFILE_A3_FABRIC,
     GLOBAL_DOMAIN_PROFILE_IDS,
     GLOBAL_DOMAIN_VERSION,
     GlobalCommInitCommand,
@@ -526,6 +529,141 @@ def _install_global_domain_failure_injector(monkeypatch, worker, *, fail_phase, 
 
     monkeypatch.setattr(worker, "_global_domain_control", control)
     return calls
+
+
+def _local_mpi_l3(monkeypatch, nested):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    from simpler import Worker, WorkerSpec  # noqa: PLC0415
+    from simpler.mpi_direct_runtime import _create_rank_worker  # noqa: PLC0415
+    from simpler.worker import _Lifecycle, _RunResources  # noqa: PLC0415
+
+    local, other = "192.0.2.1", "192.0.2.2"
+    monkeypatch.setattr("simpler._worker_tree.local_worker_ips", lambda _: {other if nested else local})
+    tree = WorkerSpec(
+        3,
+        host=local,
+        children=[
+            WorkerSpec(2, device_id=0, host=local, worker_id=7),
+            WorkerSpec(2, device_id=1, host=other, worker_id=9),
+            WorkerSpec(2, device_id=2, host=local, worker_id=25),
+        ],
+    )
+    if nested:
+        tree = WorkerSpec(4, host=other, children=[tree])
+    worker = Worker(tree, platform="a2a3", transport="mpi")
+    if nested:
+        topology = worker._mpi_direct_session.topology
+        worker.close()
+        parent = next(spec for spec in topology.executors if spec.level == 3)
+        worker = _create_rank_worker(topology, parent)
+        worker._configure_mpi_direct(topology, 1, Mock(), parent_rank=parent.rank, start_progress=Mock())
+    assert worker._mpi_direct_session is not None
+    worker._mpi_direct_session.active = True
+    worker._worker = Mock()
+    worker._lifecycle = _Lifecycle.READY
+    worker._building_run_resources = _RunResources()
+    return worker
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "fabric",
+        "remote_fabric",
+        "all_unsupported",
+        "mixed",
+        "nested",
+        "remote_unsupported",
+        "export_error",
+        "alloc_error",
+        "import_error",
+        "unmap_error",
+        "release_error",
+        "ipc_prepare_error",
+        "ipc_peer_error",
+        "ipc_import_error",
+    ],
+)
+def test_direct_mpi_domain_fallback(monkeypatch, scenario):
+    from simpler.orchestrator import _callback_run  # noqa: PLC0415
+
+    worker = _local_mpi_l3(monkeypatch, scenario == "nested")
+    resources = worker._building_run_resources
+    assert resources is not None
+    members = [25, 9 if scenario.startswith("remote_") else 7]
+    slots = [worker._next_level_slot(member) for member in members]
+    _install_global_domain_failure_injector(monkeypatch, worker, fail_phase=None, fail_node=None)
+    normal = worker._global_domain_control
+    events = []
+    fabric, ipc = GLOBAL_DOMAIN_PROFILE_A3_FABRIC, GLOBAL_DOMAIN_PROFILE_A2A3_IPC
+    prepare, enable = GlobalDomainPhase.PREPARE_EXPORT, GlobalDomainPhase.ENABLE_IPC_PEERS
+    load, commit = GlobalDomainPhase.IMPORT, GlobalDomainPhase.COMMIT
+    unmap, release = ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN
+    failure = {
+        "export_error": (fabric, prepare),
+        "alloc_error": (fabric, prepare),
+        "import_error": (fabric, load),
+        "unmap_error": (fabric, unmap),
+        "release_error": (fabric, release),
+        "ipc_prepare_error": (ipc, prepare),
+        "ipc_peer_error": (ipc, enable),
+        "ipc_import_error": (ipc, load),
+    }.get(scenario)
+
+    def control(node, name, payload):
+        if name == ControlName.COMM_INIT:
+            return normal(node, name, payload)
+        if name == ControlName.ALLOC_DOMAIN:
+            command = decode_domain_command(payload)
+            profile, phase = command.profile, command.phase
+        else:
+            profile = fabric if decode_release_command(payload).generation == 1 else ipc
+            phase = ControlName(name)
+        events.append((profile, phase, node))
+        if failure == (profile, phase) and node == slots[1]:
+            raise RuntimeError(f"injected {scenario} (207000)")
+        if (
+            profile == fabric
+            and phase is prepare
+            and scenario not in ("fabric", "remote_fabric", "import_error")
+            and (node == slots[0] or scenario == "all_unsupported")
+        ):
+            return FABRIC_EXPORT_UNSUPPORTED_REPLY
+        return normal(node, name, payload)
+
+    monkeypatch.setattr(worker, "_global_domain_control", control)
+    request = dict(name="tp", members=members, window_size=4096, buffers=[], retain_after_run=True, reuse=True)
+
+    def sequence(profile, *phases):
+        return [(profile, phase, node) for phase in phases for node in slots]
+
+    try:
+        with _callback_run(1, worker):
+            if failure or scenario == "remote_unsupported":
+                with pytest.raises(RuntimeError, match=scenario if failure else "207000"):
+                    worker._comm_domain(**request)
+                assert not worker.live_domains and not resources.live_global_domains
+            else:
+                handle = worker._comm_domain(**request)
+                assert worker._comm_domain(**request) is handle
+                assert tuple(handle.workers) == tuple(members)
+                assert all(worker._is_remote_chip(slot) for slot in slots)
+                assert bool(handle._fabric_windows) == scenario.endswith("fabric")
+        if scenario.endswith("fabric"):
+            assert events == sequence(fabric, prepare, load, commit)
+        elif scenario in ("mixed", "nested", "all_unsupported"):
+            assert events == sequence(fabric, prepare, unmap, release) + sequence(ipc, prepare, enable, load, commit)
+        elif scenario.startswith("ipc_"):
+            assert events[:6] == sequence(fabric, prepare, unmap, release)
+            assert events[-4:] == sequence(ipc, unmap, release)
+        else:
+            assert all(profile == fabric for profile, _, _ in events)
+            if scenario in ("unmap_error", "release_error"):
+                assert worker._ordered_cleanup_error is not None
+                assert events == sequence(fabric, prepare, unmap, *([release] if scenario == "release_error" else []))
+    finally:
+        _close_failure_injection_worker(worker, resources)
 
 
 def _close_failure_injection_worker(worker, resources):
