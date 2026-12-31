@@ -16,12 +16,22 @@ Lead with the verdict and the evidence or trade-offs driving it. Name the
 reviewed base and head and summarize coverage of **Quality**, **Spec**, and
 **Standards**, including material evidence limits.
 
-### Resolved PR feedback
+### Prior feedback and fixes
 
-Include this section immediately after **Summary** whenever a PR is supplied,
-even on approval. Link each closed concern, summarize the original issue, and
-cite evidence for whether it still applies at the verified PR head. For each
-fix, explain how it addresses the root cause or what gap remains.
+Include this section immediately after **Summary** for every PR and every
+re-review, including approvals. Cover [all prior concerns](../SKILL.md#recheck-prior-feedback)
+within scope, regardless of thread status. Link each source where available.
+Give both [statuses](#implementation-and-evidence) and their evidence at the
+[pinned review SHA](../SKILL.md#pin-the-diff). For a fixed range ending at H1,
+report any relevant fix or regression at a different PR head H2 separately.
+Label both SHAs and keep H2 changes out of the H1 verdict.
+
+- **Original issue.** State the trigger, expected behavior and current outcome.
+  Cite the relevant code, contract or regression evidence.
+- **Fix design.** Explain the root cause, who owns the invariant and how the
+  fix works from entry to result. Cover other affected paths, new maintenance
+  costs and residual risks. Link the walkthrough and any finding. A passing
+  regression case alone cannot establish that the fix is sound.
 
 **Highlight each closure by explanation or deferral**, even when you agree.
 This includes concerns dismissed as a non-issue, deemed outside scope, or
@@ -33,9 +43,11 @@ left for later. Give both perspectives for each item.
   current behavior or contract. Explain any residual risk, whether it can
   wait, and how it affects the verdict. Link any corresponding finding.
 
-If the discussion or evidence is incomplete, identify the gap and mark the
-affected assessment **Not verified**. Report no closed concerns only after
-checking the full discussion.
+When no fix was attempted, explain why the design assessment is **Not applicable**
+and assess the response independently. If prior feedback or evidence is
+incomplete, identify the gap and mark the affected assessment **Not verified**.
+Report no prior concerns only after checking the available review history
+and full PR discussion where applicable.
 
 ### Background and goal
 
@@ -120,6 +132,12 @@ columns **Item**, **Status**, **Evidence or verification limit**, and
 repository check its own row, including items with no findings. Use the
 requester's language for column headings and explicit status labels.
 
+In **Quality**, give [Architecture optimization](quality-review.md#architecture-optimization)
+its own row on every pass. Record the proposal, scope and trade-offs or the
+evidence for keeping the design. A **Satisfied** row can still recommend an
+optional improvement. Give **Prior concerns and fix design** a separate row
+linking to the individual judgments above or explaining why none apply.
+
 | Status | Meaning |
 | ------ | ------- |
 | **Satisfied** | Evidence establishes that the criterion is met within the reviewed scope. |
@@ -140,16 +158,20 @@ restore. Link to the detailed finding when more context is needed.
 Include all substantiated findings, uncovered cases, introduced risks, and
 worthwhile follow-ups in severity order. For Must-fix and Should-fix include
 `file:line`, evidence level, triggering case or affected contract, impact,
-and a concrete suggestion. Tie each finding to behavior introduced or worsened
-by the reviewed diff. State explicitly when there are no findings.
+and a concrete suggestion. Tie defects to behavior introduced or worsened
+by the diff or a requirement it leaves unmet. State explicitly when there
+are no findings.
 
 - **Must-fix** includes confirmed defects, security or hard-contract
   violations, unresolved requirement gaps, and demonstrated budget breaches.
-  Show the failing condition, interleaving, violated rule, or measured breach.
+  Reject a workaround that masks the symptom while leaving the defect reachable
+  or shifting it to another supported path. Show the failing condition,
+  interleaving, violated rule, or measured breach.
 - **Should-fix** includes material test and doc gaps, avoidable coupling or
   duplication with a concrete cost, and missing evidence for important claims.
 - **Consider** includes optional improvements and hypotheses with a named
-  verification gap.
+  verification gap. An opportunity to further simplify a sound design alone
+  does not block approval.
 
 ### Merge recommendation
 
@@ -183,6 +205,25 @@ Explain how the evidence and trade-offs justify the verdict.
   findings were confirmed or dropped when requested. Follow the
   [synthesis instructions](independent-review.md#synthesize-the-results).
 
+## Audit the report
+
+Update the same report after each [review pass](../SKILL.md#review-self-audit).
+In **Summary**, state how many full passes covered the reviewed revisions,
+what changed on re-examination and why the stopping rule is met or still open.
+
+- Verify a new reader can follow the motivation and the same cases, trigger
+  to outcome, in separate baseline and head walkthroughs. Check steps, branches,
+  handoffs and citations against each revision. Expand one-sentence explanations
+  or missing steps even on approval. Connect design choices and findings to the
+  behavior. Explain who gains or pays and when.
+- Verify each checklist status against the evidence, distinguishing observations,
+  author claims and inferences. Check the separate architecture recommendation
+  or rationale and both judgments for each prior concern. Highlight explanations
+  and deferrals. Give an actionable change for every **Unsatisfied** item.
+- Include all substantiated findings, better implementations and fixes. Check
+  how remaining limits affect the verdict. Verify CI and merge evidence before
+  recommending approval.
+
 ## Publish an authorized review
 
 Use the same audited report for the requester and the GitHub Review body.
@@ -202,12 +243,11 @@ files for the request, creation response, readback, and recovery listing.
    | Approve | `APPROVE` | `APPROVED` |
    | Request changes | `REQUEST_CHANGES` | `CHANGES_REQUESTED` |
 
-2. Recheck the PR head immediately before posting. If it moved, reconcile
-   the revision according to the agreed review scope. Before posting approval,
-   refresh the target and checks too. If anything changed, repeat the affected
-   assessment and update the report. If approval no longer applies, stop
-   before posting it. Create the Review through the REST API with `commit_id`
-   set to the reviewed SHA. This binds the Review to that SHA even if the head
+2. Immediately before posting, [refresh PR evidence](../SKILL.md#refresh-pr-evidence),
+   including all feedback. For approval, refresh CI and merge evidence too.
+   After any change, audit the updated report and regenerate `REPORT_FILE`.
+   Stop if the authorized verdict no longer applies. Create the Review through
+   the REST API with `commit_id` set to the pinned review SHA, even if the head
    advances after the check. Include the complete Markdown body, including
    when also leaving inline feedback.
    [Create a review](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)

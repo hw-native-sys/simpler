@@ -1,40 +1,25 @@
 # Design and Code Quality Review
 
-Use this guide after establishing the current system's pain points and reading
-the proposed mechanism. Assess how the change affects the surrounding system,
-including its callers and analogous implementations. Apply the dimensions to
-all code-changing PR types. Let the changed behavior, callers, supported
-configurations, and deployment boundaries determine the depth and any additional
-checks. Use primary documentation matched to the reviewed versions where an
-external contract affects a conclusion.
+Apply these dimensions to every code change. Use the affected behavior,
+callers, analogous implementations, supported configurations and deployment
+boundaries to determine depth and additional checks. Verify external contracts
+against primary documentation for the reviewed versions.
 
 ## Assessment and Evidence
 
-Quality effects are part of the change's benefits and costs. For each dimension,
-compare the baseline with the proposed implementation and explain the resulting
-impact on users, operators, or maintainers. Better architecture, reduced coupling,
-clearer code, and stronger performance are benefits. Architectural degradation,
-tighter coupling, more complexity, and resource regressions are costs, including
-when they are intentional trade-offs for another benefit.
+For each dimension, trace the baseline problem through the design change to
+its effects on users, operators or maintainers. Record gains, costs (including
+deliberate trade-offs) or no material change. Mark unverified effects and
+inapplicable dimensions explicitly. Cite code, contracts, tests or measurements,
+distinguishing author claims from independent observations.
 
-Record gains, losses, or no material change; a dimension may have both gains and
-losses. Mark unverified effects or inapplicable dimensions explicitly. Cite code,
-contracts, tests, or measurements, and distinguish author claims from additional
-effects found during review. Existing issues matter only when the PR introduces
-or worsens them, or its stated goal requires addressing them.
+Use this evidence in the [benefits and costs](review-report.md#benefits-and-costs),
+checklist and merge recommendation. Count a shared benefit once. Limit defect
+findings to problems the change introduces, worsens or was required to fix.
 
-Use one evidence chain: **baseline pain → design change → quality effect →
-benefit/cost → evidence**. Feed these results into the
-[report's benefits and costs](review-report.md#benefits-and-costs) and the
-review checklist, and weigh the trade-offs in the merge recommendation.
-Shared evidence can support several dimensions without counting one gain
-repeatedly.
-
-For a concern, connect **changed code → criterion → concrete impact → suggested
-action**. Distinguish repository requirements from design trade-offs and personal
-preferences. Do not force a rewrite or speculative abstraction just to satisfy a
-checklist. Include each substantiated finding in the
-[report's findings and risks](review-report.md#findings-and-risks).
+For each [finding](review-report.md#findings-and-risks), connect the changed
+code, criterion, concrete impact and suggested action. Distinguish requirements,
+design trade-offs and preferences. Avoid speculative abstractions.
 
 ### When an extension spreads a rule
 
@@ -181,6 +166,20 @@ capabilities, and trace them through the dependent feature.
     Check that telemetry avoids sensitive data and hot-path overhead. Add
     diagnostics only when they close a concrete gap; follow repository comment
     rules rather than importing a conflicting external style convention.
+
+### Architecture optimization
+
+Assess this dimension separately from architecture and responsibility. Use a
+real caller or the next supported change to look for a simpler design in scope.
+Could one layer enforce a shared rule, an existing interface replace a special
+path, or derived state eliminate synchronization between copies?
+
+Check relevant constraints and prior investigations. Compare feasible options
+with the reviewed head under the same contracts. For each worthwhile option,
+recommend a concrete change, identify affected callers and explain the benefit,
+cost, risks and how to verify it. If retaining the design is preferable, cite
+the constraint or trade-off behind that judgment. Record optional improvements
+even on approval. Use demonstrated impact to decide severity.
 
 ### Additional checks for affected paths
 
