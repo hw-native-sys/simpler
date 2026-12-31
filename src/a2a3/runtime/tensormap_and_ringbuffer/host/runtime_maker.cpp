@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include <sys/time.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cinttypes>
 #include <cstddef>
@@ -62,6 +63,7 @@
 #include "host/kernel_pipeline_contract.h"
 #include "tensormap_and_ringbuffer/host/worker_layout.h"
 #include "host/raii_scope_guard.h"
+#include "common/endpoint_failure_identity.h"
 #include "common/host_api.h"
 #include "utils/device_arena.h"
 #include "utils/retained_temp_bump.h"
@@ -124,6 +126,11 @@ static int64_t _now_ms() {
  * without a header payload. Never consult the live header here because a
  * successor may already have reset it.
  */
+static_assert(
+    kEndpointFailureIdentityBytes + SHARED_MEMORY_ERROR_TAIL_BYTES <= DEVICE_RUN_RESULT_PAYLOAD_BYTES,
+    "identity payload exceeds the result region"
+);
+
 static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader *host_header) {
     if (api == nullptr || host_header == nullptr) return 0;
     size_t bytes = 0;
@@ -136,16 +143,17 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
     );
     static_assert(std::is_trivially_copyable_v<KernelErrorCleanup> && std::is_standard_layout_v<KernelErrorCleanup>);
     static_assert(std::is_trivially_copyable_v<Cancelled> && std::is_standard_layout_v<Cancelled>);
-    if (snapshot == nullptr || (bytes != SHARED_MEMORY_ERROR_TAIL_BYTES && bytes != sizeof(Cancelled))) return 0;
-    memcpy(
-        reinterpret_cast<uint8_t *>(host_header) + SHARED_MEMORY_ERROR_TAIL_OFFSET, snapshot,
-        SHARED_MEMORY_ERROR_TAIL_BYTES
+    EndpointFailurePayload viewed = endpoint_failure_read_payload(snapshot, bytes, SHARED_MEMORY_ERROR_TAIL_BYTES);
+    KernelErrorCleanup cleanup{};
+    const bool cancelled =
+        tmr_read_cancelled_result<SHARED_MEMORY_ERROR_TAIL_BYTES>(snapshot, bytes, cleanup, viewed.identity);
+    if (snapshot == nullptr || (viewed.overlay_bytes != SHARED_MEMORY_ERROR_TAIL_BYTES && !cancelled)) return 0;
+    static_assert(SHARED_MEMORY_ERROR_TAIL_OFFSET + SHARED_MEMORY_ERROR_TAIL_BYTES <= sizeof(SharedMemoryHeader));
+    std::copy_n(
+        static_cast<const uint8_t *>(snapshot), SHARED_MEMORY_ERROR_TAIL_BYTES,
+        reinterpret_cast<uint8_t *>(host_header) + SHARED_MEMORY_ERROR_TAIL_OFFSET
     );
-    if (bytes == sizeof(Cancelled)) {
-        KernelErrorCleanup cleanup;
-        memcpy(
-            &cleanup, reinterpret_cast<const uint8_t *>(snapshot) + offsetof(Cancelled, retirement), sizeof(cleanup)
-        );
+    if (cancelled) {
         // The platform validated the whole snapshot before returning its payload.
         LOG_ERROR(
             "Run retirement: core_error=%d async_error=%d cores=%u/%u drained=%u complete=%u "
@@ -155,6 +163,7 @@ static int32_t read_published_run_status(const HostApi *api, SharedMemoryHeader 
             static_cast<unsigned long long>(cleanup.task_token)
         );
     }
+    api->record_endpoint_failure(viewed.identity);
     int32_t orch_error_code = host_header->orch_error_code.load(std::memory_order_relaxed);
     int32_t sched_error_code = host_header->sched_error_code.load(std::memory_order_relaxed);
     if (SharedMemoryHeader::is_explicit_orch_fatal(orch_error_code)) {

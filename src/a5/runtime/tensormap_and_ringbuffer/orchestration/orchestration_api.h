@@ -100,6 +100,11 @@ typedef struct RuntimeOps {
     // collector can log it. Always present to keep ops-table layout stable
     // across SIMPLER_DFX settings; set to nullptr at SIMPLER_DFX=0.
     void (*scope_set_site)(const char *file, int line);
+
+    // One endpoint-failure identity for this run. The first call stands;
+    // a null slot publishes nothing.
+    void (*report_endpoint_identity)(RuntimeContext *rt, uint64_t provider_resource_id, uint32_t kind, uint32_t op) =
+        nullptr;
 } RuntimeOps;
 
 /**
@@ -259,6 +264,12 @@ static inline bool rt_is_fatal() {
         RuntimeContext *_rt = current_runtime();                                 \
         _rt->ops->report_fatal(_rt, (code), __FUNCTION__, (fmt), ##__VA_ARGS__); \
     } while (0)
+
+static inline void rt_report_endpoint_identity(uint64_t provider_resource_id, uint32_t kind, uint32_t op) {
+    RuntimeContext *rt = current_runtime();
+    if (rt->ops->report_endpoint_identity == nullptr) return;
+    rt->ops->report_endpoint_identity(rt, provider_resource_id, kind, op);
+}
 
 // =============================================================================
 // Logging Macros for Orchestration (call through ops table)

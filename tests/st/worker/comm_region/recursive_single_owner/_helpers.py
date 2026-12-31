@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import contextvars
 import ctypes
+import logging
 import multiprocessing
 import os
 import struct
+import sys
 from collections.abc import Callable
 from enum import IntEnum
 from typing import Any
@@ -37,6 +39,10 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 
+# The stand-alone device probes collect stdout, including successful runs.
+LOGGER = logging.Logger(__name__, level=logging.INFO)
+LOGGER.addHandler(logging.StreamHandler(sys.stdout))
+
 _RUNTIME = "tensormap_and_ringbuffer"
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ORCH_SRC = os.path.join(_HERE, "kernels", "orchestration", "recursive_single_owner_orch.cpp")
@@ -55,6 +61,10 @@ _SCALAR = ctypes.c_float(7.0)
 
 SUCCESS_PLATFORMS = ["a2a3sim", "a2a3", "a5sim", "a5"]
 FAULT_PLATFORMS = ["a2a3sim", "a5sim"]
+
+
+def _stream_config() -> CallConfig:
+    return CallConfig()
 
 
 def build_chip_callable(platform: str) -> ChipCallable:
@@ -285,12 +295,6 @@ class _LifecycleEventKind(IntEnum):
     RELEASE_RESULT = 8
 
 
-_RECORDER_EVENT_LIMIT = 16
-_RECORDER_RECORD_FIELDS = 3
-_RECORDER_SLOT_COUNT = 1 + _RECORDER_EVENT_LIMIT * _RECORDER_RECORD_FIELDS
-_RELEASE_RESOURCE_ID: contextvars.ContextVar[int] = contextvars.ContextVar(
-    "recursive_single_owner_release_resource_id", default=0
-)
 _LIFECYCLE_KIND_ORDER = (
     _LifecycleEventKind.IMPORT_PAYLOAD,
     _LifecycleEventKind.IMPORT_COUNTER,
@@ -300,6 +304,16 @@ _LIFECYCLE_KIND_ORDER = (
     _LifecycleEventKind.RELEASE_ONCE_PAYLOAD,
     _LifecycleEventKind.RELEASE_ONCE_COUNTER,
     _LifecycleEventKind.RELEASE_RESULT,
+)
+_EVENTS_PER_REGION = len(_LIFECYCLE_KIND_ORDER)
+_ASSERTED_REGION_COUNT = 2
+_ASSERTED_LIFECYCLE_EVENT_COUNT = _ASSERTED_REGION_COUNT * _EVENTS_PER_REGION
+_RECORDER_REGION_CAPACITY = 6
+_RECORDER_EVENT_LIMIT = _RECORDER_REGION_CAPACITY * _EVENTS_PER_REGION
+_RECORDER_RECORD_FIELDS = 3
+_RECORDER_SLOT_COUNT = 1 + _RECORDER_EVENT_LIMIT * _RECORDER_RECORD_FIELDS
+_RELEASE_RESOURCE_ID: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "recursive_single_owner_release_resource_id", default=0
 )
 
 
@@ -312,7 +326,11 @@ class _LifecycleRecorder:
         with self._storage.get_lock():
             count = int(self._storage[0])
             if count >= _RECORDER_EVENT_LIMIT:
-                raise AssertionError("lifecycle recorder overflow")
+                raise AssertionError(
+                    "lifecycle recorder overflow: "
+                    f"recorded {count}, capacity {_RECORDER_EVENT_LIMIT} "
+                    "(_RECORDER_EVENT_LIMIT; raise _RECORDER_REGION_CAPACITY)"
+                )
             base = 1 + count * _RECORDER_RECORD_FIELDS
             self._storage[base] = int(kind)
             self._storage[base + 1] = int(provider_resource_id)

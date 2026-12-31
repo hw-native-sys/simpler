@@ -304,3 +304,17 @@ SimplerRunCleanup query_native_run_cleanup(DeviceContextHandle ctx, RuntimeHandl
     return receipt.context == ctx && receipt.storage == storage ? SIMPLER_RUN_CLEANUP_RELEASED :
                                                                   SIMPLER_RUN_CLEANUP_UNKNOWN;
 }
+
+// Both platforms keep the prepared context alive while an incomplete wait needs a retry.
+inline int run_native_synchronously(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
+    const NativeRunDescriptor *descriptor
+) {
+    int rc = simpler_prepare_run(ctx, runtime, callable_id, args, config, descriptor);
+    if (rc != 0) return rc;
+    rc = simpler_launch_run(ctx, runtime);
+    if (rc == 0) rc = simpler_wait_run(ctx, runtime);
+    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return rc;
+    const auto result = simpler_finalize_run_with_origin(ctx, runtime, nullptr, 0);
+    return simpler::runtime_status::blocking_run_status(result, rc);
+}

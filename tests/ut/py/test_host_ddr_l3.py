@@ -8,6 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Shared Host MAP preparation, reuse and uncertain cleanup without a device."""
 
+from __future__ import annotations
+
 import contextlib
 import os
 from concurrent.futures import ThreadPoolExecutor
@@ -525,6 +527,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         "discard_unlaunched_ccu",
         "request_ordered_preparation",
         "finish_and_publish",
+        "publish_entry_error",
         "write_result",
         "publish_terminal",
         "fail_run",
@@ -594,6 +597,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         _mailbox_load_i32=Mock(return_value=0),
         _mailbox_store_i32=Mock(),
         _write_entry_error=Mock(),
+        _write_entry_endpoint_identity=Mock(),
         _write_entry_admissible_sets=Mock(),
         reports_admissible_sets=False,
         ccu_terminal_requested=False,
@@ -639,6 +643,9 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
             namespace["fail_run"](staged, str(failure.value))
             code = namespace["_write_entry_error"].call_args.args[1]
             assert code == worker_module.MAILBOX_ERROR_EXECUTION_UNCONFIRMED
+        namespace["_write_entry_endpoint_identity"].assert_called_once_with(
+            staged.entry_buf, namespace["cw"], 0, failed=True
+        )
         assert [record[6] for record in spans if record[0] == "chip.publish_result"] == [
             f"hk=i ho=c{parent_pid:x}.1.0.0.1 run_id=1 dispatch_id=1 outcome={code}"
         ]

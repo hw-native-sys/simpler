@@ -209,6 +209,7 @@ def test_exec_chip_loop_keeps_bootstrap_parent_identity(monkeypatch):
     chip = Mock(spec_set=["_stop_chip_run_lane_admission", "_close_chip_run_lane"])
     regions = Mock()
     regions.sweep.return_value = ()
+    regions.holds_resources = False
     with memoryview(bytearray(module.mailbox_size(1))) as view:
         module._run_chip_main_loop(
             chip,

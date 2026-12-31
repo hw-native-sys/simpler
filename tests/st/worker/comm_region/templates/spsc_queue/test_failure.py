@@ -14,7 +14,11 @@ from __future__ import annotations
 import struct
 
 import pytest
+from simpler import Worker, WorkerSpec
+from simpler.comm_region import WorkerOwnedRegionReason
 from simpler.task_interface import TaskArgs
+
+from examples.workers.l3.worker_chip_message_queue import test_worker_chip_message_queue as example
 
 from ._helpers import (
     _SMALL_ECHO,
@@ -205,3 +209,45 @@ def test_stale_release_poisons_locally(st_platform, st_device_ids):
         raise
     finally:
         close_owned_workers(primary, worker)
+
+
+@pytest.mark.platforms(FAULT_PLATFORMS)
+@pytest.mark.device_count(1)
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+def test_example_queue_fault_uses_allocation_identity(st_platform, st_device_ids):
+    """Route the example's descriptor fault by session and transaction when available."""
+    with Worker(
+        WorkerSpec(3, children=[WorkerSpec(2, device_id=int(st_device_ids[0]))]),
+        platform=st_platform,
+        runtime="tensormap_and_ringbuffer",
+        transport="mailbox",
+    ) as worker:
+        chip = worker.register(example._build_chip_callable(st_platform))
+        worker.init()
+        broken, other = (
+            worker._create_owned_worker_chip_queue(
+                worker_id=0,
+                depth=example._QUEUE_DEPTH,
+                input_arena_bytes=example._INPUT_ARENA_BYTES,
+                output_arena_bytes=example._OUTPUT_ARENA_BYTES,
+            )
+            for _ in range(2)
+        )
+
+        def fail(orch, _args, cfg):
+            enqueue_bytes(broken, _SMALL_ECHO)
+            # Publish a sequence that cannot be the first descriptor.
+            broken.region.payload_write(broken.layout.input_desc_offset, struct.pack("<Q", 2))
+            submit_queue(orch, chip, broken, cfg)
+
+        with pytest.raises(RuntimeError, match="finalize_native_run failed") as caught:
+            worker.run(worker.register(fail, kind="orch"))
+        assert broken.region._instance.unusable_reason is WorkerOwnedRegionReason.RUN_FAILED
+        if st_platform == "a2a3sim":
+            session, transaction = broken.region._instance._allocation_identity
+            assert f"session=0x{int.from_bytes(session, 'little'):016x} transaction={transaction}" in str(caught.value)
+            assert other.chip_task_arg_scalars()
+        else:
+            # Without the queue's text identity, conservatively isolate both.
+            assert "transaction=" not in str(caught.value)
+            assert other.region._instance.unusable_reason is WorkerOwnedRegionReason.RUN_FAILED

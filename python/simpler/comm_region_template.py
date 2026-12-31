@@ -503,8 +503,14 @@ class _SpscQueuePlan:
 
 
 class _RegionTemplateCoordinator:
-    def __init__(self, worker: object) -> None:
+    def __init__(self, worker: object, *, worker_owned: bool = False) -> None:
         self._worker = worker
+        self._worker_owned = worker_owned
+
+    @property
+    def worker(self) -> object:
+        """Return the Worker that owns the template transaction."""
+        return self._worker
 
     def create(
         self,
@@ -553,6 +559,7 @@ class _RegionTemplateCoordinator:
                     registry=registry,
                     plan=backend_plan,
                     layout=plan.region_layout,
+                    worker_owned=self._worker_owned,
                 )
             )
             bound = plan._bind(instance, slots)
@@ -596,6 +603,18 @@ class _BoundSpscQueue:
         self._endpoint_binding = binding
         self._state = _SpscQueueState.LIVE
         self._first_error: BaseException | None = None
+        self._access_guard: Callable[[], None] | None = None
+        self._reset_cursors()
+        self._desc_fields = bytearray(24)
+        self._desc_seq = bytearray(8)
+        self._desc_read = bytearray(_SPSC_QUEUE_DESCRIPTOR_BYTES)
+        self.input = _SpscQueueInitiatorInput(self)
+        self.output = _SpscQueueInitiatorOutput(self)
+
+    def bind_access_guard(self, guard: Callable[[], None]) -> None:
+        self._access_guard = guard
+
+    def _reset_cursors(self) -> None:
         self._owner_token = object()
         self._input_head = 0
         self._input_tail = 0
@@ -606,11 +625,31 @@ class _BoundSpscQueue:
         self._output_tail = 0
         self._output_payload_head = 0
         self._output_active: _SpscQueueMessage | None = None
-        self._desc_fields = bytearray(24)
-        self._desc_seq = bytearray(8)
-        self._desc_read = bytearray(_SPSC_QUEUE_DESCRIPTOR_BYTES)
-        self.input = _SpscQueueInitiatorInput(self)
-        self.output = _SpscQueueInitiatorOutput(self)
+
+    def _reopen_drained(self) -> None:
+        """Start an empty session while the Worker excludes every chip run."""
+        self._ensure_usable()
+        if not self._input_stop_published:
+            raise RuntimeError("SPSC queue requires STOP before reopening")
+        self._sample_peer_abort()
+        layout = self._layout
+        if self._refresh_counter(layout.input_desc_head_offset, self._input_head) != self._input_tail:
+            raise RuntimeError("SPSC queue STOP has not been consumed")
+        if self._output_active is not None or (
+            self._refresh_counter(layout.output_desc_tail_offset, self._output_tail) != self._output_head
+        ):
+            raise RuntimeError("SPSC queue has unreleased output; drain it before reopening")
+
+        # No peer owns a cursor between sessions. A fresh L2 endpoint starts
+        # at zero and can see a descriptor only after its tail advances.
+        for offset in (
+            layout.input_desc_head_offset,
+            layout.input_desc_tail_offset,
+            layout.output_desc_head_offset,
+            layout.output_desc_tail_offset,
+        ):
+            self._signal_notify(offset, 0)
+        self._reset_cursors()
 
     @property
     def layout(self) -> _SpscQueueLayout:
@@ -631,7 +670,7 @@ class _BoundSpscQueue:
             return
         self._state = _SpscQueueState.RELEASED
 
-    def _ensure_usable(self) -> None:
+    def _ensure_usable(self, *, for_access: bool = True) -> None:
         if self._state is _SpscQueueState.RELEASED:
             raise RuntimeError("SPSC queue has been released")
         if self._state is _SpscQueueState.POISONED_REMOTE:
@@ -649,6 +688,8 @@ class _BoundSpscQueue:
         if not live:
             self._state = _SpscQueueState.EXPIRED
             raise RuntimeError("SPSC queue expired after the region instance left LIVE")
+        if for_access and self._access_guard is not None:
+            self._access_guard()
 
     def _poison_local(self, error: BaseException) -> None:
         if self._state is not _SpscQueueState.LIVE:

@@ -1394,6 +1394,13 @@ int simpler_finalize_run_with_detail(DeviceContextHandle ctx, RuntimeHandle runt
 SimplerFinalizeResult
 simpler_finalize_run_with_origin(DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity);
 
+struct EndpointFailureIdentity;
+/** Preserve the same error origin and copy the optional endpoint identity before releasing the context. */
+SimplerFinalizeResult simpler_finalize_run_with_endpoint(
+    DeviceContextHandle ctx, RuntimeHandle runtime, char *detail, size_t capacity,
+    struct EndpointFailureIdentity *endpoint
+);
+
 // Retire eager DEVICE/NONE work once physical completion and cleanup are proven.
 // The framework owns asynchronous error observation on its caller stream.
 // Diagnostics and model references require their own finalization paths.

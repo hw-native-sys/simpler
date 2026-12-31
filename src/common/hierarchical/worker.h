@@ -297,6 +297,9 @@ public:
 
 private:
     void shutdown();
+    void handle_completion(WorkerCompletion completion);
+    void start_manager();
+    void start_scheduler();
 
     int32_t level_;
     bool initialized_{false};
