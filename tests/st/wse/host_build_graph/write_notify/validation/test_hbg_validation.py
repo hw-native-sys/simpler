@@ -268,3 +268,55 @@ def check_transitive_reuse(execute, source):
     roots = [root for root in roots if root["core"] == 0]
     assert len(roots) == 2 and roots[0]["address"] == roots[1]["address"]
     assert sorted((r["first_task"], r["last_task"]) for r in roots) == [(0, 1), (3, 4)]
+
+
+def test_overlapping_external_grants_keep_writer(tmp_path, st_platform, st_device_ids):
+    """One alias crosses an allocation subview boundary. The adjacent view is independent."""
+    program = build_callable(
+        st_platform,
+        Path(__file__).parent / "kernels",
+        "aliases.cpp",
+        [D.IN, D.IN, D.IN, D.INOUT, D.OUT],
+        [("../../kernels/copy.cpp", [D.IN, D.OUT])],
+        pools=((36, 4096),),
+    )
+    with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
+        worker.init()
+        memory = worker.device_memory()
+        src, work = memory.alloc_local([0, 36], shape=(4096,), dtype=DataType.UINT8)
+        (dst,) = memory.alloc_local([36], shape=(11264,), dtype=DataType.UINT8)
+        data = bytearray(i % 251 for i in range(2048))
+        original = bytearray((i * 11 + 7) % 253 for i in range(4096))
+        worker.copy_to(src, data)
+        worker.copy_to(work, original)
+        args = TaskArgs()
+        args.add_tensor(src.tensor((2048,), DataType.UINT8), TensorArgType.INPUT)
+        for offset, size in ((1024, 2048), (3072, 1024)):
+            args.add_tensor((work + offset).tensor((size,), DataType.UINT8), TensorArgType.INPUT)
+        args.add_tensor(work.tensor((2048,), DataType.UINT8), TensorArgType.INOUT)
+        args.add_tensor(dst.tensor((11264,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
+        cfg = CallConfig()
+        cfg.output_prefix = str(tmp_path)
+        worker.submit(worker.register(program), args, cfg).wait(timeout=60)
+        actual = bytearray(11264)
+        worker.copy_from(actual, dst)
+        assert actual[:3072] == data[1024:] + original[2048:]
+        assert actual[3072:5120] == data
+        assert actual[5120:7168] == data[:512] + data[:1024] + data[1536:]
+        assert actual[7168:9216] == data[1024:1536] + data[:512] + data[1536:] + data[:512]
+        assert actual[9216:] == original[1024:3072]
+        waits = json.loads((tmp_path / "calendar.json").read_text())["waits"]
+        assert [sorted(row) for row in waits] == [
+            [],
+            [0],
+            [1],
+            [],
+            [1],
+            [2, 4],
+            [1, 5],
+            [4, 6],
+            [6],
+            [2, 4, 6],
+            [5, 7, 8, 9],
+        ]
+        memory.free_local([src, work, dst])
