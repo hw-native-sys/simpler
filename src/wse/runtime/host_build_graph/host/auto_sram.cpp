@@ -311,6 +311,30 @@ void AutoSram::bind(int32_t external_tensors) {
         const auto capacity = static_cast<uint32_t>(DEFAULT_NOTIFY_COUNTERS[core]);
         require(pools_.emplace(core, Pool{base, bytes, {core, capacity}}).second, "duplicate WSE SRAM pool for Core");
     }
+
+    // Partition by physical overlap, including transitive aliases. A view may
+    // use a different base than its writer. Group the full buffers so pitched
+    // holes and narrower subviews cannot separate accesses that can conflict.
+    std::vector<int32_t> slots;
+    for (int32_t i = 0; i < count; ++i) {
+        const auto &arg = boundary_.tensor(i).ref();
+        if (arg.is_device_memory() && arg.buffer.size) slots.push_back(i);
+    }
+    std::sort(slots.begin(), slots.end(), [&](int32_t a, int32_t b) {
+        return boundary_.tensor(a).ref().buffer.addr < boundary_.tensor(b).ref().buffer.addr;
+    });
+    boundary_keys_.resize(count);
+    writable_.resize(count + 1);
+    writable_[0] = true;
+    uint64_t last = 0;
+    uint32_t key = 0;
+    for (auto slot : slots) {
+        const auto &buf = boundary_.tensor(slot).ref().buffer;
+        if (!key || buf.addr > last) ++key;
+        last = std::max(last, buf.addr + std::min<uint64_t>(buf.size - 1, UINT64_MAX - buf.addr));
+        boundary_keys_[slot] = key;
+        if (accepted_.tensor(slot).direction() != ArgDirection::IN) writable_[key] = true;
+    }
 }
 
 WseCounterRef AutoSram::CoreCounters::allocate() {
@@ -341,7 +365,7 @@ View AutoSram::create(uint32_t core, const TensorCreateInfo &info, DepMode mode)
 }
 
 // A boundary OUT can be forwarded only after the graph has written the exact run.
-bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
+AutoSram::Origin AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const {
     // An explicit boundary view constrains access even inside a writable GM mapping.
     bool touches_boundary = false;
     for (int i = 0; i < boundary_.tensor_count(); ++i) {
@@ -365,59 +389,103 @@ bool AutoSram::external_input(uint64_t start, uint64_t bytes, bool write) const 
             });
             if (!covered) continue;
         }
-        return direction != ArgDirection::OUT;
+        return {boundary_keys_[i], direction != ArgDirection::OUT};
     }
     // Independent GM views (rt_global_tensor) use the existing mapping and grant checks.
     if (!touches_boundary && std::none_of(windows_.begin(), windows_.end(), [&](const auto &window) {
             return start >= window.base && start - window.base < window.bytes;
         }))
-        return true;
+        return {0, true};
     throw std::invalid_argument(
         "WSE operand outside " + std::string(write ? "writable" : "readable") + " boundary at [" +
         std::to_string(start) + "," + std::to_string(start + bytes) + ")"
     );
 }
 
-// Only the suffix since the last covering write is relevant to a read. A
-// partial write consumes just its intersection with the outstanding runs.
+// Each cut owns the half-open interval up to its successor. A read
+// consults the latest writer. A write also consumes the intervening readers.
 void AutoSram::access(uint64_t key, Access op, bool read, bool initialized, std::vector<TaskId> &deps) {
+    const bool managed = key >= logical_base;
+    if (!managed && !writable_[key]) return;
     auto &history = history_[key];
-    std::vector<std::pair<uint64_t, uint64_t>> uncovered{{op.begin, op.end}};
-    for (auto it = history.rbegin(); it != history.rend() && !uncovered.empty(); ++it) {
-        if (it->end <= op.begin || it->begin >= op.end) continue;
-        for (size_t i = uncovered.size(); i-- > 0;) {
-            auto [begin, end] = uncovered[i];
-            if (it->end <= begin || it->begin >= end) continue;
-            if (it->task == op.task && it->block != op.block && (op.write || it->write))
-                throw std::invalid_argument(
-                    "conflicting WSE Blocks in task " + std::to_string(op.task) + " at [" +
-                    std::to_string(std::max(begin, it->begin)) + "," + std::to_string(std::min(end, it->end)) + ")"
-                );
-            // Manual hazards and successive write-only outputs must already be
-            // ordered in the submitted graph. Check their paths after all fanins are known.
-            if (it->task != op.task && (op.write || it->write)) {
-                if (op.manual || it->manual || (op.write && !read && it->write))
-                    order_checks_.push_back({it->task, op.task, std::max(begin, it->begin), std::min(end, it->end)});
-                else deps.push_back(TaskId::make_global(it->task));
+    auto &ranges = history.ranges;
+    auto &readers = history.readers;
+    // An initial read can only conflict with writers, a write with either
+    // kind of access. Buffer the conflict-free prefix until a lookup is needed.
+    const auto limit = op.write ? history.accessed_end : history.written_end;
+    if (ranges.empty() && op.begin >= limit && (initialized || !read)) {
+        history.accessed_end = std::max(history.accessed_end, op.end);
+        if (op.write) history.written_end = op.end;
+        history.pending.push_back(op);
+        return;
+    }
+    const auto split = [&](uint64_t pos) {
+        auto [it, inserted] = ranges.try_emplace(pos);
+        if (inserted && it != ranges.begin()) it->second = std::prev(it)->second;
+        return it;
+    };
+    // Once the index exists only reads are pending. Consecutive reads
+    // look up writers without fragmenting the index for each subview.
+    if (ranges.empty() || op.write) {
+        for (const auto &prior : history.pending) {
+            auto start = split(prior.begin);
+            const auto stop = split(prior.end);
+            if (prior.write) start->second = {prior.task, prior.version, prior.block, prior.manual};
+            else {
+                for (; start != stop; ++start) {
+                    auto &part = start->second;
+                    readers.push_back({prior.task, prior.block, prior.manual, part.readers});
+                    part.readers = readers.size() - 1;
+                }
             }
-            if (!it->write) continue;
-            require(it->task != op.task, "overlapping WSE outputs in one Task");
-            if (key)
+        }
+        history.pending.clear();
+    }
+    auto first = ranges.upper_bound(op.begin);
+    first = op.write || first == ranges.begin() ? split(op.begin) : std::prev(first);
+    const auto last = op.write ? split(op.end) : ranges.lower_bound(op.end);
+    for (auto it = first; it != last; ++it) {
+        const auto &part = it->second;
+        const auto begin = std::max(it->first, op.begin);
+        const auto end = std::next(it) == last ? op.end : std::next(it)->first;
+        const auto depend = [&](int32_t task, uint32_t block, bool manual, bool writer) {
+            if (task == op.task) {
+                if (block != op.block)
+                    throw std::invalid_argument(
+                        "conflicting WSE Blocks in task " + std::to_string(task) + " at [" + std::to_string(begin) +
+                        "," + std::to_string(end) + ")"
+                    );
+                require(!writer, "overlapping WSE outputs in one Task");
+                return;
+            }
+            if (op.manual || manual || (op.write && !read && writer))
+                order_checks_.push_back({task, op.task, begin, end});
+            else deps.push_back(TaskId::make_global(task));
+        };
+        if (part.writer >= 0) {
+            depend(part.writer, part.block, part.manual, true);
+            if (managed)
                 require(
-                    it->version == op.version || (!read && op.version > it->version), "ambiguous WSE storage version"
+                    part.version == op.version || (!read && op.version > part.version), "ambiguous WSE storage version"
                 );
-            uncovered.erase(uncovered.begin() + i);
-            if (it->begin > begin) uncovered.emplace_back(begin, it->begin);
-            if (it->end < end) uncovered.emplace_back(it->end, end);
+        } else if (!initialized && read) {
+            throw std::invalid_argument(
+                "unwritten WSE storage " +
+                (managed ? std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) : "external") + " in task " +
+                std::to_string(op.task) + " at [" + std::to_string(begin) + "," + std::to_string(end) + ")"
+            );
+        }
+        if (op.write) {
+            for (auto r = part.readers; r != SIZE_MAX; r = readers[r].previous) {
+                const auto &prior = readers[r];
+                depend(prior.task, prior.block, prior.manual, false);
+            }
         }
     }
-    if (!initialized && read && !uncovered.empty())
-        throw std::invalid_argument(
-            "unwritten WSE storage " + (key ? std::to_string((key - logical_base) / PACKED_OUTPUT_ALIGN) : "external") +
-            " in task " + std::to_string(op.task) + " at [" + std::to_string(uncovered.front().first) + "," +
-            std::to_string(uncovered.front().second) + ")"
-        );
-    history.push_back(op);
+    if (op.write) {
+        ranges.erase(std::next(first), last);
+        first->second = {op.task, op.version, op.block, op.manual};
+    } else history.pending.push_back(op);
 }
 
 void AutoSram::track_delivery(Root &root, const Access &op, uint32_t slot, WseLaunchRecords &records) {
@@ -519,11 +587,11 @@ void AutoSram::track_block(
                 ranges(v, [&](uint64_t pos, uint64_t size) {
                     const auto start = region.address + pos;
                     const bool write = dir != TensorArgType::INPUT;
-                    const bool initialized = external_input(start, size, write);
+                    const auto [key, initialized] = external_input(start, size, write);
                     const Access op{start, start + size, task, v.version, write, true, block_id};
                     if (!initialized) {
                         require(dir != TensorArgType::NO_DEP, "untracked access to WSE OUT");
-                        access(0, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
+                        access(key, op, dir != TensorArgType::OUTPUT_EXISTING, false, deps);
                     }
                 });
                 continue;
@@ -532,7 +600,7 @@ void AutoSram::track_block(
         const uint64_t start = managed ? offset(v) : region.address;
         auto emit = [&](uint64_t pos, uint64_t size) {
             const bool write = dir != TensorArgType::INPUT;
-            const bool initialized = !managed && external_input(start + pos, size, write);
+            const auto origin = managed ? Origin{v.buffer.addr, false} : external_input(start + pos, size, write);
             Access op{start + pos, start + pos + size, task, v.version, write, false, block_id};
             if (managed && root->second.mode == DepMode::DATA_DRIVEN) {
                 // Synchronized readers require the union before any member starts. Writers still own distinct outputs.
@@ -540,7 +608,7 @@ void AutoSram::track_block(
                 track_delivery(root->second, op, i, records);
                 return;
             }
-            access(managed ? v.buffer.addr : 0, op, dir != TensorArgType::OUTPUT_EXISTING, initialized, deps);
+            access(origin.key, op, dir != TensorArgType::OUTPUT_EXISTING, origin.initialized, deps);
         };
         ranges(v, emit);
     }
@@ -639,6 +707,7 @@ uint64_t payload_lower_bound(const std::vector<HeapBuffer> &buffers) {
 }  // namespace
 
 void AutoSram::prepare(OrchestratorState &orch, WseLaunchRecords &records, int32_t count) {
+    history_.clear();
     Fanins fanins(count);
     for (int32_t i = 0; i < count; ++i) {
         auto &storage = orch.sm_header->tasks.storage_at(i);

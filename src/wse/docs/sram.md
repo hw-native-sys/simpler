@@ -416,6 +416,24 @@ Blocks. Use separate roots for overlapping rounds. A safe loop keeps its address
 and counter IDs. Views can share an ID if their readers match in every round.
 For `q` bytes per round, thresholds advance by `q` up to `UINT32_MAX`.
 
+#### External buffers and aliasing
+
+At bind time the Host groups overlapping external buffers by physical
+address. Overlap is transitive and includes the whole buffer behind a
+pitched view. The Host checks permissions against the original boundary
+in argument order. A group containing only input grants needs no history.
+For a writable group, the Host buffers initial accesses while their bounds
+prove they cannot conflict. The first potential conflict builds the index.
+Independent GM accesses without an explicit boundary use their own index.
+
+For each writable group and each AUTO root, the Host indexes the occupied
+byte ranges. A reader depends on the latest writer of each covered range.
+Reads update the reader index only when the next write needs it.
+A write checks readers since that writer, then replaces the history
+only for the bytes it covers. A partial overwrite preserves both tails,
+including their readers. Explicit ordering and version checks still apply.
+DATA_DRIVEN inputs use their separate delivery records.
+
 #### Landing slots and reusable storage
 
 The Host binds counter IDs, builds the Device calendar and packs one SRAM pool
