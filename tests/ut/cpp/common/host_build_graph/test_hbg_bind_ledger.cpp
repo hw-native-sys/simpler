@@ -43,6 +43,7 @@
 #include "host/kernel_pipeline_contract.h"
 #include "common/host_api.h"
 #include "common/launch_entry_args.h"
+#include "host_build_graph/host/worker_capacity.h"
 #include "common/strace.h"
 #include "host_log.h"
 #include "host_build_graph/graph_execution.h"
@@ -238,6 +239,7 @@ void access_entry(const ChipTaskArgs &args) {
 struct FakeHostApi {
     int staging_status{0};
     int arena_status{0};
+    int scheduler_state_status{0};
     int calendar_counter_status{0};
     bool retain_plan{false};
     std::shared_ptr<void> prepare_plan;
@@ -250,6 +252,7 @@ struct FakeHostApi {
     std::vector<uint8_t> runtime_arena;
     size_t requested_arena_bytes{0};
     size_t requested_heap_bytes{0};
+    size_t requested_heap_alloc_bytes{0};
     std::vector<uint8_t> sm_mirror;
     std::vector<uint8_t> graph_staging;
     // The section the bind handed to the carrier, and how many times it did.
@@ -657,13 +660,22 @@ void fake_get_retained(void *, uint32_t, void **addr, size_t *size) {
     if (addr != nullptr) *addr = g_fake->retained_addr;
     if (size != nullptr) *size = g_fake->retained_size;
 }
-int fake_setup_static_arena(void *, uint32_t /*pipeline_slot*/, RegionBanks, size_t heap, size_t, size_t arena) {
+int fake_setup_static_arena_with_heap_target(
+    void *, uint32_t /*pipeline_slot*/, RegionBanks, size_t heap, size_t heap_alloc, size_t, size_t arena
+) {
     if (g_fake->arena_status != 0) return g_fake->arena_status;
     g_fake->requested_arena_bytes = arena;
     g_fake->requested_heap_bytes = heap;
-    g_fake->gm_heap.assign(std::max<size_t>(heap, kAlign) + kAlign, 0);
+    g_fake->requested_heap_alloc_bytes = heap_alloc;
+    const size_t alloc_bytes = std::max(heap, heap_alloc);
+    g_fake->gm_heap.assign(std::max<size_t>(alloc_bytes, kAlign) + kAlign, 0);
     g_fake->runtime_arena.assign(std::max<size_t>(arena, kAlign) + kAlign, 0);
     return 0;
+}
+int fake_setup_static_arena(
+    void *ctx, uint32_t pipeline_slot, RegionBanks banks, size_t heap, size_t sm, size_t arena
+) {
+    return fake_setup_static_arena_with_heap_target(ctx, pipeline_slot, banks, heap, 0, sm, arena);
 }
 void *aligned_in(std::vector<uint8_t> &v) {
     auto raw = reinterpret_cast<uintptr_t>(v.data());
@@ -725,6 +737,7 @@ int fake_acquire_scheduler_state_storage(
 ) {
     *device_out = nullptr;
     *host_out = nullptr;
+    if (g_fake->scheduler_state_status != 0) return g_fake->scheduler_state_status;
     if (slot >= g_fake->scheduler_slots.size() || bytes == 0 || alignment == 0) return -1;
     auto &entry =
         kind == SchedulerStorageKind::Profiling ? g_fake->scheduler_profiles[slot] : g_fake->scheduler_slots[slot];
@@ -819,6 +832,7 @@ const HostApiOps &fake_ops() {
         r.get_retained_temp_buffer = fake_get_retained;
         r.acquire_retained_temp = fake_acquire_retained_temp;
         r.setup_static_arena = fake_setup_static_arena;
+        r.setup_static_arena_with_heap_target = fake_setup_static_arena_with_heap_target;
         r.acquire_pooled_gm_heap = fake_acquire_gm_heap;
         r.acquire_pooled_runtime_arena = fake_acquire_runtime_arena;
         r.acquire_sm_mirror = fake_acquire_sm_mirror;
@@ -1411,7 +1425,12 @@ TEST_F(HbgBindLedgerTest, HeapBudgetAccountsForTheAlignedGraphExecutionTail) {
         }
         EXPECT_EQ(rc, 0);
         if (rc != 0) continue;
-        EXPECT_EQ(fake_.requested_heap_bytes, capacity);
+        const uint64_t expected_required = capacity < aligned ? packed : aligned;
+        EXPECT_EQ(fake_.requested_heap_bytes, expected_required);
+        EXPECT_EQ(
+            fake_.requested_heap_alloc_bytes, simpler::hbg::quantize_graph_heap_growth(expected_required, capacity)
+        );
+        EXPECT_LE(fake_.requested_heap_alloc_bytes, capacity);
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         const auto *sm = static_cast<const char *>(runtime.get_gm_sm_ptr());
         ASSERT_NE(sm, nullptr);
@@ -8570,4 +8589,157 @@ TEST(HbgInputCacheProofBinding, ReusedCallableAndFunctionIdsFollowOnlyTheirCurre
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), nullptr);
     bind_registered_input_cache_proofs(runtime, second);
     EXPECT_EQ(runtime.get_function_input_cache_proof(1), &second[1]);
+}
+
+TEST(HbgWorkerCapacity, QuantizeGraphHeapGrowthRespectsTiersAndCap) {
+    using simpler::hbg::quantize_graph_heap_growth;
+    constexpr uint64_t kKiB = 1024;
+    constexpr uint64_t kMiB = 1024 * kKiB;
+    EXPECT_EQ(quantize_graph_heap_growth(0, 256 * kMiB), 0u);
+    EXPECT_EQ(quantize_graph_heap_growth(1 * kKiB, 256 * kMiB), 1 * kKiB);
+    EXPECT_EQ(quantize_graph_heap_growth(64 * kKiB, 256 * kMiB), 64 * kKiB);
+    EXPECT_EQ(quantize_graph_heap_growth(65 * kKiB, 256 * kMiB), 128 * kKiB);
+    EXPECT_EQ(quantize_graph_heap_growth(128 * kKiB, 256 * kMiB), 128 * kKiB);
+    EXPECT_EQ(quantize_graph_heap_growth(2 * kMiB, 256 * kMiB), 2 * kMiB);
+    EXPECT_EQ(quantize_graph_heap_growth(2 * kMiB + 1 * kKiB, 256 * kMiB), 4 * kMiB);
+    EXPECT_EQ(quantize_graph_heap_growth(4 * kMiB, 256 * kMiB), 4 * kMiB);
+    // Clamps cleanly to cap without overflowing even near UINT64_MAX.
+    EXPECT_EQ(quantize_graph_heap_growth(65 * kKiB, 100 * kKiB), 100 * kKiB);
+    EXPECT_EQ(quantize_graph_heap_growth(3 * kMiB, 3 * kMiB + 512 * kKiB), 3 * kMiB + 512 * kKiB);
+    EXPECT_EQ(quantize_graph_heap_growth(UINT64_MAX - 1024, UINT64_MAX), UINT64_MAX);
+}
+
+TEST_F(HbgBindLedgerTest, BindRequestsActualRequiredHeapAndEnforcesCap) {
+    eps_ = {
+        +[](const ChipTaskArgs &args) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            const uint32_t elements = static_cast<uint32_t>(args.scalar(0));
+            uint32_t shape[] = {elements};
+            TensorCreateInfo output(shape, 1, DataType::INT32);
+            CoreTaskArgs task;
+            task.add_output(output);
+            ASSERT_TRUE(orch.submit_dummy_task(task).task_id().is_valid());
+        },
+        capture_orch_bind
+    };
+    constexpr uint64_t kCap = 64ULL * 1024 * 1024;
+    auto run_bind = [&](uint32_t elements, uint64_t cap) -> int {
+        fake_.gm_heap.clear();
+        fake_.requested_heap_bytes = 0;
+        fake_.requested_heap_alloc_bytes = 0;
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        ChipStorageTaskArgs args;
+        args.add_scalar(elements);
+        return bind(runtime, args, /*task_window=*/16, cap);
+    };
+
+    // Small graph under a 64 MiB cap requests its exact small span, not 64 MiB.
+    ASSERT_EQ(run_bind(1024, kCap), 0);  // 4 KiB
+    EXPECT_EQ(fake_.requested_heap_bytes, 4096u);
+    EXPECT_EQ(fake_.requested_heap_alloc_bytes, 4096u);
+
+    // Medium graph (80 KiB) quantizes to 128 KiB while staying far below cap.
+    ASSERT_EQ(run_bind(20 * 1024, kCap), 0);  // 80 KiB
+    EXPECT_EQ(fake_.requested_heap_bytes, 80u * 1024u);
+    EXPECT_EQ(fake_.requested_heap_alloc_bytes, 128u * 1024u);
+
+    // Graph exceeding cap is rejected before setup_static_arena touches device memory.
+    EXPECT_EQ(run_bind(32 * 1024, 64u * 1024u), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(fake_.requested_heap_bytes, 0u);
+    EXPECT_TRUE(fake_.gm_heap.empty());
+}
+
+TEST_F(HbgBindLedgerTest, CommitHostPlanRejectsPositiveAclErrorsWithoutMutatingTaskCountOrPublishing) {
+    eps_ = {
+        +[](const ChipTaskArgs &args) {
+            auto &orch = *g_orch_runtime->orchestrator;
+            const uint32_t elements = static_cast<uint32_t>(args.scalar(0));
+            uint32_t shape[] = {elements};
+            TensorCreateInfo output(shape, 1, DataType::INT32);
+            CoreTaskArgs task;
+            task.add_output(output);
+            ASSERT_TRUE(orch.submit_dummy_task(task).task_id().is_valid());
+        },
+        capture_orch_bind
+    };
+    constexpr uint64_t kCap = 64ULL * 1024 * 1024;
+
+    for (const int positive_acl_rc : {507899, 207001}) {
+        SCOPED_TRACE(testing::Message() << "positive_acl_rc=" << positive_acl_rc);
+
+        // Subcase 1: fresh bind with a pre-populated reusable runtime_arena
+        // must propagate the positive ACL error instead of treating it as a
+        // non-negative `host_total_tasks` count and continuing to publication.
+        {
+            fake_.retain_plan = false;
+            fake_.prepare_plan.reset();
+            fake_.gm_heap.clear();
+            fake_.runtime_arena.assign(4096, 0);
+            fake_.requested_heap_bytes = 0;
+            fake_.requested_heap_alloc_bytes = 0;
+            fake_.arena_status = positive_acl_rc;
+            Runtime runtime;
+            init_runtime(runtime);
+            auto cleanup = cleanup_runtime(runtime);
+            ChipStorageTaskArgs args;
+            args.add_scalar(1024u);
+            EXPECT_EQ(bind(runtime, args, /*task_window=*/16, kCap), positive_acl_rc);
+            EXPECT_EQ(runtime.dev.host_total_tasks, 1);
+            EXPECT_EQ(runtime.pending_publication().bytes, 0u);
+            EXPECT_EQ(fake_.requested_heap_bytes, 0u);
+            fake_.arena_status = 0;
+        }
+
+        // Subcase 2: parked plan resume hitting a positive ACL error with a
+        // pre-populated runtime_arena leaves `host_total_tasks` unchanged and
+        // `plan->committed == false`, so clearing the fault allows a clean commit.
+        {
+            fake_.retain_plan = true;
+            fake_.prepare_plan.reset();
+            fake_.gm_heap.clear();
+            fake_.runtime_arena.assign(4096, 0);
+            fake_.requested_heap_bytes = 0;
+            fake_.requested_heap_alloc_bytes = 0;
+            fake_.arena_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+            Runtime runtime;
+            init_runtime(runtime);
+            auto cleanup = cleanup_runtime(runtime);
+            ChipStorageTaskArgs args;
+            args.add_scalar(1024u);
+            ASSERT_EQ(bind(runtime, args, /*task_window=*/16, kCap), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+            ASSERT_NE(fake_.prepare_plan, nullptr);
+
+            runtime.dev.host_total_tasks = 0;
+            fake_.arena_status = positive_acl_rc;
+            EXPECT_EQ(bind(runtime, args, /*task_window=*/16, kCap), positive_acl_rc);
+            EXPECT_EQ(runtime.dev.host_total_tasks, 0);
+            EXPECT_EQ(runtime.pending_publication().bytes, 0u);
+
+            // Clearing the fault commits the still-uncommitted parked plan cleanly.
+            fake_.arena_status = 0;
+            EXPECT_EQ(bind(runtime, args, /*task_window=*/16, kCap), 0);
+            EXPECT_EQ(runtime.dev.host_total_tasks, 1);
+            EXPECT_GT(runtime.pending_publication().bytes, 0u);
+            fake_.prepare_plan.reset();
+            fake_.retain_plan = false;
+        }
+    }
+#ifdef CONTEXT_ARCH_A5
+    // Subcase 3: 507899 from acquire_scheduler_state_storage
+    // propagates through publish_calendar_state() -> commit_host_plan() without
+    // collapsing to PTO_RUNTIME_ERR_INTERNAL.
+    {
+        constexpr int kResetFaultRc = 507899;
+        fake_.scheduler_state_status = kResetFaultRc;
+        Runtime runtime;
+        init_runtime(runtime);
+        auto cleanup = cleanup_runtime(runtime);
+        ChipStorageTaskArgs args;
+        args.add_scalar(1024u);
+        EXPECT_EQ(bind(runtime, args, /*task_window=*/16, kCap), kResetFaultRc);
+        fake_.scheduler_state_status = 0;
+    }
+#endif
 }

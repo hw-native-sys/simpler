@@ -527,16 +527,18 @@ buffer records and lifetimes. It includes estimated work refused before
 allocation. A cache hit reports the estimate from the original placement,
 even though it skips building the ancestry matrix. Auxiliary containers,
 the retained cache and total process memory are outside this estimate.
-The configured heap capacity governs the reserved device region.
-WSE reports bump usage as `heap_used=`.
+On A2/A3, A5, and A6, the configured `ring_heap[0]` cap bounds on-demand heap growth.
+WSE ignores `ring_heap[0]`, sizes its heap directly from orchestration demand, and reports bump usage as `heap_used=`.
 
 **`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes
 the final aligned Graph output allocation and reports the byte count used for
 capacity validation. The timestamp and counters cover orchestration alone.
 If A5 orchestration completes and the bind stops before the layout is ready,
 `host_orch` still records the interval and omits `heap_used=`.
-The `heap=` value on A5 `static_arena` reports the configured capacity reserved
-by the context. Use `heap_used=` to compare the memory demand of different layouts.
+The `heap=` value on HBG `static_arena` reports the aligned GM heap bytes
+required by the run (bounded by `ring_heap[0]` on A2/A3, A5, and A6; WSE sizes
+its heap directly from orchestration demand). Use `heap_used=` to compare
+the memory demand of different layouts.
 
 ## Traps
 

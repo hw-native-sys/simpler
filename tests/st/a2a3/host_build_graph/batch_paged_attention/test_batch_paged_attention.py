@@ -24,7 +24,7 @@ _HEAP_BYTES = 768 << 20
 
 @pytest.fixture(scope="class")
 def st_worker(_isolated_l2_worker):
-    """Keep the fixed heap in a context dedicated to this workload."""
+    """Keep the pooled heap in a context dedicated to this workload."""
     return _isolated_l2_worker
 
 
@@ -71,7 +71,7 @@ class TestBatchPagedAttentionHostBuildGraph(SceneTestCase):
         ],
     }
 
-    # Every case shares the context's fixed heap capacity, regardless of execution order.
+    # Every case shares the context's heap cap, regardless of execution order.
     CASES = [
         {
             "name": "Case1",

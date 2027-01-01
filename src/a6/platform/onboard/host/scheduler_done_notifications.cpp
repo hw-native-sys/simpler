@@ -19,7 +19,10 @@
 
 namespace {
 void check(int rc, const char *operation) {
-    if (rc != 0) throw std::runtime_error(std::string("CntNotify ") + operation + ": " + std::to_string(rc));
+    if (rc != 0) {
+        if (simpler_error_requires_device_reset(rc)) throw SchedulerNotificationResetError(rc);
+        throw std::runtime_error(std::string("CntNotify ") + operation + ": " + std::to_string(rc));
+    }
 }
 
 struct Notification {
@@ -38,10 +41,25 @@ public:
     size_t capacity() const override { return notifications_.size(); }
 
     SchedulerDoneNotifications prepare(size_t count) override {
+        return prepare_with_stop(count, nullptr, nullptr, nullptr);
+    }
+
+    SchedulerDoneNotifications
+    prepare_with_stop(size_t count, bool (*should_stop)(void *), void *stop_ctx, bool *stopped_out) override {
         if (retiring) throw std::invalid_argument("invalid CntNotify pool acquire");
+        auto stopped = [&]() {
+            return should_stop != nullptr && should_stop(stop_ctx);
+        };
+        auto abort_stopped = [&]() -> SchedulerDoneNotifications {
+            retiring = true;
+            if (stopped_out != nullptr) *stopped_out = true;
+            return {};
+        };
+        if (stopped()) return abort_stopped();
         std::vector<uint64_t> addresses(count, 0);
         notifications_.reserve(count);
         while (notifications_.size() < count) {
+            if (stopped()) return abort_stopped();
             notifications_.emplace_back();
             auto &notification = notifications_.back();
             const auto rc = aclrtCntNotifyCreate(&notification.handle, 0);
@@ -54,11 +72,14 @@ public:
                 break;
             }
             check(rc, "create");
+            if (stopped()) return abort_stopped();
             check(aclrtCntNotifyGetId(notification.handle, &notification.mapping.resId), "get id");
+            if (stopped()) return abort_stopped();
             map(notification.mapping, notification.address, notification.mapped);
             if (required_ && scheduler_soc_sram_add_address(notification.address) == 0)
                 throw std::runtime_error("scheduler requires an aligned SoC SRAM SET slot");
         }
+        if (stopped()) return abort_stopped();
         size_t unavailable_counters = 0;
         for (size_t index = 0; index < count && index < notifications_.size(); ++index) {
             auto &notification = notifications_[index];
@@ -71,34 +92,76 @@ public:
         return {std::move(addresses), {}};
     }
 
-    int release() override {
+    int release() override { return release_with_outcome(nullptr, nullptr, nullptr); }
+
+    int release_with_outcome(
+        simpler::DeviceReleaseOutcome *outcome_out, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
+    ) override {
         retiring = true;
+        simpler::DeviceReleaseOutcome local_outcome;
+        auto finish = [&]() -> int {
+            if (outcome_out != nullptr) (void)outcome_out->merge(local_outcome);
+            return local_outcome.error_or_reset();
+        };
+        auto stopped = [&]() {
+            return local_outcome.has_reset() || (should_stop != nullptr && should_stop(stop_ctx));
+        };
+        if (stopped()) return PTO_RUNTIME_ERR_INVALID_STATE;
         aclrtContext previous = nullptr;
         const auto previous_rc = aclrtGetCurrentContext(&previous);
+        if (simpler_error_requires_device_reset(previous_rc)) {
+            (void)local_outcome.record(previous_rc);
+            return finish();
+        }
         if (previous_rc != ACL_SUCCESS || previous != context) {
             const auto rc = aclrtSetCurrentContext(context);
-            if (rc != ACL_SUCCESS) return rc;
+            if (rc != ACL_SUCCESS) {
+                (void)local_outcome.record(rc);
+                return finish();
+            }
         }
-        int error = 0;
-        auto note = [&error](int rc) {
-            if (error == 0 && rc != 0) error = rc;
-        };
+        bool cut_off = false;
         for (auto &notification : notifications_) {
+            if (stopped()) {
+                cut_off = true;
+                break;
+            }
             if (notification.mapped) {
                 const auto rc = rtReleaseDevResAddress(&notification.mapping);
-                note(rc);
-                if (rc == 0) notification.mapped = false;
+                if (rc == 0) {
+                    notification.mapped = false;
+                } else {
+                    (void)local_outcome.record(rc);
+                    if (local_outcome.has_reset()) {
+                        cut_off = true;
+                        break;
+                    }
+                }
             }
             if (!notification.mapped && notification.handle != nullptr) {
+                if (stopped()) {
+                    cut_off = true;
+                    break;
+                }
                 const auto rc = aclrtCntNotifyDestroy(notification.handle);
-                note(rc);
-                if (rc == ACL_SUCCESS) notification.handle = nullptr;
+                if (rc == ACL_SUCCESS) {
+                    notification.handle = nullptr;
+                } else {
+                    (void)local_outcome.record(rc);
+                    if (local_outcome.has_reset()) {
+                        cut_off = true;
+                        break;
+                    }
+                }
             }
         }
-        if (previous_rc == ACL_SUCCESS && previous != nullptr && previous != context)
-            note(aclrtSetCurrentContext(previous));
-        if (error == 0) notifications_.clear();
-        return error;
+        if (!cut_off && !stopped() && previous_rc == ACL_SUCCESS && previous != nullptr && previous != context) {
+            const auto rc = aclrtSetCurrentContext(previous);
+            if (rc != ACL_SUCCESS) (void)local_outcome.record(rc);
+        }
+        if (!cut_off && local_outcome.error_or_reset() == 0) notifications_.clear();
+        const int rc = finish();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     void abandon() noexcept override {

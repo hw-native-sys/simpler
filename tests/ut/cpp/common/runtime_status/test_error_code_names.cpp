@@ -211,4 +211,54 @@ TEST(AclErrorNames, UnknownCodeIsNotGuessedAt) {
     }
 }
 
+TEST(AclErrorNames, PredicatesClassifyOomAndDeviceResetCodes) {
+    EXPECT_TRUE(acl_error_is_oom(207001));
+    for (int32_t rc : {0, -12, SIMPLER_DEVICE_UNUSABLE, 107022, 507000, 507899, 600000}) {
+        EXPECT_FALSE(acl_error_is_oom(rc)) << "rc " << rc;
+    }
+
+    constexpr int32_t kResetCodes[] = {107022, 507000, 507014, 507015, 507017, 507018, 507046, 507899};
+    for (int32_t rc : kResetCodes) {
+        EXPECT_TRUE(acl_error_requires_device_reset(rc)) << "rc " << rc;
+        EXPECT_FALSE(acl_error_is_oom(rc)) << "rc " << rc;
+    }
+    for (int32_t rc : {0, -12, SIMPLER_DEVICE_UNUSABLE, 207001, 1, 507019, 600000}) {
+        EXPECT_FALSE(acl_error_requires_device_reset(rc)) << "rc " << rc;
+    }
+}
+
+TEST(AclErrorNames, RetryableCapacityPredicateAndReleaseOutcomeStopOnReset) {
+    EXPECT_TRUE(acl_error_is_retryable_capacity_failure(207001));
+    EXPECT_TRUE(acl_error_is_retryable_capacity_failure(0));
+    EXPECT_TRUE(acl_error_is_retryable_capacity_failure(-12));
+    EXPECT_TRUE(acl_error_is_retryable_capacity_failure(-44));
+    for (int32_t rc : {107000, 107001, 107022, 507000, 507014, 507015, 507017, 507018, 507046, 507899, 600000}) {
+        EXPECT_FALSE(acl_error_is_retryable_capacity_failure(rc)) << "rc " << rc;
+    }
+
+    simpler::DeviceReleaseOutcome early_reset;
+    EXPECT_FALSE(early_reset.record(507899));
+    EXPECT_TRUE(early_reset.has_reset());
+    EXPECT_EQ(early_reset.first_error, 507899);
+    EXPECT_EQ(early_reset.reset_error, 507899);
+    EXPECT_EQ(early_reset.error_or_reset(), 507899);
+
+    simpler::DeviceReleaseOutcome late_reset;
+    EXPECT_TRUE(late_reset.record(-44));
+    EXPECT_FALSE(late_reset.has_reset());
+    EXPECT_FALSE(late_reset.record(507899));
+    EXPECT_TRUE(late_reset.has_reset());
+    EXPECT_EQ(late_reset.first_error, -44);
+    EXPECT_EQ(late_reset.reset_error, 507899);
+    EXPECT_EQ(late_reset.error_or_reset(), 507899);
+    EXPECT_EQ(late_reset.first_or_reset(), -44);
+
+    simpler::DeviceReleaseOutcome merged;
+    EXPECT_TRUE(merged.record(-45));
+    EXPECT_FALSE(merged.merge(late_reset));
+    EXPECT_EQ(merged.first_error, -45);
+    EXPECT_EQ(merged.reset_error, 507899);
+    EXPECT_EQ(merged.error_or_reset(), 507899);
+}
+
 }  // namespace

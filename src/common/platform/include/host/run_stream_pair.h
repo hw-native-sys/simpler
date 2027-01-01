@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include "acl_error_names.h"
 #include "device_health_state.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
@@ -252,20 +253,40 @@ public:
     }
 
     /** Destroy both streams, keeping a handle whose destroy failed. */
-    int destroy() {
+    int destroy(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
         std::lock_guard lock(mutex_);
-        if (lease_.use_count() > 1) return PTO_RUNTIME_ERR_INVALID_STATE;
-        for (const auto &old : retired_)
-            if (old.use_count() > 1) return PTO_RUNTIME_ERR_INVALID_STATE;
-        int first_error = reclaim_locked();
+        if (lease_.use_count() > 1) {
+            if (outcome_out != nullptr) (void)outcome_out->record(PTO_RUNTIME_ERR_INVALID_STATE);
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+        for (const auto &old : retired_) {
+            if (old.use_count() > 1) {
+                if (outcome_out != nullptr) (void)outcome_out->record(PTO_RUNTIME_ERR_INVALID_STATE);
+                return PTO_RUNTIME_ERR_INVALID_STATE;
+            }
+        }
+        auto stopped = [&]() {
+            return should_stop != nullptr && should_stop(stop_ctx);
+        };
+        simpler::DeviceReleaseOutcome outcome;
+        const int reclaim_rc = reclaim_locked(&outcome, should_stop, stop_ctx);
+        bool cut_off = (reclaim_rc == PTO_RUNTIME_ERR_INVALID_STATE && outcome.error_or_reset() == 0);
         owner_count_ = 0;
         last_retired_owner_ = nullptr;
         last_retired_complete_ = false;
         for (void **stream : {&aicpu_, &aicore_}) {
             if (*stream == nullptr) continue;
+            if (outcome.has_reset()) break;
+            if (stopped()) {
+                cut_off = true;
+                break;
+            }
             int rc = destroy_stream(*stream);
             if (rc != 0) {
-                if (first_error == 0) first_error = rc;
+                if (!outcome.record(rc)) break;
                 continue;
             }
             *stream = nullptr;
@@ -275,7 +296,9 @@ public:
         lease_->aicpu = aicpu_;
         lease_->aicore = aicore_;
         stale_ = aicore_ != nullptr;
-        return first_error;
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     /** Forget both handles after a device reset without invoking destroy_. */
@@ -353,9 +376,12 @@ public:
         if (aicpu_ == nullptr || aicore_ == nullptr) return {};
         return lease_;
     }
-    int reclaim() {
+    int reclaim(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
         std::lock_guard lock(mutex_);
-        return reclaim_locked();
+        return reclaim_locked(outcome_out, should_stop, stop_ctx);
     }
 
 private:
@@ -366,20 +392,31 @@ private:
         return rc;
     }
 
-    int reclaim_locked() {
-        int first = 0;
+    int reclaim_locked(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
+        simpler::DeviceReleaseOutcome local;
+        bool cut_off = false;
         for (auto it = retired_.begin(); it != retired_.end();) {
+            if (local.has_reset()) break;
             if (it->use_count() > 1) {
                 ++it;
                 continue;
             }
+            if ((*it)->aicore != nullptr && should_stop != nullptr && should_stop(stop_ctx)) {
+                cut_off = true;
+                break;
+            }
             const int rc = (*it)->aicore == nullptr ? 0 : destroy_((*it)->aicore);
             if (rc != 0) {
-                if (first == 0) first = rc;
                 ++it;
+                if (!local.record(rc)) break;
             } else it = retired_.erase(it);
         }
-        return first;
+        if (outcome_out != nullptr) (void)outcome_out->merge(local);
+        const int rc = local.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
     std::shared_ptr<Lease> lease_ = std::make_shared<Lease>();
     std::vector<std::shared_ptr<Lease>> retired_;

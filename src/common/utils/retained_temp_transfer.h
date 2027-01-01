@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "common/host_api.h"
+#include "utils/device_reset_error.h"
 #include "task_interface/program_input.h"
 #include "utils/host_tensor_transfers.h"
 #include "utils/retained_temp_bump.h"
@@ -410,10 +411,12 @@ public:
         if (api_ != nullptr && bytes > 0) {
             try {
                 void *ptr = nullptr;
-                if (api_->acquire_host_transfer_staging(bytes, alignment, &ptr) == 0 && ptr != nullptr) {
+                status_ = api_->acquire_host_transfer_staging(bytes, alignment, &ptr);
+                if (status_ == 0 && ptr != nullptr) {
                     data_ = static_cast<uint8_t *>(ptr);
                 }
             } catch (...) {
+                status_ = -1;
                 data_ = nullptr;
             }
         }
@@ -432,50 +435,43 @@ public:
     ScopedHostTransferStaging &operator=(const ScopedHostTransferStaging &) = delete;
     ScopedHostTransferStaging(ScopedHostTransferStaging &&other) noexcept :
         api_(other.api_),
-        data_(other.data_) {
+        data_(other.data_),
+        status_(other.status_) {
         other.api_ = nullptr;
         other.data_ = nullptr;
+        other.status_ = 0;
     }
     ScopedHostTransferStaging &operator=(ScopedHostTransferStaging &&other) noexcept {
         if (this != &other) {
             reset();
             api_ = other.api_;
             data_ = other.data_;
+            status_ = other.status_;
             other.api_ = nullptr;
             other.data_ = nullptr;
+            other.status_ = 0;
         }
         return *this;
     }
 
     uint8_t *data() const noexcept { return data_; }
+    int status() const noexcept { return status_; }
+    bool fatal_error() const noexcept { return data_ == nullptr && simpler_error_requires_device_reset(status_); }
     explicit operator bool() const noexcept { return data_ != nullptr; }
 
 private:
     const HostApi *api_{nullptr};
     uint8_t *data_{nullptr};
+    int status_{0};
 };
 
 struct NoopCopyError {
     void operator()(int, int) const noexcept {}
 };
 
-// Matches DeviceRunnerBase::recover_failed_close: device-fatal CANN codes where
-// retrying additional D2H copies against a faulted/poisoned context is unsafe.
-inline bool is_fatal_device_copy_error(int rc) noexcept {
-    switch (rc) {
-    case 107022:  // Device task aborted.
-    case 507000:  // Runtime internal error.
-    case 507014:  // AICore timeout.
-    case 507015:  // AICore exception.
-    case 507017:  // AICPU timeout.
-    case 507018:  // AICPU exception.
-    case 507046:  // Stream synchronization timeout.
-    case 507899:  // Driver internal error on a poisoned context.
-        return true;
-    default:
-        return false;
-    }
-}
+// Delegates to the shared device-reset table: device-fatal CANN codes where
+// retrying additional host/device transfers against a faulted context is unsafe.
+inline bool is_fatal_device_copy_error(int rc) noexcept { return simpler_error_requires_device_reset(rc); }
 
 /**
  * Slice every non-empty staged host argument from `bump` in contiguous
@@ -643,6 +639,10 @@ inline int slice_and_copy_in_retained_temp_args(
                 }
             } else if (!api->has_program_input_plan() && span > 0) {
                 ScopedHostTransferStaging staging(api, span, alignof(std::max_align_t));
+                if (staging.fatal_error()) {
+                    if (failed_arg_index != nullptr) *failed_arg_index = args[first_idx].arg_index;
+                    return staging.status();
+                }
                 if (staging) {
                     uint8_t *dst = staging.data();
                     size_t cursor = 0;
@@ -809,6 +809,17 @@ inline int copy_back_retained_temp_outputs(
             in_coalesced.assign(static_cast<size_t>(count), 0);
             coalesced_offset.assign(static_cast<size_t>(count), 0);
             ScopedHostTransferStaging acquired(api, best_span, alignof(std::max_align_t));
+            if (acquired.fatal_error()) {
+                const int fatal_rc = acquired.status();
+                for (int i = 0; i < count; ++i) {
+                    if (!transfers.outputs[i]) continue;
+                    if (device_address(i) == nullptr) continue;
+                    if (last_failed_index != nullptr) *last_failed_index = i;
+                    on_copy_error(i, fatal_rc);
+                    break;
+                }
+                return fatal_rc;
+            }
             if (acquired) {
                 const size_t run_base = candidates[best_start].offset;
                 const uintptr_t dev_base = reinterpret_cast<uintptr_t>(retained_raw) + run_base;
@@ -845,7 +856,8 @@ inline int copy_back_retained_temp_outputs(
         coalesced_rc = 0;
     }
 
-    int rc = 0;
+    const bool coalesced_fatal = has_coalesced_run && is_fatal_device_copy_error(coalesced_rc);
+    int rc = coalesced_fatal ? coalesced_rc : 0;
     for (int i = 0; i < count; ++i) {
         if (!transfers.outputs[i]) continue;
         const void *src = device_address(i);
@@ -863,11 +875,13 @@ inline int copy_back_retained_temp_outputs(
             }
             continue;
         }
+        if (coalesced_fatal) continue;
         const int copy_rc = api->copy_from_device(dst, src, size);
         if (copy_rc != 0) {
-            rc = copy_rc;
+            if (!is_fatal_device_copy_error(rc)) rc = copy_rc;
             if (last_failed_index != nullptr) *last_failed_index = i;
             on_copy_error(i, copy_rc);
+            if (is_fatal_device_copy_error(copy_rc)) return copy_rc;
         }
     }
     return rc;

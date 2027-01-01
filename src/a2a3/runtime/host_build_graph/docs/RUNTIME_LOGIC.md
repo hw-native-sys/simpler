@@ -374,9 +374,10 @@ runtime error and unwinds; it does not terminate the process directly.
 
 Orchestration measures heap use in a virtual window. At bind time the host
 compares the aligned requirement with `runtime_env.ring_heap` (slot 0,
-default 256 MiB). An oversized graph fails with the required and configured
-byte counts. On success the device reserves the configured capacity, which
-stays fixed for the lifetime of the context.
+default 256 MiB) as an upper-bound cap. An oversized graph fails with the
+required and configured byte counts. On success the device commits a pooled
+heap covering the graph's requirement and grows it monotonically on demand
+within that cap.
 
 ## 5. Submission and Dependencies
 

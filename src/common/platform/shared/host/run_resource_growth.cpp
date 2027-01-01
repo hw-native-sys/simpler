@@ -66,7 +66,7 @@ int RunResourceGrowth::report_refusal(
     uint32_t slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
 ) {
     rollback_claims();
-    if (!admission_.enabled() || outcome != GrowthAttempt::Refused) return 0;
+    if (!admission_.enabled() || outcome != GrowthAttempt::Refused || ledger_.degraded()) return 0;
     // Every holder on this endpoint, not only the holders of the regions this
     // plan is short of: the blocks are charged against one device allocator, so
     // a predecessor occupying another set holds bytes this request can receive.
@@ -88,4 +88,24 @@ int RunResourceGrowth::report_refusal(
         slot, shortfall
     );
     return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+}
+
+int RunResourceGrowth::resolve_refusal(
+    uint32_t slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome,
+    WorkspaceManager::AcquireRefusal refusal_reason, int platform_rc, int fallback_rc
+) {
+    const GrowthAttempt effective_outcome = ledger_.degraded() ? GrowthAttempt::Degraded :
+                                            (refusal_reason == WorkspaceManager::AcquireRefusal::BackendFailed &&
+                                             !acl_error_is_retryable_capacity_failure(platform_rc)) ?
+                                                                 GrowthAttempt::Failed :
+                                            acl_error_requires_device_reset(platform_rc) ? GrowthAttempt::Failed :
+                                                                                           outcome;
+    const int refusal = report_refusal(slot, phase, shortfall, effective_outcome);
+    if (refusal != 0) return refusal;
+    if (!admission_.enabled() && effective_outcome == GrowthAttempt::Refused &&
+        (refusal_reason == WorkspaceManager::AcquireRefusal::OverQuota ||
+         (refusal_reason == WorkspaceManager::AcquireRefusal::BackendFailed && acl_error_is_oom(platform_rc)))) {
+        return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+    }
+    return fallback_rc;
 }

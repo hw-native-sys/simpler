@@ -118,6 +118,14 @@ public:
 
 private:
     friend class DeviceRunnerBase;
+    // Suppress destructor-driven SDK calls once the device is unusable or
+    // quarantined, while keeping abandon_after_device_reset() intact for
+    // confirmed resets.
+    void suppress_destructor_retire() {
+        std::lock_guard<std::mutex> lock(mu_);
+        cleanup_failed_ = true;
+    }
+
     // Only a confirmed reset authorizes forgetting device handles. Host
     // staging has no remaining DMA reader then, but still owns its allocation.
     int abandon_after_device_reset() {

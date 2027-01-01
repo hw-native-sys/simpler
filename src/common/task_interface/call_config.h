@@ -55,8 +55,9 @@ inline constexpr int RUNTIME_ENV_UINT64_FIELD_COUNT = RUNTIME_ENV_FIELD_GROUPS *
 
 #pragma pack(push, 1)
 // Worker ring capacities are copied at initialization. The platform determines the active AICPU threads.
-// TMR consumes all rings. A2/A3 and A5 HBG use ring_task_window[0] and ring_heap[0];
-// ring_heap[0] sets the context heap capacity (0 = 256 MiB). WSE uses only ring_task_window[0].
+// TMR consumes all rings. A2/A3, A5, and A6 HBG use ring_task_window[0] and ring_heap[0];
+// ring_heap[0] sets the immutable upper-bound HBG heap cap (0 = 256 MiB), and backing grows
+// on demand up to that cap. WSE uses only ring_task_window[0].
 //
 // Each resource is a per-scope-depth-ring array (index 0..3). A 0 entry is
 // unset and falls through to the next precedence tier: per-ring entry >

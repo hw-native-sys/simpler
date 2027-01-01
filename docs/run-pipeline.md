@@ -34,9 +34,11 @@ The resource contract classifies storage by its data flow and ownership:
   for in-flight runs, selected by the run's lease slot.
 - `SCRATCH` regions are initialized once and reused by serialized device work.
 - `POOLED_SCRATCH` is shared device workspace sized at bind time.
-  For the GM heap, ordered runs share one fixed-capacity allocation and base per context.
-  Run retirement and memory pressure never release this allocation; context
-  teardown releases it after retained models and in-flight uses have ended.
+  For the GM heap, ordered runs share a generation-safe pool that grows
+  monotonically on demand within `runtime_env.ring_heap[0]`. Superseded
+  generations stay pinned until live and retained leases retire, and drained
+  superseded generations are reclaimed on commit, device-attached
+  preparation/reclaim paths, or context teardown.
   The HBG execution arena can grow when a graph needs more writable storage.
 - `REPORTED` storage holds device-written results for host observation.
   Each live call owns its result lease through last use. The pool retains
@@ -73,19 +75,24 @@ Otherwise the prerequisites use H2D copies from pinned Host storage.
 Ordered runs reuse scheduler storage while it fits. Runs whose
 scheduler state must be read back for profiling retain separate device storage.
 
-A2/A3 and A5 HBG use `RuntimeEnv.ring_heap[0]` as the context heap capacity in
-bytes (a Python scalar broadcasts to all entries; HBG ignores entries 1–3).
-Zero selects 256 MiB, matching the TMR per-ring default. Worker initialization
-validates and snapshots capacity. Preparation allocates storage on demand
-under memory admission and fixes the heap base. Changing capacity requires
-a new worker. After orchestration, the aligned required span must fit
-this capacity or prepare reports required/configured bytes and fails before
-submission. There is no automatic growth. Small workloads should configure a
-smaller capacity: fixed reservation can use more memory than demand-sized heaps.
-The earlier 32 MiB and approximately 38.4 MiB heap workloads fit the default.
-Check the required span for each graph. Across D live slots, sharing one
-heap of capacity C saves `(D - 1) * C` bytes compared with separate heaps
-of equal capacity.
+A2/A3, A5, and A6 HBG use `RuntimeEnv.ring_heap[0]` as the immutable context
+heap upper-bound cap in bytes (a Python scalar broadcasts to all entries; HBG
+ignores entries 1–3). Zero selects 256 MiB, matching the TMR per-ring default.
+Worker initialization validates and snapshots the cap; changing the cap requires
+a new worker. After orchestration, the aligned required span must fit within the
+cap or prepare reports required/configured bytes and fails before heap or
+execution-arena allocation or submission (earlier run-state or host-tensor
+staging allocations may still occur). Preparation allocates GM heap backing on
+demand under memory admission, growing monotonically up to the cap with
+quantized steps (and exact-required fallback under tight workspace or device
+memory budgets)
+while reusing the committed backing with zero allocation on steady-state runs.
+When a larger graph grows the heap, any live or retained run keeps its
+superseded generation pinned until retirement, after which reclaim frees the
+superseded backing. In steady state across D live slots, sharing one high-water
+heap of size H saves `(D - 1) * H` bytes compared with separate per-slot heaps
+(transient pinned superseded generations during growth count separately until
+retired and reclaimed).
 
 TMR declares its GM heap, shared-memory rings and runtime arena as scratch.
 The worker resolves all ring capacities and relative arena offsets once at

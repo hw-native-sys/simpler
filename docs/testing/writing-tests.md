@@ -107,11 +107,11 @@ Key fields:
   The ring fields are `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
   TMR uses all four rings and accepts a scalar broadcast or four values
   per ring field.
-  On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
-  `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that
-  capacity, use the required byte count in the bind diagnostic to size the
-  heap for the largest graph sharing the Worker. Keep the capacity fixed
-  across those cases. Use a fresh Worker for a different capacity.
+  On A2/A3, A5, and A6, `host_build_graph` reads slot 0 of `ring_task_window`
+  and `ring_heap`. `ring_heap[0]` sets the immutable upper-bound heap cap
+  (default 256 MiB), and device backing grows on demand within that cap. When a
+  graph exceeds the cap, use the required byte count in the bind diagnostic to
+  raise `ring_heap` for the Worker. Use a fresh Worker to change the cap.
   WSE sizes its graph heap from the measured graph and ignores `ring_heap`.
   Unknown keys fail when the `@scene_test` class is imported instead of being
   silently ignored. Case-level extension keys outside `config` remain allowed.

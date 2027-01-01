@@ -434,8 +434,8 @@ spent once, so the waits are bounded by the set captured at the first wait and
 the directory, never by a capacity that can shrink underneath the plan. With no
 such consumer, or with that set exhausted, the run fails with a typed
 resource-unavailable error. Only an allocator capacity refusal enters this
-retry policy; invalid requests, bookkeeping failures and a degraded ledger fail
-without waiting for a consumer.
+retry policy; invalid requests, device-reset faults, bookkeeping failures and a
+degraded ledger fail without waiting for a consumer.
 
 For host-built graphs, the slot owns the completed host plan while parked:
 its task-image sources, Graph image publication, bound entry arguments and captured

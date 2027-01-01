@@ -174,7 +174,7 @@ public:
     // Public virtual dtor so the shared c_api can `delete` a polymorphic
     // `DeviceRunnerBase *` (the `destroy_device_context` entrypoint). Each
     // arch's `DeviceRunner` defaults this through the compiler-generated dtor.
-    virtual ~DeviceRunnerBase() = default;
+    virtual ~DeviceRunnerBase();
     DeviceRunnerBase(const DeviceRunnerBase &) = delete;
     DeviceRunnerBase &operator=(const DeviceRunnerBase &) = delete;
     DeviceRunnerBase(DeviceRunnerBase &&) = delete;
@@ -318,7 +318,7 @@ public:
 
     /**
      * Committed bank-local GM heap base, or 0 while that bank has no committed
-     * allocation. This excludes the context's fixed pooled heap;
+     * allocation. This excludes the context's pooled GM heap;
      * pooled_heap_base() reports that shared allocation.
      */
     uint64_t arena_bank_gm_heap_base(uint32_t bank_id) const;
@@ -685,7 +685,7 @@ public:
     int acquire_run_image_staging(
         uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **addr_out, size_t image_reference_count
     );
-    int clear_temporary_buffer();
+    int clear_temporary_buffer(simpler::DeviceReleaseOutcome *outcome_out = nullptr);
 
     /**
      * Record that this context wants workspace ownership management, and
@@ -864,6 +864,7 @@ public:
         WorkspaceManager::RegionKey region{};
         void *region_backing{nullptr};
         WorkspaceManager::AcquireRefusal last_refusal{WorkspaceManager::AcquireRefusal::None};
+        int last_platform_rc{0};
     };
 
     // Owns temporary prepare state and its claim ledger through catch cleanup.
@@ -957,7 +958,7 @@ public:
      * Runs before `mem_alloc_.finalize()`, which frees the allocations these
      * map: past that point the pages are gone and the mapping cannot be named.
      */
-    void release_child_memory_host_views();
+    int release_child_memory_host_views(simpler::DeviceReleaseOutcome *outcome_out = nullptr);
 
     /**
      * Unregister the one mapping over `alloc_base`, if it has one.
@@ -995,7 +996,7 @@ public:
      */
     int setup_static_arena(
         uint32_t pipeline_slot, RegionBanks banks, bool pooled_heap, size_t gm_heap_size, size_t gm_sm_size,
-        size_t runtime_arena_size, bool shared_runtime_arena = false
+        size_t runtime_arena_size, bool shared_runtime_arena = false, size_t gm_heap_alloc_size = 0
     );
     int setup_static_arena(RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) {
         return setup_static_arena(0, banks, false, gm_heap_size, gm_sm_size, runtime_arena_size);
@@ -1022,7 +1023,7 @@ public:
     void *acquire_pooled_gm_heap(uint32_t arena_bank) { return acquire_pooled_gm_heap(0, arena_bank); }
     void *acquire_pooled_gm_sm(uint32_t arena_bank);
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
-    /** The fixed pooled heap base, or nullptr when unpooled. */
+    /** The current pooled heap base, or nullptr when uncommitted. */
     void *pooled_heap_base() const { return heap_pool_ ? heap_pool_->current_base() : nullptr; }
     /** Release a pooled heap lease that no prepared resource took ownership of. */
     void release_heap_lease(uint32_t pipeline_slot);
@@ -1519,7 +1520,13 @@ public:
      * flag is set before fallible host bookkeeping; only owner recovery may
      * retire it. The default is for runners with no device state.
      */
-    virtual void mark_device_unusable(int /*runtime_rc*/) {}
+    virtual void mark_device_unusable(int /*runtime_rc*/) {
+        device_unusable_observed_.store(true, std::memory_order_release);
+    }
+    void note_device_unusable(int runtime_rc) {
+        device_unusable_observed_.store(true, std::memory_order_release);
+        mark_device_unusable(runtime_rc);
+    }
 
     /**
      * An AICore launch or stream sync failed outside the per-run path. The arch
@@ -1528,7 +1535,13 @@ public:
      * per-resource release on a faulted card. The base default is a no-op for
      * runners that track no such state.
      */
-    virtual void recover_device_or_mark_unusable(int /*aicore_rc*/) {}
+    virtual void recover_device_or_mark_unusable(int /*aicore_rc*/) {
+        device_unusable_observed_.store(true, std::memory_order_release);
+    }
+    void note_recover_device_or_mark_unusable(int aicore_rc) {
+        device_unusable_observed_.store(true, std::memory_order_release);
+        recover_device_or_mark_unusable(aicore_rc);
+    }
 
     /** Invalidate retained run streams after new AICore code is published. */
     virtual void mark_run_streams_stale() {}
@@ -2258,6 +2271,11 @@ protected:
     // Per-call thread selection and Program's lazy initialization stay separate.
     virtual int prepare_kernel_arch_context(rtStream_t /*control_stream*/) { return 0; }
     virtual int release_arch_context_resources(bool /*abandon_device_resources*/) { return 0; }
+    virtual int release_arch_context_resources_with_outcome(
+        bool abandon_device_resources, simpler::DeviceReleaseOutcome * /*outcome_out*/
+    ) {
+        return release_arch_context_resources(abandon_device_resources);
+    }
     virtual LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) = 0;
 
     /**
@@ -2286,6 +2304,7 @@ protected:
     // A failed device bind can still leave a process-level SDK reference.
     virtual int finalize_unbound() { return 0; }
     void begin_fatal_close() {
+        device_unusable_observed_.store(true, std::memory_order_release);
         calendar_samples_.stop_for_device_failure();
         if (!terminal_close_generation_.has_value()) terminal_close_generation_ = device_health_.generation();
     }
@@ -2294,7 +2313,7 @@ protected:
 
     /**
      * `DeviceArena` callback trampolines bridging from C-style
-     * `void *(void *ctx, size_t)` / `void (void *ctx, void *)` to this runner.
+     * `void *(void *ctx, size_t)` / `int (void *ctx, void *)` to this runner.
      * The `ctx` opaque pointer passed at arena construction time is the runner,
      * not the allocator: a context with a latched workspace budget routes its
      * arena backing through the ledger that owns those blocks, and one without
@@ -2303,8 +2322,8 @@ protected:
     static void *arena_alloc_trampoline(void *ctx, std::size_t size) {
         return static_cast<DeviceRunnerBase *>(ctx)->acquire_arena_backing(size);
     }
-    static void arena_free_trampoline(void *ctx, void *p) {
-        static_cast<DeviceRunnerBase *>(ctx)->release_arena_backing(p);
+    static int arena_free_trampoline(void *ctx, void *p) noexcept {
+        return static_cast<DeviceRunnerBase *>(ctx)->release_arena_backing(p);
     }
 
     /**
@@ -2316,7 +2335,7 @@ protected:
      * reference rather than as permission to free.
      */
     void *acquire_arena_backing(std::size_t size);
-    void release_arena_backing(void *p);
+    int release_arena_backing(void *p) noexcept;
 
     /** The runner and bank one arena setup announces its regions against. */
     struct ArenaRegionAnnounce {
@@ -2324,15 +2343,25 @@ protected:
         RegionBanks banks;
     };
 
-    void reclaim_after_refusal(uint32_t requesting_slot);
+    int reclaim_after_refusal(uint32_t requesting_slot);
     void detach_idle_staging(uint32_t requesting_slot);
 
     template <typename Attempt>
-    GrowthAttempt grow_with_one_retry(uint32_t requesting_slot, bool rollback_before_retry, Attempt attempt) {
-        return RunResourceGrowth(workspace_, auto_admission_)
-            .attempt_with_one_retry(rollback_before_retry, attempt, [this, requesting_slot] {
-                reclaim_after_refusal(requesting_slot);
-            });
+    GrowthAttempt grow_with_one_retry(
+        uint32_t requesting_slot, bool rollback_before_retry, Attempt attempt, int *reclaim_rc_out = nullptr
+    ) {
+        int reclaim_rc = 0;
+        const GrowthAttempt outcome = RunResourceGrowth(workspace_, auto_admission_)
+                                          .attempt_with_one_retry(
+                                              rollback_before_retry, attempt,
+                                              [this, requesting_slot]() -> int {
+                                                  return reclaim_after_refusal(requesting_slot);
+                                              },
+                                              &reclaim_rc
+                                          );
+        if (acl_error_requires_device_reset(reclaim_rc)) note_device_unusable(reclaim_rc);
+        if (reclaim_rc_out != nullptr) *reclaim_rc_out = reclaim_rc;
+        return outcome;
     }
 
     /**
@@ -2370,10 +2399,13 @@ protected:
     void commit_workspace_claims();
     /** Take the context's growth permission, or report that a plan must wait. */
     int claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
-    /** Turn a refused growth into a bounded wait on named consumers, or a failure. */
-    int report_growth_refusal(
-        uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
+    /** Resolve a workspace growth refusal into its final return code. */
+    int resolve_workspace_refusal(
+        uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome,
+        WorkspaceManager::AcquireRefusal refusal_reason, int platform_rc, int fallback_rc = PTO_RUNTIME_ERR_INTERNAL,
+        int release_rc = 0
     );
+    static void clear_workspace_plan_refusal() noexcept;
     ScratchPool::Lease take_heap_lease(uint32_t pipeline_slot);
     /** Withdraw a slot's saved graph plan without freeing its storage. */
     void invalidate_graph_staging(uint32_t pipeline_slot);
@@ -2906,7 +2938,7 @@ protected:
     void release_graph_staging();
 
     // After retired generations have drained, release the current shared block.
-    int release_scheduler_state_storage();
+    int release_scheduler_state_storage(simpler::DeviceReleaseOutcome *outcome_out = nullptr);
 
     /**
      * Forget active and retired scheduler backing after a confirmed reset.
@@ -3185,6 +3217,13 @@ protected:
         void record(int rc) noexcept;
     };
     WorkspaceCloseErrors *workspace_close_errors_{nullptr};
+    int close_fatal_rc_{0};
+    // Declared before `arena_banks_`, `heap_pool_`, and `retired_prepared_regions_`
+    // so member destructors in `~DeviceRunnerBase()` never invoke pure-virtual
+    // `can_accept_run()` / `mark_device_unusable()` and still honor prior
+    // device-unusable observations.
+    bool destroying_{false};
+    std::atomic<bool> device_unusable_observed_{false};
     // Which slots have proved they can carry a run, who may grow now, and what
     // each saved plan is waiting for. Holds no byte figure: whether a request
     // fits is the allocator's answer, reported here only as a proof or a
@@ -3297,11 +3336,9 @@ protected:
     // bank is constructed in place with its allocator rather than default-built
     // with the rest of its set.
     RunResourceSlots<std::shared_ptr<ArenaBank>> arena_banks_;
-    // Fixed shared scratch for a contract whose GM heap is pooled. It is
+    // Generation-safe shared scratch for a contract whose GM heap is pooled. It is
     // declared after the allocator and ledger it allocates through, so it is
     // destroyed before either of them.
-    std::mutex heap_backing_mutex_;
-    WorkspaceManager::BackingLease heap_backing_;
     std::shared_ptr<ScratchPool> heap_pool_;
     std::mutex heap_lease_mutex_;
     std::vector<ScratchPool::Lease> heap_leases_;
@@ -3316,8 +3353,9 @@ protected:
     bool has_live_prepared_owners_locked() const;
     void note_prepared_waits_consumed(const std::shared_ptr<PreparedRunUse> &use);
     void release_settled_use_locked(const std::shared_ptr<PreparedRunUse> &use);
-    int reclaim_pinned_host_storage_locked(bool include_active_slots);
-    int reclaim_prepared_storage();
+    int
+    reclaim_pinned_host_storage_locked(bool include_active_slots, simpler::DeviceReleaseOutcome *outcome_out = nullptr);
+    int reclaim_prepared_storage(simpler::DeviceReleaseOutcome *outcome_out = nullptr);
     ArenaBank &arena_bank(uint32_t bank_id) { return *arena_banks_[bank_id]; }
 
     // The device blocks each pipeline slot reuses across its runs. Committed on
@@ -3328,7 +3366,9 @@ protected:
     // Unused generations have no model owner and may be consumed by any slot.
     std::vector<std::shared_ptr<PreparedSubmissionStorage>> spare_submission_storage_;
     static std::shared_ptr<PreparedSubmissionStorage> make_submission_storage();
-    int release_submission_storage(PreparedSubmissionStorage &storage, bool abandon);
+    int release_submission_storage(
+        PreparedSubmissionStorage &storage, bool abandon, simpler::DeviceReleaseOutcome *outcome_out = nullptr
+    );
 
     /**
      * Per-set storage an arch runner owns itself, built but not yet adopted.
@@ -3436,6 +3476,9 @@ protected:
     // `nullptr` before init.
     rtStream_t stream_aicpu_{nullptr};
     rtStream_t stream_aicore_{nullptr};
+    // Retains an AICPU stream whose bootstrap rollback destroy failed so a
+    // subsequent init cannot reuse it as healthy and close/init can retry it.
+    rtStream_t retired_bootstrap_stream_{nullptr};
     // Device-constant AICore MMIO register-address tables: one 8-byte entry per
     // physical sub-core, queried from the driver for `device_id_` and copied to
     // device once per device context. The addresses are a property of the card,
@@ -3579,6 +3622,6 @@ private:
     int prepare_submission_slot_resources(uint32_t pipeline_slot);
     // Called under run_result_mu_; no-op when the call has no unread evidence.
     int read_result_evidence(OnboardRunResult &storage);
-    int finalize_device_run_results();
+    int finalize_device_run_results(simpler::DeviceReleaseOutcome *outcome_out = nullptr);
     ResultRegionSnapshot last_observed_result_region_;
 };

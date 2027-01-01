@@ -13,7 +13,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
+#include "host/acl_error_names.h"
 #include "host/auto_admission.h"
 #include "host/workspace_manager.h"
 
@@ -34,9 +36,12 @@ enum class GrowthAttempt : uint8_t {
     Failed,
 };
 
-inline GrowthAttempt classify_growth_refusal(WorkspaceManager::AcquireRefusal why) {
+inline GrowthAttempt classify_growth_refusal(WorkspaceManager::AcquireRefusal why, int platform_rc = 0) {
     using Refusal = WorkspaceManager::AcquireRefusal;
-    if (why == Refusal::OverQuota || why == Refusal::BackendFailed) return GrowthAttempt::Refused;
+    if (why == Refusal::OverQuota) return GrowthAttempt::Refused;
+    if (why == Refusal::BackendFailed) {
+        return acl_error_is_retryable_capacity_failure(platform_rc) ? GrowthAttempt::Refused : GrowthAttempt::Failed;
+    }
     if (why == Refusal::Degraded) return GrowthAttempt::Degraded;
     return GrowthAttempt::Failed;
 }
@@ -65,16 +70,27 @@ public:
     // A refused transaction returns its staged claims before automatic
     // admission reclaims idle staging and obsolete workspace generations.
     template <typename Attempt, typename Reclaim>
-    GrowthAttempt attempt_with_one_retry(bool rollback_before_retry, Attempt attempt, Reclaim reclaim) {
+    GrowthAttempt attempt_with_one_retry(
+        bool rollback_before_retry, Attempt attempt, Reclaim reclaim, int *reclaim_rc_out = nullptr
+    ) {
+        if (reclaim_rc_out != nullptr) *reclaim_rc_out = 0;
         const GrowthAttempt outcome = attempt();
         if (outcome != GrowthAttempt::Refused && outcome != GrowthAttempt::SpaceReturned) return outcome;
         if (admission_.enabled()) {
             if (rollback_before_retry) rollback_claims();
-            reclaim();
+            if constexpr (std::is_same_v<decltype(reclaim()), int>) {
+                const int rc = reclaim();
+                if (reclaim_rc_out != nullptr) *reclaim_rc_out = rc;
+                if (rc != 0) return GrowthAttempt::Degraded;
+            } else {
+                reclaim();
+            }
         } else {
             // Fixed grants may relinquish unused split staging.
             std::size_t freed_bytes = 0;
-            if (ledger_.reclaim_unused_staging(freed_bytes) != 0) return GrowthAttempt::Degraded;
+            const int rc = ledger_.reclaim_unused_staging(freed_bytes);
+            if (reclaim_rc_out != nullptr) *reclaim_rc_out = rc;
+            if (rc != 0) return GrowthAttempt::Degraded;
             if (freed_bytes == 0 && outcome != GrowthAttempt::SpaceReturned) return outcome;
             if (rollback_before_retry) rollback_claims();
         }
@@ -96,6 +112,22 @@ public:
      *         caller owns reporting the failure
      */
     int report_refusal(uint32_t slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome);
+
+    /**
+     * Resolve a refused growth into its final status code across both automatic
+     * admission and fixed-grant modes.
+     *
+     * Explicit device-reset faults (`acl_error_requires_device_reset`) and
+     * degraded ledgers bypass automatic admission waits and resource-unavailable
+     * mapping, returning `fallback_rc`. Otherwise, automatic mode delegates to
+     * `report_refusal`, and fixed-grant mode classifies quota exhaustion and
+     * explicit backend OOM (`acl_error_is_oom`) as RESOURCE_UNAVAILABLE while
+     * keeping generic backend errors as `fallback_rc`.
+     */
+    int resolve_refusal(
+        uint32_t slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome,
+        WorkspaceManager::AcquireRefusal refusal_reason, int platform_rc = 0, int fallback_rc = PTO_RUNTIME_ERR_INTERNAL
+    );
 
 private:
     WorkspaceManager &ledger_;

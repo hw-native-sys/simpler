@@ -23,10 +23,11 @@
  * Full triage steps: docs/troubleshooting/device-error-codes.md
  */
 
-#ifndef SRC_COMMON_PLATFORM_INCLUDE_HOST_ACL_ERROR_NAMES_H_
-#define SRC_COMMON_PLATFORM_INCLUDE_HOST_ACL_ERROR_NAMES_H_
+#pragma once
 
 #include <cstdint>
+
+#include "utils/device_reset_error.h"
 
 // a5 DeviceRunner fail-fast sentinel: the device was marked unusable and the runner refused
 // to run. Not a CANN code -- it never leaves this project.
@@ -122,4 +123,50 @@ static inline const char *acl_error_hint(int32_t rc) {
     }
 }
 
-#endif  // SRC_COMMON_PLATFORM_INCLUDE_HOST_ACL_ERROR_NAMES_H_
+// Explicit CANN device-memory exhaustion code (ACL_ERROR_RT_MEMORY_ALLOCATION).
+static inline bool acl_error_is_oom(int32_t rc) { return rc == 207001; }
+
+// CANN return codes that indicate a device or driver fault requiring a reset
+// rather than a transient capacity refusal.
+static inline bool acl_error_requires_device_reset(int32_t rc) noexcept {
+    return simpler_error_requires_device_reset(rc);
+}
+
+// Whether a platform allocation failure status represents a retryable capacity
+// refusal (explicit OOM 207001, unspecified 0 status, or legacy negative
+// test-stub codes) rather than a permanent parameter/driver/reset fault.
+static inline bool acl_error_is_retryable_capacity_failure(int32_t rc) noexcept {
+    if (acl_error_requires_device_reset(rc)) return false;
+    if (acl_error_is_oom(rc)) return true;
+    return rc <= 0;
+}
+
+namespace simpler {
+
+// Allocation-free cleanup outcome shared across multi-resource release paths.
+// Preserves the first ordinary error while separately latching any reset fault
+// so callers stop issuing further device operations immediately.
+struct DeviceReleaseOutcome {
+    int first_error{0};
+    int reset_error{0};
+
+    // Records one release return code. Returns true if further release calls
+    // may continue, or false once a reset-requiring fault is latched.
+    bool record(int rc) noexcept {
+        if (rc != 0 && first_error == 0) first_error = rc;
+        if (reset_error == 0 && acl_error_requires_device_reset(rc)) reset_error = rc;
+        return reset_error == 0;
+    }
+
+    bool merge(const DeviceReleaseOutcome &other) noexcept {
+        if (other.first_error != 0 && first_error == 0) first_error = other.first_error;
+        if (reset_error == 0 && other.reset_error != 0) reset_error = other.reset_error;
+        return reset_error == 0;
+    }
+
+    bool has_reset() const noexcept { return reset_error != 0; }
+    int error_or_reset() const noexcept { return reset_error != 0 ? reset_error : first_error; }
+    int first_or_reset() const noexcept { return first_error != 0 ? first_error : reset_error; }
+};
+
+}  // namespace simpler

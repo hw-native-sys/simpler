@@ -16,6 +16,7 @@
 #include <memory>
 #include <new>
 #include "../../../worker/runtime_c_api.h"
+#include "acl_error_names.h"
 
 struct AlignedImageStorage {
     std::unique_ptr<std::byte[]> storage;
@@ -73,6 +74,16 @@ struct AlignedImageStorage {
         const int rc = alloc_pinned(&next, needed);
         if (rc != 0 || next == nullptr) {
             if (next != nullptr) {
+                // On a device-reset fault, stop immediately without calling
+                // `free_pinned(next)` and retain the pointer for fatal abandon
+                // while preserving the original reset status.
+                if (acl_error_requires_device_reset(rc)) {
+                    storage.reset();
+                    capacity = 0;
+                    pinned_storage = next;
+                    pinned_capacity = 0;
+                    return rc;
+                }
                 const int free_rc = free_pinned(next);
                 if (free_rc != 0) {
                     storage.reset();

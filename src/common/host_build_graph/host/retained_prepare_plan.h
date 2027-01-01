@@ -33,6 +33,7 @@ struct RetainedHostPrepareState {
     uint64_t sm_size{0};
     uint64_t task_capacity{0};
     uint64_t heap_bytes{0};
+    uint64_t heap_alloc_bytes{0};
     uint64_t image_bytes{0};
     int32_t total_tasks{0};
     sm_layout::BindUsage bind_usage{};

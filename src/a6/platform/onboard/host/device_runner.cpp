@@ -234,28 +234,58 @@ int DeviceRunner::acquire_scheduler_notifications(
 ) {
     if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     const int context_rc = validate_current_context();
-    if (context_rc != 0) return context_rc;
+    if (context_rc != 0) {
+        if (acl_error_requires_device_reset(context_rc)) note_device_unusable(context_rc);
+        return context_rc;
+    }
     aclrtContext context = nullptr;
     const auto rc = aclrtGetCurrentContext(&context);
-    if (rc != ACL_SUCCESS) return rc;
-    const bool can_wait = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
-    return scheduler_notifications_.acquire(
-        slot, purpose, context, count, make_scheduler_notification_storage, out, can_wait
-    );
+    if (rc != ACL_SUCCESS) {
+        if (acl_error_requires_device_reset(rc)) note_device_unusable(rc);
+        return rc;
+    }
+    auto stopped = +[](void *ctx) -> bool {
+        return !static_cast<const DeviceRunner *>(ctx)->can_accept_run();
+    };
+    int acquire_rc = 0;
+    try {
+        const bool can_wait =
+            purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
+        acquire_rc = scheduler_notifications_.acquire(
+            slot, purpose, context, count, make_scheduler_notification_storage, out, can_wait, stopped, this
+        );
+    } catch (const SchedulerNotificationResetError &error) {
+        note_device_unusable(error.rc());
+        return error.rc();
+    }
+    if (acl_error_requires_device_reset(acquire_rc)) note_device_unusable(acquire_rc);
+    return acquire_rc;
 }
 
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
+    return release_arch_context_resources_with_outcome(abandon_device_resources, nullptr);
+}
+
+int DeviceRunner::release_arch_context_resources_with_outcome(
+    bool abandon_device_resources, simpler::DeviceReleaseOutcome *outcome_out
+) {
     if (abandon_device_resources) {
         run_streams_.abandon();
         scheduler_notifications_.abandon();
     } else {
-        const int stream_rc = run_streams_.destroy();
+        auto stopped = +[](void *ctx) -> bool {
+            return !static_cast<const DeviceRunner *>(ctx)->can_accept_run();
+        };
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int stream_rc = run_streams_.destroy(outcome_out);
         if (stream_rc != 0) return stream_rc;
-        const int notify_rc = scheduler_notifications_.release();
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int notify_rc = scheduler_notifications_.release(outcome_out, stopped, this);
         if (notify_rc != 0) {
             LOG_ERROR("A6 CntNotify resource release failed: %d", notify_rc);
             return notify_rc;
         }
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     std::lock_guard<std::mutex> probe_lock(aicpu_topology_probe_mutex_);
     if (abandon_device_resources) {
@@ -268,6 +298,7 @@ int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) 
         mem_alloc_, aicpu_topology_query_stream_, aicpu_topology_query_result_, aicpu_topology_query_pending_
     );
     if (rc == 0) aicpu_topology_query_stream_ = nullptr;
+    else if (outcome_out != nullptr) (void)outcome_out->record(rc);
     return rc;
 }
 
@@ -1323,6 +1354,7 @@ int DeviceRunner::queue_cross_run_wait(
 }
 
 void DeviceRunner::mark_device_unusable(int runtime_rc) {
+    DeviceRunnerBase::mark_device_unusable(runtime_rc);
     device_unusable_.store(true, std::memory_order_release);
     if (execution_mode_latch_.is_kernel()) kernel_exec_state_.poison(runtime_rc);
 }

@@ -1563,10 +1563,14 @@ int get_teardown_report(DeviceContextHandle ctx, void *out, size_t out_bytes);
  * PTO_RUNTIME_ERR_INVALID_STATE.
  *
  * Each call supplies its own config. TMR init validates config-derived scratch
- * sizes. HBG uses a fixed GM heap: ring_heap[0] selects its capacity, with zero
- * selecting 256 MiB. The first successful allocation fixes capacity and address
- * for the context; later calls must request the same capacity, and preparation
- * rejects graphs exceeding it. The separate execution arena may grow while
+ * sizes. HBG uses a shared GM heap whose immutable upper-bound cap is selected
+ * by ring_heap[0] (zero selects 256 MiB). Backing grows monotonically on demand
+ * within that cap, reuses existing capacity on steady-state runs, retains
+ * superseded generations while live or captured runs still reference them, and
+ * rejects graphs whose required span exceeds the cap before heap and
+ * execution-arena allocation (earlier run-state or host-tensor staging
+ * allocations may still occur).
+ * The separate execution arena may grow while
  * retained runs keep the backing they reference. Failed staging preserves
  * committed regions. Ordered HBG runs share heap and writable execution storage
  * but retain their own initial images. Concurrent Host preparation does not

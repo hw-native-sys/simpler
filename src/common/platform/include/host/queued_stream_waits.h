@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "native_run_execution.h"
+#include "acl_error_names.h"
 #include "run_completion_fence.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"
@@ -256,17 +257,20 @@ public:
     }
 
     /** Destroy the proof events, keeping a handle whose destroy failed. */
-    int release_events() {
+    int release_events(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
         std::lock_guard<std::mutex> lock(mutex_);
         bool released = false;
-        return release_proof_events_locked(/*idle_only=*/false, released);
+        return release_proof_events_locked(/*idle_only=*/false, released, outcome_out, should_stop, stop_ctx);
     }
 
     /** Reclaim cached proofs under pressure. Set released on progress and leave live waits intact. */
-    int release_idle_events(bool &released) {
+    int release_idle_events(bool &released, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return 0;
-        return release_proof_events_locked(/*idle_only=*/true, released);
+        return release_proof_events_locked(/*idle_only=*/true, released, nullptr, should_stop, stop_ctx);
     }
 
     /** How many waits are live. */
@@ -300,22 +304,32 @@ private:
         return rc;
     }
 
-    int release_proof_events_locked(bool idle_only, bool &released) {
-        int first_rc = 0;
+    int release_proof_events_locked(
+        bool idle_only, bool &released, simpler::DeviceReleaseOutcome *outcome_out = nullptr,
+        bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
+    ) {
+        simpler::DeviceReleaseOutcome outcome;
+        bool stopped = false;
         for (Entry &entry : entries_) {
             if (entry.occupied || entry.reference.valid()) {
-                if (!idle_only && first_rc == 0) first_rc = PTO_RUNTIME_ERR_INTERNAL;
+                if (!idle_only) (void)outcome.record(PTO_RUNTIME_ERR_INTERNAL);
                 continue;
             }
             if (entry.proof_event == nullptr) continue;
+            if (should_stop != nullptr && should_stop(stop_ctx)) {
+                stopped = true;
+                break;
+            }
             const int rc = release_proof(entry);
             if (rc != 0) {
-                if (first_rc == 0) first_rc = rc;
+                if (!outcome.record(rc)) break;
                 continue;
             }
             released = true;
         }
-        return first_rc;
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
+        return (stopped && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     std::optional<int> discharge_locked(

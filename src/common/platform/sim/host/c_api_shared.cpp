@@ -406,21 +406,30 @@ host_phase_pool_finish(void *runner_ctx, uint32_t pipeline_slot, uint64_t submit
         ->host_phase_pool_finish(pipeline_slot, submitted_tasks, invocation_id);
 }
 
-static int setup_static_arena_wrapper(
-    void *runner_ctx, uint32_t /*pipeline_slot*/, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
-    size_t runtime_arena_size
+static int setup_static_arena_with_heap_target_wrapper(
+    void *runner_ctx, uint32_t /*pipeline_slot*/, RegionBanks banks, size_t gm_heap_size, size_t gm_heap_alloc_size,
+    size_t gm_sm_size, size_t runtime_arena_size
 ) {
     if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
         const PipelineContract *contract = get_pipeline_contract();
         const PipelineResource *heap =
             contract != nullptr ? find_pipeline_resource(*contract, PTO_PIPELINE_GM_HEAP) : nullptr;
-        const bool fixed_heap = heap != nullptr && heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
+        const bool pooled_heap = heap != nullptr && heap->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
         return static_cast<SimDeviceRunnerBase *>(runner_ctx)
-            ->setup_static_arena(banks, gm_heap_size, gm_sm_size, runtime_arena_size, fixed_heap);
+            ->setup_static_arena(banks, gm_heap_size, gm_sm_size, runtime_arena_size, pooled_heap, gm_heap_alloc_size);
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+static int setup_static_arena_wrapper(
+    void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
+    size_t runtime_arena_size
+) {
+    return setup_static_arena_with_heap_target_wrapper(
+        runner_ctx, pipeline_slot, banks, gm_heap_size, /*gm_heap_alloc_size=*/0, gm_sm_size, runtime_arena_size
+    );
 }
 
 static void *acquire_pooled_gm_heap_wrapper(void *runner_ctx, uint32_t /*pipeline_slot*/, uint32_t arena_bank) {
@@ -565,6 +574,7 @@ static const HostApiOps g_host_api_ops = {
     .set_orchestration_scratch = set_orchestration_scratch,
     .acquire_scheduler_notifications = acquire_scheduler_notifications,
     .acquire_callable_host_state = acquire_callable_host_state,
+    .setup_static_arena_with_heap_target = setup_static_arena_with_heap_target_wrapper,
 };
 
 /* ===========================================================================

@@ -202,11 +202,12 @@ from simpler import RuntimeEnv
 worker.init(runtime_env=RuntimeEnv(ring_task_window=32768))
 ```
 
-HBG reads the first task window. On A2/A3 and A5 it also reads the first
-`ring_heap` entry in bytes, with 256 MiB as the default. WSE sizes the heap
-from the measured graph. TMR accepts a scalar or four entries per field for
-`ring_task_window`, `ring_heap` and `ring_dep_pool`. A new capacity requires
-a new worker.
+HBG reads the first task window. On A2/A3, A5, and A6 it also reads the first
+`ring_heap` entry in bytes as an immutable upper-bound heap cap (default 256
+MiB); device backing grows monotonically on demand within that cap. WSE sizes
+the heap from the measured graph. TMR accepts a scalar or four entries per field
+for `ring_task_window`, `ring_heap` and `ring_dep_pool`. Changing a worker's
+configured cap requires a new worker.
 
 A chip entry can use both argument arrays at full capacity. Each Tensor or
 Scalar occupies one signature slot. A2/A3, A5 and A6 reserve 384 slots for

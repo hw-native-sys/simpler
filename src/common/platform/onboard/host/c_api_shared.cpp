@@ -559,9 +559,9 @@ static const PipelineContract *active_pipeline_contract(const DeviceRunnerBase &
     return runner.execution_mode_latch().is_kernel() ? &runner.kernel_contract() : get_pipeline_contract();
 }
 
-static int setup_static_arena_wrapper(
-    void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
-    size_t runtime_arena_size
+static int setup_static_arena_with_heap_target_wrapper(
+    void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_heap_alloc_size,
+    size_t gm_sm_size, size_t runtime_arena_size
 ) {
     if (runner_ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
@@ -574,11 +574,21 @@ static int setup_static_arena_wrapper(
         const PipelineResource *image = find_pipeline_resource(*contract, PTO_PIPELINE_RUNTIME_IMAGE);
         const bool shared_runtime_arena = image != nullptr && image->resource_class == PTO_PIPELINE_POOLED_SCRATCH;
         return runner->setup_static_arena(
-            pipeline_slot, banks, pooled_heap, gm_heap_size, gm_sm_size, runtime_arena_size, shared_runtime_arena
+            pipeline_slot, banks, pooled_heap, gm_heap_size, gm_sm_size, runtime_arena_size, shared_runtime_arena,
+            gm_heap_alloc_size
         );
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+static int setup_static_arena_wrapper(
+    void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
+    size_t runtime_arena_size
+) {
+    return setup_static_arena_with_heap_target_wrapper(
+        runner_ctx, pipeline_slot, banks, gm_heap_size, /*gm_heap_alloc_size=*/0, gm_sm_size, runtime_arena_size
+    );
 }
 
 static void *acquire_pooled_gm_heap_wrapper(void *runner_ctx, uint32_t pipeline_slot, uint32_t arena_bank) {
@@ -731,6 +741,7 @@ static const HostApiOps g_host_api_ops = {
     .release_host_transfer_staging = release_host_transfer_staging,
     .reserve_calendar_sample = reserve_calendar_sample,
     .submit_calendar_sample = submit_calendar_sample,
+    .setup_static_arena_with_heap_target = setup_static_arena_with_heap_target_wrapper,
 };
 
 /* ===========================================================================
@@ -1612,7 +1623,7 @@ static void note_workspace_fact(OnboardNativeRunContext *state, WorkspaceManager
 
 static void quarantine_undrained_run(DeviceRunnerBase &runner, int rc) noexcept {
     try {
-        runner.mark_device_unusable(rc);
+        runner.note_device_unusable(rc);
     } catch (...) {}
 }
 
@@ -1817,10 +1828,12 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
             reclaim_rc = PTO_RUNTIME_ERR_INTERNAL;
         }
     }
-    if (incompatible && no_device_submission && validation_rc == 0 && resources_rc == 0)
-        mark_prepare_retry(trace_attrs);
+    const bool runner_healthy_after_reclaim = runner == nullptr || runner->can_accept_run();
+    const bool cleanup_clean = no_device_submission && runner_healthy_after_reclaim && validation_rc == 0 &&
+                               resources_rc == 0 && !acl_error_requires_device_reset(reclaim_rc);
+    if (incompatible && cleanup_clean) mark_prepare_retry(trace_attrs);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
-    if (no_device_submission && validation_rc == 0 && resources_rc == 0) publish_released_preparation(state, runner);
+    if (cleanup_clean) publish_released_preparation(state, runner);
     return simpler::runtime_status::select_prepare_error(
         local_program, execution_rc, validation_rc, resources_rc, reclaim_rc, trace_attrs
     );
@@ -3411,7 +3424,8 @@ static int finalize_native_run(
     }
     if (resources_rc == 0 && prepared != nullptr)
         resources_rc = state->runner->retire_execution_gate(*prepared, state->physical_complete);
-    if (resources_rc != 0) return validation_rc != 0 ? validation_rc : resources_rc;
+    if (resources_rc != 0 && state->runner->can_accept_run() && !acl_error_requires_device_reset(resources_rc))
+        return validation_rc != 0 ? validation_rc : resources_rc;
 
     const bool export_clock_log =
         launched && execution_rc == 0 && validation_rc == 0 &&
@@ -3428,7 +3442,7 @@ static int finalize_native_run(
     // It is folded into the return precedence last, so it is reported exactly
     // when nothing that outranks it went wrong.
     int reclaim_rc = 0;
-    if (attach_rc == 0 && !caller_owned) {
+    if (attach_rc == 0 && !caller_owned && state->runner->can_accept_run()) {
         reclaim_rc = state->runner->reclaim_workspace_obsolete();
     }
 
@@ -3451,41 +3465,78 @@ static int finalize_native_run(
     }
     // A completed event alone says nothing about errors reported by the stream observer.
     const bool observed_success = launched && !transfer && state->result_observed && state->physical_complete &&
-                                  execution_rc == 0 && validation_rc == 0 && reclaim_rc == 0 &&
+                                  execution_rc == 0 && validation_rc == 0 && resources_rc == 0 && reclaim_rc == 0 &&
                                   state->core_swimlane_capture_rc == 0;
     const int result_release_rc = state->runner->release_device_run_result(
         execution_result(*state), !launched || state->physical_complete, observed_success
     );
+    int backing_rc = 0;
     if (caller_owned || state->caller_prepared) {
-        if (result_release_rc != 0) return result_release_rc;
-        if (prepared) {
-            const int backing_rc = state->runner->reclaim_caller_backing(*prepared);
-            if (backing_rc != 0) return backing_rc;
+        if (result_release_rc != 0) {
+            if (state->runner->can_accept_run() && !acl_error_requires_device_reset(result_release_rc)) {
+                return result_release_rc;
+            }
+            // Runner is poisoned or hit a device-reset fault: detach host
+            // prepared-use ownership without further device frees and continue
+            // teardown so caller_submission, observation, and context never
+            // wedge finalize_device().
+            if (prepared) prepared->prepared_use.reset();
+        } else if (prepared) {
+            if (state->runner->can_accept_run()) {
+                backing_rc = state->runner->reclaim_caller_backing(*prepared);
+                if (backing_rc != 0 && state->runner->can_accept_run() &&
+                    !acl_error_requires_device_reset(backing_rc)) {
+                    return backing_rc;
+                }
+            } else {
+                // Already poisoned before caller reclaim (matching the eager
+                // branch above): skip device frees and detach prepared use so
+                // host teardown completes cleanly.
+                prepared->prepared_use.reset();
+            }
         }
         if (caller_reference) state->runner->release_caller_submission(state);
     }
     const int core_swimlane_capture_rc = state->core_swimlane_capture_rc;
+    const bool runner_healthy = state->runner->can_accept_run();
     state->runner->release_native_run_observation(state);
     if (never_submitted) state->host_api.urma.retire_queues();
     destroy_native_run_context(state, ctx);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
-    if (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
+    const int clock_log_rc =
+        (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) ?
+            PTO_RUNTIME_ERR_INTERNAL :
+            0;
+    error.note_cleanup(
+        {resources_rc, reclaim_rc, backing_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc,
+         clock_log_rc}
+    );
+    int cleanup_reset_rc = 0;
+    for (const int rc :
+         {resources_rc, reclaim_rc, backing_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc}) {
+        if (acl_error_requires_device_reset(rc)) {
+            cleanup_reset_rc = rc;
+            break;
+        }
     }
-    error.note_cleanup({reclaim_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc});
-    if (validation_rc != 0) return validation_rc;
-    if (resources_rc != 0) return resources_rc;
+    if (validation_rc != 0 && (acl_error_requires_device_reset(validation_rc) || cleanup_reset_rc == 0))
+        return validation_rc;
     if ((launched || caller_owned || caller_launch_failed) && execution_rc != 0 &&
-        execution_rc != SIMPLER_NATIVE_RUN_CANCELLED)
+        execution_rc != SIMPLER_NATIVE_RUN_CANCELLED &&
+        (acl_error_requires_device_reset(execution_rc) || cleanup_reset_rc == 0))
         return execution_rc;
-    // Last: a standalone workspace-reclamation or result-release failure is
-    // still a failure, and with nothing above it to report this is where the
-    // caller learns of it.
+    if (cleanup_reset_rc != 0) return cleanup_reset_rc;
+    if (clock_log_rc != 0) return clock_log_rc;
+    if (resources_rc != 0) return resources_rc;
+    // Last: a standalone workspace-reclamation, caller-backing, or
+    // result-release failure is still a failure, and with nothing above it to
+    // report this is where the caller learns of it.
     if (reclaim_rc != 0) return reclaim_rc;
+    if (backing_rc != 0) return backing_rc;
     if (result_release_rc != 0) return result_release_rc;
     if (core_swimlane_capture_rc != 0) return core_swimlane_capture_rc;
     if (execution_rc == SIMPLER_NATIVE_RUN_CANCELLED) return execution_rc;
-    if (no_submission && !launched) publish_released_preparation(state, ctx);
+    if (no_submission && !launched && runner_healthy) publish_released_preparation(state, ctx);
     return caller_diagnostics_rc;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;
@@ -3925,6 +3976,7 @@ int simpler_kernel_mode_init(
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
     if (rc != 0) {
+        if (acl_error_requires_device_reset(rc)) runner->note_device_unusable(rc);
         runner->kernel_execution_state().poison(rc);
         return rc;
     }

@@ -62,7 +62,9 @@ struct Control {
     std::vector<std::pair<void *, size_t>> allocated_device_blocks;
     int host_alloc_rc{0};
     bool host_alloc_failure_with_storage{false};
+    std::function<int(void *, size_t)> host_alloc_hook;
     int host_free_rc{0};
+    std::function<int(void *)> host_free_hook;
     size_t host_allocations{0};
     size_t live_host_allocations{0};
     size_t pinned_available{std::numeric_limits<size_t>::max()};
@@ -73,6 +75,9 @@ struct Control {
     size_t selected_host_free_attempts{0};
     int loader_finalize_error{0};
     size_t loader_finalize_calls{0};
+    size_t loader_forget_calls{0};
+    bool loader_has_live_state{false};
+    size_t loader_destructor_finalize_calls{0};
     int reset_error{0};
     bool retired{false};
     size_t calls_after_retire{0};
@@ -88,6 +93,7 @@ struct Control {
     uint64_t requested_op_timeout_us{0};
     size_t op_timeout_calls{0};
     int copy_rc{0};
+    std::function<int(rtMemcpyKind_t)> copy_hook;
     uint64_t copy_error_bytes{0};
     bool defer_async_copies{false};
     void *failed_async_destination{nullptr};
@@ -132,6 +138,7 @@ struct Control {
     size_t fail_cnt_notify_get_id{0};
     size_t fail_cnt_notify_map{0};
     int cnt_notify_release_rc{0};
+    std::function<int(uint32_t)> cnt_notify_release_hook;
     std::map<uint32_t, CntNotifySlot> cnt_notify_slots;
     size_t topology_query_calls{0};
     int topology_query_rc{0};
@@ -160,6 +167,7 @@ struct Control {
     size_t live_events{0};
     size_t fail_event_create{0};
     int event_destroy_rc{0};
+    std::function<int(void *)> event_destroy_hook;
     int capture_info_rc{0};
     uint64_t failure_mode{1};
     int failure_mode_rc{0};
@@ -169,7 +177,12 @@ struct Control {
     size_t stream_create_calls{0};
     size_t stream_destroy_calls{0};
     int stream_destroy_rc{0};
+    std::function<int(void *)> stream_destroy_hook;
     size_t fail_stream_create{0};
+    std::function<int(size_t)> stream_create_hook;
+    int get_current_context_rc{0};
+    std::function<int()> get_current_context_hook;
+    size_t set_current_context_calls{0};
     size_t d2h_calls{0};
     size_t d2h_bytes{0};
     std::vector<const void *> downloads;

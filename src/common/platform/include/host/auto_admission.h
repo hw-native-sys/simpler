@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -496,6 +497,11 @@ public:
         std::vector<Claim> *previous_;
     };
     static bool has_claim_scope() noexcept { return active_claims_.get() != nullptr; }
+    static void reserve_claims(size_t extra = 1) {
+        auto &list = claims();
+        if (extra > list.max_size() - list.size()) throw std::bad_alloc();
+        if (list.capacity() < list.size() + extra) list.reserve(list.size() + extra);
+    }
     static void record_claim(const Claim &claim) { claims().push_back(claim); }
     static std::vector<Claim> &claims() {
         if (active_claims_.get() == nullptr) throw std::logic_error("workspace claim without prepare scope");

@@ -30,7 +30,7 @@ from simpler_setup.tools.hbg.bind_phases import parse_binds
 
 @pytest.fixture(scope="class")
 def st_worker(_isolated_l2_worker):
-    """Keep the fixed heap capacity in a context dedicated to this workload."""
+    """Keep the pooled heap cap in a context dedicated to this workload."""
     return _isolated_l2_worker
 
 

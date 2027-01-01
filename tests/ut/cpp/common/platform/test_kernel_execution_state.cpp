@@ -30,7 +30,10 @@ struct FakeContextOps {
     int get_context_rc{0};
     int create_stream_rc_after{-1};  // fail the Nth create_hidden_stream (0-based); -1 = never
     int create_event_rc_after{-1};
+    int create_event_error_rc{-44};
     int destroy_failures_remaining{0};
+    std::vector<int> destroy_rcs;
+    size_t destroy_attempts{0};
 
     int streams_created{0};
     int streams_destroyed{0};
@@ -60,6 +63,12 @@ struct FakeContextOps {
     }
     static int destroy_hidden_stream(void *context, void *) noexcept {
         auto *ops = self(context);
+        ++ops->destroy_attempts;
+        if (!ops->destroy_rcs.empty()) {
+            const int rc = ops->destroy_rcs.front();
+            ops->destroy_rcs.erase(ops->destroy_rcs.begin());
+            if (rc != 0) return rc;
+        }
         if (ops->destroy_failures_remaining > 0) {
             ops->destroy_failures_remaining--;
             return -43;
@@ -69,13 +78,20 @@ struct FakeContextOps {
     }
     static int create_event(void *context, void **event) noexcept {
         auto *ops = self(context);
-        if (ops->create_event_rc_after >= 0 && ops->events_created == ops->create_event_rc_after) return -44;
+        if (ops->create_event_rc_after >= 0 && ops->events_created == ops->create_event_rc_after)
+            return ops->create_event_error_rc;
         ops->events_created++;
         *event = reinterpret_cast<void *>(ops->next_handle++);
         return 0;
     }
     static int destroy_event(void *context, void *) noexcept {
         auto *ops = self(context);
+        ++ops->destroy_attempts;
+        if (!ops->destroy_rcs.empty()) {
+            const int rc = ops->destroy_rcs.front();
+            ops->destroy_rcs.erase(ops->destroy_rcs.begin());
+            if (rc != 0) return rc;
+        }
         if (ops->destroy_failures_remaining > 0) {
             ops->destroy_failures_remaining--;
             return -43;
@@ -525,6 +541,60 @@ TEST(KernelExecutionState, TeardownErrorSlotIsSeparateFromRuntimeError) {
     EXPECT_EQ(state.close(), 0);
     // The first teardown failure stays latched after a successful retry.
     EXPECT_EQ(state.unexpected_teardown_error(), -43);
+}
+
+TEST(KernelExecutionState, CloseStopsOnDeviceResetAndSurfacesResetOverOrdinaryError) {
+    constexpr int kResetFaultRc = 507899;
+
+    // [507899, ...] stops on the very first destroy call.
+    {
+        FakeContextOps fake;
+        KernelExecutionState state;
+        ASSERT_EQ(state.initialize(3, fake.table()), 0);
+        fake.destroy_rcs = {kResetFaultRc};
+        EXPECT_EQ(state.close(), kResetFaultRc);
+        EXPECT_EQ(state.unexpected_teardown_error(), kResetFaultRc);
+        EXPECT_EQ(fake.destroy_attempts, 1u);
+    }
+
+    // [-44, 507899, ...] stops on 507899, surfaces 507899, and preserves -44 as
+    // the latched first unexpected teardown error.
+    {
+        FakeContextOps fake;
+        KernelExecutionState state;
+        ASSERT_EQ(state.initialize(3, fake.table()), 0);
+        fake.destroy_rcs = {-44, kResetFaultRc};
+        EXPECT_EQ(state.close(), kResetFaultRc);
+        EXPECT_EQ(state.unexpected_teardown_error(), -44);
+        EXPECT_EQ(fake.destroy_attempts, 2u);
+    }
+}
+
+TEST(KernelExecutionState, InitializeSkipsCleanupOnResetAndPrioritizesRollbackReset) {
+    constexpr int kResetFaultRc = 507899;
+
+    // Event creation returning 507899 after streams were created must skip rollback destroys.
+    {
+        FakeContextOps fake;
+        fake.create_event_rc_after = 0;
+        fake.create_event_error_rc = kResetFaultRc;
+        KernelExecutionState state;
+        EXPECT_EQ(state.initialize(3, fake.table()), kResetFaultRc);
+        EXPECT_EQ(fake.destroy_attempts, 0u);
+        EXPECT_EQ(state.phase(), KernelContextPhase::Closing);
+    }
+
+    // Ordinary creation failure (-44) whose rollback destroy hits 507899 must surface 507899.
+    {
+        FakeContextOps fake;
+        fake.create_event_rc_after = 0;
+        fake.create_event_error_rc = -44;
+        fake.destroy_rcs = {kResetFaultRc};
+        KernelExecutionState state;
+        EXPECT_EQ(state.initialize(3, fake.table()), kResetFaultRc);
+        EXPECT_EQ(fake.destroy_attempts, 1u);
+        EXPECT_EQ(state.phase(), KernelContextPhase::Closing);
+    }
 }
 
 }  // namespace

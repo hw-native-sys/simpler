@@ -349,6 +349,7 @@ struct TransferFixture {
     std::atomic<int> staging_releases{0};
     std::atomic<int> staging_busy_rejections{0};
     bool fail_staging = false;
+    int staging_error_rc = -1;
     std::mutex records_mu;
     std::promise<void> *h2d_entered = nullptr;
     std::shared_future<void> h2d_release;
@@ -417,7 +418,8 @@ struct TransferFixture {
     static int acquire_staging(void *ctx, uint32_t, size_t bytes, size_t alignment, void **host_out) {
         auto *f = static_cast<TransferFixture *>(ctx);
         if (host_out != nullptr) *host_out = nullptr;
-        if (f->fail_staging || bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
+        if (f->fail_staging) return f->staging_error_rc;
+        if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
         if (f->staging_checked_out.exchange(true, std::memory_order_acq_rel)) {
             f->staging_busy_rejections.fetch_add(1, std::memory_order_relaxed);
             return -1;
@@ -819,36 +821,38 @@ TEST(RetainedTempTransferTest, ErrorPropagationOnH2dAndD2hFailureDoesNotCorruptH
         EXPECT_EQ(fx.staging_acquires.load(), fx.staging_releases.load());
     }
 
-    // 4. A fatal span error leaves both host buffers untouched. Do not retry
-    //    either member of the failed transfer. The external copy remains independent.
-    {
+    // 4. A fatal span error leaves all host buffers untouched: report every
+    //    failed span member, do not retry the span, and do not dispatch further
+    //    direct D2H callbacks against the faulted context.
+    for (const int fatal_rc : {507018, 507899}) {
         const auto in0_before = in0;
         const auto in1_before = in1;
         std::vector<uint8_t> direct_dev(64, 0x55);
         std::vector<uint8_t> direct_host(64, 0x00);
+        const auto direct_host_before = direct_host;
         auto outputs = args;
         outputs.push_back({2, direct_host.data(), direct_dev.data(), 64, false, true});
         fx.d2h_calls = 0;
         fx.fail_d2h_on = 1;
-        fx.d2h_error_rc = 507018;
+        fx.d2h_error_rc = fatal_rc;
         int failed_output = -1;
         std::vector<int> reported_failures;
         EXPECT_EQ(
             copy_back_outputs(
                 outputs, &api, fx.retained_addr, fx.retained_size, &failed_output,
                 [&](int idx, int copy_rc) {
-                    EXPECT_EQ(copy_rc, 507018);
+                    EXPECT_EQ(copy_rc, fatal_rc);
                     reported_failures.push_back(idx);
                 }
             ),
-            507018
+            fatal_rc
         );
         EXPECT_EQ(failed_output, 1);
         EXPECT_EQ(reported_failures, (std::vector<int>{0, 1}));
-        EXPECT_EQ(fx.d2h_calls, 2);  // 1 fatal coalesced span (no per-output retry) + 1 direct output
+        EXPECT_EQ(fx.d2h_calls, 1);
         EXPECT_EQ(in0, in0_before);
         EXPECT_EQ(in1, in1_before);
-        EXPECT_EQ(direct_host, direct_dev);
+        EXPECT_EQ(direct_host, direct_host_before);
         EXPECT_FALSE(fx.staging_checked_out.load(std::memory_order_acquire));
         EXPECT_EQ(fx.staging_acquires.load(), fx.staging_releases.load());
     }
@@ -2043,6 +2047,74 @@ TEST(ProgramInputSnapshot, RejectsInvalidInvocationBeforeAllocatingAnyInput) {
     args.tensor(1) = program_input(first, TensorArgType::INOUT);
     expect_rejected({});
 }
+
+TEST(RetainedTempTransfer, FatalStagingErrorAbortsWithoutDirectCopyFallback) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+    std::vector<uint8_t> in_a = make_pattern(64, 1);
+    std::vector<uint8_t> in_b = make_pattern(64, 2);
+
+    // H2D: fatal staging failure must abort and return 507899 without direct H2D fallback.
+    {
+        TransferFixture fx;
+        fx.fail_staging = true;
+        fx.staging_error_rc = kResetFaultRc;
+        HostApi api = fx.api();
+        std::vector<simpler::host_transfer::StagedTempArg> args{
+            {0, in_a.data(), nullptr, in_a.size(), true, false},
+            {1, in_b.data(), nullptr, in_b.size(), true, false},
+        };
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, 2 * kAlign), 0);
+        EXPECT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), kResetFaultRc);
+        EXPECT_EQ(fx.h2d_calls, 0);
+        EXPECT_EQ(fx.staging_releases.load(), 0);
+    }
+
+    // D2H: fatal staging failure must abort and return 507899 without direct D2H fallback.
+    {
+        TransferFixture fx;
+        HostApi api = fx.api();
+        std::vector<uint8_t> out_a(64, 0);
+        std::vector<uint8_t> out_b(64, 0);
+        std::vector<simpler::host_transfer::StagedTempArg> args{
+            {0, out_a.data(), nullptr, out_a.size(), true, true},
+            {1, out_b.data(), nullptr, out_b.size(), true, true},
+        };
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, 2 * kAlign), 0);
+        ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+        fx.fail_staging = true;
+        fx.staging_error_rc = kResetFaultRc;
+        int last_failed = -1;
+        EXPECT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size, &last_failed), kResetFaultRc);
+        EXPECT_EQ(fx.d2h_calls, 0);
+    }
+
+    // Direct D2H fallback hitting 507899 on the 1st output must stop without
+    // copying the 2nd output or overwriting 507899.
+    {
+        TransferFixture fx;
+        HostApi api = fx.api();
+        std::vector<uint8_t> out_a(64, 0);
+        std::vector<uint8_t> out_b(64, 0);
+        std::vector<simpler::host_transfer::StagedTempArg> args{
+            {0, out_a.data(), nullptr, out_a.size(), true, true},
+            {1, out_b.data(), nullptr, out_b.size(), true, true},
+        };
+        RetainedTempBump bump;
+        ASSERT_EQ(bump.begin_status(&api, 2 * kAlign), 0);
+        ASSERT_EQ(simpler::host_transfer::slice_and_copy_in_retained_temp_args(bump, &api, args), 0);
+        fx.fail_staging = true;
+        fx.staging_error_rc = -1;  // Force direct per-output D2H fallback.
+        fx.fail_d2h_on = 1;
+        fx.d2h_error_rc = kResetFaultRc;
+        int last_failed = -1;
+        EXPECT_EQ(copy_back_outputs(args, &api, fx.retained_addr, fx.retained_size, &last_failed), kResetFaultRc);
+        EXPECT_EQ(fx.d2h_calls, 1);
+        EXPECT_EQ(last_failed, 0);
+    }
+}
+
 }  // namespace
 
 TEST(ProgramInputSnapshot, LimitIsPerTensorAndIndependentOfParallelPacking) {

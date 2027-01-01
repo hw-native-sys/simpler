@@ -16,6 +16,7 @@
 #include "common/device_run_result.h"
 #include "common/unified_log.h"
 #include "error_codes.h"
+#include "utils/device_reset_error.h"
 
 namespace simpler::runtime_status {
 
@@ -28,6 +29,11 @@ inline int select_prepare_error(
     const bool preserve = local_program && prepare_rc != 0 && prepare_rc != PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE &&
                           prepare_rc != SIMPLER_RUNTIME_ERR_RESOURCE_WAIT &&
                           prepare_rc != SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL;
+    if (!preserve && simpler_error_requires_device_reset(rollback_rc)) return rollback_rc;
+    if (!preserve && simpler_error_requires_device_reset(reclaim_rc) &&
+        !simpler_error_requires_device_reset(prepare_rc)) {
+        return reclaim_rc;
+    }
     if (!preserve && rollback_rc != 0) return rollback_rc;
     if (preserve && (rollback_rc != 0 || reclaim_rc != 0)) {
         LOG_ERROR(

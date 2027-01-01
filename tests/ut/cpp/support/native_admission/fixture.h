@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
 #include <future>
@@ -62,6 +63,9 @@ inline std::optional<uint64_t> outer_calendar_hash = 0;
 inline bool refuse_after_callback = false;
 inline std::function<void()> callback_hook;
 extern thread_local bool refuse_next_host_allocation;
+extern thread_local size_t refuse_host_allocation_after;
+extern thread_local size_t refused_host_allocation_bytes;
+extern thread_local size_t refused_host_allocation_count;
 
 enum class AdmissionMode { Automatic, FixedGrant };
 
@@ -145,9 +149,9 @@ public:
     int callable_refcount() const { return chip_callable_buffers_.at(1).refcount; }
     void note_device_suspicion() { device_health_.note_own_device_fault(1); }
     ~Runner() override { EXPECT_EQ(finalize(), 0); }
-    bool can_accept_run() const override { return !admission_poisoned; }
+    bool can_accept_run() const override { return !admission_poisoned.load(std::memory_order_acquire); }
     void mark_device_unusable(int rc) override {
-        admission_poisoned = true;
+        admission_poisoned.store(true, std::memory_order_release);
         quarantine_rc = rc;
         ++quarantine_calls;
         if (quarantine_throws) throw std::runtime_error("quarantine bookkeeping failed");
@@ -155,7 +159,7 @@ public:
     void recover_device_or_mark_unusable(int rc) override {
         ++recovery_calls;
         recovery_rc = rc;
-        admission_poisoned = true;
+        admission_poisoned.store(true, std::memory_order_release);
         if (recovery_throws) throw std::runtime_error("recovery failed");
     }
     bool ready_to_join_launch() const override { return true; }
@@ -186,7 +190,7 @@ public:
     bool launch_throws{false};
     bool launch_throws_after_submission{false};
     bool forbid_post_submit_allocation{false};
-    bool admission_poisoned{false};
+    std::atomic<bool> admission_poisoned{false};
     bool recovery_throws{false};
     int recovery_calls{0};
     int recovery_rc{0};
@@ -229,7 +233,13 @@ public:
         }
         return drain_result;
     }
-    int finalize_impl() override { return finalize_common(); }
+    int finalize_impl() override {
+        if (can_accept_run()) return finalize_common();
+        // Mock Runner has no real device reset; restore admission flag for mock
+        // teardown so ~Runner() preserves baseline quarantine/cleanup semantics.
+        admission_poisoned.store(false, std::memory_order_release);
+        return finalize_common();
+    }
     AutoAdmissionState::SlotPlan plan(uint32_t slot) const { return auto_admission_.plan(slot); }
     RunResourceCost admission_proven_cost(uint32_t slot) const { return auto_admission_.proven_cost(slot); }
     size_t spare_count() const { return spare_submission_storage_.size(); }
@@ -341,6 +351,7 @@ protected:
         refuse_after_callback = false;
         callback_hook = {};
         refuse_next_host_allocation = false;
+        refuse_host_allocation_after = std::numeric_limits<size_t>::max();
     }
     void TearDown() override {
         EXPECT_EQ(control().bytes, 0u);

@@ -218,8 +218,8 @@ private:
         LOG_ERROR("Solution:");
         if (heap_blocked) {
             LOG_ERROR(
-                "  Shrink the graph's intermediate tensors or raise runtime_env.ring_heap[0] at worker init on A2/A3 "
-                "or A5"
+                "  Shrink the graph's intermediate tensors or raise runtime_env.ring_heap[0] at worker init on A2/A3, "
+                "A5, or A6"
             );
         } else {
             LOG_ERROR(

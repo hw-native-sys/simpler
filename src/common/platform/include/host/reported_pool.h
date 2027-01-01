@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "host/acl_error_names.h"
 #include "host/memory_allocator.h"
 #include "runtime_c_api.h"
 
@@ -115,9 +116,29 @@ public:
     /** A failed free leaves the region with the caller for retry. */
     int release(Lease &lease) { return free_region(lease.region_); }
 
-    int finalize() {
-        const int rc = free_region(idle_);
-        const int pending_rc = free_pending(std::nullopt);
+    int finalize(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
+        simpler::DeviceReleaseOutcome outcome;
+        auto stopped = [&]() {
+            return should_stop != nullptr && should_stop(stop_ctx);
+        };
+        if (stopped()) {
+            return (idle_.device_ptr != nullptr || !pending_.empty()) ? PTO_RUNTIME_ERR_INVALID_STATE : 0;
+        }
+        if (!outcome.record(free_region(idle_))) {
+            if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+            return outcome.reset_error;
+        }
+        int pending_rc = 0;
+        if (stopped()) {
+            if (!pending_.empty()) pending_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+        } else {
+            pending_rc = free_pending(std::nullopt, &outcome, should_stop, stop_ctx);
+        }
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
         return rc != 0 ? rc : pending_rc;
     }
 
@@ -144,22 +165,32 @@ private:
         return rc;
     }
 
-    int free_pending(std::optional<uint32_t> pipeline_slot) {
-        int first_error = 0;
+    int free_pending(
+        std::optional<uint32_t> pipeline_slot, simpler::DeviceReleaseOutcome *outcome_out = nullptr,
+        bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
+    ) {
+        simpler::DeviceReleaseOutcome local;
+        bool cut_off = false;
         for (auto it = pending_.begin(); it != pending_.end();) {
             if (pipeline_slot && it->pipeline_slot != *pipeline_slot) {
                 ++it;
                 continue;
             }
+            if (should_stop != nullptr && should_stop(stop_ctx)) {
+                cut_off = true;
+                break;
+            }
             const int rc = alloc_.free(it->device_ptr);
             if (rc == 0) {
                 it = pending_.erase(it);
             } else {
-                if (first_error == 0) first_error = rc;
                 ++it;
+                if (!local.record(rc)) break;
             }
         }
-        return first_error;
+        if (outcome_out != nullptr) (void)outcome_out->merge(local);
+        const int rc = local.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     MemoryAllocator &alloc_;

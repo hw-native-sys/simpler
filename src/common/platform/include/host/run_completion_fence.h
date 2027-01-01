@@ -22,6 +22,7 @@
 #include <optional>
 #include <utility>
 
+#include "acl_error_names.h"
 #include "native_run_execution.h"
 #include "runtime_c_api.h"
 #include "common/host_span.h"
@@ -422,12 +423,12 @@ public:
 
     // A preallocated fence has no stream binding. A retired one can still
     // retain a counter, even across a later arming that submitted nothing.
-    int release_idle_events(bool &released) {
+    int release_idle_events(bool &released, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return 0;
         if (armed_ || references_outstanding() || event_cache_ == EventCacheState::Unbound) return 0;
-        const int rc = release_locked();
-        if (rc == 0) released = true;
+        const int rc = release_locked(nullptr, should_stop, stop_ctx);
+        if (rc == 0 && event_cache_ == EventCacheState::Unbound) released = true;
         return rc;
     }
 
@@ -442,10 +443,13 @@ public:
      * retry. Teardown after a verified reset takes `abandon()` instead, which
      * invalidates the whole generation in one step rather than per handle.
      */
-    int release() {
+    int release(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (references_outstanding()) return PTO_RUNTIME_ERR_INTERNAL;
-        return release_locked();
+        return release_locked(outcome_out, should_stop, stop_ctx);
     }
 
     /**
@@ -627,21 +631,31 @@ public:
     }
 
 private:
-    int release_locked() {
-        int first_rc = 0;
+    int release_locked(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
+        simpler::DeviceReleaseOutcome outcome;
+        bool stopped = false;
         for (Boundary &target : boundaries_) {
             if (target.event == nullptr) continue;
-            int rc = ops_.destroy(target.event);
+            if (should_stop != nullptr && should_stop(stop_ctx)) {
+                stopped = true;
+                break;
+            }
+            const int rc = ops_.destroy(target.event);
             if (rc != 0) {
-                if (first_rc == 0) first_rc = rc;
+                if (!outcome.record(rc)) break;
                 continue;
             }
             target = Boundary{};
         }
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
         armed_ = false;
         identity_ = NativeRunIdentity{};
-        event_cache_ = first_rc == 0 ? EventCacheState::Unbound : EventCacheState::ReleasePending;
-        return first_rc;
+        event_cache_ = (rc == 0 && !stopped) ? EventCacheState::Unbound : EventCacheState::ReleasePending;
+        return (stopped && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     unsigned cached_completion_mask() const {

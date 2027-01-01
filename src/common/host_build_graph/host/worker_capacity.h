@@ -48,6 +48,8 @@ inline bool resolve_graph_task_capacity(uint64_t override_value, uint64_t *task_
     return true;
 }
 
+// Resolve the immutable upper-bound HBG GM heap cap for a context. Backing
+// grows on demand up to this cap rather than reserving the cap upfront.
 inline bool resolve_graph_heap_capacity(uint64_t override_value, uint64_t *heap_capacity) {
     *heap_capacity = override_value == 0 ? 256ULL * 1024 * 1024 : override_value;
     if (*heap_capacity < 1024 || *heap_capacity > MAX_HEAP_CAPACITY) {
@@ -55,6 +57,26 @@ inline bool resolve_graph_heap_capacity(uint64_t override_value, uint64_t *heap_
         return false;
     }
     return true;
+}
+
+// Quantize a demand-driven HBG heap growth request without exceeding `cap_bytes`.
+// Small requests stay exact so tight-budget workloads and unit tests pay no
+// quantization overhead; medium and large requests step up in 64 KiB / 2 MiB
+// increments to amortize repeated growth across gradually increasing shapes.
+inline uint64_t quantize_graph_heap_growth(uint64_t required_bytes, uint64_t cap_bytes) noexcept {
+    if (required_bytes == 0) return 0;
+    if (required_bytes >= cap_bytes) return cap_bytes;
+    constexpr uint64_t kSmallExactLimit = 64ULL * 1024;
+    constexpr uint64_t kMediumLimit = 2ULL * 1024 * 1024;
+    constexpr uint64_t kMediumStep = 64ULL * 1024;
+    constexpr uint64_t kLargeStep = 2ULL * 1024 * 1024;
+    if (required_bytes <= kSmallExactLimit) return required_bytes;
+    const uint64_t step = required_bytes <= kMediumLimit ? kMediumStep : kLargeStep;
+    const uint64_t rem = required_bytes % step;
+    if (rem == 0) return required_bytes;
+    const uint64_t pad = step - rem;
+    if (pad >= cap_bytes - required_bytes) return cap_bytes;
+    return required_bytes + pad;
 }
 
 }  // namespace simpler::hbg
