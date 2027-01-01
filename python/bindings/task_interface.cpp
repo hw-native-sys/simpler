@@ -5576,6 +5576,7 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("core_id")
         )
+        .def("update_urma_window", &ChipWorker::update_urma_window, nb::arg("offset"), nb::arg("bytes"))
         .def("import_gm_range", &ChipWorker::import_gm_range)
         .def("release_gm_range", &ChipWorker::release_gm_range)
         .def("_adopt_device_storage", &adopt_device_storage)

@@ -15,6 +15,7 @@
 #include "wse/group.h"
 #include <pthread.h>
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -31,7 +32,8 @@ public:
     ~GroupService();
     GroupService(const GroupService &) = delete;
     GroupService &operator=(const GroupService &) = delete;
-    std::unique_ptr<GroupRun> begin_submission(const NativeRunDescriptor &, bool required = false);
+    std::unique_ptr<GroupRun>
+    begin_submission(const NativeRunDescriptor &, bool required = false, size_t shared_bytes = 0);
     std::unique_ptr<GroupRun> prepare(
         const WseGraphDescriptor &, const NativeRunDescriptor &, const char *output,
         const BarrierTracePort *trace = nullptr, std::unique_ptr<GroupRun> admission = {}
@@ -77,6 +79,12 @@ public:
     GroupPort port();
     void prepared();
     void await_ready(const int32_t *cancel_request = nullptr);
+    // Rank and storage are reserved at admission. Device and PID are immutable after await_ready().
+    uint32_t participant_rank() const;
+    uint32_t participant_count() const;
+    uint32_t participant_device(uint32_t rank) const;
+    bool participant_exited(uint32_t rank) const;
+    void *shared_storage(size_t bytes) const;
     void abort(const char *reason) noexcept;
 
 private:
@@ -111,5 +119,6 @@ private:
     BarrierTracePort trace_port_{};
     std::map<std::tuple<uint64_t, uint32_t, uint32_t>, uint32_t> blocks_;
     bool prepared_ = false;
+    std::atomic<bool> aborted_{false};
 };
 }  // namespace wse

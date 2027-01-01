@@ -633,6 +633,7 @@ public:
     DeviceMemoryInfo device_memory_info() const;
     bool has_fixed_memory_windows() const noexcept { return initialized_ && get_fixed_memory_window_fn_ != nullptr; }
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
+    void update_urma_window(uint64_t offset, uint64_t bytes);
     std::pair<uint64_t, uint64_t>
     import_gm_range(uint64_t token, uint32_t source_device, uint64_t offset, uint64_t bytes);
     void release_gm_range(uint64_t token);
@@ -666,6 +667,7 @@ private:
     using GetCommittedDeviceMemoryFn = size_t (*)(void *);
     using GetDeviceMemoryInfoFn = decltype(&device_memory_info_ctx);
     using GetFixedMemoryWindowFn = decltype(&get_fixed_memory_window_ctx);
+    using UpdateUrmaWindowFn = decltype(&update_urma_window_ctx);
     using ImportGmRangeFn = decltype(&import_gm_range_ctx);
     using ReleaseGmRangeFn = decltype(&release_gm_range_ctx);
     // From host_runtime.so. Single platform-side init that does (a) thread
@@ -806,6 +808,7 @@ private:
     GetCommittedDeviceMemoryFn device_committed_memory_fn_ = nullptr;
     GetDeviceMemoryInfoFn device_memory_info_fn_ = nullptr;
     GetFixedMemoryWindowFn get_fixed_memory_window_fn_ = nullptr;
+    UpdateUrmaWindowFn update_urma_window_fn_ = nullptr;
     ImportGmRangeFn import_gm_range_fn_ = nullptr;
     ReleaseGmRangeFn release_gm_range_fn_ = nullptr;
     SimplerInitFn simpler_init_fn_ = nullptr;

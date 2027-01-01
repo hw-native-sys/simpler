@@ -25,7 +25,7 @@ def _target(row):
         return f"Core {row['core_id']}"
     if row["memory"] == "global":
         return f"GM {row['gm_domain_id']}" if "gm_domain_id" in row else "GM"
-    return "Sync SRAM"
+    return "Batcher GM" if row["memory"] == "batcher_gm" else "Sync SRAM"
 
 
 class _Activity:

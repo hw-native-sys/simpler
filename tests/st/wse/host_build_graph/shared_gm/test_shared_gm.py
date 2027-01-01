@@ -141,6 +141,7 @@ def run_case(output, devices, platform="wsesim", *, chip_level=1, hardware=None)
         capacities = hardware["sram_bytes_per_core"]
         local_bytes = capacities * hardware["core_count"] if isinstance(capacities, int) else sum(capacities)
         private_bytes = local_bytes + hardware["kernel_sync_sram_bytes"] + hardware["calendar_sync_sram_bytes"]
+        private_bytes += hardware.get("batcher_gm_bytes", 0)
         committed = [worker.committed_device_memory(worker_id=i) for i in range(2)]
         for rank in range(len(devices)):
             assert committed[rank] == private_bytes + gm_bytes
@@ -397,7 +398,8 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
         fresh.init()
         (directory,) = tmp_path.iterdir()
         assert directory.name.startswith("simpler-device-group-")
-        assert {path.name for path in directory.iterdir()} == {"gm"}
+        expected = {"gm", "batcher"} if hardware_spec().get("batcher_gm_bytes") else {"gm"}
+        assert {path.name for path in directory.iterdir()} == expected
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0
     assert not list(tmp_path.iterdir())

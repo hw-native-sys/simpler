@@ -89,7 +89,9 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
         sync_total = spec["hardware"]["kernel_sync_sram_bytes"] + spec["hardware"]["calendar_sync_sram_bytes"]
         with pytest.raises(ValueError):
             memory.get_base_addr(memory="sync")
-        assert worker._chip_worker.committed_device_memory == sum(capacities) + global_bytes + sync_total
+        batcher_bytes = spec["hardware"].get("batcher_gm_bytes", 0)
+        expected_bytes = sum(capacities) + global_bytes + sync_total + batcher_bytes
+        assert worker._chip_worker.committed_device_memory == expected_bytes
         compiler = KernelCompiler(st_platform)
         source = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
         callable_ = ChipCallable.build(

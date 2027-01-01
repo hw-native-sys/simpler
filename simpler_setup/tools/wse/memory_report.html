@@ -620,7 +620,7 @@
         if (a.footprint_bytes !== undefined) return a.instruction;
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
-      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : k.startsWith("GM ") ? k : "Core " + k.slice(5));
+      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : k.startsWith("core-") ? "Core " + k.slice(5) : k);
       const laneName = (pe) => pe === null ? "Executor" : "PE " + pe;
       const issuer = (a) => {
         if (a.actor === "host") return "Host";

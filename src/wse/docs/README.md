@@ -3,6 +3,8 @@
 For orchestration-defined groups and reusable in-kernel `group.sync()`, see
 [in-kernel groups](groups-and-peer-dma.md). For DMA between Cores on one Device,
 see [DMA sources and completion](sram.md#asynchronous-dma-pushes-and-gm-prefetches).
+For cross-Device access to a registered Batcher GM window, see
+[URMA](sram.md#cross-device-urma-reads-and-writes).
 
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.
@@ -62,8 +64,8 @@ The device model is defined by
 [`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
 One L2 Worker runs one Device with 120 Cores (0–119) and four PEs per Core.
 Each Core has 100 MiB of Local SRAM, including a 256 KiB runtime reservation.
-The Device owns 64 GiB of GM, a 512 KiB Kernel Sync region and a separate
-512 KiB Calendar Sync region. Each Core's four PEs share one DMA engine.
+The Device owns 64 GiB of GM, 100 MiB of Batcher GM and two 512 KiB regions
+for Kernel Sync and Calendar Sync. Each Core's four PEs share one DMA engine.
 
 Every launch on this configuration starts 120 independent Core executors and
 480 PE workers. Idle Cores run no kernels. For example, the
@@ -76,9 +78,10 @@ The model is fixed at build time. Alternate test models select
 `SIMPLER_WSE_CONFIG_FILE` in an isolated build, as described in
 [WSE test configurations](../../../tests/st/wse/configs/README.md).
 
-At L2 the Host selects the initialized Device with
-`memory = worker.device_memory()`, then queries `memory.get_base_addr(coreid=...)`
-or `memory.get_base_addr(memory="global")`. At L3 the selector requires a child rank.
+At L2, use `memory = worker.device_memory()`. At L3, select a child with
+`worker.device_memory(worker_id=...)`. Query `memory.get_base_addr(coreid=...)`
+for SRAM, `memory.get_base_addr("global")` for GM or
+`memory.get_base_addr("batcher_gm")` for Batcher GM.
 A kernel obtains its synchronization region from its execution context with
 `get_kernel_sync_region(args)`. See [device memory layout and ownership](sram.md).
 

@@ -26,6 +26,7 @@ public:
         uint32_t domain_id;
         uint64_t file_device;
         uint64_t file_inode;
+        uint64_t stride{};
     };
     struct DeviceGroup {
         std::string directory;
@@ -39,6 +40,8 @@ public:
     GlobalMemoryBacking global_memory_backing() const;
     void initialize(uint32_t device_id);
     MemoryWindow window(int32_t core) const;
+    MemoryWindow batcher_window() const { return window(BATCHER_GM); }
+    MemoryWindow peer_batcher_window(uint32_t device);
     SramRegion sync_region() const;
     MemoryWindow kernel_sync_window() const;
     uint32_t core_count() const;
@@ -72,7 +75,9 @@ private:
     std::optional<DeviceGroup> group_;
     std::optional<GlobalMemoryBacking> global_backing_;
     std::vector<GlobalMemoryWindow> global_windows_;
-    Mapping local_, global_, sync_;
+    Mapping local_, global_, sync_, batcher_;
+    GlobalMemoryBacking batcher_backing_{};
+    std::map<uint32_t, Mapping> peer_batchers_;
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
     std::vector<uint64_t> starts_;
     uint64_t total_bytes_{0};

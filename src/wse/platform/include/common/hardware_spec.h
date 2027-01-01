@@ -28,6 +28,7 @@ inline constexpr uint32_t MAX_NOTIFY_COUNTERS_PER_CORE = 4096;
 inline constexpr uint64_t SRAM_ALIGNMENT = 128;
 // Negative fixed-window selectors address chip-wide memory rather than a Core.
 inline constexpr int32_t GLOBAL_MEMORY = -1;
+inline constexpr int32_t BATCHER_GM = -3;
 
 // Host-visible range of a fixed application memory window on this chip.
 struct MemoryWindow {

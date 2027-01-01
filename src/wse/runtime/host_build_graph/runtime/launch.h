@@ -20,6 +20,7 @@
 #include "calendar_sync.h"
 #include "../common/kernel_mode.h"
 #include "wse/dma_types.h"
+#include "wse/urma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
 
@@ -267,7 +268,7 @@ WseRun *wse_create_run_with_gm_windows(
     char *error, size_t error_size, const wse::DmaPort *dma_ports = nullptr,
     const wse::GlobalMemoryWindow *global_windows = nullptr, size_t global_window_count = 0,
     const wse::GroupPort *groups = nullptr, const wse::BarrierTracePort *trace = nullptr,
-    const wse::SaPort *sa = nullptr
+    const wse::SaPort *sa = nullptr, const wse::UrmaPort *urma = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

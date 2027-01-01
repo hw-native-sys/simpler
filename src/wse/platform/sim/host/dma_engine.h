@@ -11,6 +11,7 @@
 #pragma once
 
 #include "wse/dma_types.h"
+#include "wse/urma_types.h"
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -19,6 +20,17 @@
 
 namespace wse {
 class NotificationState;
+
+inline bool fits_dma_rows(uint64_t size, uint64_t offset, uint64_t rows, uint64_t width, uint64_t stride) {
+    return rows && width && offset < size && width <= size - offset &&
+           (rows == 1 || stride <= (size - offset - width) / (rows - 1));
+}
+
+inline bool fits_dma_window(MemoryWindow window, uint64_t address, uint64_t rows, uint64_t width, uint64_t stride) {
+    return window.base && address >= window.base &&
+           fits_dma_rows(window.bytes, address - window.base, rows, width, stride);
+}
+
 enum class DmaPhase { Submit, Begin, Complete };
 struct DmaTraceEntry {
     DmaPhase phase;
@@ -40,6 +52,12 @@ public:
     DmaEngine(uint32_t core, const std::vector<SramAllocation> &windows, MemoryWindow home_gm, uint32_t device_id = 0);
     ~DmaEngine();
     DmaPort port();
+    // URMA validates both windows and submits a transfer without a counter.
+    // Wake runs under the DMA lock and only signals the issuer.
+    static constexpr uint32_t RuntimeSlots = PE_PER_CORE * UrmaSlotsPerPe;
+    DmaEvent submit_urma(uint32_t slot, const DmaTransfer &transfer, std::function<void()> wake = {});
+    bool try_reap(DmaEvent event);
+    void drain_runtime() noexcept;
     void bind(
         DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer = {},
         NotificationState *sa = nullptr
@@ -47,8 +65,21 @@ public:
     void unbind() noexcept;
 
 private:
+    struct RuntimeSlot {
+        DmaDescriptor descriptor{};
+        DmaCompletionWord word{};
+        std::function<void()> wake;
+    };
+    std::vector<RuntimeSlot> runtime_;
+    DmaDescriptor &descriptor(uint32_t slot) {
+        return slot < DmaSlotsPerCore ? slots_[slot] : runtime_[slot - DmaSlotsPerCore].descriptor;
+    }
+    DmaCompletionWord *word(uint32_t slot) {
+        return slot < DmaSlotsPerCore ? words_ + slot : &runtime_[slot - DmaSlotsPerCore].word;
+    }
     DmaEvent submit(uint32_t pe, const DmaTransfer &transfer);
-    bool completed(DmaEvent event) const;
+    DmaEvent enqueue(uint32_t slot, const DmaTransfer &t, bool prefetch, int32_t dst_window, bool sa_notify);
+    bool completed(DmaEvent event, bool runtime = false);
     bool is_sa_key(uint64_t address) const;
     void wait_source(DmaEvent event);
     void run();

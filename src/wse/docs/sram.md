@@ -1,9 +1,9 @@
 # Fixed device memory
 
-WSE establishes its memory windows when the Worker initializes. The platform
-provides one local application window per Core, a shared sync SRAM window on
-each Device, and an optional global memory (GM) window. Addresses and lengths belong to the
-device context and stay valid until it closes.
+At Worker initialization, WSE creates one application SRAM window per Core
+and a shared sync SRAM window per Device. Each Device can also have global
+memory (GM) and Batcher GM. These windows stay valid until the Device context
+closes.
 
 The simulation configures each Core's total SRAM capacity and runtime
 reservation in bytes. In the simulated address space each Core occupies one
@@ -15,18 +15,18 @@ map the windows at different device addresses.
 
 Each of the 120 Cores owns one application SRAM window. DMA and TSTORE may
 target a peer Core's window, but a PE loads only from its own Core's window.
-Each L3 child owns an independent 64 GiB GM window. Equal offsets on different
-Devices name different storage. An explicit read-only grant imports a page from
-another Device without a second capacity charge.
+Each Device owns its GM and Batcher GM. Equal offsets on different Devices
+name different storage. An explicit read-only grant imports a page of ordinary
+GM from another Device without a second capacity charge.
 
-The spec sets the capacity of each Device's GM with `hardware.global_memory_bytes`.
-Zero disables its window. Each standalone L2 Worker and each new L3 Worker
-initializes its own storage.
+The default model sets `hardware.global_memory_bytes` to 64 GiB and
+`hardware.batcher_gm_bytes` to 100 MiB per Device. Zero disables the
+corresponding window. Omitting `batcher_gm_bytes` also disables Batcher GM.
 
 During local L3 startup the parent creates a private directory and passes its
-path and the physical Device list to each child. After fork, each child maps
-only its own slice of the group's sparse GM backing file; local SRAM and sync
-SRAM remain private anonymous mappings per Device.
+path and the physical Device list to each child. After fork, each L2 maps its
+own slice of the sparse backing files for GM and Batcher GM. Local SRAM and
+sync SRAM remain private anonymous mappings per Device.
 The parent retains the directory through Worker execution for GM grants and
 multi-Device submission admission, then removes it after child teardown.
 Startup rollback also removes it after reaping the children. Their GM mappings
@@ -34,7 +34,7 @@ remain valid until their native contexts are destroyed, including across device
 finalization and reinitialization on the same context. A child that cannot
 attach fails Worker initialization and reports its Device and the reason.
 
-Host copies can populate both local and global windows. Moving data from
+Host copies can populate application SRAM, GM and Batcher GM. Moving data from
 global memory to a Core during execution requires a separate transfer.
 
 The fixed device specification sets two capacities, `hardware.kernel_sync_sram_bytes`
@@ -599,7 +599,7 @@ not authorize loading it. GM reads follow the existing visibility rules.
 WSEsim checks DMA endpoints before enqueue. For kernels built by the WSE
 compiler, GCC callbacks check the effective addresses of inlined LINX loads,
 gathers, scalar and atomic loads, and bulk copies. Passing an address alone
-is valid. After a read fault, the same invocation cannot submit DMA,
+is valid. After a read fault, the same invocation cannot submit DMA or URMA,
 initialize or publish an SA counter, or issue a notified store. Both
 `wse::tstore_with_notify` and `pto::TSTORE_WITH_NOTIFY` check for a pending
 fault before writing the destination. The executor checks again at kernel
@@ -749,6 +749,64 @@ Device 1, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
 of the same page. After `dma_wait_source`, it loads the staged page from local SRAM.
 The scene checks both outputs against the original KV values. In the report,
 the DMA and direct `TLOAD` each account for one 4 KiB GM read.
+
+## Cross-Device URMA reads and writes
+
+| Layer | Responsibility |
+| ----- | -------------- |
+| L3 | Start the L2 processes, bind local Tensors and call `submit_next_level_group`. The order of `workers` defines the ranks. |
+| L2 | Use `alloc_local` for SRAM and byte offsets for GM and Batcher GM. Register one Batcher GM range as `win_buffer` per participating Device. |
+| Kernel | Select a peer rank, issue a Write or Read and wait for its Event. |
+
+Each L2 calls `setup` once before reporting ready. The `l2` handle is valid
+only during this callback.
+
+```python
+def setup(l2):
+    win = l2.device_memory().get_base_addr("batcher_gm") + 4096
+    l2.urma_register([win], 256)
+
+
+worker.init(wse_setup=setup)
+```
+
+During setup, `l2.urma_unregister([win])` removes the registration and leaves
+the storage intact. The final registration persists across submissions.
+On the first transfer to a registered peer, the issuer maps that peer's
+Batcher GM. Subsequent runs reuse the mapping.
+
+| Operation | Source | Destination |
+| --------- | ------ | ----------- |
+| Write | Issuing Core's SRAM, home GM or local Batcher GM | Peer `win_buffer` |
+| Read | Peer `win_buffer` | Issuing Core's SRAM, home GM or local Batcher GM |
+
+For Tensors, call `urma_write(args, dst, src, peer_rank)` or
+`urma_read(args, dst, src, peer_rank)`. A pitched view must reduce to one row
+stride. For contiguous addresses, insert the byte count before `peer_rank`.
+In both forms, pass the remote operand as a view or address in the local
+`win_buffer`. Its byte offset selects the same offset in the peer's
+`win_buffer`. The local data operand needs no separate registration.
+
+For a Read, `src` is the mirror. L3 can bind `dst` to an ordinary Tensor
+inside or outside the local `win_buffer` in Batcher GM. Both of these
+views on worker 1 are valid destinations.
+
+```python
+from simpler.task_interface import DataType
+
+batcher = worker.device_memory(worker_id=1).get_base_addr("batcher_gm")
+win = batcher + 4096
+inside = (win + 160).tensor((24,), DataType.UINT32)
+outside = (batcher + 8192).tensor((24,), DataType.UINT32)
+```
+
+Each PE has two tickets. Transfers to one peer complete in order.
+Before returning, the issuing PE calls `urma_wait_source(args, event)` once
+per transfer to release its ticket, even after `urma_test` returns true. A
+peer consuming a Write in the same run needs separate synchronization.
+
+See the [Tensor and Graph replay tests](../../../tests/st/wse/host_build_graph/urma/test_tensor_binding.py)
+and [raw address examples](../../../tests/st/wse/host_build_graph/urma/test_urma.py).
 
 ## Lifetime
 
@@ -914,7 +972,7 @@ python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.js
 python -m simpler_setup.tools.wse.memory_report "$view"
 ```
 
-For a local L3 Worker, the view root reports SRAM and shared GM traffic. Each
+For a local L3 Worker, the view root reports SRAM and GM traffic. Each
 `rankN/dN` directory contains one dispatch's execution records. Run the
 converter on each file to generate `merged_swimlane.json` beside it. The
 converter finds the view's decoded memory file two levels up and overlays the
@@ -1079,8 +1137,9 @@ local, remote and global attribution, repeated indices and ordinary traffic.
 
 The caller can supply `memory_annotations.json` beside the capture. Each
 region specifies `name`, `kind` (weight, activation, kv_cache or runtime_sync),
-`memory` (local or global), byte `offset` and `bytes`; local regions include
-`core_id`. Use `host_origin` for objects initially on the Host.
+`memory` (`local`, `global`, `batcher_gm` or `sync`), byte `offset` from the
+selected window's base and `bytes`. Local regions include `core_id`.
+Use `host_origin` for objects initially on the Host.
 Optional `expected_remote_read_bytes` and `expected_remote_write_bytes` specify
 application expectations. Without annotations, access classification and
 measurement use the recorded windows directly.
