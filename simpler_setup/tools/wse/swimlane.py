@@ -25,7 +25,7 @@ def _pe_tid(level, cores, pes, core, pe):
     return _HOST_TID + 1 + ((level - 1) * cores + core) * pes + pe
 
 
-def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores):
+def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores, tensor_lanes):
     events = []
     for level in sorted(levels):
         process = {"ph": "M", "cat": "__metadata", "pid": level}
@@ -33,8 +33,8 @@ def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores):
         events.append({**process, "name": "process_sort_index", "args": {"sort_index": level}})
         order = 0
         for core in range(cores):
-            # Merged recordings may use different L1 executors and DMA lanes. Reserve both slots.
-            if level == 1:
+            # Merged recordings can use different executor, DMA and Tensor tracks on each Core.
+            if level in (1, 2):
                 order = core * (pes + 2)
             if core in executor_cores[level]:
                 lane = {**process, "tid": _pe_tid(level, cores, pes, core, None)}
@@ -46,9 +46,10 @@ def _physical_tracks(levels, cores, pes, dma_lanes, executor_cores):
                 events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / PE {pe}"}})
                 events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
                 order += 1
-            if level == 1 and core in dma_lanes:
-                lane = {**process, "tid": dma_lanes[core]}
-                events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / DMA"}})
+            if (level == 1 and core in dma_lanes) or (level == 2 and core in tensor_lanes):
+                lane = {**process, "tid": (dma_lanes if level == 1 else tensor_lanes)[core]}
+                label = "DMA" if level == 1 else "Tensor arrivals"
+                events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / {label}"}})
                 events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
                 order += 1
     return events
@@ -122,9 +123,13 @@ def _select_records(capture, max_level):
     return [row for row in records if _event_level(row["kind"]) <= level], level
 
 
-def _dependency_flows(records, tasks):
+def _dependency_flows(records, tasks, arrivals):
     completions = {row["task_id"]: row for row in records if row["kind"] == "TASK_DONE"}
     releases = {row["task_id"]: row for row in records if row["kind"] == "GROUP_START_READY"}
+    inputs = defaultdict(list)
+    for arrival in arrivals:
+        for reader in arrival["readers"]:
+            inputs[reader["task"], reader["block"]].append(arrival)
     flows = defaultdict(list)
     flow_id = 0
 
@@ -144,6 +149,8 @@ def _dependency_flows(records, tasks):
             for producer in task["waits"]:
                 if producer in completions:
                     connect(completions[producer], row, "dependency")
+            for arrival in inputs.get((task_id, row["block_idx"]), ()):
+                connect(arrival, row, "Tensor dependency")
         if kind == "INPUTS_READY":
             connect(row, releases[task_id], "sync_start")
         elif kind == "READY" and task["sync_start"]:
@@ -212,7 +219,101 @@ def _dma_endpoints(args, core):
     return source, destination
 
 
-def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
+def _output_writes(capture, arrivals):
+    """Join by dispatch-local output identity, independent of physical address reuse."""
+    owners = {}
+    remaining = {}
+    for arrival in arrivals:
+        for output in arrival["outputs"]:
+            key = output["task"], output["block"], output["slot"]
+            if key in owners:
+                raise ValueError("duplicate WSE Tensor output")
+            owners[key] = arrival, output["bytes"]
+            remaining[key] = output["bytes"]
+
+    writes = defaultdict(list)
+    dma_targets = {}
+    dma = capture.get("dma_records", [])
+    last_write = {(r["core_id"], r["request_id"]): r.get("last_write_ns") for r in dma if r["phase"] == "complete"}
+    sends = (r for r in dma if r["phase"] == "submit" and "output_slot" in r)
+    for row in chain(sends, capture.get("tstore_records", [])):
+        key = row["task_id"], row["block_idx"], row["output_slot"]
+        if key not in owners:
+            raise ValueError("unknown WSE Tensor output")
+        arrival, extent = owners[key]
+        target = dict(
+            dst_core=arrival["core_id"],
+            counter_id=arrival["counter_id"],
+            target=arrival["target"],
+            arrival_seq=arrival["seq"],
+        )
+        args = dict(
+            task=key[0],
+            block_idx=key[1],
+            output_slot=key[2],
+            output_offset=row["output_offset"],
+            core_id=row["core_id"],
+            pe_id=row["pe_id"],
+            **target,
+        )
+        if "request_id" in row:
+            request = row["core_id"], row["request_id"]
+            stamp = last_write.get(request)
+            if (
+                request in dma_targets
+                or not stamp
+                or stamp < row["monotonic_ns"]
+                or row["dst_core"] != target["dst_core"]
+                or row["notify_bytes"] != row["row_bytes"] * row["rows"]
+            ):
+                raise ValueError("invalid DMA contribution to WSE Tensor")
+            dma_targets[request] = target
+            args.update(request_id=row["request_id"], bytes=row["notify_bytes"])
+        else:
+            stamp = row["monotonic_ns"]
+            args.update(bytes=row["bytes"])
+        if args["bytes"] <= 0 or not 0 <= args["output_offset"] <= extent - args["bytes"]:
+            raise ValueError("WSE Tensor write exceeds its output")
+        if stamp > arrival["monotonic_ns"]:
+            raise ValueError("WSE Tensor write follows its arrival")
+        remaining[key] -= args["bytes"]
+        writes[arrival["seq"]].append((stamp, args))
+    if any(remaining.values()):
+        raise ValueError("incomplete WSE Tensor write records")
+    return writes, dma_targets
+
+
+def _tensor_tracks(events, capture, arrivals, flows, origin, dma_lanes, tensor_lanes):
+    cores, pes = capture["metadata"]["core_count"], capture["metadata"]["pes_per_core"]
+    writes, dma_targets = _output_writes(capture, arrivals)
+    flow_id = max((f["id"] for edges in flows.values() for f in edges), default=0)
+    for arrival in arrivals:
+        core, seq = arrival["core_id"], arrival["seq"]
+        if not 0 <= core < cores:
+            raise ValueError("invalid WSE Tensor receiver")
+        endpoint = {"pid": 2, "tid": tensor_lanes[core], "ts": (arrival["monotonic_ns"] - origin) / 1000}
+        links = []
+        for stamp, write in writes[seq]:
+            issuer, pe = write["core_id"], write["pe_id"]
+            if not 0 <= issuer < cores or (pe is not None and not 0 <= pe < pes):
+                raise ValueError("invalid WSE Tensor issuer")
+            dma = "request_id" in write
+            tid = dma_lanes[issuer] if dma else _pe_tid(2, cores, pes, issuer, pe)
+            source = {"pid": 1 if dma else 2, "tid": tid, "ts": (stamp - origin) / 1000}
+            name = "DMA last write" if dma else "TSTORE write"
+            events.append({**source, "ph": "i", "s": "t", "cat": "wse.tensor", "name": name, "args": write})
+            flow_id += 1
+            link = {"id": flow_id, "cat": "flow", "name": "Tensor contribution"}
+            events.append({**source, **link, "ph": "s", "args": write})
+            links.append({**endpoint, **link, "ph": "f", "bp": "e", "args": {"seq": seq}})
+        args = {k: v for k, v in arrival.items() if k not in ("monotonic_ns", "readers")}
+        events.append({**endpoint, "ph": "i", "s": "t", "cat": "wse.tensor", "name": "Tensor ready", "args": args})
+        events.extend(links)
+        events.extend({**flow, **endpoint, "args": {"seq": seq}} for flow in flows.get(seq, ()))
+    return dma_targets
+
+
+def _dma_tracks(events, records, origin, cores, pes, dma_lanes, dma_targets):
     """Keep each engine on one physical lane even when requests complete out of order."""
     pending = {}
     flow_id = max((e["id"] for e in events if isinstance(e.get("id"), int)), default=0)
@@ -227,6 +328,7 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
             flow_id += 1
             args = {k: v for k, v in r.items() if k not in ("phase", "monotonic_ns")}
             args["bytes"] = r["rows"] * r["row_bytes"]
+            args.update(dma_targets.get(key, {}))
             pending[key] = [phase, flow_id, args]
         elif key not in pending or (pending[key][0], phase) not in {("submit", "begin"), ("begin", "complete")}:
             raise ValueError("unmatched DMA execution boundary")
@@ -282,19 +384,27 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
     task_names = task_names or {}
     records, level = _select_records(capture, max_level)
     dma_records = capture.get("dma_records", [])
-    origin = min((row["monotonic_ns"] for row in chain(capture["pe_records"], dma_records)), default=0)
+    arrivals = capture.get("tensor_arrivals", [])
+    origin = min((row["monotonic_ns"] for row in chain(capture["pe_records"], dma_records, arrivals)), default=0)
+    if level < 2:
+        arrivals = []
     ends = _execution_ends(records)
-    flows = _dependency_flows(records, tasks) if level >= 2 else {}
+    flows = _dependency_flows(records, tasks, arrivals) if level >= 2 else {}
     spans = _scheduler_spans(records, tasks) if level >= 2 else {}
 
     levels = {_event_level(row["kind"]) for row in records} | {1}
-    dma_lanes = {r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + r["core_id"] for r in dma_records}
+    lane_base = _HOST_TID + 1 + len(_PROCESSES) * cores * pes
+    dma_lanes = {r["core_id"]: lane_base + r["core_id"] for r in dma_records}
+    tensor_lanes = {r["core_id"]: lane_base + cores + r["core_id"] for r in arrivals}
     executor_cores = {
         1: {r["core_id"] for r in ends.values() if r["kind"] == "CORE_KERNEL_END"},
         2: range(cores),
         3: range(cores),
     }
-    events = _physical_tracks(levels, cores, pes, dma_lanes, executor_cores)
+    events = _physical_tracks(levels, cores, pes, dma_lanes, executor_cores, tensor_lanes)
+    dma_targets = (
+        _tensor_tracks(events, capture, arrivals, flows, origin, dma_lanes, tensor_lanes) if level >= 2 else {}
+    )
     publications = {r["task_id"]: r for r in records if r["kind"] == "TASK_DONE"}
     covered_publications = set()
     host_track = False
@@ -398,7 +508,7 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
                         "args": {k: v for k, v in row.items() if k != "monotonic_ns"},
                     }
                 )
-    _dma_tracks(events, dma_records, origin, cores, pes, dma_lanes)
+    _dma_tracks(events, dma_records, origin, cores, pes, dma_lanes, dma_targets)
     return {
         "traceEvents": events,
         "displayTimeUnit": "ns",

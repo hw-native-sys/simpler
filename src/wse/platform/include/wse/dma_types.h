@@ -30,6 +30,19 @@ struct DmaEvent {
     uintptr_t engine;
 };
 
+// An HBG output slot is independent of any physical DMA submission slot.
+// Request IDs start at one. A synchronous TSTORE carries no request.
+struct OutputWrite {
+    uint32_t task, block, slot, core;
+    int32_t pe;
+    uint32_t offset, bytes;
+    uint64_t request_id;
+};
+struct OutputTracePort {
+    void *context{};
+    void (*record)(void *, const OutputWrite &) noexcept {};
+};
+
 // Per-PE submission slots live in the owning Core's runtime reserve. A separate
 // completion word per slot lives in chip sync SRAM and contains a completed request ID.
 struct DmaDescriptor {

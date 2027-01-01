@@ -93,3 +93,85 @@ def test_core_kernel_cannot_run_on_a_pe_lane():
             row["pe_id"] = 0
     with pytest.raises(ValueError, match="invalid WSE execution identity"):
         generate_wse_trace(capture)
+
+
+def test_split_output_tracks_last_write_before_dma_completion():
+    capture = _capture(2)
+    capture["metadata"]["core_count"] = 3
+    capture["tasks"][1]["waits"] = []
+    outputs = [dict(task=0, block=i, slot=1, bytes=64) for i in range(2)]
+    capture["tensor_arrivals"] = [
+        dict(
+            seq=21,
+            core_id=0,
+            counter_id=3,
+            target=128,
+            monotonic_ns=4900,
+            outputs=outputs,
+            readers=[dict(task=1, block=0)],
+        )
+    ]
+    dma = []
+    for core in (1, 2):
+        # Request IDs are local to an engine. Reversing submission order must preserve ownership.
+        key = dict(core_id=core, pe_id=2, request_id=1)
+        dma.append(
+            dict(
+                **key,
+                phase="submit",
+                monotonic_ns=3000,
+                src_core=core,
+                dst_core=0,
+                rows=1,
+                row_bytes=64,
+                task_id=0,
+                block_idx=core - 1,
+                output_slot=1,
+                output_offset=0,
+                notify_bytes=64,
+            )
+        )
+        dma.append(dict(**key, phase="begin", monotonic_ns=3200))
+        dma.append(dict(**key, phase="complete", monotonic_ns=5100, last_write_ns=4000 + core * 200))
+    capture["dma_records"] = dma[::-1]
+    events = generate_wse_trace(capture)["traceEvents"]
+    writes = [e for e in events if e["name"] == "DMA last write"]
+    assert sorted((e["args"]["core_id"], e["args"]["block_idx"], e["ts"]) for e in writes) == [(1, 0, 3.2), (2, 1, 3.4)]
+    assert all(e["args"]["arrival_seq"] == 21 for e in events if e["cat"] == "wse.dma")
+    tips = [e for e in events if e["ph"] == "f" and e["name"] == "Tensor contribution"]
+    assert len(tips) == 2 and all(e["ts"] == 3.9 for e in tips)
+    assert not any(e["cat"] == "wse.tensor" for e in generate_wse_trace(capture, max_level=1)["traceEvents"])
+    dma[2]["last_write_ns"] = 5000
+    with pytest.raises(ValueError, match="write follows its arrival"):
+        generate_wse_trace(capture)
+
+
+def test_store_requires_the_declared_output_and_byte_count():
+    capture = _capture(2)
+    capture["tensor_arrivals"] = [
+        dict(
+            seq=21,
+            core_id=0,
+            counter_id=3,
+            target=128,
+            monotonic_ns=4900,
+            outputs=[dict(task=0, block=0, slot=2, bytes=128)],
+            readers=[dict(task=1, block=0)],
+        )
+    ]
+    store = dict(
+        core_id=0, pe_id=None, task_id=0, block_idx=0, output_slot=2, output_offset=0, bytes=128, monotonic_ns=3400
+    )
+    capture["tstore_records"] = [store]
+    events = generate_wse_trace(capture)["traceEvents"]
+    (point,) = [e for e in events if e["name"] == "TSTORE write"]
+    assert point["args"]["pe_id"] is None and point["args"]["output_slot"] == 2 and point["ts"] == 2.4
+    store["output_offset"] = 8
+    with pytest.raises(ValueError, match="exceeds its output"):
+        generate_wse_trace(capture)
+    store.update(output_offset=0, bytes=64)
+    with pytest.raises(ValueError, match="incomplete WSE Tensor"):
+        generate_wse_trace(capture)
+    store["output_slot"] = 3
+    with pytest.raises(ValueError, match="unknown WSE Tensor"):
+        generate_wse_trace(capture)

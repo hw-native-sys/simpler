@@ -10,6 +10,7 @@
  */
 #pragma once
 #include "dma_engine.h"
+#include <utility>
 #include <mutex>
 #include <ostream>
 #include <vector>
@@ -20,12 +21,18 @@ public:
     uint64_t sync_base{};
     uint32_t gm_domain_id{};
     bool swimlane{};
+    OutputTracePort output_port(uint32_t cores);
     void observe(const DmaTraceEntry &entry) noexcept;
     bool write(std::ostream &out) const;
 
 private:
     mutable std::mutex mutex_;
     std::vector<DmaTraceEntry> records_;
+    struct OutputLane {
+        std::vector<std::pair<uint64_t, OutputWrite>> writes;
+        bool failed{};
+    };
+    std::vector<OutputLane> lanes_;
     bool failed_{};
 };
 }  // namespace wse

@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include "common/hardware_spec.h"
+#include "wse/dma_types.h"
 
 enum class WseSyncRole : uint32_t { COMPLETION = 0, PREDECESSOR = 1 };
 enum class WseSyncOperation : uint32_t { LOAD, STORE, ADD };
@@ -39,6 +40,7 @@ struct WseCalendarBinding {
     void (*observe)(void *, const WseEvent &) noexcept {};
     // Optional Host-only capture, indexed by the validated calendar row.
     uint32_t *ready_checks{};
+    wse::OutputTracePort output_trace{};
     bool defer_leaves{};  // No event consumer needs the exact exit time.
 };
 

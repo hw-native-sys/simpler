@@ -93,6 +93,7 @@ struct LocalContext {
     // Synchronous final stores signal the same receiver as DMA, without a ticket.
     void *notify_context{};
     void (*store_complete)(void *, uint32_t core, uint64_t counter, uint32_t bytes){};
+    wse::OutputTracePort output_trace{};
 };
 
 static __aicore__ inline int32_t get_core_id(__gm__ int64_t *args) {

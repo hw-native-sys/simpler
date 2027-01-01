@@ -199,7 +199,8 @@ enum class WseEventKind : uint32_t {
     WORKER_RETURN,
     CORE_WAIT,
     CORE_WALL,
-    CORE_STARTUP
+    CORE_STARTUP,
+    TENSOR_READY  // Receiver Core, counter ID in block, cumulative byte threshold in value.
 };
 struct WseEvent {
     uint64_t sequence;

@@ -38,7 +38,7 @@ def _native_trace(capture):
     pes = 4
     lanes = {core: 5 + cores * pes + core for core, _ in dma}
     executor_cores = {s["core_id"] for s in scopes if s["pe_id"] is None}
-    events = _physical_tracks({1}, cores, pes, lanes, {1: executor_cores})
+    events = _physical_tracks({1}, cores, pes, lanes, {1: executor_cores}, tensor_lanes={})
     events[0]["args"]["name"] = "WSE observations"
     earliest = [s["begin_ns"] for s in scopes]
     earliest.extend(r["monotonic_ns"] for r in capture["accesses"] if r["actor"] != "pe")

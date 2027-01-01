@@ -26,6 +26,22 @@ inline const DmaPort &dma_port(const int64_t *args) {
 }
 
 namespace detail {
+inline uintptr_t output_slot(const int64_t *args, const Tensor &output) {
+    return (reinterpret_cast<uintptr_t>(&output) - static_cast<uintptr_t>(args[0])) / sizeof(Tensor);
+}
+
+inline void
+trace_output(const int64_t *args, const Tensor &output, uint32_t offset, uint32_t bytes, uint64_t request_id) {
+    const auto &ctx = *reinterpret_cast<const LocalContext *>(args[SPMD_LOCAL_CONTEXT_INDEX]);
+    const auto &trace = ctx.output_trace;
+    if (trace.record)
+        trace.record(
+            trace.context, {static_cast<uint32_t>(ctx.task_ref), static_cast<uint32_t>(ctx.block_idx),
+                            static_cast<uint32_t>(output_slot(args, output)), static_cast<uint32_t>(ctx.core_id),
+                            get_pe_id(), offset, bytes, request_id}
+        );
+}
+
 inline bool dma_has_tickets(const int64_t *args) {
     const auto &port = dma_port(args);
     return port.has_tickets(port.engine, get_pe_id());
@@ -46,7 +62,7 @@ inline void write_output(const int64_t *args, const Tensor &output, uint64_t byt
     // The executor packs this Block's Tensor arguments contiguously. Match
     // the descriptor itself, never a data address that another view may alias.
     const auto address = reinterpret_cast<uintptr_t>(&output);
-    const auto slot = (address - static_cast<uintptr_t>(args[0])) / sizeof(Tensor);
+    const auto slot = output_slot(args, output);
     if (!local || slot >= 32 || !(local->output_mask & (uint32_t{1} << slot)) ||
         static_cast<uintptr_t>(args[slot]) != address)
         throw std::invalid_argument("WSE output write requires an original output argument");
@@ -90,6 +106,7 @@ inline DmaEvent dma_with_notify_async(
     DmaEvent event{};
     detail::write_output(args, output, bytes, dst_offset, [&](uint64_t dst, uint64_t counter) {
         event = dma_copy_async(args, {dst, src, 1, bytes, 0, 0, counter});
+        if (counter) detail::trace_output(args, output, dst_offset, bytes, event.id);
     });
     return event;
 }

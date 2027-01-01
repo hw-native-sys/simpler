@@ -10,6 +10,7 @@
 
 import json
 import os
+import sys
 from contextlib import ExitStack
 from functools import cache
 from pathlib import Path
@@ -21,8 +22,16 @@ from simpler.task_interface import DataType, RunPreparationRefused, TaskArgs, Te
 
 from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.runtime_builder import RuntimeBuilder
+from simpler_setup.tools.wse.swimlane import generate_wse_trace
 from tests.st.wse.build_profile import build_profile
-from tests.st.wse.host_build_graph.scene_helpers import build_callable, byte_args, capture_config
+from tests.st.wse.host_build_graph.scene_helpers import (
+    build_callable,
+    byte_args,
+    capture_config,
+    dma_scene_args,
+    dma_worker,
+    run_with_dma_gate,
+)
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -44,7 +53,60 @@ def _program(platform, capacity=4096):
     )
 
 
+def _check_tensor_flows(path):
+    calendar = json.loads((path / "calendar.json").read_text())
+    capture = json.loads((path / "chip_swimlane_records.json").read_text())
+    expected = {}
+    for rows in calendar["cores"]:
+        for row in rows:
+            for wait in row.get("tensor_waits", []):
+                key = (wait["core"], wait["counter_id"], wait["target"])
+                producers, readers = expected.setdefault(key, (set(), set()))
+                producers.add((wait["task"], wait["block"], wait["slot"], wait["bytes"]))
+                readers.add((row["task"], row["block"]))
+
+    trace = generate_wse_trace(capture)["traceEvents"]
+    starts = {e["id"]: e["args"]["seq"] for e in trace if e["name"] == "Tensor dependency" and e["ph"] == "s"}
+    ends = {e["id"]: e["args"]["seq"] for e in trace if e["name"] == "Tensor dependency" and e["ph"] == "f"}
+    arrivals = {e["args"]["seq"]: e["args"] for e in trace if e["name"] == "Tensor ready"}
+    assert starts.keys() == ends.keys()
+    links = {e["id"]: e for e in trace if e["name"] == "Tensor contribution" and e["ph"] == "s"}
+    tips = {e["id"]: e for e in trace if e["name"] == "Tensor contribution" and e["ph"] == "f"}
+    assert links.keys() == tips.keys() and not starts.keys() & links.keys()
+    for link, event in links.items():
+        write = event["args"]
+        target = arrivals[tips[link]["args"]["seq"]]
+        assert event["ts"] <= tips[link]["ts"]
+        assert (write["dst_core"], write["counter_id"], write["target"], write["arrival_seq"]) == (
+            target["core_id"],
+            target["counter_id"],
+            target["target"],
+            target["seq"],
+        )
+        assert (write["task"], write["block_idx"], write["output_slot"]) in {
+            (p["task"], p["block"], p["slot"]) for p in target["outputs"]
+        }
+    assert not any(e["name"].startswith("Tensor ") for e in generate_wse_trace(capture, max_level=1)["traceEvents"])
+    edges = []
+    for seq, event in arrivals.items():
+        key = (event["core_id"], event["counter_id"], event["target"])
+        if key not in expected:
+            # An output without readers still publishes, but has no outgoing flow.
+            assert seq not in starts.values()
+            continue
+        producers, readers = expected.pop(key)
+        assert {(p["task"], p["block"], p["slot"], p["bytes"]) for p in event["outputs"]} == producers
+        for row in capture["pe_records"]:
+            if (row["task_id"], row.get("block_idx")) in readers and row["kind"] == (
+                "INPUTS_READY" if capture["tasks"][row["task_id"]]["sync_start"] else "READY"
+            ):
+                edges.append((seq, row["seq"]))
+    assert not expected
+    assert sorted((start, ends[i]) for i, start in starts.items()) == sorted(edges)
+
+
 def _check_trace(path, mode):
+    _check_tensor_flows(path)
     driven = mode != 0
     mixed = mode == 8
     cal = json.loads((path / "calendar.json").read_text())
@@ -61,6 +123,11 @@ def _check_trace(path, mode):
     assert pool["counter_values"] == [1024] * counters
     capture = json.loads((path / "chip_swimlane_records.json").read_text())
     sends = [r for r in capture["dma_records"] if r["phase"] == "submit"]
+    if mode in (15, 16):
+        (dma,) = sends
+        assert (dma["task_id"], dma["block_idx"], dma["output_slot"], dma["output_offset"]) == (0, 0, 1, 0)
+        stores = capture["tstore_records"]
+        assert [(r["output_slot"], r["output_offset"], r["bytes"]) for r in stores] == [(1, 640, 384), (2, 0, 1024)]
     assert len(sends) == {0: 2, 15: 1, 16: 1}.get(mode, 3)
     _, *events = map(json.loads, (path / "wse_events.jsonl").read_text().splitlines())
     begin = {e["task"]: e["seq"] for e in events if e["kind"] == 16}
@@ -131,8 +198,9 @@ def test_tensor_notify(tmp_path, st_platform, st_device_ids):
         worker.unregister(handle)
 
 
-def test_joint_delivery(tmp_path, st_platform, st_device_ids):
-    """Two PEs write both views. The pool fits the payload and exactly one counter."""
+@pytest.mark.parametrize("mode", [11, 25], ids=["multi-pe-dma", "tstore-only"])
+def test_joint_delivery(tmp_path, st_platform, st_device_ids, mode):
+    """Both views share a threshold. The pool fits exactly one counter."""
     with Worker(WorkerSpec(2, device_id=st_device_ids[0]), platform=st_platform, runtime="host_build_graph") as worker:
         worker.init()
         handle = worker.register(_program(st_platform, capacity=2052))
@@ -140,13 +208,26 @@ def test_joint_delivery(tmp_path, st_platform, st_device_ids):
         buffers = [memory.alloc_local([core], shape=(1024,), dtype=DataType.UINT8)[0] for core in (6, 2, 2, 2)]
         data = bytearray(i % 251 for i in range(1024))
         worker.copy_to(buffers[0], data)
-        worker.submit(handle, byte_args(buffers, 11, 0, 0), capture_config(tmp_path)).wait(timeout=30)
+        worker.submit(handle, byte_args(buffers, mode, 0, 0), capture_config(tmp_path)).wait(timeout=30)
         actual = bytearray(1024)
         worker.copy_from(actual, buffers[1])
         assert actual == data
         memory.free_local(buffers)
     (pool,) = json.loads((tmp_path / "wse_sram.json").read_text())["hbg_pools"]
     assert pool["counter_values"] == [2048]
+    _check_tensor_flows(tmp_path)
+    capture = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+    if mode == 25:
+        assert not capture.get("dma_records")
+        assert [(s["output_slot"], s["bytes"]) for s in capture["tstore_records"]] == [(1, 1024), (2, 1024)]
+    else:
+        sends = [s for s in capture["dma_records"] if s["phase"] == "submit"]
+        assert sorted((r["output_slot"], r["pe_id"], r["output_offset"]) for r in sends) == [
+            (1, 0, 0),
+            (1, 1, 512),
+            (2, 0, 0),
+            (2, 1, 512),
+        ]
     (row,) = json.loads((tmp_path / "calendar.json").read_text())["cores"][2]
     assert row["ready_checks"] == 1
     assert [(x["slot"], x["bytes"], x["target"]) for x in row["tensor_waits"]] == [(1, 1024, 2048), (2, 1024, 2048)]
@@ -287,6 +368,7 @@ def test_block_tensor_notify(tmp_path, st_platform, st_device_ids, mode, expecte
         worker.unregister(handle)
 
     _check_block_calendar(tmp_path, mode, other_core, expected_waits, ticks)
+    _check_tensor_flows(tmp_path)
 
 
 def _check_block_calendar(tmp_path, mode, other_core, expected_waits, ticks):
@@ -464,3 +546,36 @@ def test_reject_invalid_notify(tmp_path, st_platform, st_device_ids, capfd, mode
             assert not (tmp_path / "wse_events.jsonl").exists()
         else:
             assert reason in capfd.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The DMA gate uses Linux LD_PRELOAD")
+def test_readers_release_full_dma_queue(tmp_path, st_platform, st_device_ids, pytestconfig):
+    """X readers finish while both DMA tickets for Y are held by the same producer."""
+    run_with_dma_gate(__spec__.name, pytestconfig.rootpath, tmp_path, st_platform, st_device_ids[0])
+    _check_tensor_flows(tmp_path)
+    capture = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+    sends = [r for r in capture["dma_records"] if r["phase"] == "submit"]
+    assert {r["slot"] for r in sends} == {0, 1}
+    x, y = capture["tensor_arrivals"]
+    assert [r["outputs"][0]["slot"] for r in (x, y)] == [1, 2]
+    assert max(r["monotonic_ns"] for r in sends) <= x["monotonic_ns"]
+    finished = {r["task_id"]: r["seq"] for r in capture["pe_records"] if r["kind"] == "TASK_DONE"}
+    ready = {r["task_id"]: r["seq"] for r in capture["pe_records"] if r["kind"] == "READY"}
+    assert max(finished[1], finished[2]) < y["seq"] < ready[4]
+    assert finished[0] < ready[4]
+
+
+if __name__ == "__main__":
+    platform, device, root, *_ = dma_scene_args()
+    with dma_worker(platform, device) as (worker, release):
+        memory = worker.device_memory()
+        buffers = [memory.alloc_local([c], shape=(1024,), dtype=DataType.UINT8)[0] for c in (6, 2, 2, 2)]
+        data = bytearray(i % 251 for i in range(1024))
+        worker.copy_to(buffers[0], data)
+        handle = worker.register(_program(platform))
+        worker.submit(handle, byte_args(buffers, 24, 0, release), capture_config(root)).wait(timeout=30)
+        for output, expected in zip(buffers[1:], (data, data[512:], data)):
+            actual = bytearray(len(expected))
+            worker.copy_from(actual, output)
+            assert actual == expected
+        memory.free_local(buffers)

@@ -17,6 +17,9 @@
 #include <cstdlib>
 #include <string_view>
 #include <fstream>
+#include <map>
+#include <tuple>
+#include <ctime>
 #include <unistd.h>
 
 namespace wse {
@@ -66,6 +69,55 @@ const char *record_kind(WseEventKind kind) {
     }
 }
 
+// A counter can serve several outputs and later rounds on the same Core.
+// Expand the logical waits even when row order elides a physical check.
+void write_tensor_arrivals(
+    std::ostream &out, const WseGraphDescriptor &d, const std::vector<const WseEvent *> &events
+) {
+    if (!d.notify_count) return;
+    const auto *base = reinterpret_cast<const std::byte *>(&d);
+    const auto *outputs = reinterpret_cast<const WseTensorNotify *>(base + d.notify_offset);
+    const auto *waits = reinterpret_cast<const WseTensorWait *>(base + d.tensor_waits_offset);
+    const auto *rows = reinterpret_cast<const CalendarRow *>(base + d.calendar_rows_offset);
+    struct Delivery {
+        std::vector<const WseTensorNotify *> sources;
+        std::vector<const CalendarRow *> readers;
+    };
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, Delivery> deliveries;
+    std::vector<Delivery *> by_output(d.notify_count);
+    for (uint64_t i = 0; i < d.notify_count; ++i) {
+        const auto &n = outputs[i];
+        auto &delivery = deliveries[{n.counter.core, n.counter.id, outputs[n.leader].target}];
+        delivery.sources.push_back(&n);
+        by_output[i] = &delivery;
+    }
+    for (uint32_t i = 0; i < d.calendar_row_count; ++i) {
+        WseTensorWait::for_row(waits, d.tensor_wait_count, rows[i], [&](uint32_t index) {
+            auto &readers = by_output[index]->readers;
+            if (readers.empty() || readers.back() != &rows[i]) readers.push_back(&rows[i]);
+        });
+    }
+    out << ",\"tensor_arrivals\":[";
+    bool first = true;
+    for (const auto *e : events) {
+        if (e->kind != WseEventKind::TENSOR_READY) continue;
+        const auto &delivery = deliveries.at({e->core, e->block, static_cast<uint32_t>(e->value)});
+        out << (first ? "" : ",") << "{\"seq\":" << e->sequence << ",\"monotonic_ns\":" << e->monotonic_ns
+            << ",\"core_id\":" << e->core << ",\"counter_id\":" << e->block << ",\"target\":" << e->value
+            << ",\"outputs\":[";
+        first = false;
+        for (const auto *n : delivery.sources)
+            out << (n == delivery.sources.front() ? "" : ",") << "{\"task\":" << n->producer
+                << ",\"block\":" << n->block << ",\"slot\":" << n->slot << ",\"bytes\":" << n->bytes << "}";
+        out << "],\"readers\":[";
+        for (const auto *row : delivery.readers)
+            out << (row == delivery.readers.front() ? "" : ",") << "{\"task\":" << row->task
+                << ",\"block\":" << row->block << "}";
+        out << "]}";
+    }
+    out << "]";
+}
+
 void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
     const auto *base = reinterpret_cast<const std::byte *>(&descriptor);
@@ -95,6 +147,26 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_dma(
                  : "memory");
 }
 
+OutputTracePort DmaTrace::output_port(uint32_t cores) {
+    // One writer per physical PE plus the single-thread executor (pe = -1).
+    // The receiver never takes a capture lock to publish a TSTORE.
+    lanes_.resize(cores * (PE_PER_CORE + 1));
+    return {this, [](void *state, const OutputWrite &write) noexcept {
+                auto &trace = *static_cast<DmaTrace *>(state);
+                auto &lane = trace.lanes_[write.core * (PE_PER_CORE + 1) + (write.pe + 1)];
+                timespec now{};
+                if (!write.request_id && clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+                    lane.failed = true;
+                    return;
+                }
+                try {
+                    lane.writes.emplace_back(uint64_t(now.tv_sec) * 1000000000 + now.tv_nsec, write);
+                } catch (const std::exception &) {
+                    lane.failed = true;
+                }
+            }};
+}
+
 void DmaTrace::observe(const DmaTraceEntry &e) noexcept {
     const auto &t = e.transfer;
     if (e.phase == DmaPhase::Complete)
@@ -114,7 +186,30 @@ void DmaTrace::observe(const DmaTraceEntry &e) noexcept {
 bool DmaTrace::write(std::ostream &out) const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (failed_) return false;
-    if (records_.empty()) return true;
+    const auto output = [&](const OutputWrite &write) {
+        out << ",\"task_id\":" << write.task << ",\"block_idx\":" << write.block << ",\"output_slot\":" << write.slot
+            << ",\"output_offset\":" << write.offset;
+    };
+    // Completion can precede the return from submit. Join only after drain.
+    std::map<std::pair<uint32_t, uint64_t>, const OutputWrite *> submissions;
+    bool has_store = false;
+    for (const auto &lane : lanes_) {
+        if (lane.failed) return false;
+        for (const auto &[timestamp, write] : lane.writes) {
+            if (write.request_id) {
+                if (!submissions.emplace(std::make_pair(write.core, write.request_id), &write).second) return false;
+                continue;
+            }
+            out << (has_store ? "," : ",\"tstore_records\":[") << "{\"monotonic_ns\":" << timestamp
+                << ",\"core_id\":" << write.core << ",\"pe_id\":" << (write.pe < 0 ? "null" : std::to_string(write.pe))
+                << ",\"bytes\":" << write.bytes;
+            output(write);
+            out << "}";
+            has_store = true;
+        }
+    }
+    if (has_store) out << ']';
+    if (records_.empty()) return submissions.empty();
     out << ",\"dma_records\":[";
     bool first = true;
     for (const auto &e : records_) {
@@ -124,6 +219,13 @@ bool DmaTrace::write(std::ostream &out) const {
         if (e.last_write_ns) out << ",\"last_write_ns\":" << e.last_write_ns;
         if (e.phase == DmaPhase::Submit) {
             const auto &t = e.transfer;
+            const auto found = submissions.find({e.core, e.event.id});
+            if (found != submissions.end()) {
+                const auto &write = *found->second;
+                if (write.pe != static_cast<int32_t>(e.pe) || write.bytes != t.rows * t.row_bytes) return false;
+                output(write);
+                submissions.erase(found);
+            }
             out << ",\"slot\":" << e.event.slot << ",\"completion_sync_offset\":" << e.completion_address - sync_base;
             if (e.src_core == GLOBAL_MEMORY) out << ",\"src_gm_domain_id\":" << gm_domain_id;
             else out << ",\"src_core\":" << e.src_core << ",\"src_device_id\":" << e.src_device;
@@ -141,7 +243,7 @@ bool DmaTrace::write(std::ostream &out) const {
         first = false;
     }
     out << ']';
-    return static_cast<bool>(out);
+    return submissions.empty() && static_cast<bool>(out);
 }
 
 // Events are merged by sequence after all threads join. For a multi-thread dispatch the
@@ -239,6 +341,7 @@ bool write_swimlane_records(
     out << ']';
     if (level >= 2) {
         write_core_timing(out, cores, events);
+        write_tensor_arrivals(out, descriptor, events);
         out << ",\"calendar_sync\":[";
         bool first_record = true;
         const uint32_t workers = cores * WSE_PE_PER_CORE;

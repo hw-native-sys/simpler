@@ -247,7 +247,8 @@ struct WseRun {
     uint64_t ready_conditions = 0;
     bool configured = false, go = false, stop = false;
     std::atomic<bool> failed{false};
-    std::vector<WseEvent> host_events;
+    // Events without an owning worker. Arrival callbacks append under the Run lock.
+    std::vector<WseEvent> shared_events;
     mutable std::mutex mutex;
     std::condition_variable changed, finished;
     std::atomic<uint64_t> sequence{0};
@@ -258,6 +259,7 @@ struct WseRun {
     wse::GroupPort groups{};
     wse::SaPort sa{};
     wse::BarrierTracePort trace{};
+    wse::OutputTracePort output_trace{};
     void barrier_event(
         wse::BarrierKind kind, wse::BarrierEventPhase phase, uint32_t worker, uint64_t task, uint32_t block,
         uint64_t epoch, uint32_t rank, uint32_t count
@@ -468,6 +470,10 @@ struct WseRun {
         if (target <= previous) return;
         const auto *word = reinterpret_cast<const uint32_t *>(home.counter_base) + id;
         if (__atomic_load_n(word, __ATOMIC_ACQUIRE) < target) return;
+        if (swimlane_level >= 2)
+            shared_events.push_back(
+                {sequence++, UINT64_MAX, target, core, UINT32_MAX, id, WseEventKind::TENSOR_READY, event_time_ns(2)}
+            );
         --home.pending_arrivals;
         ++ready_conditions;
         __atomic_store_n(&slot.ready, target, __ATOMIC_RELEASE);
@@ -571,6 +577,7 @@ struct WseRun {
                 wse::detail::add_counter_bytes(reinterpret_cast<uint32_t *>(counter), bytes);
                 wse_notify_visible(static_cast<WseRun *>(state), receiver, counter);
             };
+            context.output_trace = output_trace;
             context.output_counters =
                 reinterpret_cast<const uint64_t *>(core_base + work.parameters_offset) + work.scalar_count;
         }
@@ -609,6 +616,7 @@ struct WseRun {
         dispatch.reserve(cores);
         observer_context = binding.observer_context;
         observe_event = binding.observe;
+        output_trace = binding.output_trace;
         for (uint32_t core = 0; core < cores; ++core)
             dispatch.push_back(std::make_unique<CoreDispatch>());
         if (sa_port) {
@@ -828,7 +836,7 @@ struct WseRun {
             if (owners[ref] == UINT32_MAX) {
                 // No path to a Block: every predecessor in this component has
                 // already settled in descriptor order. There is no PE dispatch.
-                host_events.push_back(
+                shared_events.push_back(
                     {sequence++, ref, ++completed, UINT32_MAX, UINT32_MAX, 0, WseEventKind::TASK_DONE, event_time_ns(2)}
                 );
                 continue;
@@ -1261,7 +1269,7 @@ extern "C" uint64_t wse_completed_tasks(const WseRun *run) {
 extern "C" const WseEvent *wse_run_events(const WseRun *run, uint32_t worker, uint64_t *count) {
     if (!run || !count) return nullptr;
     if (worker != UINT32_MAX && worker >= run->events.size()) return nullptr;
-    const auto &stream = worker == UINT32_MAX ? run->host_events : run->events[worker];
+    const auto &stream = worker == UINT32_MAX ? run->shared_events : run->events[worker];
     *count = stream.size();
     return stream.data();
 }
