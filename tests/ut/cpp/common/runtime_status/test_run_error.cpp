@@ -34,6 +34,16 @@ TEST(RunError, FailedRollbackInvalidatesRetryButPreservesAProgramFailure) {
     EXPECT_EQ(select_prepare_error(false, -4311, 0, -920), -920);
     EXPECT_EQ(select_prepare_error(false, -4311, 0, 0, -921), -4311);
     EXPECT_EQ(select_prepare_error(true, 0, 0, 0, -921), -921);
+
+    // Fatal late reclamation invalidates retry-control and non-local prepare
+    // responses while preserving a genuine local Program primary error.
+    for (int rc : controls) {
+        SCOPED_TRACE(rc);
+        EXPECT_EQ(select_prepare_error(true, rc, 0, 0, 507899), 507899);
+    }
+    EXPECT_EQ(select_prepare_error(true, -4311, 0, 0, 507899), -4311);
+    EXPECT_EQ(select_prepare_error(false, -4311, 0, 0, 507899), 507899);
+    EXPECT_EQ(select_prepare_error(false, 507018, 0, 0, 507899), 507018);
 }
 
 TEST(RunError, OnlyTheCompletionEventCanAuthorizeReplacingAWaitError) {

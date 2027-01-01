@@ -12,10 +12,12 @@
 #include "host/scheduler_notification_address.h"
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <future>
 #include <gtest/gtest.h>
 #include <mutex>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace {
@@ -421,6 +423,647 @@ TEST(SchedulerNotificationCache, CapacityFallbackZeroFillsUnavailableCountersAnd
     counter = {};
     EXPECT_EQ(f.cache.release(), 0);
     EXPECT_EQ(f.counts.released, 1);
+}
+
+TEST(SchedulerNotificationCache, ReleaseStopsOnDeviceResetAndPreservesResetPastOrdinaryError) {
+    constexpr int kResetFaultRc = 507899;
+
+    struct ScriptedPool final : public SchedulerNotificationStorage {
+        explicit ScriptedPool(void *ctx, std::vector<int> *log_out, int rc_in) :
+            SchedulerNotificationStorage(ctx),
+            log(log_out),
+            rc(rc_in) {}
+        size_t capacity() const override { return 1; }
+        SchedulerDoneNotifications prepare(size_t count) override { return {std::vector<uint64_t>(count, 64u), {}}; }
+        int release() override {
+            log->push_back(rc);
+            return rc;
+        }
+        void abandon() noexcept override {}
+        std::vector<int> *log;
+        int rc;
+    };
+
+    // Case 1: ordinary error on slot 0 followed by 507899 on slot 1 must stop
+    // before slot 2 and preserve both first_error (-44) and reset_error (507899).
+    {
+        SchedulerNotificationCache cache;
+        int ctx = 0;
+        std::vector<int> released_rcs;
+        const int rcs[3] = {-44, kResetFaultRc, 0};
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            SchedulerDoneNotifications lease;
+            ASSERT_EQ(
+                cache.acquire(
+                    slot, SchedulerNotificationPurpose::TASK_STATE, &ctx, 1,
+                    [&, slot](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<ScriptedPool>(c, &released_rcs, rcs[slot]);
+                    },
+                    &lease
+                ),
+                0
+            );
+        }
+        simpler::DeviceReleaseOutcome outcome;
+        EXPECT_EQ(cache.release(&outcome), kResetFaultRc);
+        EXPECT_EQ(outcome.first_error, -44);
+        EXPECT_EQ(outcome.reset_error, kResetFaultRc);
+        ASSERT_EQ(released_rcs.size(), 2u);
+        EXPECT_EQ(released_rcs[0], -44);
+        EXPECT_EQ(released_rcs[1], kResetFaultRc);
+        cache.abandon();
+    }
+
+    // Case 2: should_stop stops immediately before releasing remaining pools.
+    {
+        SchedulerNotificationCache cache;
+        int ctx = 0;
+        std::vector<int> released_rcs;
+        for (uint32_t slot = 0; slot < 2; ++slot) {
+            SchedulerDoneNotifications lease;
+            ASSERT_EQ(
+                cache.acquire(
+                    slot, SchedulerNotificationPurpose::TASK_STATE, &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<ScriptedPool>(c, &released_rcs, 0);
+                    },
+                    &lease
+                ),
+                0
+            );
+        }
+        auto stop_after_one = +[](void *p) -> bool {
+            return !static_cast<const std::vector<int> *>(p)->empty();
+        };
+        simpler::DeviceReleaseOutcome outcome;
+        EXPECT_EQ(cache.release(&outcome, stop_after_one, &released_rcs), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(released_rcs.size(), 1u);
+        cache.abandon();
+    }
+}
+
+TEST(SchedulerNotificationCache, AcquirePreservesResetFromReclaimExceptionCleanupAndPrepareWithoutFollowUpRelease) {
+    constexpr int kResetFaultRc = 507899;
+
+    struct CustomPool final : public SchedulerNotificationStorage {
+        CustomPool(
+            void *ctx, std::function<SchedulerDoneNotifications(size_t)> prep, std::function<int()> rel,
+            std::function<SchedulerDoneNotifications(size_t)> prep_ord = {}
+        ) :
+            SchedulerNotificationStorage(ctx),
+            prepare_fn(std::move(prep)),
+            release_fn(std::move(rel)),
+            prepare_ordered_fn(std::move(prep_ord)) {}
+        size_t capacity() const override { return 1; }
+        SchedulerDoneNotifications prepare(size_t count) override { return prepare_fn(count); }
+        SchedulerDoneNotifications prepare_ordered(size_t min) override { return prepare_ordered_fn(min); }
+        int release() override { return release_fn(); }
+        void abandon() noexcept override {}
+        std::function<SchedulerDoneNotifications(size_t)> prepare_fn;
+        std::function<int()> release_fn;
+        std::function<SchedulerDoneNotifications(size_t)> prepare_ordered_fn;
+    };
+
+    // Case 1: quota exhaustion -> reclaim_idle returns 507899 -> suppresses
+    // retire_selected() and surfaces 507899.
+    {
+        SchedulerNotificationCache cache;
+        int ctx = 0;
+        size_t idle_releases = 0;
+        size_t selected_releases = 0;
+        SchedulerDoneNotifications idle_lease;
+        ASSERT_EQ(
+            cache.acquire(
+                0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t n) {
+                            return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                        },
+                        [&]() {
+                            ++idle_releases;
+                            return kResetFaultRc;
+                        }
+                    );
+                },
+                &idle_lease
+            ),
+            0
+        );
+        idle_lease = {};
+        SchedulerDoneNotifications req_lease;
+        EXPECT_EQ(
+            cache.acquire(
+                1, SchedulerNotificationPurpose::CALENDAR_COUNTER, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t) -> SchedulerDoneNotifications {
+                            throw SchedulerNotificationQuotaExceeded("quota");
+                        },
+                        [&]() {
+                            ++selected_releases;
+                            return 0;
+                        }
+                    );
+                },
+                &req_lease
+            ),
+            kResetFaultRc
+        );
+        EXPECT_EQ(idle_releases, 1u);
+        EXPECT_EQ(selected_releases, 0u);
+        // Selected pool was marked retiring on reclaim_idle reset, so a
+        // subsequent acquire() cannot reuse it without first retiring it.
+        SchedulerDoneNotifications second_lease;
+        bool stop_now = true;
+        auto stop_fn = +[](void *p) -> bool {
+            return *static_cast<const bool *>(p);
+        };
+        EXPECT_EQ(
+            cache.acquire(
+                1, SchedulerNotificationPurpose::CALENDAR_COUNTER, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t n) {
+                            return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                        },
+                        []() {
+                            return 0;
+                        }
+                    );
+                },
+                &second_lease, true, stop_fn, &stop_now
+            ),
+            PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        EXPECT_EQ(selected_releases, 0u);
+        cache.abandon();
+    }
+
+    // Case 2: prepare() throws ordinary error and retire_selected() hits
+    // 507899 -> returns 507899 instead of losing it behind the exception.
+    {
+        SchedulerNotificationCache cache;
+        int ctx = 0;
+        SchedulerDoneNotifications lease;
+        EXPECT_EQ(
+            cache.acquire(
+                0, SchedulerNotificationPurpose::TASK_STATE, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t) -> SchedulerDoneNotifications {
+                            throw std::runtime_error("ordinary map error");
+                        },
+                        [&]() {
+                            return kResetFaultRc;
+                        }
+                    );
+                },
+                &lease
+            ),
+            kResetFaultRc
+        );
+        cache.abandon();
+    }
+
+    // Case 3: prepare() / prepare_ordered() throws SchedulerNotificationResetError
+    // -> skips retire_selected() and returns 507899 directly.
+    {
+        SchedulerNotificationCache cache;
+        int ctx = 0;
+        size_t selected_releases = 0;
+        SchedulerDoneNotifications lease;
+        EXPECT_EQ(
+            cache.acquire(
+                0, SchedulerNotificationPurpose::TASK_STATE, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t) -> SchedulerDoneNotifications {
+                            throw SchedulerNotificationResetError(kResetFaultRc);
+                        },
+                        [&]() {
+                            ++selected_releases;
+                            return 0;
+                        }
+                    );
+                },
+                &lease
+            ),
+            kResetFaultRc
+        );
+        EXPECT_EQ(selected_releases, 0u);
+        EXPECT_EQ(
+            cache.acquire_ordered(
+                &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t) -> SchedulerDoneNotifications {
+                            return {};
+                        },
+                        [&]() {
+                            ++selected_releases;
+                            return 0;
+                        },
+                        [](size_t) -> SchedulerDoneNotifications {
+                            throw SchedulerNotificationResetError(kResetFaultRc);
+                        }
+                    );
+                },
+                &lease
+            ),
+            kResetFaultRc
+        );
+        EXPECT_EQ(selected_releases, 0u);
+        cache.abandon();
+    }
+
+    // Case 4: ordinary reclaim_idle error (-44) followed by 507899 during
+    // retire_selected() surfaces 507899 instead of masking it behind -44,
+    // and SchedulerNotificationResetError is nothrow-constructible.
+    static_assert(std::is_nothrow_constructible_v<SchedulerNotificationResetError, int>);
+    {
+        SchedulerNotificationCache cache;
+        int ctx = 0;
+        SchedulerDoneNotifications idle_lease;
+        ASSERT_EQ(
+            cache.acquire(
+                0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t n) {
+                            return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                        },
+                        []() {
+                            return -44;
+                        }
+                    );
+                },
+                &idle_lease
+            ),
+            0
+        );
+        idle_lease = {};
+        SchedulerDoneNotifications req_lease;
+        EXPECT_EQ(
+            cache.acquire(
+                1, SchedulerNotificationPurpose::CALENDAR_COUNTER, &ctx, 1,
+                [&](void *c, SchedulerNotificationPurpose) {
+                    return std::make_shared<CustomPool>(
+                        c,
+                        [](size_t) -> SchedulerDoneNotifications {
+                            throw SchedulerNotificationQuotaExceeded("quota");
+                        },
+                        []() {
+                            return kResetFaultRc;
+                        }
+                    );
+                },
+                &req_lease
+            ),
+            kResetFaultRc
+        );
+        cache.abandon();
+    }
+
+    // Case 5: concurrent poison during acquisition-time cleanup
+    // (bank eviction, reclaim_idle, and acquire_ordered retry) halts after
+    // unmap without issuing subsequent destroys or follow-up pool releases.
+    {
+        struct StopAwarePool final : public SchedulerNotificationStorage {
+            StopAwarePool(
+                void *ctx, bool *stop_flag, size_t *unmaps, size_t *destroys, bool flip_on_unmap,
+                std::function<SchedulerDoneNotifications(size_t)> prep,
+                std::function<SchedulerDoneNotifications(size_t)> prep_ord = {}
+            ) :
+                SchedulerNotificationStorage(ctx),
+                stop_flag_(stop_flag),
+                unmaps_(unmaps),
+                destroys_(destroys),
+                flip_on_unmap_(flip_on_unmap),
+                prep_(std::move(prep)),
+                prep_ord_(std::move(prep_ord)) {}
+            size_t capacity() const override { return 1; }
+            SchedulerDoneNotifications prepare(size_t count) override { return prep_(count); }
+            SchedulerDoneNotifications prepare_ordered(size_t min) override { return prep_ord_(min); }
+            int release() override { return release_with_outcome(nullptr, nullptr, nullptr); }
+            int release_with_outcome(
+                simpler::DeviceReleaseOutcome *, bool (*should_stop)(void *), void *stop_ctx
+            ) override {
+                if (should_stop != nullptr && should_stop(stop_ctx)) return PTO_RUNTIME_ERR_INVALID_STATE;
+                ++(*unmaps_);
+                if (flip_on_unmap_) *stop_flag_ = true;
+                if (should_stop != nullptr && should_stop(stop_ctx)) return PTO_RUNTIME_ERR_INVALID_STATE;
+                ++(*destroys_);
+                return 0;
+            }
+            void abandon() noexcept override {}
+            bool *stop_flag_;
+            size_t *unmaps_;
+            size_t *destroys_;
+            bool flip_on_unmap_;
+            std::function<SchedulerDoneNotifications(size_t)> prep_;
+            std::function<SchedulerDoneNotifications(size_t)> prep_ord_;
+        };
+
+        auto is_stopped = +[](void *p) -> bool {
+            return *static_cast<const bool *>(p);
+        };
+
+        // 5a: bank eviction in acquire()
+        {
+            SchedulerNotificationCache cache;
+            int ctx = 0;
+            bool stopped = false;
+            size_t unmaps = 0;
+            size_t destroys = 0;
+            auto make_ok = [&](void *c, SchedulerNotificationPurpose) {
+                return std::make_shared<StopAwarePool>(
+                    c, &stopped, &unmaps, &destroys, /*flip_on_unmap=*/true, [](size_t n) {
+                        return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                    }
+                );
+            };
+            SchedulerDoneNotifications l0, l1, l2;
+            ASSERT_EQ(cache.acquire(0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1, make_ok, &l0), 0);
+            ASSERT_EQ(cache.acquire(0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1, make_ok, &l1), 0);
+            ASSERT_EQ(cache.acquire(0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1, make_ok, &l2), 0);
+            l0 = {};
+            l1 = {};
+            l2 = {};
+            SchedulerDoneNotifications next;
+            EXPECT_EQ(
+                cache.acquire(
+                    0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1, make_ok, &next, true, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_EQ(unmaps, 1u);
+            EXPECT_EQ(destroys, 0u);
+            cache.abandon();
+        }
+
+        // 5b: reclaim_idle() during quota exhaustion in acquire()
+        {
+            SchedulerNotificationCache cache;
+            int ctx = 0;
+            bool stopped = false;
+            size_t idle_unmaps = 0;
+            size_t idle_destroys = 0;
+            size_t selected_unmaps = 0;
+            size_t selected_destroys = 0;
+            SchedulerDoneNotifications idle0, idle1;
+            ASSERT_EQ(
+                cache.acquire(
+                    0, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<StopAwarePool>(
+                            c, &stopped, &idle_unmaps, &idle_destroys, true, [](size_t n) {
+                                return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                            }
+                        );
+                    },
+                    &idle0
+                ),
+                0
+            );
+            ASSERT_EQ(
+                cache.acquire(
+                    1, SchedulerNotificationPurpose::CLAIM_SUPPLY, &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<StopAwarePool>(
+                            c, &stopped, &idle_unmaps, &idle_destroys, true, [](size_t n) {
+                                return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                            }
+                        );
+                    },
+                    &idle1
+                ),
+                0
+            );
+            idle0 = {};
+            idle1 = {};
+            SchedulerDoneNotifications req;
+            EXPECT_EQ(
+                cache.acquire(
+                    2, SchedulerNotificationPurpose::CALENDAR_COUNTER, &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<StopAwarePool>(
+                            c, &stopped, &selected_unmaps, &selected_destroys, false,
+                            [](size_t) -> SchedulerDoneNotifications {
+                                throw SchedulerNotificationQuotaExceeded("quota");
+                            }
+                        );
+                    },
+                    &req, true, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_EQ(idle_unmaps, 1u);
+            EXPECT_EQ(idle_destroys, 0u);
+            EXPECT_EQ(selected_unmaps, 0u);
+            EXPECT_EQ(selected_destroys, 0u);
+            cache.abandon();
+        }
+
+        // 5c: acquire_ordered() retiring-pool retry
+        {
+            SchedulerNotificationCache cache;
+            int ctx = 0;
+            bool stopped = false;
+            size_t unmaps = 0;
+            size_t destroys = 0;
+            size_t create_calls = 0;
+            SchedulerDoneNotifications ord;
+            EXPECT_THROW(
+                (void)cache.acquire_ordered(
+                    &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        ++create_calls;
+                        return std::make_shared<StopAwarePool>(
+                            c, &stopped, &unmaps, &destroys, true,
+                            [](size_t n) {
+                                return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                            },
+                            [](size_t) -> SchedulerDoneNotifications {
+                                throw std::runtime_error("ordered fail");
+                            }
+                        );
+                    },
+                    &ord, is_stopped, &stopped
+                ),
+                std::runtime_error
+            );
+            EXPECT_EQ(create_calls, 1u);
+            EXPECT_EQ(
+                cache.acquire_ordered(
+                    &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        ++create_calls;
+                        return std::make_shared<StopAwarePool>(
+                            c, &stopped, &unmaps, &destroys, false,
+                            [](size_t n) {
+                                return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                            },
+                            [](size_t n) {
+                                return SchedulerDoneNotifications{std::vector<uint64_t>(n, 64u), {}};
+                            }
+                        );
+                    },
+                    &ord, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_EQ(unmaps, 1u);
+            EXPECT_EQ(destroys, 0u);
+            EXPECT_EQ(create_calls, 1u);
+            cache.abandon();
+        }
+
+        // 5d: concurrent poison between prepare_with_stop / prepare_ordered_with_stop
+        // operations halts immediately and marks the pool retiring without issuing
+        // follow-up SDK cleanup.
+        {
+            struct MidPreparePool final : public SchedulerNotificationStorage {
+                MidPreparePool(void *ctx, bool *stop_flag, size_t *steps, size_t *releases) :
+                    SchedulerNotificationStorage(ctx),
+                    stop_flag_(stop_flag),
+                    steps_(steps),
+                    releases_(releases) {}
+                size_t capacity() const override { return 0; }
+                SchedulerDoneNotifications prepare(size_t) override { return {}; }
+                SchedulerDoneNotifications
+                prepare_with_stop(size_t, bool (*should_stop)(void *), void *stop_ctx, bool *stopped_out) override {
+                    ++(*steps_);
+                    *stop_flag_ = true;
+                    if (should_stop != nullptr && should_stop(stop_ctx)) {
+                        retiring = true;
+                        if (stopped_out != nullptr) *stopped_out = true;
+                        return {};
+                    }
+                    ++(*steps_);
+                    return {std::vector<uint64_t>{64u}, {}};
+                }
+                SchedulerDoneNotifications prepare_ordered_with_stop(
+                    size_t, bool (*should_stop)(void *), void *stop_ctx, bool *stopped_out
+                ) override {
+                    return prepare_with_stop(1, should_stop, stop_ctx, stopped_out);
+                }
+                int release() override {
+                    ++(*releases_);
+                    return 0;
+                }
+                void abandon() noexcept override {}
+                bool *stop_flag_;
+                size_t *steps_;
+                size_t *releases_;
+            };
+            SchedulerNotificationCache cache;
+            int ctx = 0;
+            bool stopped = false;
+            size_t steps = 0;
+            size_t releases = 0;
+            SchedulerDoneNotifications lease;
+            EXPECT_EQ(
+                cache.acquire(
+                    0, SchedulerNotificationPurpose::CALENDAR_COUNTER, &ctx, 2,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<MidPreparePool>(c, &stopped, &steps, &releases);
+                    },
+                    &lease, true, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_EQ(steps, 1u);
+            EXPECT_EQ(releases, 0u);
+
+            stopped = false;
+            steps = 0;
+            EXPECT_EQ(
+                cache.acquire_ordered(
+                    &ctx, 2,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<MidPreparePool>(c, &stopped, &steps, &releases);
+                    },
+                    &lease, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_EQ(steps, 1u);
+            EXPECT_EQ(releases, 0u);
+            cache.abandon();
+        }
+
+        // 5e: concurrent poison observed during the final mapping step before
+        // prepare_with_stop / prepare_ordered_with_stop returns prevents the
+        // cache from publishing the lease and marks the pool retiring.
+        {
+            struct PostMapStopPool final : public SchedulerNotificationStorage {
+                PostMapStopPool(void *ctx, bool *stop_flag, size_t *releases) :
+                    SchedulerNotificationStorage(ctx),
+                    stop_flag_(stop_flag),
+                    releases_(releases) {}
+                size_t capacity() const override { return 1; }
+                SchedulerDoneNotifications prepare(size_t) override { return {}; }
+                SchedulerDoneNotifications prepare_with_stop(size_t, bool (*)(void *), void *, bool *) override {
+                    *stop_flag_ = true;
+                    return {std::vector<uint64_t>{64u}, {}};
+                }
+                SchedulerDoneNotifications
+                prepare_ordered_with_stop(size_t, bool (*)(void *), void *, bool *) override {
+                    *stop_flag_ = true;
+                    return {std::vector<uint64_t>{64u}, {}};
+                }
+                int release() override {
+                    ++(*releases_);
+                    return 0;
+                }
+                void abandon() noexcept override {}
+                bool *stop_flag_;
+                size_t *releases_;
+            };
+            SchedulerNotificationCache cache;
+            int ctx = 0;
+            bool stopped = false;
+            size_t releases = 0;
+            SchedulerDoneNotifications lease;
+            EXPECT_EQ(
+                cache.acquire(
+                    0, SchedulerNotificationPurpose::CALENDAR_COUNTER, &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<PostMapStopPool>(c, &stopped, &releases);
+                    },
+                    &lease, true, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_TRUE(lease.addresses().empty());
+            EXPECT_EQ(lease.owner, nullptr);
+            EXPECT_EQ(releases, 0u);
+
+            stopped = false;
+            EXPECT_EQ(
+                cache.acquire_ordered(
+                    &ctx, 1,
+                    [&](void *c, SchedulerNotificationPurpose) {
+                        return std::make_shared<PostMapStopPool>(c, &stopped, &releases);
+                    },
+                    &lease, is_stopped, &stopped
+                ),
+                PTO_RUNTIME_ERR_INVALID_STATE
+            );
+            EXPECT_TRUE(lease.addresses().empty());
+            EXPECT_EQ(lease.owner, nullptr);
+            EXPECT_EQ(releases, 0u);
+            cache.abandon();
+        }
+    }
 }
 }  // namespace
 

@@ -30,6 +30,7 @@
 
 #include "common/host_api.h"
 #include "runtime_status/error_codes.h"
+#include "utils/device_reset_error.h"
 #include "common/host_phase_kind.h"
 #include "common/strace.h"
 #include "common/unified_log.h"
@@ -929,6 +930,7 @@ inline int publish_calendar_state(
             const int rc = bytes <= sizeof(CalendarSampleHeader) || bytes > UINT32_MAX ?
                                PTO_RUNTIME_ERR_INVALID_ARGUMENT :
                                api->reserve_calendar_sample(bytes, &sample_device, sample_owner);
+            if (simpler_error_requires_device_reset(rc)) return rc;
             if (rc != 0 || !sample_owner ||
                 !calendar_sample_region(reinterpret_cast<uint64_t>(sample_device), static_cast<uint32_t>(bytes))) {
                 LOG_WARN("A5 calendar: skipping sample, could not reserve %" PRIu64 " bytes (rc=%d)", bytes, rc);
@@ -1044,22 +1046,26 @@ inline int publish_calendar_state(
     allocation_size += upload.graph_argument_bytes;
     void *device_state = nullptr;
     void *host_base = nullptr;
-    if (api->acquire_scheduler_state_storage(allocation_size, alignof(PercounterControl), &device_state, &host_base) !=
-            0 ||
-        device_state == nullptr || host_base == nullptr) {
+    const int storage_rc =
+        api->acquire_scheduler_state_storage(allocation_size, alignof(PercounterControl), &device_state, &host_base);
+    if (simpler_error_requires_device_reset(storage_rc)) return storage_rc;
+    if (storage_rc != 0 || device_state == nullptr || host_base == nullptr) {
         LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", allocation_size);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
     void *device_profiling = nullptr;
     void *host_profiling = nullptr;
-    if (layout.profiling_bytes != 0 && (api->acquire_scheduler_state_storage(
-                                            layout.profiling_bytes, SCHEDULER_STATE_ALIGNMENT, &device_profiling,
-                                            &host_profiling, SchedulerStorageKind::Profiling
-                                        ) != 0 ||
-                                        device_profiling == nullptr || host_profiling == nullptr)) {
-        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " profiling bytes", layout.profiling_bytes);
-        return PTO_RUNTIME_ERR_INTERNAL;
+    if (layout.profiling_bytes != 0) {
+        const int profiling_rc = api->acquire_scheduler_state_storage(
+            layout.profiling_bytes, SCHEDULER_STATE_ALIGNMENT, &device_profiling, &host_profiling,
+            SchedulerStorageKind::Profiling
+        );
+        if (simpler_error_requires_device_reset(profiling_rc)) return profiling_rc;
+        if (profiling_rc != 0 || device_profiling == nullptr || host_profiling == nullptr) {
+            LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " profiling bytes", layout.profiling_bytes);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
     }
 
     SchedulerDoneNotifications notifications{};
@@ -1068,7 +1074,7 @@ inline int publish_calendar_state(
     const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
-    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
+    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT || simpler_error_requires_device_reset(lease_rc)) return lease_rc;
     const auto &notify_addresses = notifications.addresses();
     if (lease_rc != 0 || notify_addresses.size() < requested || notifications.owner == nullptr ||
         a5_soc_sram_add_address(notify_addresses.front()) == 0) {

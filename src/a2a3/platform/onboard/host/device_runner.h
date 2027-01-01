@@ -276,9 +276,15 @@ private:
         [this](void **out) {
             return create_run_stream(out);
         },
-        [](void *stream) {
-            return rtStreamDestroy(static_cast<rtStream_t>(stream));
-        }
+        [this](void *stream) {
+            if (!can_accept_run()) return static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE);
+            return static_cast<int>(rtStreamDestroy(static_cast<rtStream_t>(stream)));
+        },
+        {},
+        [](void *ctx) -> bool {
+            return !static_cast<DeviceRunner *>(ctx)->can_accept_run();
+        },
+        this
     };
 
 protected:

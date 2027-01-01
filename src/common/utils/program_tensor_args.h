@@ -18,6 +18,7 @@
 #include "common/entry_arg_limits.h"
 #include "common/unified_log.h"
 #include "task_interface/program_input.h"
+#include "utils/device_reset_error.h"
 #include "worker/runtime_c_api.h"
 
 // The Worker and runtime use the same checks on the occupied descriptors.
@@ -224,7 +225,8 @@ int copy_back_host_outputs(const RuntimeT &runtime, const Api &api) {
         );
         if (status != 0) {
             LOG_ERROR("Failed to copy tensor %d from device: %d", i, status);
-            rc = status;
+            if (simpler_error_requires_device_reset(status)) return status;
+            if (!simpler_error_requires_device_reset(rc)) rc = status;
         }
     }
     return rc;

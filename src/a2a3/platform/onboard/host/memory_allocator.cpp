@@ -15,6 +15,7 @@
  * Ascend CANN runtime API with RAII pattern.
  */
 
+#include "host/acl_error_names.h"
 #include "host/memory_allocator.h"
 
 #include <runtime/rt.h>
@@ -81,14 +82,16 @@ void *MemoryAllocator::Reservation::commit_alloc(size_t size, int *status) {
 
 int MemoryAllocator::finalize_except(SweepClassifyFn classify, SweepRecordFn record, void *ctx) {
     int last_error = 0;
+    int reset_error = 0;
     size_t failed = 0;
     void *last_failed = nullptr;
     {
         std::scoped_lock<std::mutex> lk(mu_);
         if (int rc = sweep_caller_locked(classify, record, ctx)) return rc;
         for (const auto &kv : ptr_size_map_) {
-            const SweepAction acted =
-                classify == nullptr ? SweepAction::FreeIt : classify(kv.first, kv.second.bytes, ctx);
+            const SweepAction acted = reset_error != 0    ? SweepAction::KeepIt :
+                                      classify == nullptr ? SweepAction::FreeIt :
+                                                            classify(kv.first, kv.second.bytes, ctx);
             int rc = 0;
             if (acted == SweepAction::KeepIt) {
                 relinquished_bytes_ += kv.second.bytes;
@@ -96,6 +99,7 @@ int MemoryAllocator::finalize_except(SweepClassifyFn classify, SweepRecordFn rec
                 rc = rtFree(kv.first);
                 if (rc != 0) {
                     last_error = rc;
+                    if (reset_error == 0 && acl_error_requires_device_reset(rc)) reset_error = rc;
                     last_failed = kv.first;
                     ++failed;
                 }
@@ -110,9 +114,10 @@ int MemoryAllocator::finalize_except(SweepClassifyFn classify, SweepRecordFn rec
     if (failed != 0) {
         try {
             LOG_ERROR(
-                "rtFree failed during Finalize: %d (%zu allocation(s), last %p)", last_error, failed, last_failed
+                "rtFree failed during Finalize: %d (%zu allocation(s), last %p)",
+                reset_error != 0 ? reset_error : last_error, failed, last_failed
             );
         } catch (...) {}
     }
-    return last_error;
+    return reset_error != 0 ? reset_error : last_error;
 }

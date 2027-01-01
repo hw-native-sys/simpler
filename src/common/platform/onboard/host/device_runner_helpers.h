@@ -40,6 +40,7 @@
 
 #include "common/kernel_args.h"  // arch-specific KernelArgs layout
 #include "common/launch_entry_args.h"
+#include "host/acl_error_names.h"
 #include "host/memory_allocator.h"
 #include "host/runtime_image_storage.h"
 #include "host/runtime_launch_image.h"
@@ -194,7 +195,8 @@ struct KernelArgsHelper {
     // RTS packets carry the descriptor for both modes. Shared-state backing is retained.
     int prepare_runtime_args(
         const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot,
-        const PinnedHostAllocator &allocate_host = allocate_rt_pinned_host
+        const PinnedHostAllocator &allocate_host = allocate_rt_pinned_host, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
     );
 
     int prepare_entry_args(const simpler::tmr::EntryCallableIdentity &identity);
@@ -252,7 +254,9 @@ struct KernelArgsHelper {
     // A private upload must drain before publication. A failed attempt keeps
     // both buffers protected until drain and invalidates this run's launch.
     using SnapshotUpload = std::function<int(void *, const void *, size_t, bool &)>;
-    int prepare_device_snapshot(const SnapshotUpload &upload);
+    int prepare_device_snapshot(
+        const SnapshotUpload &upload, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
+    );
     bool read_aicore_descriptor(unsigned char (&out)[RUNTIME_LAUNCH_DESCRIPTOR_BYTES]) const {
         if (runtime_launch_image_.size() == sizeof(out)) {
             std::memcpy(out, runtime_launch_image_.data(), sizeof(out));
@@ -366,17 +370,22 @@ int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, L
  */
 int reserve_slot_runtime_args(
     const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes,
-    const PinnedHostAllocator &allocate_host = allocate_rt_pinned_host
+    const PinnedHostAllocator &allocate_host = allocate_rt_pinned_host, bool (*should_stop)(void *) = nullptr,
+    void *stop_ctx = nullptr
 );
 
 /**
  * Release a retired slot's device block and pinned source, retaining failed frees.
  *
- * Returns the first failing free's code, having attempted every block, so a
- * single failure cannot strand the rest. A block whose free fails keeps its
- * address so a retry reaches it again.
+ * Attempts each remaining block on ordinary failures so one failure cannot
+ * strand the rest, keeping any failed address for retry. Stops immediately once
+ * a device-reset fault is observed, prioritizes the reset status over earlier
+ * ordinary errors in the return value, and reports both via `outcome_out`.
  */
-int release_slot_persistent_args(SlotPersistentArgs &slot, MemoryAllocator &allocator);
+int release_slot_persistent_args(
+    SlotPersistentArgs &slot, MemoryAllocator &allocator, simpler::DeviceReleaseOutcome *outcome_out = nullptr,
+    bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
+);
 
 /**
  * Abandon a slot's device block and pinned DMA source without release calls.

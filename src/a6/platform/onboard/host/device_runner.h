@@ -193,6 +193,9 @@ private:
     int bind_current_thread(int device_id) override;
     int prepare_kernel_arch_context(rtStream_t control_stream) override;
     int release_arch_context_resources(bool abandon_device_resources) override;
+    int release_arch_context_resources_with_outcome(
+        bool abandon_device_resources, simpler::DeviceReleaseOutcome *outcome_out
+    ) override;
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override;
     int teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete);
 
@@ -241,9 +244,15 @@ private:
         [](void **stream) {
             return rtStreamCreate(stream, 0);
         },
-        [](void *stream) {
-            return rtStreamDestroy(stream);
-        }
+        [this](void *stream) {
+            if (!can_accept_run()) return static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE);
+            return static_cast<int>(rtStreamDestroy(stream));
+        },
+        {},
+        [](void *ctx) -> bool {
+            return !static_cast<DeviceRunner *>(ctx)->can_accept_run();
+        },
+        this
     };
     // An aborted predecessor can strand successors waiting on its boundary.
     std::atomic<int> calendar_stream_abort_rc_{0};

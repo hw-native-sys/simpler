@@ -21,6 +21,7 @@
 #include "host/runtime_image_storage.h"
 #include "host/scratch_pool.h"
 #include "utils/device_arena.h"
+#include "utils/device_reset_error.h"
 #include "utils/retained_scheduler_storage.h"
 #include "workspace_manager.h"
 
@@ -209,8 +210,23 @@ public:
             return rc;
         }
         if (cache && cache->is_pinned()) {
-            if (cache.use_count() != 1 || cache->release_pinned(free_pinned) != 0) {
+            if (cache.use_count() != 1) {
                 retired.push_back(cache);
+            } else {
+                const int release_rc = cache->release_pinned(free_pinned);
+                if (release_rc != 0) {
+                    retired.push_back(cache);
+                    if (simpler_error_requires_device_reset(release_rc)) {
+                        // Device-reset fault while releasing the superseded pinned cache:
+                        // retain both caches for fatal abandon without issuing a follow-up
+                        // free, clear the caller pointer, and surface the fatal status.
+                        retired.push_back(std::move(next));
+                        cache.reset();
+                        *out = nullptr;
+                        if (cleanup_failed != nullptr) *cleanup_failed = true;
+                        return release_rc;
+                    }
+                }
             }
         }
         cache = std::move(next);

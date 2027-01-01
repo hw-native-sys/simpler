@@ -355,6 +355,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
         transaction.rc = PTO_RUNTIME_ERR_INTERNAL;
         transaction.progress = LaunchProgress::Partial;
     }
+    if (acl_error_requires_device_reset(transaction.rc)) note_device_unusable(transaction.rc);
     outcome.rc = transaction.rc;
     outcome.progress = transaction.progress;
     outcome.receipt = std::move(transaction.receipt);
@@ -399,7 +400,7 @@ DeviceRunnerBase::launch_execution(std::unique_ptr<PreparedExecution> prepared, 
     if (outcome.poisoned() && (execution == nullptr || !execution->caller_owns_submission)) {
         // Ownership and the launch result survive a failure in recovery itself.
         try {
-            recover_device_or_mark_unusable(outcome.rc);
+            note_recover_device_or_mark_unusable(outcome.rc);
         } catch (...) {}
     }
     return outcome;
@@ -428,12 +429,19 @@ int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
         return allocate_required_pinned_host(ptr, bytes, aclrtMallocHost);
     });
     if (rc != 0) {
-        if (gate->retire(false) == 0) {
+        if (acl_error_requires_device_reset(rc) || !can_accept_run()) {
+            note_device_unusable(rc);
+            gate->suppress_destructor_retire();
+            return rc;
+        }
+        const int retire_rc = gate->retire(false);
+        if (retire_rc == 0) {
             std::lock_guard<std::mutex> lock(execution_gates_mu_);
             execution_gates_.erase(prepared.execution_gate);
             prepared.execution_gate.reset();
         } else {
-            mark_device_unusable(rc);
+            note_device_unusable(acl_error_requires_device_reset(retire_rc) ? retire_rc : rc);
+            if (acl_error_requires_device_reset(retire_rc)) return retire_rc;
         }
         return rc;
     }
@@ -489,7 +497,7 @@ int DeviceRunnerBase::withdraw_gate_cancelled_swimlane(PreparedExecution &prepar
     const auto proof = prepared.execution_gate->prove_producer_never_started(prepared.identity, aic, aiv);
     if (!proof) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (!chip_swimlane_collector_.withdraw_never_started_run(prepared.kernel_args.args.dfx_recording_key, *proof)) {
-        mark_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
+        note_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
         return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     dfx_execution_.cancel(prepared.kernel_args.args.dfx_recording_key);
@@ -529,9 +537,16 @@ int DeviceRunnerBase::retire_execution_gate(PreparedExecution &prepared, bool co
     if (!prepared.execution_gate) return 0;
     if (prepared.execution_gate->cancelled() && prepared.gate_swimlane_admitted && !prepared.gate_swimlane_withdrawn)
         return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!can_accept_run()) {
+        // Leave the gate registered in execution_gates_ for fatal abandon
+        // without synchronizing or freeing on a faulted device, and suppress
+        // destructor-driven retire if fatal reset later fails to confirm.
+        prepared.execution_gate->suppress_destructor_retire();
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     const int rc = prepared.execution_gate->retire(complete);
     if (rc != 0) {
-        mark_device_unusable(rc);
+        note_device_unusable(rc);
         return rc;
     }
     std::lock_guard<std::mutex> lock(execution_gates_mu_);
@@ -546,6 +561,18 @@ DeviceRunnerBase::DeviceRunnerBase() {
         });
     queued_waits_ = std::make_unique<QueuedStreamWaits>(make_acl_event_ops());
     commit_run_resources(kDefaultRunResourceSets, build_run_resources(kDefaultRunResourceSets));
+}
+
+DeviceRunnerBase::~DeviceRunnerBase() {
+    destroying_ = true;
+    if (device_unusable_observed_.load(std::memory_order_acquire)) {
+        load_aicpu_op_.ForgetWithoutUnload();
+        mem_alloc_.abandon_after_device_failure();
+        std::lock_guard<std::mutex> lock(execution_gates_mu_);
+        for (const auto &gate : execution_gates_) {
+            if (gate) gate->suppress_destructor_retire();
+        }
+    }
 }
 
 /**
@@ -729,7 +756,7 @@ void *DeviceRunnerBase::allocate_caller_buffer(std::size_t bytes) {
     int rc = enter_caller_memory();
     void *ptr = rc == 0 ? mem_alloc_.alloc(bytes, &rc, /*caller_owned=*/true) : nullptr;
     if (rc != 0) {
-        if (kA5CallerMemory && requires_device_reset(rc)) mark_device_unusable(rc);
+        if (kA5CallerMemory && requires_device_reset(rc)) note_device_unusable(rc);
         return nullptr;
     }
     if (ptr == nullptr) return nullptr;
@@ -741,7 +768,7 @@ void *DeviceRunnerBase::allocate_caller_buffer(std::size_t bytes) {
         // one, so attempt rollback before reporting the failed allocation. A failed
         // rollback retains the allocator record for owner close. No run has seen the address.
         const int rollback_rc = free_tensor(ptr);
-        if (kA5CallerMemory && requires_device_reset(rollback_rc)) mark_device_unusable(rollback_rc);
+        if (kA5CallerMemory && requires_device_reset(rollback_rc)) note_device_unusable(rollback_rc);
         LOG_ERROR("allocate_caller_buffer: could not record %zu bytes (rollback=%d)", bytes, rollback_rc);
         return nullptr;
     }
@@ -776,7 +803,7 @@ int DeviceRunnerBase::free_caller_buffer(void *dev_ptr) {
             if (status == 0) status = free_tensor(dev_ptr);
             return status == 0;
         })) {
-        if (kA5CallerMemory && requires_device_reset(status)) mark_device_unusable(status);
+        if (kA5CallerMemory && requires_device_reset(status)) note_device_unusable(status);
         LOG_ERROR(
             "free_caller_buffer: %p release refused or failed with status %d (%zu borrows, %zu retained references)",
             dev_ptr, status, caller_device_buffers_.borrow_count(), caller_device_buffers_.retained_count()
@@ -858,8 +885,11 @@ void *DeviceRunnerBase::acquire_child_memory_host_view(void *dev_ptr, std::size_
     return child_memory_host_views_.lookup(alloc_base, dev_ptr);
 }
 
-void DeviceRunnerBase::release_child_memory_host_views() {
-    for (void *alloc_base : child_memory_host_views_.take_all()) {
+int DeviceRunnerBase::release_child_memory_host_views(simpler::DeviceReleaseOutcome *outcome_out) {
+    simpler::DeviceReleaseOutcome local;
+    const auto entries = child_memory_host_views_.take_all();
+    for (size_t i = 0; i < entries.size(); ++i) {
+        void *const alloc_base = entries[i];
         // A block whose last consumer could not be proven finished keeps its
         // mapping: unregistering returns the host range that covers the whole
         // allocation, and the bytes behind it may still be written. The record
@@ -869,7 +899,12 @@ void DeviceRunnerBase::release_child_memory_host_views() {
             workspace_.note_mapping_retained(alloc_base, mapped);
             continue;
         }
-        if (unregister_device_memory_from_host(alloc_base) == 0) continue;
+        if (!can_accept_run()) {
+            (void)workspace_.note_mapping_unregister_failed(alloc_base);
+            continue;
+        }
+        const int unmap_rc = unregister_device_memory_from_host(alloc_base);
+        if (unmap_rc == 0) continue;
         // Still mapped, and this registry no longer names it. A managed block
         // is quarantined so that nothing — the sweep below, a later growth, or
         // a second close — releases storage a live host address still covers.
@@ -881,7 +916,13 @@ void DeviceRunnerBase::release_child_memory_host_views() {
                 alloc_base
             );
         }
+        if (requires_device_reset(unmap_rc)) {
+            (void)local.record(unmap_rc);
+            note_device_unusable(unmap_rc);
+        }
     }
+    if (outcome_out != nullptr && local.has_reset()) (void)outcome_out->record(local.reset_error);
+    return local.reset_error;
 }
 
 int DeviceRunnerBase::drop_child_memory_host_view(void *alloc_base) {
@@ -1177,13 +1218,37 @@ void DeviceRunnerBase::note_arena_region_disposition(uint32_t arena_bank, ArenaR
     );
 }
 
-void DeviceRunnerBase::release_arena_backing(void *p) {
+int DeviceRunnerBase::release_arena_backing(void *p) noexcept {
     // A managed block is owned by the ledger, not by the arena that was using
     // it: the arena dropping its base is not permission to free, and the bytes
     // stay charged until the last run referencing them retires. An unmanaged
-    // context frees exactly as it always did.
-    if (workspace_.owns(p)) return;
-    mem_alloc_.free(p);
+    // context frees unless the device is already unusable, in which case the
+    // allocation stays tracked in `mem_alloc_` for fatal teardown/abandon.
+    if (p == nullptr) return 0;
+    try {
+        if (workspace_.owns(p)) return 0;
+        if (destroying_) {
+            // Derived runner destructors have already finished, so virtual hooks
+            // (`can_accept_run`, `mark_device_unusable`) must not be called here.
+            if (device_unusable_observed_.load(std::memory_order_acquire)) return 0;
+            const int rc = mem_alloc_.free(p);
+            if (requires_device_reset(rc)) {
+                device_unusable_observed_.store(true, std::memory_order_release);
+                load_aicpu_op_.ForgetWithoutUnload();
+                mem_alloc_.abandon_after_device_failure();
+            }
+            return rc;
+        }
+        if (!can_accept_run()) {
+            device_unusable_observed_.store(true, std::memory_order_release);
+            return 0;
+        }
+        const int rc = mem_alloc_.free(p);
+        if (requires_device_reset(rc)) note_device_unusable(rc);
+        return rc;
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
 }
 
 int DeviceRunnerBase::stage_workspace_management(std::uint64_t limit_bytes) {
@@ -1236,10 +1301,21 @@ int DeviceRunnerBase::install_staged_workspace() {
         // freed, while a failed platform free is unmapped storage the platform
         // kept. Reported by return value and never by calling back into the
         // ledger, which holds its own lock across this call.
+        if (!self->can_accept_run()) {
+            if (errors != nullptr) errors->record(PTO_RUNTIME_ERR_INVALID_STATE);
+            if (platform_rc != nullptr) *platform_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            return WorkspaceManager::ReleaseOutcome::FreeFailed;
+        }
         const int unmap_rc = self->drop_child_memory_host_view(base);
         if (unmap_rc != 0) {
+            if (errors != nullptr) errors->record(unmap_rc);
             if (platform_rc != nullptr) *platform_rc = unmap_rc;
             return WorkspaceManager::ReleaseOutcome::StillMapped;
+        }
+        if (!self->can_accept_run()) {
+            if (errors != nullptr) errors->record(PTO_RUNTIME_ERR_INVALID_STATE);
+            if (platform_rc != nullptr) *platform_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            return WorkspaceManager::ReleaseOutcome::FreeFailed;
         }
         const int free_rc = self->mem_alloc_.free(base);
         if (free_rc != 0) {
@@ -1273,21 +1349,26 @@ upcoming_staging_bytes(const ChipStorageTaskArgs *args, DeviceRunnerBase::Retain
 int DeviceRunnerBase::reclaim_workspace_obsolete(
     uint32_t staging_slot, const ChipStorageTaskArgs *args, RetainedStagingBytes retained_staging_bytes
 ) {
+    if (!can_accept_run()) return 0;
     // Retired arena addresses must be detached before the ledger can release
     // their backing. This also returns their capacity before an input-staging
     // allocation can refuse a prepare that has not reached arena setup yet.
     const int retired_rc = reclaim_prepared_storage();
     if (retired_rc != 0) return retired_rc;
+    if (!can_accept_run()) return 0;
     // The caller owns proving this thread is attached; this only performs the
     // device releases the ledger has already decided are safe.
     if (!workspace_.enabled() || !workspace_.has_reclaimable()) return 0;
-    return workspace_.reclaim_obsolete(staging_slot, upcoming_staging_bytes(args, retained_staging_bytes));
+    const int rc = workspace_.reclaim_obsolete(staging_slot, upcoming_staging_bytes(args, retained_staging_bytes));
+    if (requires_device_reset(rc)) note_device_unusable(rc);
+    return rc;
 }
 
 bool DeviceRunnerBase::workspace_report(SimplerWorkspaceReport *out) const { return workspace_.report(out); }
 
 int DeviceRunnerBase::detach_retained_temporary(uint32_t slot) {
     std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     auto &current = temporary_storage_[slot];
     if (current->run_leases.load(std::memory_order_relaxed) == 0) {
         current->backing.reset();
@@ -1311,6 +1392,7 @@ void *DeviceRunnerBase::reuse_staging(
     // before a later phase can claim its token.
     if (auto_admission_.parked(slot) != AutoAdmissionState::Park::None) return nullptr;
     std::scoped_lock lock(native_run_mu_, prepared_storage_mutex_);
+    if (!can_accept_run()) return nullptr;
     WorkspaceManager::RegionKey source;
     void *base = workspace_.reuse_staging(
         target, workspace_prepare_state().run, capacity, source,
@@ -1342,7 +1424,12 @@ int DeviceRunnerBase::acquire_retained_temp(
         const int detach_rc = detach_retained_temporary(pipeline_slot);
         if (detach_rc != 0) return detach_rc;
     }
-    get_retained_temp_buffer(pipeline_slot, addr_out, size_out);
+    {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+        *addr_out = temporary_storage_[pipeline_slot]->base;
+        *size_out = temporary_storage_[pipeline_slot]->capacity;
+    }
     if (bytes == 0 || bytes <= *size_out) {
         // A request the retained block already covers allocates nothing, but
         // this run is about to write and read it, so it registers as a consumer
@@ -1365,10 +1452,27 @@ int DeviceRunnerBase::acquire_retained_temp(
         // Allocate first. A failed allocation preserves the existing cache;
         // a failed free remains owned by retirement and is retried explicitly.
         std::unique_lock<std::mutex> lock(prepared_storage_mutex_);
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
         auto next = std::make_shared<PreparedRunResources::TemporaryStorage>();
         retired_temporary_storage_.reserve(retired_temporary_storage_.size() + 1);
-        next->base = mem_alloc_.alloc(bytes);
-        if (next->base == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        int alloc_rc = 0;
+        void *allocated = mem_alloc_.alloc(bytes, &alloc_rc);
+        if (requires_device_reset(alloc_rc)) {
+            note_device_unusable(alloc_rc);
+            return alloc_rc;
+        }
+        if (alloc_rc != 0) {
+            if (allocated != nullptr && can_accept_run()) {
+                const int free_rc = mem_alloc_.free(allocated);
+                if (requires_device_reset(free_rc)) {
+                    note_device_unusable(free_rc);
+                    return free_rc;
+                }
+            }
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (allocated == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        next->base = allocated;
         next->capacity = bytes;
         if (temporary_storage_[pipeline_slot]->base != nullptr)
             retired_temporary_storage_.push_back(temporary_storage_[pipeline_slot]);
@@ -1482,11 +1586,15 @@ int DeviceRunnerBase::grow_staging(
 }
 
 int DeviceRunnerBase::copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes) {
-    return rtMemcpy(dev_ptr, bytes, host_ptr, bytes, RT_MEMCPY_HOST_TO_DEVICE);
+    const int rc = rtMemcpy(dev_ptr, bytes, host_ptr, bytes, RT_MEMCPY_HOST_TO_DEVICE);
+    if (requires_device_reset(rc)) note_device_unusable(rc);
+    return rc;
 }
 
 int DeviceRunnerBase::copy_from_device(void *host_ptr, const void *dev_ptr, std::size_t bytes) {
-    return rtMemcpy(host_ptr, bytes, dev_ptr, bytes, RT_MEMCPY_DEVICE_TO_HOST);
+    const int rc = rtMemcpy(host_ptr, bytes, dev_ptr, bytes, RT_MEMCPY_DEVICE_TO_HOST);
+    if (requires_device_reset(rc)) note_device_unusable(rc);
+    return rc;
 }
 
 int DeviceRunnerBase::device_memset(void *dev_ptr, int value, std::size_t bytes) {
@@ -1607,14 +1715,25 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         if (!lock || !can_start_calendar_feedback_locked()) return -1;
     }
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    if (!can_accept_run()) {
+        LOG_ERROR("scheduler-state storage: refusing slot %u on a runner that cannot accept a run", pipeline_slot);
+        return -1;
+    }
     auto &slot = scheduler_state_storage_[pipeline_slot];
     auto &bind = kind == SchedulerStorageKind::Profiling ? slot.profiling : slot.execution;
     void *host = nullptr;
     if (device_out == nullptr || host_out == nullptr) return -1;
     if (bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0 || bytes > SIZE_MAX - (alignment - 1))
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    auto free_pinned_host = [](void *ptr) {
-        return static_cast<int>(rtFreeHost(ptr));
+    int pinned_free_rc = 0;
+    auto free_pinned_host = [this, &pinned_free_rc](void *ptr) -> int {
+        if (!can_accept_run()) {
+            if (pinned_free_rc == 0) pinned_free_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
+        const int rc = static_cast<int>(rtFreeHost(ptr));
+        if (rc != 0 && (pinned_free_rc == 0 || requires_device_reset(rc))) pinned_free_rc = rc;
+        return rc;
     };
     // Preserve an existing unpinned host buffer across an unpinned->pinned upgrade
     // attempt until device allocation succeeds: optional calendar sample acquisition
@@ -1625,21 +1744,33 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         saved_unpinned = std::move(bind.host);
     }
     struct UnpinnedRestoreGuard {
+        DeviceRunnerBase &runner;
         std::shared_ptr<AlignedImageStorage> &target;
         std::shared_ptr<AlignedImageStorage> &saved;
         std::vector<std::shared_ptr<AlignedImageStorage>> &retired;
         int (*free_fn)(void *);
-        ~UnpinnedRestoreGuard() noexcept {
-            if (!saved) return;
+        int restore() noexcept {
+            if (!saved) return 0;
+            int restore_rc = 0;
             if (target && target->is_pinned()) {
-                if (target->release_pinned(free_fn) != 0) {
+                if (!runner.can_accept_run()) {
                     // acquire_pinned_image pre-reserved +2 slots before allocating.
                     retired.push_back(std::move(target));
+                    restore_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+                } else {
+                    const int rc = target->release_pinned(free_fn);
+                    if (rc != 0) {
+                        if (requires_device_reset(rc)) runner.note_device_unusable(rc);
+                        retired.push_back(std::move(target));
+                        restore_rc = rc;
+                    }
                 }
             }
             target = std::move(saved);
+            return restore_rc;
         }
-    } restore_unpinned{bind.host, saved_unpinned, retired_pinned_host_storage_, +[](void *ptr) {
+        ~UnpinnedRestoreGuard() noexcept { (void)restore(); }
+    } restore_unpinned{*this, bind.host, saved_unpinned, retired_pinned_host_storage_, +[](void *ptr) {
                            return static_cast<int>(rtFreeHost(ptr));
                        }};
     int host_rc = -1;
@@ -1652,14 +1783,25 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
             },
             free_pinned_host, &host, &cleanup_failed
         );
+        if (requires_device_reset(pinned_free_rc)) {
+            note_device_unusable(pinned_free_rc);
+            return pinned_free_rc;
+        }
+        if (requires_device_reset(host_rc)) {
+            note_device_unusable(host_rc);
+            return host_rc;
+        }
         if (host_rc != 0 && cleanup_failed) {
             LOG_ERROR(
                 "scheduler-state storage: slot %u failed to free pinned candidate after allocation failure (%d); "
                 "retained for teardown retry",
                 pipeline_slot, host_rc
             );
-            return host_rc;
+            const int restore_rc = restore_unpinned.restore();
+            return (requires_device_reset(restore_rc) || restore_rc == PTO_RUNTIME_ERR_INVALID_STATE) ? restore_rc :
+                                                                                                        host_rc;
         }
+        if (!can_accept_run()) return host_rc != 0 ? host_rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     if (host_rc != 0) {
         if (saved_unpinned) {
@@ -1675,20 +1817,57 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
     const bool private_generation = own_sample || kind == SchedulerStorageKind::Profiling;
     auto &storage = private_generation ? reported_storage : shared_scheduler_state_;
     if (private_generation) retired_prepared_schedulers_.reserve(retired_prepared_schedulers_.size() + 1);
+    int alloc_rc = 0;
+    int free_rc = 0;
     const RetainedSchedulerStorage::Status status = PreparedRunResources::acquire_scheduler(
         storage, retired_prepared_schedulers_, bytes, alignment,
-        [this](size_t raw_bytes) -> void * {
+        [this, &alloc_rc, &free_rc](size_t raw_bytes) -> void * {
             // The tracking slot is taken before the device allocation, so the
             // bookkeeping that follows a successful one cannot fail or throw
             // and leave an untracked block behind.
-            MemoryAllocator::Reservation reservation = mem_alloc_.begin_reservation();
-            return reservation.commit_alloc(raw_bytes);
+            void *ptr = nullptr;
+            {
+                MemoryAllocator::Reservation reservation = mem_alloc_.begin_reservation();
+                ptr = reservation.commit_alloc(raw_bytes, &alloc_rc);
+            }
+            if (alloc_rc == 0) return ptr;
+            if (ptr != nullptr && !requires_device_reset(alloc_rc) && can_accept_run()) {
+                const int rc = mem_alloc_.free(ptr);
+                if (rc != 0 && (free_rc == 0 || requires_device_reset(rc))) free_rc = rc;
+            }
+            return nullptr;
         },
-        [this](void *ptr) {
-            return mem_alloc_.free(ptr);
+        [this, &free_rc](void *ptr) -> int {
+            if (!can_accept_run()) {
+                if (free_rc == 0) free_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+                return PTO_RUNTIME_ERR_INVALID_STATE;
+            }
+            const int rc = mem_alloc_.free(ptr);
+            if (rc != 0 && (free_rc == 0 || requires_device_reset(rc))) free_rc = rc;
+            return rc;
         },
         device_out
     );
+    if (requires_device_reset(free_rc)) {
+        if (status == RetainedSchedulerStorage::Status::Ok && private_generation) {
+            retired_prepared_schedulers_.push_back(storage);
+        }
+        *device_out = nullptr;
+        note_device_unusable(free_rc);
+        return free_rc;
+    }
+    if (!can_accept_run()) {
+        if (status == RetainedSchedulerStorage::Status::Ok && private_generation) {
+            retired_prepared_schedulers_.push_back(storage);
+        }
+        *device_out = nullptr;
+        return requires_device_reset(alloc_rc) ? alloc_rc : PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    if (requires_device_reset(alloc_rc)) {
+        *device_out = nullptr;
+        note_device_unusable(alloc_rc);
+        return alloc_rc;
+    }
     if (status == RetainedSchedulerStorage::Status::Ok) {
         saved_unpinned.reset();
         if (private_generation) retired_prepared_schedulers_.push_back(storage);
@@ -1706,6 +1885,8 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         "scheduler-state storage: slot %u cannot serve %zu bytes (alignment %zu): status %u", pipeline_slot, bytes,
         alignment, static_cast<uint32_t>(status)
     );
+    const int restore_rc = restore_unpinned.restore();
+    if (requires_device_reset(restore_rc) || restore_rc == PTO_RUNTIME_ERR_INVALID_STATE) return restore_rc;
     return -1;
 }
 
@@ -1719,6 +1900,7 @@ int DeviceRunnerBase::reserve_calendar_sample(
         timeout_config_.stream_sync_timeout_ms
     );
     if (rc == 0) scheduler_state_storage_[slot].sample = {*device, bytes, device_capacity};
+    else if (requires_device_reset(rc)) note_device_unusable(rc);
     return rc;
 }
 
@@ -1763,6 +1945,7 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (execution_mode_latch().is_kernel() || !accepts_new_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     const size_t needed = bytes + alignment - 1;
     auto available = program_input_storage_.end();
     for (auto it = program_input_storage_.begin(); it != program_input_storage_.end(); ++it) {
@@ -1780,17 +1963,37 @@ int DeviceRunnerBase::allocate_program_input(size_t bytes, size_t alignment, std
     auto &storage = available == program_input_storage_.end() ? program_input_storage_.emplace_back() : *available;
     void *ptr = nullptr;
     bool cleanup_failed = false;
+    auto free_pinned_host = [this](void *raw) -> int {
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        return static_cast<int>(rtFreeHost(raw));
+    };
     auto acquire = [&] {
         return PreparedRunResources::acquire_pinned_image(
-            storage, retired_pinned_host_storage_, bytes, alignment, allocate_rt_pinned_host, rtFreeHost, &ptr,
+            storage, retired_pinned_host_storage_, bytes, alignment, allocate_rt_pinned_host, free_pinned_host, &ptr,
             &cleanup_failed
         );
     };
     int rc = acquire();
+    if (requires_device_reset(rc)) {
+        note_device_unusable(rc);
+        return rc;
+    }
+    if (rc == 0 && !can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (rc == ACL_ERROR_RT_MEMORY_ALLOCATION && !cleanup_failed) {
         bool reclaimed = false;
-        if (const int free_rc = reclaim_idle_transfers_locked(reclaimed); free_rc != 0) return free_rc;
-        if (reclaimed) rc = acquire();
+        if (const int free_rc = reclaim_idle_transfers_locked(reclaimed); free_rc != 0) {
+            if (requires_device_reset(free_rc)) note_device_unusable(free_rc);
+            return free_rc;
+        }
+        if (reclaimed) {
+            if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+            rc = acquire();
+            if (requires_device_reset(rc)) {
+                note_device_unusable(rc);
+                return rc;
+            }
+            if (rc == 0 && !can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
     }
     if (rc == 0) out = std::shared_ptr<void>(storage, ptr);
     return rc;
@@ -1838,6 +2041,7 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
         return -1;
     }
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    if (!can_accept_run()) return -1;
     auto &slot = host_transfer_staging_[pipeline_slot];
     if (!slot.checked_out || slot.checked_out->exchange(true, std::memory_order_acq_rel)) {
         return -1;
@@ -1855,8 +2059,10 @@ int DeviceRunnerBase::acquire_host_transfer_staging(
 
 int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
     reclaimed = false;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     auto reclaim = [&](std::shared_ptr<AlignedImageStorage> &cache) -> int {
         if (!cache || !cache->is_pinned() || cache.use_count() != 1) return 0;
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         // Keep a failed free reachable for teardown, but never reuse that block.
         if (!reclaimed) {
             try {
@@ -1869,11 +2075,13 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
             return static_cast<int>(rtFreeHost(ptr));
         });
         if (rc != 0) {
+            if (requires_device_reset(rc)) note_device_unusable(rc);
             retired_pinned_host_storage_.push_back(std::move(cache));
             return rc;
         }
         cache.reset();
         reclaimed = true;
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         return 0;
     };
     for (auto &storage : program_input_storage_) {
@@ -1884,26 +2092,40 @@ int DeviceRunnerBase::reclaim_idle_transfers_locked(bool &reclaimed) {
         if (!slot.checked_out || slot.checked_out->load(std::memory_order_acquire)) continue;
         if (int rc = reclaim(slot.storage); rc != 0) return rc;
     }
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     return calendar_samples_.reclaim_idle_host(reclaimed);
 }
 
 int DeviceRunnerBase::allocate_required_pinned_host(void **ptr, size_t bytes, int (*allocate)(void **, size_t)) {
-    const int rc = allocate(ptr, bytes);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    int rc = allocate(ptr, bytes);
+    if (requires_device_reset(rc)) {
+        note_device_unusable(rc);
+        return rc;
+    }
     if (rc != ACL_ERROR_RT_MEMORY_ALLOCATION || *ptr != nullptr) return rc;
     bool reclaimed = false;
     {
         std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
         const int free_rc = reclaim_idle_transfers_locked(reclaimed);
-        if (free_rc != 0) return free_rc;
+        if (free_rc != 0) {
+            if (requires_device_reset(free_rc)) note_device_unusable(free_rc);
+            return free_rc;
+        }
     }
-    return reclaimed ? allocate(ptr, bytes) : rc;
+    if (!reclaimed) return rc;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    rc = allocate(ptr, bytes);
+    if (requires_device_reset(rc)) note_device_unusable(rc);
+    return rc;
 }
 
 int DeviceRunnerBase::acquire_transfer_storage_locked(
     uint32_t pipeline_slot, size_t bytes, size_t alignment, void **host_out, bool *out_of_memory
 ) {
     auto &slot = host_transfer_staging_[pipeline_slot];
-    auto free_pinned_host = [](void *ptr) {
+    auto free_pinned_host = [this](void *ptr) -> int {
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         return static_cast<int>(rtFreeHost(ptr));
     };
     bool cleanup_failed = false;
@@ -1916,6 +2138,7 @@ int DeviceRunnerBase::acquire_transfer_storage_locked(
     );
     if (out_of_memory) *out_of_memory = rc == ACL_ERROR_RT_MEMORY_ALLOCATION && !cleanup_failed;
     if (rc != 0) {
+        if (requires_device_reset(rc)) note_device_unusable(rc);
         if (cleanup_failed) {
             LOG_ERROR(
                 "host-transfer staging: slot %u failed to free pinned candidate after allocation failure (%d); "
@@ -1924,6 +2147,10 @@ int DeviceRunnerBase::acquire_transfer_storage_locked(
             );
         }
         return rc;
+    }
+    if (!can_accept_run()) {
+        if (host_out != nullptr) *host_out = nullptr;
+        return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     return 0;
 }
@@ -1982,6 +2209,7 @@ int DeviceRunnerBase::reserve_program_outputs(PreparedExecution &prepared) {
     }
     const auto slot = prepared.pipeline_slot;
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot >= host_transfer_staging_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     auto &storage = host_transfer_staging_[slot];
     if (!storage.checked_out || storage.checked_out->load(std::memory_order_acquire))
@@ -2078,51 +2306,70 @@ void DeviceRunnerBase::release_host_transfer_staging(uint32_t pipeline_slot) noe
     }
 }
 
-int DeviceRunnerBase::reclaim_pinned_host_storage_locked(bool include_active_slots) {
-    int first_error = 0;
+int DeviceRunnerBase::reclaim_pinned_host_storage_locked(
+    bool include_active_slots, simpler::DeviceReleaseOutcome *outcome_out
+) {
+    simpler::DeviceReleaseOutcome local;
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(local);
+        return local.error_or_reset();
+    };
     auto free_pinned = [](void *ptr) {
         return static_cast<int>(rtFreeHost(ptr));
     };
     if (include_active_slots) {
-        auto release_slot_host = [&](std::shared_ptr<AlignedImageStorage> &host) {
-            if (!host || !host->is_pinned() || host.use_count() != 1) return;
+        auto release_slot_host = [&](std::shared_ptr<AlignedImageStorage> &host) -> bool {
+            if (!host || !host->is_pinned() || host.use_count() != 1) return true;
+            if (!can_accept_run()) return false;
             const int rc = host->release_pinned(free_pinned);
-            if (rc != 0) {
-                if (first_error == 0) first_error = rc;
-            } else {
+            if (rc == 0) {
                 host.reset();
+                return can_accept_run();
             }
+            if (!local.record(rc)) {
+                note_device_unusable(rc);
+                return false;
+            }
+            return can_accept_run();
         };
         for (auto &bind : scheduler_state_storage_) {
-            release_slot_host(bind.execution.host);
-            release_slot_host(bind.profiling.host);
+            if (!release_slot_host(bind.execution.host)) return finish();
+            if (!release_slot_host(bind.profiling.host)) return finish();
         }
         for (auto &staging : host_transfer_staging_) {
             if (staging.checked_out && staging.checked_out->load(std::memory_order_acquire)) {
-                if (first_error == 0) first_error = PTO_RUNTIME_ERR_INVALID_STATE;
+                (void)local.record(PTO_RUNTIME_ERR_INVALID_STATE);
                 continue;
             }
-            release_slot_host(staging.storage);
+            if (!release_slot_host(staging.storage)) return finish();
         }
     }
     for (auto it = retired_pinned_host_storage_.begin(); it != retired_pinned_host_storage_.end();) {
+        if (!can_accept_run()) return finish();
         if (it->use_count() > 1) {
             ++it;
             continue;
         }
         const int rc = (*it)->release_pinned(free_pinned);
         if (rc != 0) {
-            if (first_error == 0) first_error = rc;
             ++it;
+            if (!local.record(rc)) {
+                note_device_unusable(rc);
+                return finish();
+            }
         } else {
             it = retired_pinned_host_storage_.erase(it);
         }
     }
-    return first_error;
+    return finish();
 }
 
-int DeviceRunnerBase::release_scheduler_state_storage() {
-    int first_error = 0;
+int DeviceRunnerBase::release_scheduler_state_storage(simpler::DeviceReleaseOutcome *outcome_out) {
+    simpler::DeviceReleaseOutcome outcome;
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        return outcome.error_or_reset();
+    };
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
         for (auto &bind : scheduler_state_storage_) {
@@ -2135,17 +2382,31 @@ int DeviceRunnerBase::release_scheduler_state_storage() {
             if (staging.checked_out && staging.checked_out->load(std::memory_order_acquire)) continue;
             if (staging.storage && !staging.storage->is_pinned()) staging.storage.reset();
         }
-        first_error = reclaim_pinned_host_storage_locked(/*include_active_slots=*/true);
+        (void)reclaim_pinned_host_storage_locked(/*include_active_slots=*/true, &outcome);
     }
+    if (outcome.has_reset() || !can_accept_run()) return finish();
     if (shared_scheduler_state_) {
-        if (shared_scheduler_state_.use_count() != 1)
-            return first_error != 0 ? first_error : PTO_RUNTIME_ERR_INVALID_STATE;
-        const int rc = shared_scheduler_state_->release([this](void *ptr) {
-            return mem_alloc_.free(ptr);
-        });
-        if (rc != 0 && first_error == 0) first_error = rc;
+        if (shared_scheduler_state_.use_count() != 1) {
+            (void)outcome.record(PTO_RUNTIME_ERR_INVALID_STATE);
+            return finish();
+        }
+        auto stopped = [](void *ctx) -> bool {
+            return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+        };
+        int sched_first = 0;
+        const int rc = shared_scheduler_state_->release(
+            [this](void *ptr) {
+                return mem_alloc_.free(ptr);
+            },
+            [](int err) noexcept {
+                return requires_device_reset(err);
+            },
+            &sched_first, stopped, this, PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        if (sched_first != 0) (void)outcome.record(sched_first);
+        if (!outcome.record(rc)) note_device_unusable(rc);
     }
-    return first_error;
+    return finish();
 }
 
 void DeviceRunnerBase::abandon_scheduler_state_storage() {
@@ -2240,17 +2501,39 @@ void DeviceRunnerBase::release_graph_staging() {
     }
 }
 
-int DeviceRunnerBase::clear_temporary_buffer() {
-    int first = 0;
+int DeviceRunnerBase::clear_temporary_buffer(simpler::DeviceReleaseOutcome *outcome_out) {
+    simpler::DeviceReleaseOutcome outcome;
+    bool cut_off = false;
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
+    };
     for (auto &storage : temporary_storage_) {
-        if (storage->run_leases.load(std::memory_order_relaxed) != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
-        const int rc = storage->release(workspace_, [this](void *ptr) {
+        if (!can_accept_run()) {
+            if (storage->base != nullptr) {
+                cut_off = true;
+                return finish();
+            }
+            continue;
+        }
+        if (storage->run_leases.load(std::memory_order_relaxed) != 0) {
+            (void)outcome.record(PTO_RUNTIME_ERR_INVALID_STATE);
+            return finish();
+        }
+        const int rc = storage->release(workspace_, [this](void *ptr) -> int {
+            if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
             const int unmap_rc = drop_child_memory_host_view(ptr);
-            return unmap_rc != 0 ? unmap_rc : mem_alloc_.free(ptr);
+            if (unmap_rc != 0) return unmap_rc;
+            if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+            return mem_alloc_.free(ptr);
         });
-        if (first == 0) first = rc;
+        if (!outcome.record(rc)) {
+            note_device_unusable(rc);
+            return finish();
+        }
     }
-    return first;
+    return finish();
 }
 
 void *DeviceRunnerBase::acquire_pooled_gm_heap(uint32_t pipeline_slot, uint32_t arena_bank) {
@@ -2312,7 +2595,7 @@ int DeviceRunnerBase::initialize_runtime_arena(uint32_t bank, const void *args, 
         if (rc != 0) return rc;
         const int sync_rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
         if (sync_rc != 0) {
-            mark_device_unusable(sync_rc);
+            note_device_unusable(sync_rc);
             return sync_rc;
         }
     }
@@ -2624,6 +2907,7 @@ int DeviceRunnerBase::attach_current_thread(int device_id) {
     if (device_id_ == -1) {
         // A successful bind owns device state even if timeout configuration fails.
         device_id_ = device_id;
+        device_unusable_observed_.store(!can_accept_run(), std::memory_order_release);
         timeout_configuration_rc_ = PTO_RUNTIME_ERR_INVALID_STATE;
         clear_initialization_error();
         timeout_config_ = resolve_onboard_timeout_config();
@@ -2701,31 +2985,22 @@ void DeviceRunnerBase::abandon_native_run_owners_after_reset() {
     active_native_run_count_ = 0;
 }
 
-static bool requires_device_reset(int rc) {
-    switch (rc) {
-    case 107022:  // Device task aborted.
-    case 507000:  // Runtime internal error.
-    case 507014:  // AICore timeout.
-    case 507015:  // AICore exception.
-    case 507017:  // AICPU timeout.
-    case 507018:  // AICPU exception.
-    case 507046:  // Stream synchronization timeout.
-    case 507899:  // Driver internal error on a poisoned context.
-        return true;
-    default:
-        return false;
-    }
-}
+static bool requires_device_reset(int rc) { return acl_error_requires_device_reset(rc); }
 
 int DeviceRunnerBase::recover_failed_close(int rc) {
     // Retryable allocation/release errors preserve their owners. Device errors
     // require the same confirmed reset as execution failure, never a raw reset.
-    if (!requires_device_reset(rc)) return rc;
+    // Managed A5 close can return an earlier ordinary release error (`rc`) while
+    // latching a later fatal fault in `close_fatal_rc_`; trigger recovery on the
+    // fatal fault while preserving `rc` as the caller-reported first error.
+    const int fatal_rc = std::exchange(close_fatal_rc_, 0);
+    const int reset_rc = requires_device_reset(rc) ? rc : (requires_device_reset(fatal_rc) ? fatal_rc : 0);
+    if (reset_rc == 0 && can_accept_run()) return rc;
     if (execution_mode_latch_.latched_mode() != SIMPLER_MODE_PROGRAM) {
-        if (kA5CallerMemory && can_accept_run()) mark_device_unusable(rc);
+        if (can_accept_run() && reset_rc != 0) note_device_unusable(reset_rc);
         return rc;
     }
-    if (can_accept_run()) mark_device_unusable(rc);
+    if (can_accept_run() && reset_rc != 0) note_device_unusable(reset_rc);
     const bool managed_a5 = kA5CallerMemory && workspace_.enabled();
     const int recovery_rc = finalize_impl();
     if (managed_a5 && recovery_rc != 0) {
@@ -2736,11 +3011,12 @@ int DeviceRunnerBase::recover_failed_close(int rc) {
 }
 
 int DeviceRunnerBase::finalize() {
+    if (!can_accept_run()) device_unusable_observed_.store(true, std::memory_order_release);
     if (external_buffer_borrows_live()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (can_accept_run() && caller_device_buffers_.has_retained_caller_allocation()) {
         if (execution_mode_latch_.latched_mode() != SIMPLER_MODE_PROGRAM) return PTO_RUNTIME_ERR_INVALID_STATE;
         // Only the Program owner can retire storage with unproven device use.
-        mark_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
+        note_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
     }
     // Fatal teardown stops host readers even while their backing remains held.
     if (can_accept_run() && prepared_storage_in_use()) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -2754,7 +3030,7 @@ int DeviceRunnerBase::finalize() {
             if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
             const int release_rc = mem_alloc_.finalize_callers();
             retire_released();
-            if (kA5CallerMemory && requires_device_reset(release_rc)) mark_device_unusable(release_rc);
+            if (requires_device_reset(release_rc)) note_device_unusable(release_rc);
             if (release_rc != 0) return release_rc;
         }
         return finalize_unbound();
@@ -2766,6 +3042,9 @@ int DeviceRunnerBase::finalize() {
     drain_calendar_feedback();
     const int close_rc = finalize_impl();
     retire_released();
+    if ((close_rc == 0 || device_id_ == -1) && can_accept_run() && !terminal_reset_confirmed()) {
+        device_unusable_observed_.store(false, std::memory_order_release);
+    }
     return close_rc;
 }
 
@@ -2847,11 +3126,23 @@ int DeviceRunnerBase::initialize_program_device() {
     if (rc != 0) {
         return rc;
     }
+    device_unusable_observed_.store(!can_accept_run(), std::memory_order_release);
 
     // The point this runner is bound to a device is the point it wants to hear
     // about that device's faults. A failed install is not fatal: the callback
     // is a reporting channel today, and nothing decides a run from it.
     (void)acquire_device_fault_monitor();
+
+    if (retired_bootstrap_stream_ != nullptr) {
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int destroy_rc = static_cast<int>(rtStreamDestroy(retired_bootstrap_stream_));
+        if (destroy_rc == 0) {
+            retired_bootstrap_stream_ = nullptr;
+        } else {
+            if (requires_device_reset(destroy_rc)) note_device_unusable(destroy_rc);
+            return destroy_rc;
+        }
+    }
 
     bool aicpu_created_here = false;
     bool aicore_created_here = false;
@@ -2860,6 +3151,7 @@ int DeviceRunnerBase::initialize_program_device() {
         if (rc != 0) {
             LOG_ERROR("rtStreamCreate (AICPU) failed: %d", rc);
             ACL_LOG_ERROR_DETAIL(rc);
+            if (requires_device_reset(rc)) note_device_unusable(rc);
             return rc;
         }
         aicpu_created_here = true;
@@ -2871,9 +3163,24 @@ int DeviceRunnerBase::initialize_program_device() {
             ACL_LOG_ERROR_DETAIL(rc);
             // Roll back only the AICPU stream we just created, not a
             // pre-existing persistent one.
+            if (requires_device_reset(rc) || !can_accept_run()) {
+                note_device_unusable(rc);
+                if (aicpu_created_here) retired_bootstrap_stream_ = std::exchange(stream_aicpu_, nullptr);
+                return rc;
+            }
             if (aicpu_created_here) {
-                rtStreamDestroy(stream_aicpu_);
-                stream_aicpu_ = nullptr;
+                const int destroy_rc = static_cast<int>(rtStreamDestroy(stream_aicpu_));
+                if (destroy_rc == 0) {
+                    stream_aicpu_ = nullptr;
+                } else {
+                    // Retain the failed handle out of `stream_aicpu_` so a retry
+                    // cannot reuse it as healthy and close/init can retry it.
+                    retired_bootstrap_stream_ = std::exchange(stream_aicpu_, nullptr);
+                    if (requires_device_reset(destroy_rc)) {
+                        note_device_unusable(destroy_rc);
+                        return destroy_rc;
+                    }
+                }
             }
             return rc;
         }
@@ -2910,6 +3217,7 @@ int DeviceRunnerBase::initialize_program_device() {
 int DeviceRunnerBase::init_kernel_context(int device_id) {
     int rc = adopt_borrowed_device(device_id);
     if (rc != 0) return rc;
+    device_unusable_observed_.store(!can_accept_run(), std::memory_order_release);
 
     // Internal arenas belong to this runner even though the RTS context is
     // caller-owned. The ledger and optional limit precede device allocations.
@@ -2953,9 +3261,20 @@ int DeviceRunnerBase::init_kernel_context(int device_id) {
     const auto bootstrap = std::min<size_t>(submission_storage_.size(), kDefaultRunResourceSets);
     for (size_t slot = 0; slot < bootstrap; ++slot) {
         rc = prepare_submission_slot_resources(static_cast<uint32_t>(slot));
-        if (rc != 0) return rc;
-        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, submission_storage_[slot]->args, 0);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            if (requires_device_reset(rc)) note_device_unusable(rc);
+            return rc;
+        }
+        auto stopped = [](void *ctx) -> bool {
+            return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+        };
+        rc = reserve_slot_runtime_args(
+            kernel_runtime_, mem_alloc_, submission_storage_[slot]->args, 0, allocate_rt_pinned_host, stopped, this
+        );
+        if (rc != 0) {
+            if (requires_device_reset(rc)) note_device_unusable(rc);
+            return rc;
+        }
     }
     return 0;
 }
@@ -2970,26 +3289,49 @@ int DeviceRunnerBase::prepare_spare_submission_storage() {
         auto storage = make_submission_storage();
         auto &args = storage->args;
         int alloc_rc = 0;
-        args.shared_state = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState), &alloc_rc));
-        if (args.shared_state == nullptr) break;
+        auto *allocated = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState), &alloc_rc));
+        if (requires_device_reset(alloc_rc)) {
+            note_device_unusable(alloc_rc);
+            return alloc_rc;
+        }
+        if (allocated == nullptr) break;
+        if (alloc_rc != 0) {
+            if (can_accept_run()) {
+                const int free_rc = mem_alloc_.free(allocated);
+                if (requires_device_reset(free_rc)) {
+                    note_device_unusable(free_rc);
+                    return free_rc;
+                }
+            }
+            return alloc_rc;
+        }
+        args.shared_state = allocated;
         args.shared_state_generation = next_shared_state_generation();
         spare_submission_storage_.push_back(std::move(storage));
-        if (alloc_rc != 0) return alloc_rc;
         constexpr size_t bytes = offsetof(RuntimeSharedState, teardown_gates);
         if constexpr (PLATFORM_BATCH_SPARE_WORKER_CLEARS) {
             const int rc = aclrtMemsetAsync(args.shared_state, bytes, 0, bytes, control_stream);
-            if (rc != 0) return rc;
+            if (rc != 0) {
+                if (requires_device_reset(rc)) note_device_unusable(rc);
+                return rc;
+            }
             args.private_initialization_pending = true;
         } else {
             const int rc = aclrtMemset(args.shared_state, bytes, 0, bytes);
-            if (rc != 0) return rc;
+            if (rc != 0) {
+                if (requires_device_reset(rc)) note_device_unusable(rc);
+                return rc;
+            }
             args.workers_initialized = true;
         }
     }
     if constexpr (PLATFORM_BATCH_SPARE_WORKER_CLEARS) {
         if (spare_submission_storage_.empty()) return 0;
         const int rc = aclrtSynchronizeStreamWithTimeout(control_stream, timeout_config_.stream_sync_timeout_ms);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            if (requires_device_reset(rc)) note_device_unusable(rc);
+            return rc;
+        }
         for (auto &storage : spare_submission_storage_) {
             storage->args.private_initialization_pending = false;
             storage->args.workers_initialized = true;
@@ -3740,7 +4082,7 @@ int DeviceRunnerBase::ensure_dma_workspace_provisioned() {
         for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
             dma_workspace_addr_[kind] = 0;
         dma_workspace_failed_ = dma_workspace_handle_ != nullptr;
-        if (requires_device_reset(rc)) mark_device_unusable(rc);
+        if (requires_device_reset(rc)) note_device_unusable(rc);
         return rc;
     }
     return 0;
@@ -3850,7 +4192,7 @@ int DeviceRunnerBase::launch_sdma_warmup_kernel(const void *binary, size_t size)
         // operation can block in DEV_RUNNING_DOWN. The allocation stays tracked by
         // mem_alloc_ and is forgotten wholesale by the fatal teardown the mark
         // below routes finalize() into.
-        recover_device_or_mark_unusable(rc);
+        note_recover_device_or_mark_unusable(rc);
         return rc;
     }
 
@@ -4040,15 +4382,45 @@ int DeviceRunnerBase::launch_aicpu_payload(
 }
 
 int DeviceRunnerBase::finalize_common() {
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     // The arch has attached the closing thread. Propagate failures through
     // its normal retry or fatal-reset policy before sweeping the allocator.
     const int rc = calendar_samples_.close();
-    return rc != 0 ? rc : finalize_common_impl(false);
+    if (rc != 0) {
+        if (requires_device_reset(rc)) {
+            close_fatal_rc_ = rc;
+            note_device_unusable(rc);
+        }
+        return rc;
+    }
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    return finalize_common_impl(false);
 }
 
 int DeviceRunnerBase::abandon_common_after_device_failure() { return finalize_common_impl(true); }
 
 int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
+    if (!abandon_device_resources && !can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    close_fatal_rc_ = 0;
+    const bool managed_a5 = kA5CallerMemory && workspace_.enabled();
+    simpler::DeviceReleaseOutcome close_outcome;
+    auto capture = [&close_outcome](int err) {
+        (void)close_outcome.record(err);
+    };
+    auto close_return = [&]() -> int {
+        if (close_outcome.has_reset()) close_fatal_rc_ = close_outcome.reset_error;
+        const int out = managed_a5 ? close_outcome.first_or_reset() : close_outcome.error_or_reset();
+        return out != 0 ? out : PTO_RUNTIME_ERR_INVALID_STATE;
+    };
+    auto capture_or_reset = [&](int err) -> bool {
+        if (err != 0) (void)close_outcome.record(err);
+        if (close_outcome.has_reset()) {
+            close_fatal_rc_ = close_outcome.reset_error;
+            note_device_unusable(close_outcome.reset_error);
+            return true;
+        }
+        return !abandon_device_resources && !can_accept_run();
+    };
     if (abandon_device_resources) {
         std::lock_guard<std::mutex> lock(execution_gates_mu_);
         if (!execution_gates_.empty() && !terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -4077,17 +4449,30 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         if (program_input_pool_) {
             if (!abandon_device_resources) {
                 if (program_input_pool_.use_count() != 1) return PTO_RUNTIME_ERR_INVALID_STATE;
-                if (const int rc = unregister_program_pool_(program_input_pool_.get()); rc != 0) return rc;
+                if (!can_accept_run()) return close_return();
+                if (const int rc = unregister_program_pool_(program_input_pool_.get()); rc != 0) {
+                    if (capture_or_reset(rc)) return close_return();
+                    return rc;
+                }
             }
             program_input_pool_.reset();
             program_input_pool_bytes_ = 0;
             unregister_program_pool_ = nullptr;
+            if (!abandon_device_resources && !can_accept_run()) return close_return();
         }
         // Late destruction of a host lease must never call RTS on a closed context.
         for (auto &storage : program_input_storage_) {
             if (!storage) continue;
-            if (abandon_device_resources) storage->abandon_pinned();
-            else if (const int rc = storage->release_pinned(rtFreeHost); rc != 0) return rc;
+            if (abandon_device_resources) {
+                storage->abandon_pinned();
+            } else {
+                if (!can_accept_run()) return close_return();
+                if (const int rc = storage->release_pinned(rtFreeHost); rc != 0) {
+                    if (capture_or_reset(rc)) return close_return();
+                    return rc;
+                }
+                if (!can_accept_run()) return close_return();
+            }
         }
         program_input_storage_.clear();
         for (auto &bind : scheduler_state_storage_) {
@@ -4130,33 +4515,62 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             release_submission_storage(*storage, true);
         retired_submission_storage_.clear();
     } else {
-        const int retired_rc = reclaim_prepared_storage();
-        if (retired_rc != 0) return retired_rc;
+        const int retired_rc = reclaim_prepared_storage(&close_outcome);
+        if (retired_rc != 0) {
+            (void)capture_or_reset(retired_rc);
+            return close_return();
+        }
+        if (!can_accept_run()) return close_return();
     }
     // A partially initialized spare may still have work on the control stream.
     while (!spare_submission_storage_.empty()) {
-        const int rc = release_submission_storage(*spare_submission_storage_.back(), abandon_device_resources);
-        if (rc != 0) return rc;
+        simpler::DeviceReleaseOutcome spare_outcome;
+        const int rc = release_submission_storage(
+            *spare_submission_storage_.back(), abandon_device_resources,
+            abandon_device_resources ? nullptr : &spare_outcome
+        );
+        if (!abandon_device_resources) {
+            (void)close_outcome.merge(spare_outcome);
+            if (capture_or_reset(rc)) return close_return();
+            if (rc != 0) return close_return();
+            if (!can_accept_run()) return close_return();
+        } else if (rc != 0) {
+            return rc;
+        }
         spare_submission_storage_.pop_back();
     }
     if (!abandon_device_resources && execution_mode_latch().is_kernel()) {
         const int rc = kernel_exec_state_.begin_close();
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            if (capture_or_reset(rc)) return close_return();
+            return rc;
+        }
+        if (!can_accept_run()) return close_return();
     }
-    const int arch_rc = release_arch_context_resources(abandon_device_resources);
-    if (arch_rc != 0) return arch_rc;
-    int rc = 0;
-    auto capture = [&rc](int err) {
-        if (err != 0 && rc == 0) rc = err;
-    };
+    const int arch_rc = release_arch_context_resources_with_outcome(
+        abandon_device_resources, abandon_device_resources ? nullptr : &close_outcome
+    );
+    if (arch_rc != 0) {
+        if (!abandon_device_resources && capture_or_reset(arch_rc)) return close_return();
+        return arch_rc;
+    }
+    if (!abandon_device_resources && !can_accept_run()) return close_return();
 
     dfx_execution_.forget_transport();
     if (dfx_execution_gm_ != nullptr) {
         const int dfx_rc = abandon_device_resources ? 0 : mem_alloc_.free(dfx_execution_gm_);
-        if (dfx_rc != 0) return dfx_rc;
+        if (dfx_rc != 0) {
+            if (capture_or_reset(dfx_rc)) return close_return();
+            return dfx_rc;
+        }
         dfx_execution_gm_ = nullptr;
+        if (!abandon_device_resources && !can_accept_run()) return close_return();
     }
-    if (const int err = release_frequency_ring(abandon_device_resources); err != 0) return err;
+    if (const int err = release_frequency_ring(abandon_device_resources); err != 0) {
+        if (!abandon_device_resources && capture_or_reset(err)) return close_return();
+        return err;
+    }
+    if (!abandon_device_resources && !can_accept_run()) return close_return();
 
     // Teardown invariant: finalize_common() is the single place that releases
     // every RTS/device-owning resource, and the subclass runs it BEFORE its
@@ -4191,18 +4605,24 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // Completion-boundary events are released ahead of the streams they were
     // recorded on: no run is left to wait on them here, and a destroyed stream
     // cannot be the thing that proves a surviving event safe to drop.
+    auto stopped = [](void *ctx) -> bool {
+        return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+    };
     for (auto &storage : submission_storage_) {
         auto &fence = storage->fence;
         if (abandon_device_resources) {
             fence->abandon();
-        } else {
-            capture(fence->release());
+        } else if (capture_or_reset(fence->release(&close_outcome, stopped, this))) {
+            return close_return();
         }
     }
     for (auto &storage : submission_storage_) {
         auto &order = storage->caller_order;
-        if (abandon_device_resources) order->abandon();
-        else capture(order->release());
+        if (abandon_device_resources) {
+            order->abandon();
+        } else if (capture_or_reset(order->release(&close_outcome, stopped, this))) {
+            return close_return();
+        }
     }
     // After the fences, in both directions. An abandoned fence is what lets its
     // tokens be dropped at all; a released one refused while any was live, so
@@ -4210,18 +4630,21 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // reported it and the proof events stay named rather than destroyed.
     if (abandon_device_resources) {
         capture(queued_waits_->abandon());
-    } else {
-        capture(queued_waits_->release_events());
+    } else if (capture_or_reset(queued_waits_->release_events(&close_outcome, stopped, this))) {
+        return close_return();
     }
     // The control stream and callable source allocations remain live until
     // device-side cleanup acknowledges completion AND RTS unload succeeds.
     // Native finalization has already refused outstanding eager runs.
     if (!abandon_device_resources) {
-        if (rc != 0) return rc;
+        if (close_outcome.first_or_reset() != 0) return close_return();
         rtStream_t control_stream = static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu));
         if (control_stream == nullptr) control_stream = stream_aicpu_;
         const int loader_rc = load_aicpu_op_.Finalize(control_stream);
-        if (loader_rc != 0) return loader_rc;
+        if (loader_rc != 0) {
+            if (capture_or_reset(loader_rc)) return close_return();
+            return loader_rc;
+        }
         // HBG's orchestration images are host-owned. Preserve any failed
         // handle and the remaining source/control owners for explicit retry.
         for (auto &item : callables_) {
@@ -4233,19 +4656,26 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         if (aicpu_initialized_ && control_stream != nullptr) {
             trace_clock_samples(control_stream, device_id_, /*phase=*/1);
         }
+        if (!can_accept_run()) return close_return();
     }
-    if (stream_aicpu_ != nullptr) {
-        if (!abandon_device_resources) {
-            capture(rtStreamDestroy(stream_aicpu_));
+    auto close_persistent_stream = [&](rtStream_t &stream) -> bool {
+        if (stream == nullptr) return true;
+        if (abandon_device_resources) {
+            stream = nullptr;
+            return true;
         }
-        stream_aicpu_ = nullptr;
-    }
-    if (stream_aicore_ != nullptr) {
-        if (!abandon_device_resources) {
-            capture(rtStreamDestroy(stream_aicore_));
+        const int destroy_rc = static_cast<int>(rtStreamDestroy(stream));
+        if (destroy_rc == 0) {
+            stream = nullptr;
+            return can_accept_run();
         }
-        stream_aicore_ = nullptr;
-    }
+        // Retain the handle on failure so ordinary close retries can destroy
+        // it and fatal teardown clears it via abandon without leaking it.
+        return !capture_or_reset(destroy_rc) && can_accept_run();
+    };
+    if (!close_persistent_stream(retired_bootstrap_stream_)) return close_return();
+    if (!close_persistent_stream(stream_aicpu_)) return close_return();
+    if (!close_persistent_stream(stream_aicore_)) return close_return();
 
     // Release the async-DMA provider (SDMA STARS streams + workspace) only on
     // healthy teardown. A fatal reset invalidates its device resources as a
@@ -4257,11 +4687,13 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             const int release_rc = dma_workspace_release(dma_workspace_handle_);
             if (release_rc != 0) {
                 dma_workspace_failed_ = true;
-                return release_rc;
+                (void)capture_or_reset(release_rc);
+                return close_return();
             }
         }
         dma_workspace_handle_ = nullptr;
         dma_workspace_failed_ = false;
+        if (!abandon_device_resources && !can_accept_run()) return close_return();
     }
     for (int kind = 0; kind < DMA_WORKSPACE_KIND_COUNT; ++kind)
         dma_workspace_addr_[kind] = 0;
@@ -4295,9 +4727,10 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // lookup with an address from the one that just ended.
     if (!abandon_device_resources) {
         for (auto it = chip_callable_buffers_.begin(); it != chip_callable_buffers_.end();) {
+            if (!can_accept_run()) return close_return();
             const int free_rc = mem_alloc_.free(it->second.allocation_ptr());
             if (free_rc != 0) {
-                capture(free_rc);
+                if (capture_or_reset(free_rc)) return close_return();
                 if (retains_failed_callable_release()) {
                     kernel_cleanup_failed = true;
                     ++it;
@@ -4315,6 +4748,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
                 static_cast<void *>(this), it->first, it->second.chip_dev, it->second.total_size
             );
             it = chip_callable_buffers_.erase(it);
+            if (capture_or_reset(0)) return close_return();
         }
     } else {
         LOG_TIMING(
@@ -4344,16 +4778,19 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             bank->gm_sm->arena.abandon_after_device_failure();
             bank->runtime_pool->arena.abandon_after_device_failure();
         } else {
-            bank->gm_heap->arena.release();
-            bank->gm_sm->arena.release();
-            bank->runtime_pool->arena.release();
+            if (capture_or_reset(bank->gm_heap->arena.release())) return close_return();
+            if (capture_or_reset(bank->gm_sm->arena.release())) return close_return();
+            if (capture_or_reset(bank->runtime_pool->arena.release())) return close_return();
         }
     }
     if (heap_pool_) {
         if (abandon_device_resources) {
             heap_pool_->abandon();
         } else {
-            heap_pool_->reset();
+            simpler::DeviceReleaseOutcome heap_outcome;
+            heap_pool_->reset(&heap_outcome);
+            (void)close_outcome.merge(heap_outcome);
+            if (capture_or_reset(0)) return close_return();
         }
     }
     {
@@ -4373,8 +4810,14 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         // and the call would be a further device operation.
         (void)child_memory_host_views_.take_all();
     } else {
-        capture(release_scheduler_state_storage());
-        capture(clear_temporary_buffer());
+        simpler::DeviceReleaseOutcome sched_outcome;
+        const int sched_rc = release_scheduler_state_storage(&sched_outcome);
+        (void)close_outcome.merge(sched_outcome);
+        if (capture_or_reset(sched_rc)) return close_return();
+        simpler::DeviceReleaseOutcome temp_outcome;
+        const int temp_rc = clear_temporary_buffer(&temp_outcome);
+        (void)close_outcome.merge(temp_outcome);
+        if (capture_or_reset(temp_rc)) return close_return();
     }
     // Pure host memory, so all three are returned on either path — a force reset
     // invalidated device allocations, not these pages.
@@ -4392,7 +4835,10 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         outstanding_results_.clear();
         reported_pool_.abandon();
     } else {
-        capture(finalize_device_run_results());
+        simpler::DeviceReleaseOutcome results_outcome;
+        const int results_rc = finalize_device_run_results(&results_outcome);
+        (void)close_outcome.merge(results_outcome);
+        if (capture_or_reset(results_rc)) return close_return();
     }
 
     // The AICore register-address tables are device constants committed once per
@@ -4404,22 +4850,30 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // generation, and on the fatal path the allocator has already forgotten the
     // block. An address whose free fails is retained for a later retry, matching
     // the slot blocks below.
-    auto release_reg_table = [&](uint64_t &table, bool &committed) {
+    auto release_reg_table = [&](uint64_t &table, bool &committed) -> int {
         if (table == 0) {
             committed = false;
-            return;
+            return 0;
         }
+        int free_rc = 0;
         if (abandon_device_resources) {
             table = 0;
-        } else if (mem_alloc_.free(reinterpret_cast<void *>(table)) == 0) {
-            table = 0;
         } else {
-            capture(PTO_RUNTIME_ERR_INTERNAL);
+            free_rc = mem_alloc_.free(reinterpret_cast<void *>(table));
+            if (free_rc == 0) {
+                table = 0;
+            } else if (!requires_device_reset(free_rc)) {
+                capture(PTO_RUNTIME_ERR_INTERNAL);
+                free_rc = 0;
+            }
         }
         committed = false;
+        return free_rc;
     };
-    release_reg_table(aicore_ctrl_reg_table_dev_, aicore_ctrl_reg_table_committed_);
-    release_reg_table(aicore_pmu_reg_table_dev_, aicore_pmu_reg_table_committed_);
+    if (capture_or_reset(release_reg_table(aicore_ctrl_reg_table_dev_, aicore_ctrl_reg_table_committed_)))
+        return close_return();
+    if (capture_or_reset(release_reg_table(aicore_pmu_reg_table_dev_, aicore_pmu_reg_table_committed_)))
+        return close_return();
 
     // Each slot's KernelArgs / runtime blocks outlive the runs that
     // use them, so this is where they are returned — same reason and same
@@ -4427,15 +4881,25 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // its block recorded, so reporting the error is what lets a caller retry
     // reach it.
     for (auto &storage : submission_storage_) {
-        const int storage_rc = release_submission_storage(*storage, abandon_device_resources);
-        capture(storage_rc);
+        simpler::DeviceReleaseOutcome slot_outcome;
+        const int storage_rc = release_submission_storage(*storage, abandon_device_resources, &slot_outcome);
+        if (!abandon_device_resources) {
+            (void)close_outcome.merge(slot_outcome);
+            if (capture_or_reset(storage_rc)) return close_return();
+        } else {
+            capture(storage_rc);
+        }
         kernel_cleanup_failed = kernel_cleanup_failed || (execution_mode_latch().is_kernel() && storage_rc != 0);
     }
     // Reclaim any pinned host staging whose last owner lived in unpublished slot metadata.
     if (!abandon_device_resources) {
-        capture(reclaim_prepared_storage());
+        if (capture_or_reset(reclaim_prepared_storage(&close_outcome))) return close_return();
+        if (!can_accept_run()) return close_return();
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-        capture(reclaim_pinned_host_storage_locked(/*include_active_slots=*/true));
+        simpler::DeviceReleaseOutcome pinned_outcome;
+        const int pinned_rc = reclaim_pinned_host_storage_locked(/*include_active_slots=*/true, &pinned_outcome);
+        (void)close_outcome.merge(pinned_outcome);
+        if (capture_or_reset(pinned_rc)) return close_return();
         bool has_live_pinned_host = !retired_pinned_host_storage_.empty();
         for (const auto &bind : scheduler_state_storage_) {
             if ((bind.execution.host && bind.execution.host->is_pinned()) ||
@@ -4457,11 +4921,15 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     }
     // Keep failed device frees reachable for retry; allocator-wide teardown
     // must not bypass these owners.
-    if (rc != 0 && !abandon_device_resources) return rc;
+    if (close_outcome.first_or_reset() != 0 && !abandon_device_resources) return close_return();
 
     if (!abandon_device_resources) {
         const int close_rc = kernel_exec_state_.close();
-        if (close_rc != 0 && rc == 0) rc = close_rc;
+        if (requires_device_reset(close_rc)) {
+            const int first_teardown_rc = kernel_exec_state_.unexpected_teardown_error();
+            if (first_teardown_rc != 0 && !requires_device_reset(first_teardown_rc)) capture(first_teardown_rc);
+        }
+        if (capture_or_reset(close_rc)) return close_return();
         kernel_cleanup_failed = kernel_cleanup_failed || (execution_mode_latch().is_kernel() && close_rc != 0);
     }
 
@@ -4472,16 +4940,27 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         // when rtFree fails, which would turn that retry into a false
         // success. Preserve the allocator and all remaining runner state until
         // the kernel cleanup has completed.
-        if (kernel_cleanup_failed) return rc;
+        if (kernel_cleanup_failed) return close_return();
+        // If admission became poisoned before or during close, stop immediately
+        // without unmapping host views or running allocator/workspace sweeps.
+        if (!can_accept_run()) return close_return();
         // The mappings name the allocations mem_alloc_ is about to free, so
         // they cannot be released after it. A force reset already invalidated
         // both, and the unregister would be a further device call.
         if (!workspace_.enabled()) {
             // Unmanaged: retire tracked caller storage before the runtime-owned sweep.
-            release_child_memory_host_views();
-            const int sweep_rc = mem_alloc_.finalize();
-            if (kA5CallerMemory && requires_device_reset(sweep_rc)) mark_device_unusable(sweep_rc);
-            capture(sweep_rc);
+            if (capture_or_reset(release_child_memory_host_views(&close_outcome)) || !can_accept_run()) {
+                return close_return();
+            }
+            const int sweep_rc = mem_alloc_.finalize_except(
+                [](void *, std::size_t, void *ctx) {
+                    return static_cast<DeviceRunnerBase *>(ctx)->can_accept_run() ?
+                               MemoryAllocator::SweepAction::FreeIt :
+                               MemoryAllocator::SweepAction::KeepIt;
+                },
+                nullptr, this
+            );
+            if (capture_or_reset(sweep_rc)) return close_return();
         } else {
             // The last drain point, for a context that submitted no further
             // run after its obsolete generations became reclaimable. Close
@@ -4489,29 +4968,37 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             // releases are legal here; anything this cannot prove safe falls
             // through to the two steps below.
             WorkspaceCloseErrors errors;
-            if (kA5CallerMemory) workspace_close_errors_ = &errors;
+            workspace_close_errors_ = &errors;
             RAIIScopeGuard end_workspace_close([&] {
                 workspace_close_errors_ = nullptr;
             });
             auto stop_after_release = [&](int step_rc) {
-                capture(errors.first != 0 ? errors.first : step_rc);
-                const int fault = errors.fatal != 0 ? errors.fatal : step_rc;
-                if (!kA5CallerMemory || !requires_device_reset(fault)) return false;
-                mark_device_unusable(fault);
+                if (errors.first != 0) capture(errors.first);
+                if (step_rc != 0) capture(step_rc);
+                if (errors.fatal != 0) capture(errors.fatal);
+                const int fault = errors.fatal != 0 ? errors.fatal :
+                                                      (close_outcome.has_reset() ? close_outcome.reset_error : step_rc);
+                if (!requires_device_reset(fault)) return false;
+                close_fatal_rc_ = fault;
+                note_device_unusable(fault);
                 return true;
             };
-            if (stop_after_release(reclaim_workspace_obsolete())) return rc;
+            if (stop_after_release(reclaim_workspace_obsolete()) || !can_accept_run()) return close_return();
             // Mappings first, exactly as the unmanaged path does: the releases
             // below hand allocations back to the platform, and a host mapping
             // over one of them would outlive its pages. The ledger keeps the
             // block of any mapping that could not be dropped, and the managed
             // release path unmaps each block it frees, so no ordering here can
             // leave a freed range mapped.
-            release_child_memory_host_views();
+            if (capture_or_reset(release_child_memory_host_views(&close_outcome)) || !can_accept_run()) {
+                return close_return();
+            }
             // Every block no consumer references goes back the ordinary way
             // first, so the sweep below is left with what could not be proven
             // unused.
-            if (stop_after_release(workspace_.release_unreferenced())) return rc;
+            if (stop_after_release(workspace_.release_unreferenced(&close_outcome)) || !can_accept_run()) {
+                return close_return();
+            }
             // The sweep holds the ledger's lock for its whole duration, taken
             // before the allocator's — the order every other path uses. Its
             // callbacks work through a view that assumes that lock is held, so
@@ -4526,24 +5013,26 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
                 struct Sweep {
                     WorkspaceManager::TerminalSweep ledger;
                     WorkspaceCloseErrors &errors;
-                } sweep{workspace_.begin_terminal_sweep(), errors};
+                    DeviceRunnerBase &runner;
+                } sweep{workspace_.begin_terminal_sweep(), errors, *this};
                 sweep_rc = mem_alloc_.finalize_except(
                     [](void *base, std::size_t /*bytes*/, void *ctx) {
                         auto &state = *static_cast<Sweep *>(ctx);
-                        // A fatal retry leaves the remaining storage quarantined until owner reset.
-                        return state.errors.fatal != 0 || state.ledger.must_keep(base) ?
+                        // A fatal retry or concurrent poison leaves remaining storage quarantined until owner reset.
+                        return state.errors.fatal != 0 || !state.runner.can_accept_run() ||
+                                       state.ledger.must_keep(base) ?
                                    MemoryAllocator::SweepAction::KeepIt :
                                    MemoryAllocator::SweepAction::FreeIt;
                     },
                     [](void *base, int rc, MemoryAllocator::SweepAction acted, void *ctx) {
                         auto &state = *static_cast<Sweep *>(ctx);
                         state.ledger.note_result(base, rc, acted == MemoryAllocator::SweepAction::KeepIt);
-                        if (kA5CallerMemory) state.errors.record(rc);
+                        state.errors.record(rc);
                     },
                     &sweep
                 );
             }
-            if (stop_after_release(sweep_rc)) return rc;
+            if (stop_after_release(sweep_rc) || !can_accept_run()) return close_return();
             // The one place the ordinary managed cleanup can state that it
             // completed. Read after the sweep's lock is gone, and only from
             // the ledger's own report: every release step returned zero, the
@@ -4552,8 +5041,8 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             // it can never produce this fact whatever it returns.
             SimplerWorkspaceReport proof_report{};
             const bool reported = workspace_.report(&proof_report);
-            if (rc == 0 && sweep_rc == 0 && reported && proof_report.quarantined_blocks == 0 &&
-                proof_report.release_unconfirmed_blocks == 0) {
+            if (close_outcome.first_or_reset() == 0 && sweep_rc == 0 && reported &&
+                proof_report.quarantined_blocks == 0 && proof_report.release_unconfirmed_blocks == 0) {
                 teardown_proof_ = TeardownProof::SweptClean;
             }
         }
@@ -4575,7 +5064,8 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     if (abandon_device_resources) {
         LOG_WARN("Fatal teardown: host-side ownership cleared without further device calls");
     }
-    return rc;
+    if (close_outcome.has_reset()) close_fatal_rc_ = close_outcome.reset_error;
+    return managed_a5 ? close_outcome.first_or_reset() : close_outcome.error_or_reset();
 }
 
 int DeviceRunnerBase::ensure_aicore_binary_registered() {
@@ -4693,6 +5183,10 @@ int DeviceRunnerBase::ensure_device_run_result_region(
             outstanding_results_.erase(result);
             result.reset();
         }
+        if (requires_device_reset(acquire_rc)) {
+            note_device_unusable(acquire_rc);
+            return acquire_rc;
+        }
         // Checked frees preserve the platform status in both execution modes.
         return free_failure || execution_mode_latch().is_kernel() ? acquire_rc : PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -4708,7 +5202,10 @@ int DeviceRunnerBase::ensure_device_run_result_region(
         const NativeInvocationResultStorage cold{};
         const size_t bytes = result->lease.reused() ? sizeof(cold.result.verdict) : sizeof(cold);
         const int rc = rtMemcpy(result->lease.device_ptr(), bytes, &cold, bytes, RT_MEMCPY_HOST_TO_DEVICE);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            if (requires_device_reset(rc)) note_device_unusable(rc);
+            return rc;
+        }
         result->lease.mark_initialized();
     }
     kernel_args.args.run_result_data_base = reinterpret_cast<uint64_t>(result->lease.device_ptr());
@@ -4970,25 +5467,53 @@ int DeviceRunnerBase::read_result_evidence(OnboardRunResult &storage) {
     return 0;
 }
 
-int DeviceRunnerBase::finalize_device_run_results() {
+int DeviceRunnerBase::finalize_device_run_results(simpler::DeviceReleaseOutcome *outcome_out) {
     std::lock_guard<std::mutex> lock(run_result_mu_);
     // An unread replay tail keeps the entire set available for a close retry.
     for (const auto &result : outstanding_results_) {
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         const int rc = read_result_evidence(*result);
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            if (requires_device_reset(rc)) note_device_unusable(rc);
+            if (outcome_out != nullptr) (void)outcome_out->record(rc);
+            return rc;
+        }
     }
-    int first_error = 0;
+    simpler::DeviceReleaseOutcome outcome;
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        return outcome.error_or_reset();
+    };
     for (auto it = outstanding_results_.begin(); it != outstanding_results_.end();) {
+        if (!can_accept_run()) {
+            const int rc = finish();
+            return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
+        }
         const int rc = reported_pool_.release((*it)->lease);
         if (rc == 0) {
             it = outstanding_results_.erase(it);
         } else {
-            if (first_error == 0) first_error = rc;
             ++it;
+            if (!outcome.record(rc)) {
+                note_device_unusable(rc);
+                return finish();
+            }
         }
     }
-    const int pool_rc = reported_pool_.finalize();
-    return first_error != 0 ? first_error : pool_rc;
+    if (!can_accept_run()) {
+        const int rc = finish();
+        return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    auto stopped = [](void *ctx) -> bool {
+        return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+    };
+    simpler::DeviceReleaseOutcome pool_outcome;
+    const int pool_rc = reported_pool_.finalize(&pool_outcome, stopped, this);
+    (void)outcome.merge(pool_outcome);
+    if (!outcome.record(pool_rc)) note_device_unusable(pool_rc);
+    const int final_rc = finish();
+    if (!can_accept_run()) return final_rc != 0 ? final_rc : PTO_RUNTIME_ERR_INVALID_STATE;
+    return final_rc;
 }
 
 int DeviceRunnerBase::release_device_run_result(
@@ -4997,9 +5522,14 @@ int DeviceRunnerBase::release_device_run_result(
     if (!last_use_proved || !result) return 0;
     std::lock_guard<std::mutex> lock(run_result_mu_);
     if (!result->lease.device_ptr()) return 0;
+    // A poisoned context retains the region until verified reset or quarantine,
+    // without issuing a D2H evidence copy on an unusable device.
+    if (!can_accept_run()) return 0;
     const int evidence_rc = read_result_evidence(*result);
-    if (evidence_rc != 0) return evidence_rc;
-    // A poisoned context retains the region until verified reset or quarantine.
+    if (evidence_rc != 0) {
+        if (requires_device_reset(evidence_rc)) note_device_unusable(evidence_rc);
+        return evidence_rc;
+    }
     if (!can_accept_run()) return 0;
     const bool reuse = !result->retain_evidence && !result->cancel_attempted;
     // Never carry a contradictory or unreadable record across calls.
@@ -5010,6 +5540,7 @@ int DeviceRunnerBase::release_device_run_result(
     const int rc = reuse ? reported_pool_.recycle(result->pipeline_slot, result->lease, success) :
                            reported_pool_.release(result->lease);
     if (rc == 0) outstanding_results_.erase(result);
+    else if (requires_device_reset(rc)) note_device_unusable(rc);
     return rc;
 }
 
@@ -5408,23 +5939,33 @@ int DeviceRunnerBase::retain_prepared_run_resources(
 }
 
 int DeviceRunnerBase::prepare_caller_resources(PreparedExecution &prepared) {
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (!caller_diagnostics_supported(prepared)) return PTO_RUNTIME_ERR_UNSUPPORTED;
     int rc = prepare_submission_resources(prepared);
     if (rc != 0) return rc;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     // The caller can start recording after prepare. Finish the private copy
     // before returning the handle, without binding or inspecting a caller stream.
     if constexpr (PLATFORM_SUPPORTS_HBG_DEVICE_SNAPSHOT) {
         if (prepared.kernel_args.has_execution_image()) {
+            auto stopped = +[](void *ctx) -> bool {
+                return !static_cast<const DeviceRunnerBase *>(ctx)->can_accept_run();
+            };
             rc = prepared.kernel_args.prepare_device_snapshot(
                 [this](void *target, const void *source, size_t bytes, bool &pending) -> int {
+                    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
                     auto stream = kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu);
                     if (!stream) return PTO_RUNTIME_ERR_INVALID_STATE;
                     return initialize_private_storage(
                         stream, target, source, bytes, timeout_config_.stream_sync_timeout_ms, pending
                     );
-                }
+                },
+                stopped, this
             );
-            if (rc != 0) return rc;
+            if (rc != 0) {
+                if (requires_device_reset(rc)) note_device_unusable(rc);
+                return rc;
+            }
         }
     }
     const uint32_t features = prepared.dfx.device_features(!dep_gen_host_graph_active());
@@ -5569,8 +6110,13 @@ int DeviceRunnerBase::reclaim_caller_backing(PreparedExecution &prepared) {
         prepared.closing_callable = resources->callable_;
         prepared.prepared_use.reset();
     }
+    if (!can_accept_run()) return 0;
     const int rc = reclaim_prepared_storage();
-    return rc != 0 ? rc : workspace_.release_prepared_backing(prepared.closing_backing);
+    if (rc != 0) return rc;
+    if (!can_accept_run()) return 0;
+    const int ws_rc = workspace_.release_prepared_backing(prepared.closing_backing);
+    if (requires_device_reset(ws_rc)) note_device_unusable(ws_rc);
+    return ws_rc;
 }
 
 int DeviceRunnerBase::close_caller_diagnostics(const void *owner, PreparedExecution &prepared) {
@@ -5665,76 +6211,128 @@ bool DeviceRunnerBase::prepared_resources_can_abandon() const {
     return execution_mode_latch_.latched_mode() == SIMPLER_MODE_PROGRAM && terminal_reset_confirmed();
 }
 
-int DeviceRunnerBase::reclaim_prepared_storage() {
+int DeviceRunnerBase::reclaim_prepared_storage(simpler::DeviceReleaseOutcome *outcome_out) {
+    if (!can_accept_run()) return 0;
+    simpler::DeviceReleaseOutcome outcome;
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        return outcome.error_or_reset();
+    };
     const int stream_rc = reclaim_execution_streams();
-    if (stream_rc != 0) return stream_rc;
+    if (stream_rc != 0) {
+        (void)outcome.record(stream_rc);
+        if (requires_device_reset(stream_rc)) note_device_unusable(stream_rc);
+        return finish();
+    }
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-    int first_error = 0;
+    // Re-check after taking the lock so a concurrent thread that observed a
+    // device-reset fault under this lock prevents any follow-up RTS frees.
+    if (!can_accept_run()) return 0;
     // A cache's publication still protects its address. Once no preparation
     // retains it, remove the additional lease so ordinary idle trimming works.
     for (auto &storage : temporary_storage_)
         if (storage->run_leases.load(std::memory_order_relaxed) == 0) storage->backing.reset();
     for (auto it = retired_temporary_storage_.begin(); it != retired_temporary_storage_.end();) {
+        if (!can_accept_run()) return finish();
         if ((*it)->run_leases.load(std::memory_order_relaxed) != 0) {
             ++it;
             continue;
         }
-        const int rc = (*it)->release(workspace_, [this](void *ptr) {
+        const int rc = (*it)->release(workspace_, [this](void *ptr) -> int {
             const int unmap_rc = drop_child_memory_host_view(ptr);
-            return unmap_rc != 0 ? unmap_rc : mem_alloc_.free(ptr);
+            if (unmap_rc != 0) return unmap_rc;
+            if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+            return mem_alloc_.free(ptr);
         });
         if (rc != 0) {
-            if (first_error == 0) first_error = rc;
             ++it;
+            if (!outcome.record(rc)) {
+                note_device_unusable(rc);
+                return finish();
+            }
         } else it = retired_temporary_storage_.erase(it);
     }
     for (auto it = retired_submission_storage_.begin(); it != retired_submission_storage_.end();) {
+        if (!can_accept_run()) return finish();
         if (it->use_count() > 1) {
             ++it;
             continue;
         }
-        const int rc = release_submission_storage(**it, false);
+        const int rc = release_submission_storage(**it, false, &outcome);
         if (rc != 0) {
-            if (first_error == 0) first_error = rc;
             ++it;
+            if (outcome.has_reset()) {
+                note_device_unusable(outcome.reset_error);
+                return finish();
+            }
         } else {
             it = retired_submission_storage_.erase(it);
         }
     }
     for (auto it = retired_prepared_schedulers_.begin(); it != retired_prepared_schedulers_.end();) {
+        if (!can_accept_run()) return finish();
         if (it->use_count() > 1) {
             ++it;
             continue;
         }
-        const int rc = (*it)->release_preserving_failure([this](void *ptr) {
-            return mem_alloc_.free(ptr);
-        });
+        auto stopped = [](void *ctx) -> bool {
+            return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+        };
+        int sched_first = 0;
+        const int rc = (*it)->release_preserving_failure(
+            [this](void *ptr) {
+                return mem_alloc_.free(ptr);
+            },
+            [](int err) noexcept {
+                return requires_device_reset(err);
+            },
+            &sched_first, stopped, this, PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        if (sched_first != 0) (void)outcome.record(sched_first);
         if (rc != 0) {
-            if (first_error == 0) first_error = rc;
             ++it;
+            if (!outcome.record(rc)) {
+                note_device_unusable(rc);
+                return finish();
+            }
+        } else if (!can_accept_run()) {
+            return finish();
         } else {
             it = retired_prepared_schedulers_.erase(it);
         }
     }
+    if (!can_accept_run()) return finish();
     // Match retired_submission_storage_ and c_api_shared.cpp's reclaim contract:
     // keep failed pinned frees retained for retry and report first_error rather
     // than silently dropping an unfreed host-DMA allocation on later prepares.
-    const int pinned_rc = reclaim_pinned_host_storage_locked(/*include_active_slots=*/false);
-    if (pinned_rc != 0 && first_error == 0) first_error = pinned_rc;
+    (void)reclaim_pinned_host_storage_locked(/*include_active_slots=*/false, &outcome);
+    if (outcome.has_reset() || !can_accept_run()) return finish();
     for (auto it = retired_prepared_regions_.begin(); it != retired_prepared_regions_.end();) {
+        if (!can_accept_run()) return finish();
         if (it->in_use()) {
             ++it;
             continue;
         }
         const int rc = it->reclaim(workspace_);
         if (rc != 0) {
-            if (first_error == 0) first_error = rc;
             ++it;
+            if (!outcome.record(rc)) {
+                note_device_unusable(rc);
+                return finish();
+            }
         } else {
             it = retired_prepared_regions_.erase(it);
         }
     }
-    return first_error;
+    if (!can_accept_run()) return finish();
+    if (heap_pool_) {
+        heap_pool_->reclaim_retired(&outcome);
+        if (outcome.has_reset()) {
+            note_device_unusable(outcome.reset_error);
+            return finish();
+        }
+    }
+    return finish();
 }
 
 std::shared_ptr<PreparedSubmissionStorage> DeviceRunnerBase::make_submission_storage() {
@@ -5776,8 +6374,24 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
     // snapshot upload must finish before either path can reuse the storage.
     if (!args.private_initialization_pending && (args.workers_initialized || !caller_owned)) return 0;
     if (args.shared_state == nullptr) {
-        args.shared_state = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState)));
-        if (args.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        int alloc_rc = 0;
+        auto *allocated = static_cast<RuntimeSharedState *>(mem_alloc_.alloc(sizeof(RuntimeSharedState), &alloc_rc));
+        if (requires_device_reset(alloc_rc)) {
+            note_device_unusable(alloc_rc);
+            return alloc_rc;
+        }
+        if (alloc_rc != 0) {
+            if (allocated != nullptr && can_accept_run()) {
+                const int free_rc = mem_alloc_.free(allocated);
+                if (requires_device_reset(free_rc)) {
+                    note_device_unusable(free_rc);
+                    return free_rc;
+                }
+            }
+            return alloc_rc;
+        }
+        if (allocated == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        args.shared_state = allocated;
         args.shared_state_generation = next_shared_state_generation();
     }
     // Initialize once on the registration stream. This allocation's first use
@@ -5789,17 +6403,28 @@ int DeviceRunnerBase::prepare_run_storage(uint32_t slot, bool caller_owned) {
         timeout_config_.stream_sync_timeout_ms, args.private_initialization_pending
     );
     if (rc == 0) args.workers_initialized = true;
+    else if (requires_device_reset(rc)) note_device_unusable(rc);
     return rc;
 }
 
-int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &storage, bool abandon) {
+int DeviceRunnerBase::release_submission_storage(
+    PreparedSubmissionStorage &storage, bool abandon, simpler::DeviceReleaseOutcome *outcome_out
+) {
     if (!abandon && storage.args.private_initialization_pending) {
+        if (!can_accept_run()) {
+            if (outcome_out != nullptr) (void)outcome_out->record(PTO_RUNTIME_ERR_INVALID_STATE);
+            return PTO_RUNTIME_ERR_INVALID_STATE;
+        }
         const int rc = initialize_private_storage(
             kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu), storage.args.shared_state, nullptr,
             offsetof(RuntimeSharedState, teardown_gates), timeout_config_.stream_sync_timeout_ms,
             storage.args.private_initialization_pending
         );
-        if (rc != 0) return rc;
+        if (rc != 0) {
+            if (outcome_out != nullptr) (void)outcome_out->record(rc);
+            if (requires_device_reset(rc)) note_device_unusable(rc);
+            return rc;
+        }
     }
     if (abandon) {
         storage.caller_order->abandon();
@@ -5810,18 +6435,52 @@ int DeviceRunnerBase::release_submission_storage(PreparedSubmissionStorage &stor
     }
     // Event owners refuse outstanding waits. Do not drop their backing if that
     // proof or a destroy fails; retry the same instance on the same context.
-    int rc = storage.caller_order->release();
-    if (rc != 0) return rc;
-    rc = storage.fence->release();
-    if (rc != 0) return rc;
-    rc = release_slot_persistent_args(storage.args, mem_alloc_);
+    simpler::DeviceReleaseOutcome local;
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(local);
+        return local.error_or_reset();
+    };
+    auto stopped = [](void *ctx) -> bool {
+        return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+    };
+    auto stop_if_poisoned = [&]() -> std::optional<int> {
+        if (can_accept_run()) return std::nullopt;
+        const int err = finish();
+        return err != 0 ? err : PTO_RUNTIME_ERR_INVALID_STATE;
+    };
+    if (auto err = stop_if_poisoned()) return *err;
+    int rc = storage.caller_order->release(&local, stopped, this);
+    if (rc != 0) {
+        (void)local.record(rc);
+        if (local.has_reset()) note_device_unusable(local.reset_error);
+        return finish();
+    }
+    if (auto err = stop_if_poisoned()) return *err;
+    rc = storage.fence->release(&local, stopped, this);
+    if (rc != 0) {
+        (void)local.record(rc);
+        if (local.has_reset()) note_device_unusable(local.reset_error);
+        return finish();
+    }
+    if (auto err = stop_if_poisoned()) return *err;
+    rc = release_slot_persistent_args(storage.args, mem_alloc_, &local, stopped, this);
+    if (rc != 0) (void)local.record(rc);
+    if (local.has_reset()) {
+        note_device_unusable(local.reset_error);
+        return finish();
+    }
+    if (auto err = stop_if_poisoned()) return *err;
     for (void **ptr : {&storage.device_wall}) {
         if (*ptr == nullptr) continue;
+        if (auto err = stop_if_poisoned()) return *err;
         const int free_rc = mem_alloc_.free(*ptr);
         if (free_rc == 0) *ptr = nullptr;
-        else if (rc == 0) rc = free_rc;
+        else if (!local.record(free_rc)) {
+            note_device_unusable(free_rc);
+            return finish();
+        }
     }
-    return rc;
+    return finish();
 }
 
 int DeviceRunnerBase::prepare_submission_resources(const PreparedExecution &prepared) {
@@ -6176,7 +6835,7 @@ int DeviceRunnerBase::discharge_boundary_waits(const PreparedExecution &prepared
             caller_order.confirm_caller_drained(prepared.identity) :
             caller_order.discharge(prepared.identity, timeout_config_.stream_sync_timeout_ms, boundaries_complete);
     if (caller_rc != 0) {
-        recover_device_or_mark_unusable(caller_rc);
+        note_recover_device_or_mark_unusable(caller_rc);
         return caller_rc;
     }
     // The ladder and its return-code precedence live in the helper; what this
@@ -6208,7 +6867,7 @@ int DeviceRunnerBase::discharge_boundary_waits(const PreparedExecution &prepared
                 "event stays retained (%d) rather than being released while the device may still name it",
                 prepared.pipeline_slot, rc
             );
-            recover_device_or_mark_unusable(rc);
+            note_recover_device_or_mark_unusable(rc);
         },
     };
     const int rc = discharge_queued_waits(
@@ -6225,7 +6884,7 @@ void DeviceRunnerBase::discharge_boundary_waits_noexcept(
         (void)discharge_boundary_waits(prepared, boundaries_complete);
     } catch (...) {
         LOG_ERROR("discharge_boundary_waits threw for slot %u", prepared.pipeline_slot);
-        recover_device_or_mark_unusable(PTO_RUNTIME_ERR_INTERNAL);
+        note_recover_device_or_mark_unusable(PTO_RUNTIME_ERR_INTERNAL);
     }
 }
 
@@ -6482,10 +7141,18 @@ int DeviceRunnerBase::init_runtime_args_with_metadata(
     Runtime &runtime, KernelArgsHelper &kernel_args, SlotPersistentArgs &slot
 ) {
     slot.scheduler_timeout_ms = timeout_config_.scheduler_timeout_ms;
-    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot, [this](void **ptr, size_t bytes) {
-        return allocate_required_pinned_host(ptr, bytes);
-    });
+    auto stopped = [](void *ctx) -> bool {
+        return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+    };
+    int rc = kernel_args.prepare_runtime_args(
+        runtime, mem_alloc_, slot,
+        [this](void **ptr, size_t bytes) {
+            return allocate_required_pinned_host(ptr, bytes);
+        },
+        stopped, this
+    );
     if (rc != 0) {
+        if (requires_device_reset(rc)) note_device_unusable(rc);
         LOG_ERROR("prepare_runtime_args failed: %d", rc);
         return rc;
     }

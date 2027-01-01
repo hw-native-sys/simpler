@@ -701,14 +701,13 @@ bool bind_kernel_entries(
     return written == plan.signature_count;
 }
 
-int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
+int commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
     const auto &layout = plan.layout;
     auto &host_arena = plan.host_arena;
     void *host_sm = plan.host_sm;
     const uint64_t task_capacity = plan.task_capacity;
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
-    const int32_t total_tasks = plan.total_tasks;
     const auto &bind_usage = plan.bind_usage;
     const auto segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
     const bool launch_image = api->launch_owns_execution_image();
@@ -823,7 +822,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
             copied_bytes + sizeof(SharedMemoryHeader), {{storage_field, copied_bytes + segments.storage}}
         );
     }
-    return total_tasks;
+    return 0;
 }
 
 // Even empty packed buffers need a base to rebase onto. The last buffer's
@@ -1159,18 +1158,18 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         }
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int32_t result = commit_host_plan(runtime, api, *plan);
-    if (result == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+    const int rc = commit_host_plan(runtime, api, *plan);
+    if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         plan->park(*runtime, *api);
-        return result;
+        return rc;
     }
-    if (result < 0) return result;
-    runtime->dev.host_total_tasks = result;
+    if (rc != 0) return rc;
     void *device_arena = api->acquire_pooled_runtime_arena();
     if (device_arena == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    runtime->dev.host_total_tasks = plan->total_tasks;
     runtime->set_prebuilt_arena(device_arena, plan->layout.off_runtime);
     plan->committed = true;
     if (api->get_prepare_plan() != plan) {

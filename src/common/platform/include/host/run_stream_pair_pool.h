@@ -40,12 +40,14 @@ public:
 
     RunStreamPairPool(
         RunStreamIdentities &ids, RunStreamPair::CreateFn create, RunStreamPair::DestroyFn destroy,
-        InitializeFn initialize_exclusive = {}
+        InitializeFn initialize_exclusive = {}, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
     ) :
         identities_(ids),
         create_(std::move(create)),
         destroy_(std::move(destroy)),
         initialize_exclusive_(std::move(initialize_exclusive)),
+        should_stop_(should_stop),
+        stop_ctx_(stop_ctx),
         shared_(create_, destroy_) {}
 
     RunStreamPair &shared_pair() { return shared_; }
@@ -76,8 +78,12 @@ public:
         if (created && initialize_exclusive_) {
             const int init_rc = initialize_exclusive_(selected->aicpu(), selected->aicore());
             if (init_rc != 0) {
+                if (simpler_error_requires_device_reset(init_rc) ||
+                    (should_stop_ != nullptr && should_stop_(stop_ctx_))) {
+                    return init_rc;
+                }
                 // No lease has escaped. Failed destroys stay owned by the pool for retry.
-                const int destroy_rc = selected->destroy();
+                const int destroy_rc = selected->destroy(nullptr, should_stop_, stop_ctx_);
                 if (destroy_rc != 0) {
                     LOG_ERROR(
                         "Exclusive stream pair initialization failed (%d) and cleanup failed (%d)", init_rc, destroy_rc
@@ -99,24 +105,62 @@ public:
             pair->mark_stale();
     }
 
-    int reclaim() {
+    int reclaim(simpler::DeviceReleaseOutcome *outcome_out = nullptr) {
         std::lock_guard<std::mutex> lock(mutex_);
-        int first = shared_.reclaim();
+        simpler::DeviceReleaseOutcome outcome;
+        bool cut_off = false;
+        auto stopped = [&]() {
+            return outcome.has_reset() || (should_stop_ != nullptr && should_stop_(stop_ctx_));
+        };
+        auto note_cut_off = [&](int rc) {
+            if (rc == PTO_RUNTIME_ERR_INVALID_STATE && outcome.error_or_reset() == 0) cut_off = true;
+        };
+        if (!outcome.has_reset()) note_cut_off(shared_.reclaim(&outcome, should_stop_, stop_ctx_));
+        bool stop_seen = false;
         for (const auto &pair : exclusive_) {
-            const int rc = pair->reclaim();
-            if (first == 0) first = rc;
+            if (outcome.has_reset()) break;
+            if (stop_seen || stopped()) {
+                stop_seen = true;
+                if (!pair->retired()) {
+                    cut_off = true;
+                    break;
+                }
+                continue;
+            }
+            note_cut_off(pair->reclaim(&outcome, should_stop_, stop_ctx_));
         }
-        return first;
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
-    int destroy() {
+    int destroy(simpler::DeviceReleaseOutcome *outcome_out = nullptr) {
         std::lock_guard<std::mutex> lock(mutex_);
-        int first = shared_.destroy();
+        simpler::DeviceReleaseOutcome outcome;
+        bool cut_off = false;
+        auto stopped = [&]() {
+            return outcome.has_reset() || (should_stop_ != nullptr && should_stop_(stop_ctx_));
+        };
+        auto note_cut_off = [&](int rc) {
+            if (rc == PTO_RUNTIME_ERR_INVALID_STATE && outcome.error_or_reset() == 0) cut_off = true;
+        };
+        if (!outcome.has_reset()) note_cut_off(shared_.destroy(&outcome, should_stop_, stop_ctx_));
+        bool stop_seen = false;
         for (const auto &pair : exclusive_) {
-            const int rc = pair->destroy();
-            if (first == 0) first = rc;
+            if (outcome.has_reset()) break;
+            if (stop_seen || stopped()) {
+                stop_seen = true;
+                if (!pair->retired()) {
+                    cut_off = true;
+                    break;
+                }
+                continue;
+            }
+            note_cut_off(pair->destroy(&outcome, should_stop_, stop_ctx_));
         }
-        return first;
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     void abandon() {
@@ -155,6 +199,8 @@ private:
     RunStreamPair::CreateFn create_;
     RunStreamPair::DestroyFn destroy_;
     InitializeFn initialize_exclusive_;
+    bool (*should_stop_)(void *){nullptr};
+    void *stop_ctx_{nullptr};
     RunStreamPair shared_;
     mutable std::mutex mutex_;
     std::vector<std::unique_ptr<RunStreamPair>> exclusive_;

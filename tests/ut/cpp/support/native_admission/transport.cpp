@@ -35,6 +35,8 @@ Control &control() {
 namespace {
 std::unordered_map<void *, size_t> allocations;
 std::unordered_set<void *> streams;
+std::unordered_set<void *> events;
+std::unordered_set<void *> notifies;
 thread_local std::optional<void *> instance_stream;
 
 std::mutex downloads_mutex;
@@ -71,6 +73,12 @@ void release_provider_state() {
     for (void *stream : streams)
         std::free(stream);
     streams.clear();
+    for (void *event : events)
+        std::free(event);
+    events.clear();
+    for (void *notify : notifies)
+        std::free(notify);
+    notifies.clear();
     instance_stream.reset();
     control().registered_binaries.clear();
     control().cnt_notify_slots.clear();
@@ -150,6 +158,10 @@ static int allocate_pinned_host(void **ptr, size_t bytes, bool acl) {
         c.budgeted_pinned.emplace(*ptr, bytes);
     }
     ++c.live_host_allocations;
+    if (c.host_alloc_hook) {
+        const int hook_rc = c.host_alloc_hook(*ptr, bytes);
+        if (hook_rc != 0) return hook_rc;
+    }
     return c.host_alloc_rc;
 }
 int rtMallocHost(void **ptr, uint64_t bytes, uint16_t) { return allocate_pinned_host(ptr, bytes, false); }
@@ -160,6 +172,10 @@ int rtFreeHost(void *ptr) {
         if (c.selected_host_free_rc != 0) return c.selected_host_free_rc;
     }
     if (ptr != nullptr && c.host_free_rc != 0) return c.host_free_rc;
+    if (ptr != nullptr && c.host_free_hook) {
+        const int rc = c.host_free_hook(ptr);
+        if (rc != 0) return rc;
+    }
     if (auto block = c.budgeted_pinned.find(ptr); block != c.budgeted_pinned.end()) {
         c.pinned_available += block->second;
         c.budgeted_pinned.erase(block);
@@ -199,6 +215,10 @@ int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMe
         }
         if (kind == RT_MEMCPY_HOST_TO_DEVICE) control.uploads.emplace_back(dst, src);
     }
+    if (control.copy_hook) {
+        const int hook_rc = control.copy_hook(kind);
+        if (hook_rc != 0) return hook_rc;
+    }
     if (control.copy_rc != 0 && (control.copy_error_bytes == 0 || control.copy_error_bytes == bytes))
         return control.copy_rc;
     if (bytes > capacity || (bytes && (!dst || !src))) return -2;
@@ -219,15 +239,24 @@ int rtDeviceReset(int32_t) {
 }
 int rtStreamCreate(rtStream_t *out, int32_t) {
     auto &c = native_admission_transport::control();
-    if (++c.stream_create_calls == c.fail_stream_create) return -4242;
+    const size_t call_index = ++c.stream_create_calls;
+    if (c.stream_create_hook) {
+        const int hook_rc = c.stream_create_hook(call_index);
+        if (hook_rc != 0) return hook_rc;
+    }
+    if (call_index == c.fail_stream_create) return -4242;
     *out = std::malloc(1);
     if (*out != nullptr) streams.insert(*out);
     return *out ? 0 : -12;
 }
 int rtStreamDestroy(rtStream_t p) {
-    ++native_admission_transport::control().stream_destroy_calls;
-    if (native_admission_transport::control().stream_destroy_rc != 0)
-        return native_admission_transport::control().stream_destroy_rc;
+    auto &c = native_admission_transport::control();
+    ++c.stream_destroy_calls;
+    if (c.stream_destroy_hook) {
+        const int hook_rc = c.stream_destroy_hook(p);
+        if (hook_rc != 0) return hook_rc;
+    }
+    if (c.stream_destroy_rc != 0) return c.stream_destroy_rc;
     if (native_admission_transport::control().retired) {
         ++native_admission_transport::control().calls_after_retire;
         return -4244;
@@ -295,10 +324,23 @@ int aclrtGetDevice(int32_t *out) {
     return ACL_SUCCESS;
 }
 int aclrtGetCurrentContext(aclrtContext *out) {
+    auto &c = native_admission_transport::control();
+    if (c.get_current_context_hook) {
+        const int hook_rc = c.get_current_context_hook();
+        if (hook_rc != 0) {
+            *out = nullptr;
+            return hook_rc;
+        }
+    }
+    if (c.get_current_context_rc != 0) {
+        *out = nullptr;
+        return c.get_current_context_rc;
+    }
     *out = current_context;
     return 0;
 }
 int aclrtSetCurrentContext(aclrtContext context) {
+    ++native_admission_transport::control().set_current_context_calls;
     current_context = context;
     return 0;
 }
@@ -313,10 +355,14 @@ int aclrtCreateNotify(aclrtNotify *out, uint64_t) {
     *out = nullptr;
     if (++c.notify_create_calls == c.fail_notify_create) return -4230;
     *out = std::malloc(1);
-    if (*out != nullptr) ++c.live_notifies;
+    if (*out != nullptr) {
+        notifies.insert(*out);
+        ++c.live_notifies;
+    }
     return *out != nullptr ? 0 : -12;
 }
 int aclrtDestroyNotify(aclrtNotify notify) {
+    notifies.erase(notify);
     --native_admission_transport::control().live_notifies;
     std::free(notify);
     return 0;
@@ -349,17 +395,25 @@ int aclrtCreateEventExWithFlag(aclrtEvent *out, uint32_t) {
     *out = nullptr;
     if (c.event_create_calls == c.fail_event_create) return -4210;
     *out = std::malloc(1);
-    if (*out != nullptr) ++c.live_events;
+    if (*out != nullptr) {
+        events.insert(*out);
+        ++c.live_events;
+    }
     return *out ? 0 : -12;
 }
 int aclrtDestroyEvent(aclrtEvent p) {
     auto &c = native_admission_transport::control();
     ++c.event_destroy_calls;
+    if (c.event_destroy_hook) {
+        const int rc = c.event_destroy_hook(p);
+        if (rc != 0) return rc;
+    }
     if (c.event_destroy_rc != 0) return c.event_destroy_rc;
     if (c.cnt_notify_shared_with_stream_events) {
         std::lock_guard<std::mutex> lock(cnt_notify_mutex);
         release_event_counter(c.event_cnt_notify_events, p);
     }
+    events.erase(p);
     --c.live_events;
     std::free(p);
     return 0;
@@ -474,13 +528,23 @@ int aclmdlRICaptureGetInfo(aclrtStream stream, aclmdlRICaptureStatus *status, ac
 int dlog_setlevel(int, int, int) { return 0; }
 }
 namespace host {
-LoadAicpuOp::~LoadAicpuOp() = default;
+LoadAicpuOp::~LoadAicpuOp() {
+    auto &c = native_admission_transport::control();
+    if (c.loader_has_live_state) {
+        c.loader_has_live_state = false;
+        ++c.loader_destructor_finalize_calls;
+    }
+}
 int LoadAicpuOp::Finalize(rtStream_t) {
     auto &c = native_admission_transport::control();
     ++c.loader_finalize_calls;
     return c.loader_finalize_error;
 }
-void LoadAicpuOp::ForgetWithoutUnload() {}
+void LoadAicpuOp::ForgetWithoutUnload() {
+    auto &c = native_admission_transport::control();
+    ++c.loader_forget_calls;
+    c.loader_has_live_state = false;
+}
 int LoadAicpuOp::BootstrapDispatcher(const void *, size_t, const void *, size_t, rtStream_t, int) {
     return native_admission_transport::control().loader_start_rc;
 }
@@ -645,6 +709,10 @@ extern "C" int rtReleaseDevResAddress(rtDevResInfo *mapping) {
     std::lock_guard<std::mutex> lock(cnt_notify_mutex);
     auto &c = native_admission_transport::control();
     ++c.cnt_notify_release_calls;
+    if (c.cnt_notify_release_hook) {
+        const int hook_rc = c.cnt_notify_release_hook(mapping->resId);
+        if (hook_rc != 0) return hook_rc;
+    }
     if (c.cnt_notify_release_rc != 0) return c.cnt_notify_release_rc;
     const auto it = c.cnt_notify_slots.find(mapping->resId);
     if (it == c.cnt_notify_slots.end() || !it->second.mapped) return -1;

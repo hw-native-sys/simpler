@@ -10,6 +10,7 @@
  */
 
 #include "host/kernel_execution_state.h"
+#include "utils/device_reset_error.h"
 
 int KernelExecutionState::initialize(int requested_device_id, const KernelContextOps &ops) {
     std::scoped_lock lock(mutex_);
@@ -42,10 +43,15 @@ int KernelExecutionState::initialize(int requested_device_id, const KernelContex
         }
     }
     if (rc != 0) {
+        if (simpler_error_requires_device_reset(rc)) {
+            phase_ = KernelContextPhase::Closing;
+            return rc;
+        }
         const int cleanup_rc = cleanup_owned_resources_locked();
         if (cleanup_rc != 0) {
             if (unexpected_teardown_error_ == 0) unexpected_teardown_error_ = cleanup_rc;
             phase_ = KernelContextPhase::Closing;
+            if (simpler_error_requires_device_reset(cleanup_rc)) return cleanup_rc;
         } else {
             phase_ = KernelContextPhase::New;
             device_id_ = -1;
@@ -138,6 +144,8 @@ int KernelExecutionState::cleanup_owned_resources_locked() {
         const int rc = ops_.destroy_event(ops_.context, event);
         if (rc != 0) {
             if (first_error == 0) first_error = rc;
+            if (unexpected_teardown_error_ == 0) unexpected_teardown_error_ = rc;
+            if (simpler_error_requires_device_reset(rc)) return rc;
             continue;
         }
         event = nullptr;
@@ -148,6 +156,8 @@ int KernelExecutionState::cleanup_owned_resources_locked() {
         const int rc = ops_.destroy_hidden_stream(ops_.context, stream);
         if (rc != 0) {
             if (first_error == 0) first_error = rc;
+            if (unexpected_teardown_error_ == 0) unexpected_teardown_error_ = rc;
+            if (simpler_error_requires_device_reset(rc)) return rc;
             continue;
         }
         stream = nullptr;

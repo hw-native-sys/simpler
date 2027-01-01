@@ -268,67 +268,117 @@ int DeviceRunner::acquire_scheduler_notifications(
 ) {
     if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     const int context_rc = validate_current_context();
-    if (context_rc != 0) return context_rc;
+    if (context_rc != 0) {
+        if (acl_error_requires_device_reset(context_rc)) note_device_unusable(context_rc);
+        return context_rc;
+    }
     aclrtContext context = nullptr;
     const auto rc = aclrtGetCurrentContext(&context);
-    if (rc != ACL_SUCCESS) return rc;
-    if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_ordered_calendar_reservation(slot)) {
-        return scheduler_notifications_.acquire_ordered(context, count, make_scheduler_notification_storage, out);
+    if (rc != ACL_SUCCESS) {
+        if (acl_error_requires_device_reset(rc)) note_device_unusable(rc);
+        return rc;
     }
-    const bool can_wait = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
-    return scheduler_notifications_.acquire(
-        slot, purpose, context, count, make_scheduler_notification_storage, out, can_wait
-    );
+    auto stopped = +[](void *ctx) -> bool {
+        return !static_cast<const DeviceRunner *>(ctx)->can_accept_run();
+    };
+    int acquire_rc = 0;
+    try {
+        if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_ordered_calendar_reservation(slot)) {
+            acquire_rc = scheduler_notifications_.acquire_ordered(
+                context, count, make_scheduler_notification_storage, out, stopped, this
+            );
+        } else {
+            const bool can_wait =
+                purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
+            acquire_rc = scheduler_notifications_.acquire(
+                slot, purpose, context, count, make_scheduler_notification_storage, out, can_wait, stopped, this
+            );
+        }
+    } catch (const SchedulerNotificationResetError &error) {
+        note_device_unusable(error.rc());
+        return error.rc();
+    }
+    if (acl_error_requires_device_reset(acquire_rc)) note_device_unusable(acquire_rc);
+    return acquire_rc;
 }
 
 int DeviceRunner::release_idle_stream_events(bool &released) {
     // A retained result can move the previous slot backing into retirement.
     // Its events have their own lifetime, guarded by arm and retire.
     std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto stopped = [](void *ctx) -> bool {
+        return !static_cast<DeviceRunner *>(ctx)->can_accept_run();
+    };
     const auto release_idle = [&](const auto &slots) {
         for (const auto &storage : slots) {
-            if (int rc = storage->caller_order->release_idle_events(released); rc != 0) return rc;
-            if (int rc = storage->fence->release_idle_events(released); rc != 0) return rc;
+            if (!can_accept_run()) return static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE);
+            if (int rc = storage->caller_order->release_idle_events(released, stopped, this); rc != 0) return rc;
+            if (!can_accept_run()) return static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE);
+            if (int rc = storage->fence->release_idle_events(released, stopped, this); rc != 0) return rc;
         }
         return 0;
     };
     if (int rc = release_idle(submission_storage_); rc != 0) return rc;
     if (int rc = release_idle(retired_submission_storage_); rc != 0) return rc;
-    return queued_waits_->release_idle_events(released);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    return queued_waits_->release_idle_events(released, stopped, this);
 }
 
 int DeviceRunner::admit_program_streams(void *aicpu, void *aicore) {
     std::lock_guard<std::mutex> lock(stream_admission_mu_);
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     // Only the runner owns the lifetime of both default streams. A new
     // caller stream can reuse the address of one the caller destroyed.
     const bool default_pair = aicpu == stream_aicpu_ && aicore == stream_aicore_;
     if (default_pair && default_streams_admitted_) return 0;
     // Retry any failed destruction before acquiring another event.
     const int retry_rc = release_stream_admission_event();
-    if (retry_rc != 0) return retry_rc;
+    if (retry_rc != 0) {
+        if (acl_error_requires_device_reset(retry_rc)) note_device_unusable(retry_rc);
+        return retry_rc;
+    }
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     aclrtEvent event = nullptr;
     int rc = aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC);
-    if (rc != ACL_SUCCESS) return rc;
+    if (rc != ACL_SUCCESS) {
+        if (acl_error_requires_device_reset(rc)) note_device_unusable(rc);
+        return rc;
+    }
     stream_admission_event_ = event;
     // Check our own stream before touching a caller's queue. Only an SDK
     // record shortage can benefit from dropping retired event bindings.
     bool released = false;
     for (void *stream : {aicore, aicpu}) {
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         rc = aclrtRecordEvent(event, stream);
         if (!released && (rc == ACL_ERROR_RT_RESOURCE_ALLOC_FAIL || rc == ACL_ERROR_RT_NO_NOTIFY_RESOURCE)) {
             const int reclaim_rc = release_idle_stream_events(released);
-            if (reclaim_rc != 0) rc = reclaim_rc;
-            else if (released) rc = aclrtRecordEvent(event, stream);
+            if (reclaim_rc != 0) {
+                rc = reclaim_rc;
+            } else if (!can_accept_run()) {
+                return PTO_RUNTIME_ERR_INVALID_STATE;
+            } else if (released) {
+                rc = aclrtRecordEvent(event, stream);
+            }
         }
         if (rc != ACL_SUCCESS) break;
     }
+    if (acl_error_requires_device_reset(rc)) {
+        note_device_unusable(rc);
+        return rc;
+    }
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     // This event has no waiters. Its last successful record can hold a
     // counter even after a refused pair's streams have been destroyed.
     const int destroy_rc = release_stream_admission_event();
     if (destroy_rc != 0 && rc != ACL_SUCCESS) {
         LOG_ERROR("A5 stream admission record failed (%d) and event cleanup failed (%d)", rc, destroy_rc);
     }
-    if (destroy_rc != 0) return destroy_rc;
+    if (destroy_rc != 0) {
+        if (acl_error_requires_device_reset(destroy_rc)) note_device_unusable(destroy_rc);
+        return destroy_rc;
+    }
     if (rc == ACL_SUCCESS && default_pair) default_streams_admitted_ = true;
     return rc;
 }
@@ -341,21 +391,37 @@ int DeviceRunner::release_stream_admission_event() {
 }
 
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {
+    return release_arch_context_resources_with_outcome(abandon_device_resources, nullptr);
+}
+
+int DeviceRunner::release_arch_context_resources_with_outcome(
+    bool abandon_device_resources, simpler::DeviceReleaseOutcome *outcome_out
+) {
     default_streams_admitted_ = false;
     if (abandon_device_resources) {
         run_streams_.abandon();
         stream_admission_event_ = nullptr;
         scheduler_notifications_.abandon();
     } else {
-        const int stream_rc = run_streams_.destroy();
+        auto stopped = +[](void *ctx) -> bool {
+            return !static_cast<const DeviceRunner *>(ctx)->can_accept_run();
+        };
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int stream_rc = run_streams_.destroy(outcome_out);
         if (stream_rc != 0) return stream_rc;
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         const int event_rc = release_stream_admission_event();
-        if (event_rc != 0) return event_rc;
-        const int notify_rc = scheduler_notifications_.release();
+        if (event_rc != 0) {
+            if (outcome_out != nullptr) (void)outcome_out->record(event_rc);
+            return event_rc;
+        }
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int notify_rc = scheduler_notifications_.release(outcome_out, stopped, this);
         if (notify_rc != 0) {
             LOG_ERROR("A5 CntNotify resource release failed: %d", notify_rc);
             return notify_rc;
         }
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
     }
     std::lock_guard<std::mutex> probe_lock(aicpu_topology_probe_mutex_);
     if (abandon_device_resources) {
@@ -368,6 +434,7 @@ int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) 
         mem_alloc_, aicpu_topology_query_stream_, aicpu_topology_query_result_, aicpu_topology_query_pending_
     );
     if (rc == 0) aicpu_topology_query_stream_ = nullptr;
+    else if (outcome_out != nullptr) (void)outcome_out->record(rc);
     return rc;
 }
 
@@ -1641,6 +1708,7 @@ int DeviceRunner::queue_cross_run_wait(
 }
 
 void DeviceRunner::mark_device_unusable(int runtime_rc) {
+    DeviceRunnerBase::mark_device_unusable(runtime_rc);
     device_unusable_.store(true, std::memory_order_release);
     core_swimlane_runs_.request_stop_for_device_failure();
     if (execution_mode_latch_.is_kernel()) kernel_exec_state_.poison(runtime_rc);

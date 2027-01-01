@@ -21,9 +21,13 @@
 #define SIMPLER_TEST_HAS_A5_AICPU_CACHE 1
 #include "aicpu_launch_state_cache.h"
 #endif
+#ifdef CONTEXT_ARCH_A5
+#include "device_runner.h"
+#endif
 #include "aicpu/hbg_execution_image.h"
 #include "aicpu/runtime_launch_view.h"
 #include "host/platform_compile_info.h"
+#include "common/support/native_run_execution_peer.h"
 #include "fixture.h"
 #include "host_log.h"
 #include "kernel_platform_ops.h"
@@ -3291,5 +3295,3378 @@ TEST_F(NativeAdmissionTest, A5TwoSlotLaunchPlanSnapshotSurvivesConcurrentDrainRe
     );
 }
 #endif
+
+namespace {
+
+struct UnconfirmedResetGateRunner : public DeviceRunnerBase {
+    std::atomic<bool> poisoned{false};
+    UnconfirmedResetGateRunner() {
+        device_id_ = 0;
+        timeout_configuration_rc_ = 0;
+        EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    }
+    bool can_accept_run() const override { return !poisoned.load(std::memory_order_acquire); }
+    void mark_device_unusable(int) override { poisoned.store(true, std::memory_order_release); }
+    void recover_device_or_mark_unusable(int) override { poisoned.store(true, std::memory_order_release); }
+    bool supports_execution_gate() const override { return true; }
+    int bind_execution_gate(PreparedExecution &) override { return 0; }
+    int prepare_execution(
+        Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, std::unique_ptr<PreparedExecution> *
+    ) override {
+        return 0;
+    }
+    void abandon_prepared_execution(PreparedExecution &) noexcept override {}
+    int poll_execution(const ActiveExecution &) override { return 0; }
+    DrainOutcome drain_execution(ActiveExecution &) override { return DrainOutcome{}; }
+    LaunchTransactionResult launch_execution_impl(PreparedExecution &, LaunchPermit) override { return {}; }
+    int finalize_impl() override {
+        begin_fatal_close();
+        return -500;
+    }
+    int call_prepare_execution_gate(PreparedExecution &prepared) { return prepare_execution_gate(prepared); }
+    int call_retire_execution_gate(PreparedExecution &prepared, bool complete) {
+        return retire_execution_gate(prepared, complete);
+    }
+    void poison_with(int rc) { note_device_unusable(rc); }
+};
+
+struct RecoveringResetRunner : public Runner {
+    explicit RecoveringResetRunner(bool managed_workspace = false, AdmissionMode mode = AdmissionMode::FixedGrant) :
+        Runner(managed_workspace, mode) {
+        EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    }
+    int finalize_impl() override {
+        if (can_accept_run()) {
+            const int rc = finalize_common();
+            return rc != 0 ? recover_failed_close(rc) : 0;
+        }
+        if (terminal_reset_confirmed()) return 0;
+        begin_fatal_close();
+        device_health_.retire_generation();
+        const int rc = abandon_common_after_device_failure();
+        if (rc == 0) device_id_ = -1;
+        return rc;
+    }
+    int call_acquire_host_transfer_staging(uint32_t slot, size_t bytes, void **host_out) {
+        return acquire_host_transfer_staging(slot, bytes, alignof(std::max_align_t), host_out);
+    }
+    void call_release_host_transfer_staging(uint32_t slot) { release_host_transfer_staging(slot); }
+    int call_reclaim_prepared_storage() { return reclaim_prepared_storage(); }
+    int call_acquire_scheduler_state_storage(
+        uint32_t slot, size_t bytes, size_t alignment, void **dev_out, void **host_out,
+        SchedulerStorageKind kind = SchedulerStorageKind::Execution, std::shared_ptr<void> *sample_owner = nullptr
+    ) {
+        return acquire_scheduler_state_storage(slot, bytes, alignment, dev_out, host_out, kind, sample_owner);
+    }
+    void *alloc_raw_device(size_t bytes) { return mem_alloc_.alloc(bytes); }
+    void seed_chip_callable(uint64_t hash, void *ptr, size_t bytes) {
+        chip_callable_buffers_[hash] = ChipCallableBuffer{reinterpret_cast<uint64_t>(ptr), ptr, bytes, 1};
+    }
+    PreparedSubmissionStorage &slot_storage(uint32_t slot) { return *submission_storage_[slot]; }
+    MemoryAllocator &raw_allocator() { return mem_alloc_; }
+    ReportedPool &raw_reported_pool() { return reported_pool_; }
+    int call_release_submission_storage(PreparedSubmissionStorage &storage, bool abandon) {
+        return release_submission_storage(storage, abandon);
+    }
+    void seed_retired_pinned(void *ptr, size_t bytes) {
+        auto s = std::make_shared<AlignedImageStorage>();
+        s->pinned_storage = ptr;
+        s->pinned_capacity = bytes;
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        retired_pinned_host_storage_.push_back(std::move(s));
+    }
+    void seed_retired_scheduler(std::shared_ptr<RetainedSchedulerStorage> sched) {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        retired_prepared_schedulers_.push_back(std::move(sched));
+    }
+    void poison_with(int rc) { note_device_unusable(rc); }
+    WorkspaceManager &raw_workspace() { return workspace_; }
+    int call_init_runtime_args_with_metadata(Runtime &runtime, KernelArgsHelper &ka, SlotPersistentArgs &slot) {
+        return init_runtime_args_with_metadata(runtime, ka, slot);
+    }
+    int call_ensure_device_run_result_region(
+        const NativeRunIdentity &id, KernelArgsHelper &ka, const DfxRunConfig &dfx = {}, bool errors_only = false
+    ) {
+        return ensure_device_run_result_region(id, ka, dfx, errors_only);
+    }
+    int call_finalize_common() { return finalize_common(); }
+    int call_recover_failed_close(int rc) { return recover_failed_close(rc); }
+    int call_prepare_spare_submission_storage() { return prepare_spare_submission_storage(); }
+    int call_allocate_program_input(size_t bytes, size_t alignment, std::shared_ptr<void> &out) {
+        return allocate_program_input(bytes, alignment, out);
+    }
+    void seed_persistent_streams(rtStream_t aicpu, rtStream_t aicore) {
+        stream_aicpu_ = aicpu;
+        stream_aicore_ = aicore;
+    }
+    void seed_host_view(void *alloc_base, size_t bytes, void *host_view) {
+        child_memory_host_views_.insert(alloc_base, bytes, host_view);
+    }
+    int call_release_child_memory_host_views(simpler::DeviceReleaseOutcome *outcome_out = nullptr) {
+        return release_child_memory_host_views(outcome_out);
+    }
+    int
+    call_release_device_run_result(const OnboardRunResultHandle &result, bool last_use_proved, bool observed_success) {
+        return release_device_run_result(result, last_use_proved, observed_success);
+    }
+    OnboardRunResultHandle seed_outstanding_evidence_result(uint32_t slot) {
+        auto res = std::make_shared<OnboardRunResult>(slot);
+        EXPECT_EQ(reported_pool_.acquire(slot, sizeof(NativeInvocationResultStorage), res->lease), 0);
+        res->lease.mark_initialized();
+        res->retain_evidence = true;
+        std::lock_guard<std::mutex> lock(run_result_mu_);
+        outstanding_results_.insert(res);
+        return res;
+    }
+    size_t spare_submission_count() const { return spare_submission_storage_.size(); }
+    int call_clear_temporary_buffer() { return clear_temporary_buffer(); }
+    int call_release_scheduler_state_storage() { return release_scheduler_state_storage(); }
+    int call_acquire_retained_temp(uint32_t slot, size_t bytes, void **addr_out, size_t *size_out) {
+        return acquire_retained_temp(slot, bytes, addr_out, size_out);
+    }
+    void seed_shared_scheduler(std::shared_ptr<RetainedSchedulerStorage> sched) {
+        shared_scheduler_state_ = std::move(sched);
+    }
+    void *call_acquire_arena_backing(size_t bytes) { return acquire_arena_backing(bytes); }
+    int call_allocate_required_pinned_host(void **ptr, size_t bytes, int (*alloc_fn)(void **, size_t)) {
+        return allocate_required_pinned_host(ptr, bytes, alloc_fn);
+    }
+    bool enable_execution_gate{false};
+    bool supports_execution_gate() const override { return enable_execution_gate; }
+    int call_prepare_execution_gate(DeviceRunnerBase::PreparedExecution &prepared) {
+        enable_execution_gate = true;
+        if (device_id_ < 0) device_id_ = 0;
+        if (timeout_config_.stream_sync_timeout_ms <= 0) timeout_config_.stream_sync_timeout_ms = 1000;
+        return prepare_execution_gate(prepared);
+    }
+    int bind_execution_gate(PreparedExecution &prepared) override {
+        if (enable_execution_gate) return 0;
+        return Runner::bind_execution_gate(prepared);
+    }
+    int call_retire_execution_gate(DeviceRunnerBase::PreparedExecution &prepared, bool complete) {
+        return retire_execution_gate(prepared, complete);
+    }
+    int call_initialize_program_device() {
+        if (device_id_ < 0) device_id_ = 0;
+        return initialize_program_device();
+    }
+    int call_acquire_transfer_storage(uint32_t slot, size_t bytes, size_t alignment, void **out) {
+        std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+        return acquire_transfer_storage_locked(slot, bytes, alignment, out, nullptr);
+    }
+    mutable std::function<void()> can_accept_run_hook;
+    bool can_accept_run() const override {
+        if (can_accept_run_hook) can_accept_run_hook();
+        return Runner::can_accept_run();
+    }
+    std::function<int()> reclaim_streams_hook;
+    std::function<int(void *)> unmap_host_view_hook;
+    std::function<
+        int(Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &,
+            std::unique_ptr<DeviceRunnerBase::PreparedExecution> *)>
+        prepare_execution_hook;
+
+protected:
+    int reclaim_execution_streams() override {
+        if (reclaim_streams_hook) return reclaim_streams_hook();
+        return Runner::reclaim_execution_streams();
+    }
+    int unregister_device_memory_from_host(void *dev_ptr) override {
+        if (unmap_host_view_hook) return unmap_host_view_hook(dev_ptr);
+        return Runner::unregister_device_memory_from_host(dev_ptr);
+    }
+    int prepare_execution(
+        Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
+        std::unique_ptr<PreparedExecution> *out
+    ) override {
+        if (prepare_execution_hook) return prepare_execution_hook(runtime, config, slot, identity, out);
+        return Runner::prepare_execution(runtime, config, slot, identity, out);
+    }
+};
+
+void reset_pinned_transport_state() {
+    auto &c = control();
+    c.free_hook = {};
+    c.copy_hook = {};
+    c.host_alloc_hook = {};
+    c.host_free_hook = {};
+    c.stream_create_hook = {};
+    c.stream_destroy_hook = {};
+    c.get_current_context_rc = 0;
+    c.get_current_context_hook = {};
+    c.set_current_context_calls = 0;
+    c.cnt_notify_release_hook = {};
+    c.selected_host_free = nullptr;
+    c.selected_host_free_rc = 0;
+    c.selected_host_free_attempts = 0;
+    c.host_free_rc = 0;
+    c.host_alloc_rc = 0;
+    c.host_alloc_failure_with_storage = false;
+    c.event_destroy_hook = {};
+    c.event_destroy_rc = 0;
+    c.failed_allocation_bytes = 0;
+    c.allocation_failure_rc = -12;
+    c.allocation_failure_with_storage = false;
+    native_admission_transport::release_provider_state();
+    for (auto &entry : c.budgeted_pinned)
+        std::free(entry.first);
+    c.budgeted_pinned.clear();
+    c.pinned_available = std::numeric_limits<size_t>::max();
+}
+
+}  // namespace
+
+TEST_F(NativeAdmissionTest, DestroyingUnfinalizedUnmanagedRunnerNeverCallsPureVirtualOnArenaRelease) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+    constexpr size_t kUnit = 4096;
+    constexpr size_t kAlignPad = DeviceArena::kDefaultBaseAlign - 1;
+
+    struct UnfinalizedUnmanagedRunner final : public DeviceRunnerBase {
+        bool poisoned{false};
+        bool partial_launch_fault{false};
+        UnfinalizedUnmanagedRunner() {
+            device_id_ = 0;
+            EXPECT_TRUE(set_run_resource_grant(2));
+        }
+        ~UnfinalizedUnmanagedRunner() override = default;
+        bool can_accept_run() const override { return !poisoned; }
+        void mark_device_unusable(int) override { poisoned = true; }
+        void recover_device_or_mark_unusable(int) override { poisoned = true; }
+        bool ready_to_join_launch() const override { return !poisoned; }
+        int prepare_execution(
+            Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, std::unique_ptr<PreparedExecution> *
+        ) override {
+            return 0;
+        }
+        void abandon_prepared_execution(PreparedExecution &) noexcept override {}
+        int poll_execution(const ActiveExecution &) override { return SIMPLER_NATIVE_RUN_POLL_COMPLETE; }
+        DrainOutcome drain_execution(ActiveExecution &) override { return DrainOutcome::device_complete(0); }
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &, LaunchPermit) override {
+            if (partial_launch_fault) return {kResetFaultRc, LaunchProgress::Partial, {}};
+            return {0, LaunchProgress::NotStarted, {}};
+        }
+        int finalize_impl() override { return finalize_common(); }
+        int setup_static_arena(
+            uint32_t slot, RegionBanks banks, bool pooled_heap, size_t heap_sz, size_t sm_sz, size_t img_sz
+        ) {
+            return DeviceRunnerBase::setup_static_arena(slot, banks, pooled_heap, heap_sz, sm_sz, img_sz);
+        }
+    };
+
+    struct UnboundFinalizeRunner final : public DeviceRunnerBase {
+        bool poisoned{false};
+        UnboundFinalizeRunner() {
+            device_id_ = -1;
+            EXPECT_TRUE(set_run_resource_grant(2));
+        }
+        ~UnboundFinalizeRunner() override { (void)finalize(); }
+        bool can_accept_run() const override { return !poisoned; }
+        void mark_device_unusable(int) override { poisoned = true; }
+        void recover_device_or_mark_unusable(int) override { poisoned = true; }
+        bool ready_to_join_launch() const override { return !poisoned; }
+        int prepare_execution(
+            Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, std::unique_ptr<PreparedExecution> *
+        ) override {
+            return 0;
+        }
+        void abandon_prepared_execution(PreparedExecution &) noexcept override {}
+        int poll_execution(const ActiveExecution &) override { return SIMPLER_NATIVE_RUN_POLL_COMPLETE; }
+        DrainOutcome drain_execution(ActiveExecution &) override { return DrainOutcome::device_complete(0); }
+        LaunchTransactionResult launch_execution_impl(PreparedExecution &, LaunchPermit) override {
+            return {0, LaunchProgress::NotStarted, {}};
+        }
+        int finalize_impl() override { return finalize_common(); }
+        int setup_static_arena(
+            uint32_t slot, RegionBanks banks, bool pooled_heap, size_t heap_sz, size_t sm_sz, size_t img_sz
+        ) {
+            return DeviceRunnerBase::setup_static_arena(slot, banks, pooled_heap, heap_sz, sm_sz, img_sz);
+        }
+    };
+
+    // Case 1: healthy unfinalized unmanaged runner destroys cleanly without
+    // calling pure-virtual `can_accept_run()` and frees all arena backings.
+    {
+        auto runner = std::make_unique<UnfinalizedUnmanagedRunner>();
+        ASSERT_EQ(runner->setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        ASSERT_GT(control().bytes, 0u);
+        runner.reset();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Case 2: poisoned unfinalized unmanaged runner (after `note_device_unusable`)
+    // destroys cleanly without calling virtual hooks AND issues zero rtFree calls.
+    {
+        auto runner = std::make_unique<UnfinalizedUnmanagedRunner>();
+        ASSERT_EQ(runner->setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        runner->note_device_unusable(kResetFaultRc);
+        ASSERT_TRUE(runner->poisoned);
+        size_t dtor_frees = 0;
+        control().free_hook = [&](void *) {
+            ++dtor_frees;
+            return 0;
+        };
+        runner.reset();
+        control().free_hook = {};
+        EXPECT_EQ(dtor_frees, 0u);
+        native_admission_transport::release_provider_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Case 3: healthy unfinalized unmanaged runner with multiple live arenas
+    // stops issuing follow-up rtFree calls inside `~DeviceRunnerBase()` once the
+    // first rtFree returns 507899, without calling virtual `mark_device_unusable()`.
+    {
+        auto runner = std::make_unique<UnfinalizedUnmanagedRunner>();
+        ASSERT_EQ(runner->setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        ASSERT_GT(control().bytes, 0u);
+
+        size_t dtor_frees = 0;
+        control().free_hook = [&](void *) {
+            ++dtor_frees;
+            return kResetFaultRc;
+        };
+        runner.reset();
+        control().free_hook = {};
+        EXPECT_EQ(dtor_frees, 1u);
+        native_admission_transport::release_provider_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Case 4: unbound `DeviceRunner`-shaped teardown (`device_id_ == -1`,
+    // destructor calls `finalize()`, returning early via `finalize_unbound()`).
+    {
+        auto healthy = std::make_unique<UnboundFinalizeRunner>();
+        ASSERT_EQ(healthy->setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        ASSERT_GT(control().bytes, 0u);
+        healthy.reset();
+        EXPECT_EQ(control().bytes, 0u);
+
+        auto poisoned = std::make_unique<UnboundFinalizeRunner>();
+        ASSERT_EQ(
+            poisoned->setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0
+        );
+        ASSERT_GT(control().bytes, 0u);
+        poisoned->poisoned = true;
+        size_t dtor_frees = 0;
+        control().free_hook = [&](void *) {
+            ++dtor_frees;
+            return 0;
+        };
+        poisoned.reset();
+        control().free_hook = {};
+        EXPECT_EQ(dtor_frees, 0u);
+        native_admission_transport::release_provider_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Case 5: unfinalized unmanaged runner poisoned via `launch_execution`
+    // (`LaunchProgress::Partial` -> `note_recover_device_or_mark_unusable`).
+    {
+        auto runner = std::make_unique<UnfinalizedUnmanagedRunner>();
+        runner->partial_launch_fault = true;
+        ASSERT_EQ(runner->setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        ASSERT_GT(control().bytes, 0u);
+
+        Runtime runtime{};
+        CallConfig config{};
+        const NativeRunIdentity identity{1, 1, 0};
+        auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(identity, runtime, config, 0);
+        auto outcome = runner->launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(identity));
+        EXPECT_EQ(outcome.rc, kResetFaultRc);
+        EXPECT_TRUE(outcome.poisoned());
+        ASSERT_TRUE(runner->poisoned);
+        outcome = {};
+
+        size_t dtor_frees = 0;
+        control().free_hook = [&](void *) {
+            ++dtor_frees;
+            return 0;
+        };
+        runner.reset();
+        control().free_hook = {};
+        EXPECT_EQ(dtor_frees, 0u);
+        native_admission_transport::release_provider_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    (void)kAlignPad;
+}
+
+TEST_F(NativeAdmissionTest, FinalizeUnmanagedArenaResetFaultRoutesToFatalRecoveryWithoutFollowUpFrees) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+    constexpr size_t kUnit = 4096;
+
+    struct KernelRecoveringFinalizeRunner final : public Runner {
+        KernelRecoveringFinalizeRunner() :
+            Runner(/*managed_workspace=*/false, AdmissionMode::FixedGrant) {
+            EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
+        }
+        int finalize_impl() override {
+            if (!can_accept_run()) {
+                begin_fatal_close();
+                return PTO_RUNTIME_ERR_INVALID_STATE;
+            }
+            const int rc = finalize_common();
+            return rc != 0 ? recover_failed_close(rc) : 0;
+        }
+        ~KernelRecoveringFinalizeRunner() override { device_id_ = -1; }
+    };
+
+    // Subcases A & B: unmanaged Program-mode runner holding multiple live arenas
+    // hits 507899 on the first arena `rtFree` during healthy `finalize()`.
+    for (bool with_pinned_host : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "with_pinned_host=" << with_pinned_host);
+        if (with_pinned_host) control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        if (with_pinned_host) {
+            void *host_buf = nullptr;
+            ASSERT_EQ(runner.call_acquire_host_transfer_staging(0, 4 * kUnit, &host_buf), 0);
+            ASSERT_NE(host_buf, nullptr);
+            runner.call_release_host_transfer_staging(0);
+            ASSERT_EQ(control().budgeted_pinned.size(), 1u);
+            control().selected_host_free = control().budgeted_pinned.begin()->first;
+            control().selected_host_free_attempts = 0;
+        }
+        const size_t live_host_before = control().live_host_allocations;
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return kResetFaultRc;
+        };
+        EXPECT_EQ(runner.finalize(), kResetFaultRc);
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 1u);
+        if (with_pinned_host) EXPECT_EQ(control().selected_host_free_attempts, 0u);
+        EXPECT_EQ(control().live_host_allocations, live_host_before);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Subcase C: an earlier non-reset arena release error (-12) must not mask a
+    // subsequent 507899 from `release_scheduler_state_storage()`'s pinned host
+    // reclaim, must call `rtFreeHost` strictly once, and must stop before temp free.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        void *temp_buf = nullptr;
+        size_t temp_cap = 0;
+        ASSERT_EQ(runner.acquire_retained_temp(0, 4 * kUnit, &temp_buf, &temp_cap), 0);
+        ASSERT_NE(temp_buf, nullptr);
+        void *host_buf = nullptr;
+        ASSERT_EQ(runner.call_acquire_host_transfer_staging(0, 4 * kUnit, &host_buf), 0);
+        ASSERT_NE(host_buf, nullptr);
+        runner.call_release_host_transfer_staging(0);
+        ASSERT_EQ(control().budgeted_pinned.size(), 1u);
+        void *const pinned_ptr = control().budgeted_pinned.begin()->first;
+        const size_t live_host_before = control().live_host_allocations;
+
+        size_t free_calls = 0;
+        bool temp_freed = false;
+        control().free_hook = [&](void *ptr) {
+            ++free_calls;
+            if (ptr == temp_buf) temp_freed = true;
+            return free_calls == 1u ? -12 : 0;
+        };
+        control().selected_host_free = pinned_ptr;
+        control().selected_host_free_rc = kResetFaultRc;
+        control().selected_host_free_attempts = 0;
+        EXPECT_EQ(runner.finalize(), kResetFaultRc);
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 3u);
+        EXPECT_FALSE(temp_freed);
+        EXPECT_EQ(control().selected_host_free_attempts, 1u);
+        EXPECT_EQ(control().live_host_allocations, live_host_before);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Subcase D: an earlier non-reset arena release error (-12) must not mask a
+    // subsequent 507899 from `clear_temporary_buffer()`, stopping before slot 1.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+        void *temp0 = nullptr;
+        void *temp1 = nullptr;
+        size_t cap0 = 0;
+        size_t cap1 = 0;
+        ASSERT_EQ(runner.acquire_retained_temp(0, 4 * kUnit, &temp0, &cap0), 0);
+        ASSERT_EQ(runner.acquire_retained_temp(1, 4 * kUnit, &temp1, &cap1), 0);
+        ASSERT_NE(temp0, nullptr);
+        ASSERT_NE(temp1, nullptr);
+
+        size_t free_calls = 0;
+        bool temp1_freed = false;
+        control().free_hook = [&](void *ptr) {
+            ++free_calls;
+            if (ptr == temp1) temp1_freed = true;
+            if (free_calls == 1u) return -12;
+            if (ptr == temp0) return kResetFaultRc;
+            return 0;
+        };
+        EXPECT_EQ(runner.finalize(), kResetFaultRc);
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 4u);
+        EXPECT_FALSE(temp1_freed);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Subcase E: Kernel-mode (borrowed device) healthy `finalize()` hitting
+    // 507899 on unmanaged arena release returns 507899 without resetting the
+    // device, poisons admission on BOTH a2a3 and a5, and issues zero follow-up frees.
+    {
+        auto runner_owner = std::make_unique<KernelRecoveringFinalizeRunner>();
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return kResetFaultRc;
+        };
+        EXPECT_EQ(runner.finalize(), kResetFaultRc);
+        EXPECT_EQ(free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_FALSE(runner.terminal_reset_confirmed());
+
+        EXPECT_EQ(runner.finalize(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(free_calls, 1u);
+        runner_owner.reset();
+        control().free_hook = {};
+        EXPECT_EQ(free_calls, 1u);
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Unmanaged `mem_alloc_.finalize()` sweep hitting
+    // `[507899, sentinel]` and `[-44, 507899, sentinel]` stops immediately on
+    // BOTH a2a3 and a5, returns 507899, poisons admission, and routes to fatal reset.
+    for (bool lead_with_nonfatal : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "lead_with_nonfatal=" << lead_with_nonfatal);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        ASSERT_NE(runner.alloc_raw_device(512), nullptr);
+        ASSERT_NE(runner.alloc_raw_device(512), nullptr);
+        ASSERT_NE(runner.alloc_raw_device(512), nullptr);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            if (lead_with_nonfatal && free_calls == 1u) return -44;
+            return kResetFaultRc;
+        };
+        EXPECT_EQ(runner.finalize(), kResetFaultRc);
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, lead_with_nonfatal ? 2u : 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, FinalizeAndReclaimResetCutOffCoversCallablesPersistentArgsReportedPoolAndSchedulers) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+    constexpr size_t kUnit = 4096;
+
+    // `chip_callable_buffers_` loop stops immediately on 507899 before
+    // freeing the second callable or any subsequent arena.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *c1 = runner.alloc_raw_device(512);
+        void *c2 = runner.alloc_raw_device(512);
+        ASSERT_NE(c1, nullptr);
+        ASSERT_NE(c2, nullptr);
+        runner.seed_chip_callable(0x101, c1, 512);
+        runner.seed_chip_callable(0x102, c2, 512);
+        ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 32 * kUnit, 4 * kUnit, 4 * kUnit), 0);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return kResetFaultRc;
+        };
+        EXPECT_EQ(runner.finalize(), kResetFaultRc);
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // `release_slot_persistent_args` and `release_submission_storage`
+    // stop immediately on 507899 without freeing remaining device or pinned host blocks.
+    for (bool lead_with_nonfatal : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "persistent_args_lead_nonfatal=" << lead_with_nonfatal);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto &slot = runner.slot_storage(0);
+        slot.args.device_snapshot = runner.alloc_raw_device(256);
+        slot.args.snapshot_capacity = 256;
+        slot.args.shared_state = static_cast<RuntimeSharedState *>(runner.alloc_raw_device(256));
+        slot.device_wall = runner.alloc_raw_device(256);
+        void *pinned_src = nullptr;
+        ASSERT_EQ(rtMallocHost(&pinned_src, 256, 0), 0);
+        slot.args.runtime_upload_source = pinned_src;
+        slot.args.runtime_upload_bytes = 256;
+
+        size_t device_frees = 0;
+        size_t host_frees = 0;
+        bool wall_freed = false;
+        control().free_hook = [&](void *ptr) {
+            ++device_frees;
+            if (ptr == slot.device_wall) wall_freed = true;
+            if (lead_with_nonfatal && ptr == slot.args.device_snapshot) return -44;
+            return kResetFaultRc;
+        };
+        control().host_free_hook = [&](void *) {
+            ++host_frees;
+            return 0;
+        };
+        EXPECT_EQ(runner.call_release_submission_storage(slot, /*abandon=*/false), kResetFaultRc);
+        control().free_hook = {};
+        control().host_free_hook = {};
+
+        EXPECT_EQ(device_frees, lead_with_nonfatal ? 2u : 1u);
+        EXPECT_EQ(host_frees, 0u);
+        EXPECT_FALSE(wall_freed);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        std::free(pinned_src);
+        control().live_host_allocations = 0;
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // `ReportedPool::finalize()` stops immediately when `idle_` hits 507899
+    // (skipping `pending_`), and stops on `[-44, 507899, sentinel]` inside `pending_`.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto &pool = runner.raw_reported_pool();
+        ReportedPool::Lease idle_lease, p0, p1, p2;
+        // Populate `pending_` with 3 genuine State::AllocationFailed leases on
+        // distinct slots so recycling them queues all three in `pending_`.
+        control().failed_allocation_bytes = 128;
+        control().allocation_failure_rc = -12;
+        control().allocation_failure_with_storage = true;
+        ASSERT_EQ(pool.acquire(0, 128, p0), -12);
+        ASSERT_EQ(pool.acquire(1, 128, p1), -12);
+        ASSERT_EQ(pool.acquire(2, 128, p2), -12);
+        control().failed_allocation_bytes = 0;
+        control().allocation_failure_with_storage = false;
+        void *const p0_ptr = p0.device_ptr();
+        void *const p1_ptr = p1.device_ptr();
+        void *const p2_ptr = p2.device_ptr();
+        ASSERT_NE(p0_ptr, nullptr);
+        ASSERT_NE(p1_ptr, nullptr);
+        ASSERT_NE(p2_ptr, nullptr);
+        ASSERT_EQ(pool.recycle(0, p0, /*observed_success=*/false), 0);
+        ASSERT_EQ(pool.recycle(1, p1, /*observed_success=*/false), 0);
+        ASSERT_EQ(pool.recycle(2, p2, /*observed_success=*/false), 0);
+        // Acquire and recycle an idle region on slot 3 (doesn't touch slots 0..2 pending_).
+        ASSERT_EQ(pool.acquire(3, 64, idle_lease), 0);
+        void *const idle_ptr = idle_lease.device_ptr();
+        ASSERT_EQ(pool.recycle(3, idle_lease, /*observed_success=*/true), 0);
+
+        // Hitting 507899 on idle_ stops immediately before pending_.
+        size_t free_calls = 0;
+        control().free_hook = [&](void *ptr) {
+            ++free_calls;
+            EXPECT_EQ(ptr, idle_ptr);
+            return kResetFaultRc;
+        };
+        EXPECT_EQ(pool.finalize(), kResetFaultRc);
+        EXPECT_EQ(free_calls, 1u);
+
+        // Now allow idle_ to succeed, return -44 on p0 and 507899 on p1 -> must stop before p2.
+        free_calls = 0;
+        bool p2_seen = false;
+        control().free_hook = [&](void *ptr) {
+            ++free_calls;
+            if (ptr == idle_ptr) return 0;
+            if (ptr == p0_ptr) return -44;
+            if (ptr == p1_ptr) return kResetFaultRc;
+            if (ptr == p2_ptr) p2_seen = true;
+            return 0;
+        };
+        EXPECT_EQ(pool.finalize(), kResetFaultRc);
+        control().free_hook = {};
+        EXPECT_EQ(free_calls, 3u);
+        EXPECT_FALSE(p2_seen);
+
+        pool.abandon();
+        runner.poison_with(kResetFaultRc);
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // `release_scheduler_state_storage` and `retired_prepared_schedulers_`
+    // stop immediately on 507899 without freeing `failed_release_` or later entries.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto s1 = std::make_shared<RetainedSchedulerStorage>();
+        auto s2 = std::make_shared<RetainedSchedulerStorage>();
+        void *dev1 = nullptr;
+        void *dev2 = nullptr;
+        auto alloc_fn = [&](size_t n) {
+            return runner.alloc_raw_device(n);
+        };
+        auto free_fn = [&](void *p) {
+            return runner.raw_allocator().free(p);
+        };
+        ASSERT_EQ(s1->acquire_device(256, 64, alloc_fn, free_fn, &dev1), RetainedSchedulerStorage::Status::Ok);
+        // Force a failed_release_ inside s1 so s1 owns 2 device blocks.
+        control().free_rc = -44;
+        ASSERT_EQ(s1->acquire_device(512, 64, alloc_fn, free_fn, &dev1), RetainedSchedulerStorage::Status::Ok);
+        control().free_rc = 0;
+        ASSERT_NE(s1->held_after_failed_release(), nullptr);
+        ASSERT_EQ(s2->acquire_device(256, 64, alloc_fn, free_fn, &dev2), RetainedSchedulerStorage::Status::Ok);
+        runner.seed_retired_scheduler(s1);
+        runner.seed_retired_scheduler(s2);
+        s1.reset();
+        s2.reset();
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return kResetFaultRc;
+        };
+        EXPECT_EQ(runner.call_reclaim_prepared_storage(), kResetFaultRc);
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, ConcurrentReclaimPreparedStorageHonorsResetPoisonBarrierUnderLock) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+
+    auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+    auto &runner = *runner_owner;
+    void *pinned_ptr = nullptr;
+    ASSERT_EQ(rtMallocHost(&pinned_ptr, 4096, 0), 0);
+    ASSERT_NE(pinned_ptr, nullptr);
+    runner.seed_retired_pinned(pinned_ptr, 4096);
+
+    std::promise<void> entered_free_hook;
+    std::promise<void> release_thread_a;
+    std::shared_future<void> release_future = release_thread_a.get_future().share();
+    std::atomic<size_t> host_free_calls{0};
+    control().host_free_hook = [&](void *ptr) {
+        EXPECT_EQ(ptr, pinned_ptr);
+        const size_t n = host_free_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (n == 1u) {
+            entered_free_hook.set_value();
+            release_future.wait();
+        }
+        return kResetFaultRc;
+    };
+
+    std::atomic<int> rc_a{0};
+    std::atomic<int> rc_b{0};
+    std::thread thread_a([&] {
+        rc_a.store(runner.call_reclaim_prepared_storage(), std::memory_order_release);
+    });
+    entered_free_hook.get_future().wait();
+
+    // Intercept `reclaim_execution_streams()`, which runs strictly after the
+    // pre-lock `!can_accept_run()` check and before taking
+    // `prepared_storage_mutex_`. Waiting until Thread B reaches this hook
+    // proves Thread B passed the entry check and can only be stopped by the
+    // lock-held `!can_accept_run()` barrier once Thread A poisons and unlocks.
+    std::promise<void> thread_b_past_entry_check;
+    std::atomic<bool> thread_b_active{false};
+    runner.reclaim_streams_hook = [&]() -> int {
+        if (thread_b_active.exchange(false, std::memory_order_acq_rel)) {
+            thread_b_past_entry_check.set_value();
+        }
+        return 0;
+    };
+
+    std::thread thread_b([&] {
+        thread_b_active.store(true, std::memory_order_release);
+        rc_b.store(runner.call_reclaim_prepared_storage(), std::memory_order_release);
+    });
+    thread_b_past_entry_check.get_future().wait();
+    release_thread_a.set_value();
+
+    thread_a.join();
+    thread_b.join();
+    control().host_free_hook = {};
+
+    EXPECT_EQ(rc_a.load(), kResetFaultRc);
+    EXPECT_EQ(rc_b.load(), 0);
+    EXPECT_EQ(host_free_calls.load(), 1u);
+    EXPECT_FALSE(runner.can_accept_run());
+    EXPECT_EQ(runner.finalize(), 0);
+    EXPECT_TRUE(runner.terminal_reset_confirmed());
+    runner_owner.reset();
+    std::free(pinned_ptr);
+    control().live_host_allocations = 0;
+    reset_pinned_transport_state();
+    EXPECT_EQ(control().bytes, 0u);
+}
+
+TEST_F(NativeAdmissionTest, AcquireSchedulerSnapshotEvidenceAndFailedPrepareEnforceResetCutOff) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+
+    // `acquire_scheduler_state_storage` hitting 507899 while freeing the
+    // superseded device block poisons the runner, returns 507899, and prevents
+    // `UnpinnedRestoreGuard` from issuing a follow-up `rtFreeHost`.
+    {
+        control().pinned_available = 64 * 1024;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        // Start with unpinned host storage by failing pinned alloc once.
+        control().host_alloc_rc = -12;
+        void *dev1 = nullptr;
+        void *host1 = nullptr;
+        ASSERT_EQ(runner.call_acquire_scheduler_state_storage(0, 256, 64, &dev1, &host1), 0);
+        ASSERT_NE(dev1, nullptr);
+        ASSERT_NE(host1, nullptr);
+        control().host_alloc_rc = 0;
+        // Drop slot 0's device reference so `shared_scheduler_state_.use_count() == 1`
+        // and the next larger acquire replaces and frees the superseded block inline.
+        ASSERT_EQ(runner.prepare_run_storage(0, /*caller_owned=*/false), 0);
+
+        // Now grow device scheduler storage while upgrading unpinned -> pinned host;
+        // inject 507899 when freeing the superseded device block.
+        size_t host_free_calls = 0;
+        size_t dev_free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++dev_free_calls;
+            return kResetFaultRc;
+        };
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return 0;
+        };
+        void *dev2 = nullptr;
+        void *host2 = nullptr;
+        EXPECT_EQ(runner.call_acquire_scheduler_state_storage(0, 1024, 64, &dev2, &host2), kResetFaultRc);
+        control().free_hook = {};
+        control().host_free_hook = {};
+
+        EXPECT_EQ(dev2, nullptr);
+        EXPECT_EQ(dev_free_calls, 1u);
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // `acquire_scheduler_state_storage` encountering a non-reset device
+    // allocation failure whose `UnpinnedRestoreGuard` candidate `rtFreeHost`
+    // returns 507899 must surface 507899 (not `-1`) and poison admission so
+    // optional sample callers abort instead of falling back.
+    {
+        control().pinned_available = 64 * 1024;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        control().host_alloc_rc = -12;
+        void *dev1 = nullptr;
+        void *host1 = nullptr;
+        ASSERT_EQ(runner.call_acquire_scheduler_state_storage(0, 256, 64, &dev1, &host1), 0);
+        ASSERT_NE(dev1, nullptr);
+        ASSERT_NE(host1, nullptr);
+        control().host_alloc_rc = 0;
+
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return kResetFaultRc;
+        };
+        control().fail_allocation = control().allocations + 1;
+        void *sample_dev = nullptr;
+        void *sample_host = nullptr;
+        std::shared_ptr<void> sample_owner;
+        EXPECT_EQ(
+            runner.call_acquire_scheduler_state_storage(
+                0, 256, 64, &sample_dev, &sample_host, SchedulerStorageKind::Execution, &sample_owner
+            ),
+            kResetFaultRc
+        );
+        control().fail_allocation = 0;
+        control().host_free_hook = {};
+
+        EXPECT_EQ(sample_dev, nullptr);
+        EXPECT_EQ(sample_host, nullptr);
+        EXPECT_EQ(sample_owner, nullptr);
+        EXPECT_EQ(host_free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // `KernelArgsHelper::prepare_device_snapshot` hitting 507899 on rtMalloc
+    // (both with null and non-null returned pointer) returns 507899 directly with
+    // zero follow-up rtFree calls.
+    for (bool with_storage : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "snapshot_with_storage=" << with_storage);
+        control().pinned_available = 64 * 1024;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        constexpr size_t kSnapshotHeader = 128;
+        std::array<uint8_t, 3 * kSnapshotHeader> image{};
+        image.fill(0x37);
+        alignas(kSnapshotHeader) decltype(image) working{};
+        uint64_t prerequisite = 0x42;
+        uint64_t target = 0;
+        const HostMetadataRegion regions[] = {
+            {&target, &prerequisite, sizeof(prerequisite)}, {working.data(), image.data(), image.size(), true}
+        };
+        auto &slot_args = runner.slot_storage(0).args;
+        ASSERT_EQ(slot_args.staged_launch_metadata.prepare(regions, 2, true), 0);
+        const size_t snapshot_bytes = slot_args.staged_launch_metadata.snapshot_bytes();
+        ASSERT_GT(snapshot_bytes, 0u);
+        Runtime runtime{};
+        KernelArgsHelper helper;
+        ASSERT_EQ(helper.prepare_runtime_args(runtime, runner.raw_allocator(), slot_args), 0);
+
+        size_t free_calls = 0;
+        control().failed_allocation_bytes = snapshot_bytes;
+        control().allocation_failure_rc = kResetFaultRc;
+        control().allocation_failure_with_storage = with_storage;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int rc = helper.prepare_device_snapshot([](void *, const void *, size_t, bool &) {
+            ADD_FAILURE() << "upload callback must not run after 507899 alloc fault";
+            return 0;
+        });
+        control().free_hook = {};
+        control().failed_allocation_bytes = 0;
+        control().allocation_failure_with_storage = false;
+        control().allocation_failure_rc = -12;
+
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(free_calls, 0u);
+        runner.poison_with(kResetFaultRc);
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // `release_device_run_result` on a poisoned runner with unread retained
+    // evidence must skip `read_result_evidence()` (0 D2H copies) and retain region.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.prepare_result(0, 10099), 0);
+        const auto result = runner.take_result(0);
+        ASSERT_NE(result, nullptr);
+        const size_t d2h_before = control().d2h_calls;
+        runner.poison_with(kResetFaultRc);
+        EXPECT_EQ(runner.release_device_run_result(result, /*last_use_proved=*/true), 0);
+        EXPECT_EQ(control().d2h_calls, d2h_before);
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Late `reclaim_workspace_obsolete()` inside `cleanup_failed_prepare()` hitting
+    // 507899 after a clean prepare failure must poison admission and withhold
+    // `publish_released_preparation`. Retry-control responses are replaced by
+    // 507899, while a genuine local Program primary error (-4311) is preserved
+    // on platforms that enable `PLATFORM_PROGRAM_DEVICE_ERROR`.
+    for (int primary_rc : {static_cast<int>(PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE), -4311}) {
+        SCOPED_TRACE(testing::Message() << "late_reclaim_primary_rc=" << primary_rc);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        void *pinned_ptr = nullptr;
+        ASSERT_EQ(rtMallocHost(&pinned_ptr, 512, 0), 0);
+        ASSERT_NE(pinned_ptr, nullptr);
+
+        // Leave entry reclamation clean; seed the retired pinned block only when
+        // `cleanup_failed_prepare()` enters its late reclamation pass after the
+        // primary prepare failure has occurred.
+        size_t reclaim_stream_calls = 0;
+        bool primary_failed = false;
+        bool seeded_late = false;
+        runner.prepare_execution_hook = [&](Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &,
+                                            std::unique_ptr<DeviceRunnerBase::PreparedExecution> *) {
+            primary_failed = true;
+            return primary_rc;
+        };
+        runner.reclaim_streams_hook = [&]() -> int {
+            ++reclaim_stream_calls;
+            if (primary_failed && !seeded_late) {
+                seeded_late = true;
+                runner.seed_retired_pinned(pinned_ptr, 512);
+            }
+            return 0;
+        };
+
+        Attempt attempt(runner, 0, 7701);
+        size_t host_free_calls = 0;
+        bool freed_during_late_reclaim = false;
+        control().host_free_hook = [&](void *ptr) {
+            EXPECT_EQ(ptr, pinned_ptr);
+            ++host_free_calls;
+            freed_during_late_reclaim = primary_failed && seeded_late;
+            return kResetFaultRc;
+        };
+        const int rc = attempt.prepare();
+        control().host_free_hook = {};
+
+        EXPECT_TRUE(primary_failed);
+        EXPECT_TRUE(seeded_late);
+        EXPECT_GE(reclaim_stream_calls, 2u);
+        EXPECT_EQ(host_free_calls, 1u);
+        EXPECT_TRUE(freed_during_late_reclaim);
+        const int expected_rc = (PLATFORM_PROGRAM_DEVICE_ERROR && primary_rc == -4311) ? -4311 : kResetFaultRc;
+        EXPECT_EQ(rc, expected_rc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_FALSE(attempt.consume_release());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        std::free(pinned_ptr);
+        control().live_host_allocations = 0;
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, PinnedSchedulerAndUploadAndResultPoolResetFaultsPoisonWithoutFollowUpFrees) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+
+    // Pinned scheduler acquisition hitting 507899 with a non-null candidate
+    // must skip `rtFreeHost`, preserve 507899 (never masked by a secondary free
+    // error), retain the pointer for fatal abandon, and poison admission.
+    {
+        control().pinned_available = 64 * 1024;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        size_t host_free_calls = 0;
+        control().host_alloc_rc = kResetFaultRc;
+        control().host_alloc_failure_with_storage = true;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return -44;
+        };
+        void *dev = nullptr;
+        void *host = nullptr;
+        EXPECT_EQ(runner.call_acquire_scheduler_state_storage(0, 256, 64, &dev, &host), kResetFaultRc);
+        control().host_alloc_rc = 0;
+        control().host_alloc_failure_with_storage = false;
+        control().host_free_hook = {};
+
+        EXPECT_EQ(dev, nullptr);
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // Required upload source allocation hitting 507899 with non-null storage
+    // inside native prepare poisons admission immediately, issues zero host
+    // frees, and prevents clean-release publication.
+    {
+        control().pinned_available = 64 * 1024;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        uint64_t src_val = 0x11;
+        uint64_t dst_val = 0;
+        const HostMetadataRegion region{&dst_val, &src_val, sizeof(src_val), false};
+        RuntimeSharedState host_shared_state{};
+
+        size_t host_free_calls = 0;
+        runner.prepare_execution_hook = [&](Runtime &runtime, const CallConfig &, uint32_t slot,
+                                            const NativeRunIdentity &,
+                                            std::unique_ptr<DeviceRunnerBase::PreparedExecution> *) {
+            auto &slot_args = runner.slot_storage(slot).args;
+            if (const int prep_rc = slot_args.staged_launch_metadata.prepare(&region, 1, false); prep_rc != 0) {
+                return prep_rc;
+            }
+            EXPECT_GT(slot_args.staged_launch_metadata.non_pinned_size(), 0u);
+            runtime.dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state);
+            KernelArgsHelper helper;
+            control().host_alloc_rc = kResetFaultRc;
+            control().host_alloc_failure_with_storage = true;
+            const int rc = runner.call_init_runtime_args_with_metadata(runtime, helper, slot_args);
+            control().host_alloc_rc = 0;
+            control().host_alloc_failure_with_storage = false;
+            return rc;
+        };
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return 0;
+        };
+
+        Attempt attempt(runner, 0, 7711);
+        EXPECT_EQ(attempt.prepare(), kResetFaultRc);
+        control().host_free_hook = {};
+
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_FALSE(attempt.consume_release());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // ReportedPool::acquire hitting 507899 while freeing a pending failed
+    // allocation inside native prepare poisons admission immediately, stops
+    // follow-up frees, and prevents clean-release publication.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        // Seed a pending failed-allocation entry on slot 0 in ReportedPool.
+        {
+            ReportedPool::Lease failed_lease;
+            control().allocation_failure_rc = -12;
+            control().allocation_failure_with_storage = true;
+            control().failed_allocation_bytes = sizeof(NativeInvocationResultStorage);
+            ASSERT_EQ(runner.raw_reported_pool().acquire(0, sizeof(NativeInvocationResultStorage), failed_lease), -12);
+            ASSERT_NE(failed_lease.device_ptr(), nullptr);
+            control().failed_allocation_bytes = 0;
+            control().allocation_failure_with_storage = false;
+            ASSERT_EQ(runner.raw_reported_pool().recycle(0, failed_lease), 0);
+            ASSERT_NE(runner.raw_reported_pool().pending_failed_device_ptr(), nullptr);
+        }
+
+        size_t free_calls = 0;
+        runner.prepare_execution_hook = [&](Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &id,
+                                            std::unique_ptr<DeviceRunnerBase::PreparedExecution> *) {
+            KernelArgsHelper helper;
+            control().free_hook = [&](void *) {
+                ++free_calls;
+                return kResetFaultRc;
+            };
+            const int rc = runner.call_ensure_device_run_result_region(id, helper);
+            control().free_hook = {};
+            return rc;
+        };
+
+        Attempt attempt(runner, 0, 7712);
+        EXPECT_EQ(attempt.prepare(), kResetFaultRc);
+        EXPECT_EQ(free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_FALSE(attempt.consume_release());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, EventDestructionAndManagedCloseHonorResetCutOffAndFirstError) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+
+    // Multi-event destruction in RunCallerOrder hitting [-44, 507899] stops
+    // before the third event, preserves unvisited handles, and surfaces 507899
+    // alongside the first ordinary error (-44).
+    {
+        int tokens[3] = {1, 2, 3};
+        size_t created = 0;
+        size_t destroyed = 0;
+        RunCompletionFence::DeviceEventOps ops{};
+        ops.create = [&](void **out) -> int {
+            *out = &tokens[created++];
+            return 0;
+        };
+        ops.record = [](void *, void *) {
+            return 0;
+        };
+        ops.query = [](void *, bool *done) {
+            *done = true;
+            return 0;
+        };
+        ops.wait = [](void *, int) {
+            return 0;
+        };
+        ops.destroy = [&](void *) -> int {
+            ++destroyed;
+            return destroyed == 1u ? -44 : kResetFaultRc;
+        };
+
+        RunCallerOrder order(
+            ops,
+            [](void *, void *) {
+                return 0;
+            },
+            [](void *, int) {
+                return 0;
+            }
+        );
+        int caller_s = 1, aicpu_s = 2, aicore_s = 3;
+        const NativeRunIdentity id{1, 1, 0};
+        ASSERT_EQ(order.arm(id, &caller_s, &aicpu_s, &aicore_s), 0);
+        ASSERT_EQ(created, 3u);
+        ASSERT_EQ(order.retire(id), 0);
+
+        simpler::DeviceReleaseOutcome outcome;
+        EXPECT_EQ(order.release(&outcome), kResetFaultRc);
+        EXPECT_EQ(destroyed, 2u);
+        EXPECT_EQ(outcome.first_error, -44);
+        EXPECT_EQ(outcome.reset_error, kResetFaultRc);
+        order.abandon();
+    }
+
+    // Multi-event destruction in RunCompletionFence hitting [-44, 507899] stops
+    // immediately on reset and records both first_error and reset_error.
+    {
+        int tokens[2] = {1, 2};
+        size_t created = 0;
+        size_t destroyed = 0;
+        RunCompletionFence::DeviceEventOps ops{};
+        ops.create = [&](void **out) -> int {
+            *out = &tokens[created++];
+            return 0;
+        };
+        ops.record = [](void *, void *) {
+            return 0;
+        };
+        ops.query = [](void *, bool *done) {
+            *done = true;
+            return 0;
+        };
+        ops.wait = [](void *, int) {
+            return 0;
+        };
+        ops.destroy = [&](void *) -> int {
+            ++destroyed;
+            return destroyed == 1u ? -44 : kResetFaultRc;
+        };
+
+        RunCompletionFence fence(ops);
+        const NativeRunIdentity id{1, 2, 0};
+        ASSERT_EQ(fence.arm(id), 0);
+        ASSERT_EQ(created, 2u);
+        ASSERT_EQ(fence.retire(id), 0);
+
+        simpler::DeviceReleaseOutcome outcome;
+        EXPECT_EQ(fence.release(&outcome), kResetFaultRc);
+        EXPECT_EQ(destroyed, 2u);
+        EXPECT_EQ(outcome.first_error, -44);
+        EXPECT_EQ(outcome.reset_error, kResetFaultRc);
+        fence.abandon();
+    }
+
+    // Managed close hitting [-44, 507899] across three chip callable buffers
+    // stops before freeing the third callable, triggers fatal recovery, and on
+    // A5 preserves the first ordinary release error (-44).
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        void *c1 = runner.alloc_raw_device(512);
+        void *c2 = runner.alloc_raw_device(512);
+        void *c3 = runner.alloc_raw_device(512);
+        ASSERT_NE(c1, nullptr);
+        ASSERT_NE(c2, nullptr);
+        ASSERT_NE(c3, nullptr);
+        runner.seed_chip_callable(0x201, c1, 512);
+        runner.seed_chip_callable(0x202, c2, 512);
+        runner.seed_chip_callable(0x203, c3, 512);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return free_calls == 1u ? -44 : kResetFaultRc;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        const bool is_a5 =
+            std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim";
+        EXPECT_EQ(free_calls, 2u);
+        EXPECT_EQ(close_rc, is_a5 ? -44 : kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // When admission becomes poisoned before or during the terminal sweep in
+    // `finalize_common_impl` (both managed and unmanaged), close must stop
+    // without calling `workspace_.release_unreferenced()` or `mem_alloc_.finalize*()`.
+    for (bool managed : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "poison_before_sweep_managed=" << managed);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(managed);
+        auto &runner = *runner_owner;
+        void *callable = runner.alloc_raw_device(256);
+        ASSERT_NE(callable, nullptr);
+        runner.seed_chip_callable(0x399, callable, 256);
+        void *b1 = nullptr;
+        void *b2 = nullptr;
+        if (managed) {
+            b1 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(0), {}, 512);
+            b2 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(1), {}, 512);
+        } else {
+            b1 = runner.alloc_raw_device(512);
+            b2 = runner.alloc_raw_device(512);
+        }
+        ASSERT_NE(b1, nullptr);
+        ASSERT_NE(b2, nullptr);
+
+        // Let early reclaim + callable teardown complete, then poison admission on
+        // the 2nd `reclaim_execution_streams()` right before the terminal sweep.
+        size_t stream_calls = 0;
+        runner.reclaim_streams_hook = [&]() -> int {
+            if (++stream_calls == 2u) runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        std::vector<void *> freed_ptrs;
+        control().free_hook = [&](void *ptr) {
+            freed_ptrs.push_back(ptr);
+            return 0;
+        };
+        const int common_rc = runner.call_finalize_common();
+        control().free_hook = {};
+
+        EXPECT_NE(common_rc, 0);
+        EXPECT_EQ(stream_calls, 2u);
+        EXPECT_EQ(freed_ptrs, (std::vector<void *>{callable}));
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+}
+
+TEST_F(NativeAdmissionTest, FinalizeStreamHostViewsPinnedTransferAndColdSlotEnforceResetCutOff) {
+    constexpr int kResetFaultRc = 507899;  // ACL_ERROR_RT_DRV_INTERNAL_ERROR
+    const bool is_a5 =
+        std::string_view{SIMPLER_PLATFORM_NAME} == "a5" || std::string_view{SIMPLER_PLATFORM_NAME} == "a5sim";
+
+    // 1. Persistent `rtStreamDestroy(stream_aicpu_)` hitting 507899 must stop
+    // immediately before destroying `stream_aicore_` or freeing callables,
+    // poison admission, and trigger Program fatal recovery.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        rtStream_t s_cpu = nullptr;
+        rtStream_t s_core = nullptr;
+        ASSERT_EQ(rtStreamCreate(&s_cpu, 0), 0);
+        ASSERT_EQ(rtStreamCreate(&s_core, 0), 0);
+        runner.seed_persistent_streams(s_cpu, s_core);
+        void *c1 = runner.alloc_raw_device(512);
+        ASSERT_NE(c1, nullptr);
+        runner.seed_chip_callable(0x301, c1, 512);
+
+        control().stream_destroy_calls = 0;
+        control().stream_destroy_rc = kResetFaultRc;
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().stream_destroy_rc = 0;
+        control().free_hook = {};
+
+        EXPECT_EQ(close_rc, kResetFaultRc);
+        EXPECT_EQ(control().stream_destroy_calls, 1u);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 2. Concurrent mid-close poison during `reclaim_execution_streams()` must
+    // stop before persistent stream destruction and callable frees, and
+    // `recover_failed_close()` must trigger Program recovery even when the
+    // returned status is non-reset (`PTO_RUNTIME_ERR_INVALID_STATE`).
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        rtStream_t s_cpu = nullptr;
+        rtStream_t s_core = nullptr;
+        ASSERT_EQ(rtStreamCreate(&s_cpu, 0), 0);
+        ASSERT_EQ(rtStreamCreate(&s_core, 0), 0);
+        runner.seed_persistent_streams(s_cpu, s_core);
+        void *c1 = runner.alloc_raw_device(512);
+        ASSERT_NE(c1, nullptr);
+        runner.seed_chip_callable(0x302, c1, 512);
+
+        runner.reclaim_streams_hook = [&]() -> int {
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        control().stream_destroy_calls = 0;
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int common_rc = runner.call_finalize_common();
+        control().free_hook = {};
+
+        EXPECT_EQ(common_rc, PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(control().stream_destroy_calls, 0u);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.call_recover_failed_close(common_rc), common_rc);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 3. `allocate_program_input()` growth hitting 507899 on superseded pinned
+    // `rtFreeHost` must return 507899, retain both caches without issuing a
+    // second host free, and poison admission.
+    {
+        control().pinned_available = 128 * 1024;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        std::shared_ptr<void> buf;
+        ASSERT_EQ(runner.call_allocate_program_input(256, 64, buf), 0);
+        ASSERT_NE(buf, nullptr);
+        buf.reset();
+
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return kResetFaultRc;
+        };
+        const int grow_rc = runner.call_allocate_program_input(4096, 64, buf);
+        control().host_free_hook = {};
+
+        EXPECT_EQ(grow_rc, kResetFaultRc);
+        EXPECT_EQ(buf, nullptr);
+        EXPECT_EQ(host_free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 4. Managed A5 nested close across genuine `ReportedPool::pending_` (3
+    // failed-allocation leases) and drained `RetainedSchedulerStorage` (2 blocks,
+    // use_count == 1) hitting `[-44, 507899]` stops before any 3rd release,
+    // preserves `-44` on managed A5 (`507899` on A2A3), and skips terminal sweep.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        auto &pool = runner.raw_reported_pool();
+        ReportedPool::Lease p0, p1, p2;
+        control().failed_allocation_bytes = 128;
+        control().allocation_failure_rc = -12;
+        control().allocation_failure_with_storage = true;
+        ASSERT_EQ(pool.acquire(0, 128, p0), -12);
+        ASSERT_EQ(pool.acquire(1, 128, p1), -12);
+        ASSERT_EQ(pool.acquire(2, 128, p2), -12);
+        control().failed_allocation_bytes = 0;
+        control().allocation_failure_with_storage = false;
+        void *const p0_ptr = p0.device_ptr();
+        void *const p1_ptr = p1.device_ptr();
+        void *const p2_ptr = p2.device_ptr();
+        ASSERT_EQ(pool.recycle(0, p0, /*observed_success=*/false), 0);
+        ASSERT_EQ(pool.recycle(1, p1, /*observed_success=*/false), 0);
+        ASSERT_EQ(pool.recycle(2, p2, /*observed_success=*/false), 0);
+        ASSERT_NE(pool.pending_failed_device_ptr(), nullptr);
+        void *const sweep_canary = runner.alloc_raw_device(256);
+        ASSERT_NE(sweep_canary, nullptr);
+
+        std::vector<void *> freed_ptrs;
+        control().free_hook = [&](void *ptr) {
+            freed_ptrs.push_back(ptr);
+            return freed_ptrs.size() == 1u ? -44 : kResetFaultRc;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_EQ(freed_ptrs, (std::vector<void *>{p0_ptr, p1_ptr}));
+        EXPECT_EQ(std::find(freed_ptrs.begin(), freed_ptrs.end(), p2_ptr), freed_ptrs.end());
+        EXPECT_EQ(std::find(freed_ptrs.begin(), freed_ptrs.end(), sweep_canary), freed_ptrs.end());
+        EXPECT_EQ(close_rc, is_a5 ? -44 : kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        auto sched = std::make_shared<RetainedSchedulerStorage>();
+        void *dev = nullptr;
+        void *host = nullptr;
+        auto alloc_fn = [&](size_t bytes) {
+            return runner.alloc_raw_device(bytes);
+        };
+        auto fail_free = [](void *) {
+            return -44;
+        };
+        ASSERT_EQ(sched->acquire(1024, 64, alloc_fn, fail_free, &dev, &host), RetainedSchedulerStorage::Status::Ok);
+        ASSERT_EQ(sched->acquire(2048, 64, alloc_fn, fail_free, &dev, &host), RetainedSchedulerStorage::Status::Ok);
+        void *const active_blk = sched->device_addr();
+        void *const failed_blk = sched->held_after_failed_release();
+        ASSERT_NE(active_blk, nullptr);
+        ASSERT_NE(failed_blk, nullptr);
+        runner.seed_retired_scheduler(sched);
+        sched.reset();  // Drop local owner so reclaim_prepared_storage() owns and frees it.
+        void *const sweep_canary = runner.alloc_raw_device(256);
+        ASSERT_NE(sweep_canary, nullptr);
+
+        std::vector<void *> freed_ptrs;
+        control().free_hook = [&](void *ptr) {
+            freed_ptrs.push_back(ptr);
+            return freed_ptrs.size() == 1u ? -44 : kResetFaultRc;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_EQ(freed_ptrs.size(), 2u);
+        EXPECT_EQ(std::find(freed_ptrs.begin(), freed_ptrs.end(), sweep_canary), freed_ptrs.end());
+        EXPECT_EQ(close_rc, is_a5 ? -44 : kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 5. `release_child_memory_host_views()` hitting 507899 on the 1st of 2
+    // mapped workspace blocks stops before unmapping the 2nd, poisons admission,
+    // and skips workspace/allocator sweeps.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        void *b1 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(0), {}, 512);
+        void *b2 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(1), {}, 512);
+        ASSERT_NE(b1, nullptr);
+        ASSERT_NE(b2, nullptr);
+        runner.seed_host_view(b1, 512, b1);
+        runner.seed_host_view(b2, 512, b2);
+
+        size_t unmap_calls = 0;
+        runner.unmap_host_view_hook = [&](void *) {
+            ++unmap_calls;
+            return kResetFaultRc;
+        };
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_EQ(close_rc, kResetFaultRc);
+        EXPECT_EQ(unmap_calls, 1u);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 6. Cold `shared_state` allocation (`init_runtime_args_with_metadata`) and
+    // Kernel `prepare_spare_submission_storage()` hitting 507899 (even with
+    // non-null storage returned) must preserve 507899, issue zero follow-up
+    // `rtFree`s, poison admission, and never publish the failed pointer.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        Runtime runtime{};
+        KernelArgsHelper ka;
+        SlotPersistentArgs slot{};
+
+        size_t free_calls = 0;
+        control().fail_allocation = control().allocations + 1u;
+        control().allocation_failure_rc = kResetFaultRc;
+        control().allocation_failure_with_storage = true;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int rc = runner.call_init_runtime_args_with_metadata(runtime, ka, slot);
+        control().fail_allocation = 0;
+        control().allocation_failure_rc = -12;
+        control().allocation_failure_with_storage = false;
+        control().free_hook = {};
+
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(slot.shared_state, nullptr);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        size_t free_calls = 0;
+        control().fail_allocation = control().allocations + 1u;
+        control().allocation_failure_rc = kResetFaultRc;
+        control().allocation_failure_with_storage = true;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int rc = runner.call_prepare_spare_submission_storage();
+        control().fail_allocation = 0;
+        control().allocation_failure_rc = -12;
+        control().allocation_failure_with_storage = false;
+        control().free_hook = {};
+
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(runner.spare_count(), 0u);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 7. A successful 1st `unregister_device_memory_from_host` (rc == 0) that
+    // concurrently poisons admission stops before unmapping the 2nd block and
+    // skips terminal workspace/allocator sweeps.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        void *b1 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(0), {}, 512);
+        void *b2 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(1), {}, 512);
+        ASSERT_NE(b1, nullptr);
+        ASSERT_NE(b2, nullptr);
+        runner.seed_host_view(b1, 512, b1);
+        runner.seed_host_view(b2, 512, b2);
+
+        size_t unmap_calls = 0;
+        runner.unmap_host_view_hook = [&](void *) {
+            ++unmap_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_NE(close_rc, 0);
+        EXPECT_EQ(unmap_calls, 1u);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 8. `release_submission_storage` must preserve non-zero early refusal from
+    // `caller_order->release()` when an outstanding wait exists (never convert
+    // it into 0).
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto &slot = runner.slot_storage(0);
+        ASSERT_TRUE(slot.caller_order != nullptr);
+        NativeRunIdentity id{1, 1, 0};
+        int s_cpu = 0;
+        int s_core = 0;
+        ASSERT_EQ(slot.caller_order->arm(id, nullptr, &s_cpu, &s_core), 0);
+        EXPECT_EQ(runner.call_release_submission_storage(slot, /*abandon=*/false), PTO_RUNTIME_ERR_INVALID_STATE);
+        ASSERT_EQ(slot.caller_order->retire(id), 0);
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 9. `copy_from_device` / `copy_to_device` preserve caller buffer transfer
+    // readout after bounded faults (without pre-gating on `can_accept_run()`),
+    // poison admission if `rtMemcpy` itself returns 507899, and
+    // `prepare_spare_submission_storage()` frees non-null storage on non-reset
+    // `alloc_rc` without installing a spare.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        uint64_t dev_val = 0x12345678u;
+        uint64_t host_val = 0;
+        runner.poison_with(kResetFaultRc);
+        EXPECT_EQ(runner.copy_from_device(&host_val, &dev_val, sizeof(host_val)), 0);
+        EXPECT_EQ(host_val, 0x12345678u);
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    for (const bool d2h : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "direct_copy_reset_d2h=" << d2h);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        uint64_t host_val = 42;
+        uint64_t dev_val = 0;
+        control().copy_hook = [](rtMemcpyKind_t) {
+            return kResetFaultRc;
+        };
+        const int rc = d2h ? runner.copy_from_device(&host_val, &dev_val, sizeof(host_val)) :
+                             runner.copy_to_device(&dev_val, &host_val, sizeof(host_val));
+        control().copy_hook = {};
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        control().fail_allocation = control().allocations + 1u;
+        control().allocation_failure_rc = -12;
+        control().allocation_failure_with_storage = true;
+        const size_t before_bytes = control().bytes;
+        const int rc = runner.call_prepare_spare_submission_storage();
+        control().fail_allocation = 0;
+        control().allocation_failure_with_storage = false;
+        EXPECT_EQ(rc, -12);
+        EXPECT_EQ(runner.spare_count(), 0u);
+        EXPECT_EQ(control().bytes, before_bytes);
+        EXPECT_TRUE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 10. Ordinary unmap error (-44) combined with concurrent admission poison
+    // stops before the 2nd host-view unmap and skips terminal sweep frees.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        void *b1 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(0), {}, 512);
+        void *b2 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(1), {}, 512);
+        ASSERT_NE(b1, nullptr);
+        ASSERT_NE(b2, nullptr);
+        runner.seed_host_view(b1, 512, b1);
+        runner.seed_host_view(b2, 512, b2);
+
+        size_t unmap_calls = 0;
+        runner.unmap_host_view_hook = [&](void *) {
+            ++unmap_calls;
+            runner.poison_with(kResetFaultRc);
+            return -44;
+        };
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_NE(close_rc, 0);
+        EXPECT_EQ(unmap_calls, 1u);
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 12. Two callable allocations: 1st rtFree poisons admission and returns 0
+    // -> 1st callable bookkeeping is erased and 2nd callable is NOT freed.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *c1 = runner.alloc_raw_device(256);
+        void *c2 = runner.alloc_raw_device(256);
+        ASSERT_NE(c1, nullptr);
+        ASSERT_NE(c2, nullptr);
+        runner.seed_chip_callable(0x501, c1, 256);
+        runner.seed_chip_callable(0x502, c2, 256);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_NE(close_rc, 0);
+        EXPECT_EQ(free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 13. Two retired pinned host allocations: 1st rtFreeHost poisons admission
+    // while returning either 0 or an ordinary error (-44) -> 2nd rtFreeHost is
+    // NOT called.
+    for (const int first_rc : {0, -44}) {
+        SCOPED_TRACE(testing::Message() << "pinned_poison_first_rc=" << first_rc);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *p1 = nullptr;
+        void *p2 = nullptr;
+        ASSERT_EQ(rtMallocHost(&p1, 256, 0), 0);
+        ASSERT_EQ(rtMallocHost(&p2, 256, 0), 0);
+        runner.seed_retired_pinned(p1, 256);
+        runner.seed_retired_pinned(p2, 256);
+
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            runner.poison_with(kResetFaultRc);
+            return first_rc;
+        };
+        (void)runner.call_reclaim_prepared_storage();
+        control().host_free_hook = {};
+
+        EXPECT_EQ(host_free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        if (first_rc != 0) (void)rtFreeHost(p1);
+        (void)rtFreeHost(p2);
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 14. Submission-storage cleanup: poisoning admission during a successful
+    // (rc == 0) caller-order event destroy skips fence/persistent-args/wall frees.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto &slot = runner.slot_storage(0);
+        NativeRunIdentity id{1, 1, 0};
+        int s_caller = 0;
+        int s_cpu = 0;
+        int s_core = 0;
+        ASSERT_EQ(slot.caller_order->arm(id, &s_caller, &s_cpu, &s_core), 0);
+        ASSERT_EQ(slot.caller_order->retire(id), 0);
+        slot.device_wall = runner.alloc_raw_device(256);
+        ASSERT_NE(slot.device_wall, nullptr);
+
+        size_t destroy_calls = 0;
+        control().event_destroy_hook = [&](void *) {
+            ++destroy_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        size_t dev_free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++dev_free_calls;
+            return 0;
+        };
+        const int rc = runner.call_release_submission_storage(slot, /*abandon=*/false);
+        control().event_destroy_hook = {};
+        control().free_hook = {};
+
+        EXPECT_NE(rc, 0);
+        EXPECT_EQ(destroy_calls, 1u);
+        EXPECT_EQ(dev_free_calls, 0u);
+        EXPECT_NE(slot.device_wall, nullptr);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 15. Result cleanup: (a) poisoning during successful read_result_evidence
+    // skips reported_pool_.release(); (b) ReportedPool::finalize stops between
+    // idle_ and pending_ when idle_ free returns 0 after poisoning admission.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto res = runner.seed_outstanding_evidence_result(0);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return 0;
+        };
+        control().copy_hook = [&](rtMemcpyKind_t kind) {
+            if (kind == RT_MEMCPY_DEVICE_TO_HOST) runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        EXPECT_EQ(runner.call_release_device_run_result(res, /*last_use_proved=*/true, /*observed_success=*/true), 0);
+        control().copy_hook = {};
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 0u);
+        EXPECT_NE(res->lease.device_ptr(), nullptr);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto &pool = runner.raw_reported_pool();
+        ReportedPool::Lease idle_lease, pending_lease;
+        control().failed_allocation_bytes = 128;
+        control().allocation_failure_rc = -12;
+        control().allocation_failure_with_storage = true;
+        ASSERT_EQ(pool.acquire(1, 128, pending_lease), -12);
+        control().failed_allocation_bytes = 0;
+        control().allocation_failure_with_storage = false;
+        ASSERT_EQ(pool.recycle(1, pending_lease, /*observed_success=*/false), 0);
+        ASSERT_EQ(pool.acquire(0, 128, idle_lease), 0);
+        ASSERT_EQ(pool.recycle(0, idle_lease, /*observed_success=*/true), 0);
+        void *const idle_ptr = pool.idle_device_ptr();
+        void *const pending_ptr = pool.pending_failed_device_ptr();
+        ASSERT_NE(idle_ptr, nullptr);
+        ASSERT_NE(pending_ptr, nullptr);
+
+        std::vector<void *> freed_ptrs;
+        control().free_hook = [&](void *ptr) {
+            freed_ptrs.push_back(ptr);
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_NE(close_rc, 0);
+        EXPECT_EQ(freed_ptrs, (std::vector<void *>{idle_ptr}));
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 16. Managed A5 close across workspace_.release_unreferenced() hitting
+    // [-44, 507899] across 3 unreferenced blocks stops at the 2nd free,
+    // preserves -44 on managed A5 (507899 on A2A3), and confirms fatal reset.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        ASSERT_NE(runner.raw_workspace().acquire(WorkspaceManager::staging_region(0), {}, 512), nullptr);
+        ASSERT_NE(runner.raw_workspace().acquire(WorkspaceManager::staging_region(1), {}, 512), nullptr);
+        ASSERT_NE(runner.raw_workspace().acquire(WorkspaceManager::staging_region(2), {}, 512), nullptr);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            return free_calls == 1u ? -44 : kResetFaultRc;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_EQ(free_calls, 2u);
+        EXPECT_EQ(close_rc, is_a5 ? -44 : kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 17. prepare_spare_submission_storage() receiving a non-reset allocation
+    // error with non-null storage frees it without pushing or memsetting a spare.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        control().failed_allocation_bytes = sizeof(RuntimeSharedState);
+        control().allocation_failure_rc = -44;
+        control().allocation_failure_with_storage = true;
+        const size_t before_bytes = control().bytes;
+        const int rc = runner.call_prepare_spare_submission_storage();
+        control().failed_allocation_bytes = 0;
+        control().allocation_failure_with_storage = false;
+
+        EXPECT_EQ(rc, -44);
+        EXPECT_EQ(runner.spare_submission_count(), 0u);
+        EXPECT_EQ(control().bytes, before_bytes);
+        EXPECT_TRUE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 18. release_child_memory_host_views() on an already-poisoned runner
+    // issues 0 unmap calls and quarantines all non-must_keep managed blocks.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/true);
+        auto &runner = *runner_owner;
+        void *b1 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(0), {}, 512);
+        void *b2 = runner.raw_workspace().acquire(WorkspaceManager::staging_region(1), {}, 512);
+        ASSERT_NE(b1, nullptr);
+        ASSERT_NE(b2, nullptr);
+        runner.seed_host_view(b1, 512, b1);
+        runner.seed_host_view(b2, 512, b2);
+        runner.poison_with(kResetFaultRc);
+
+        size_t unmap_calls = 0;
+        runner.unmap_host_view_hook = [&](void *) {
+            ++unmap_calls;
+            return 0;
+        };
+        EXPECT_EQ(runner.call_release_child_memory_host_views(), 0);
+        EXPECT_EQ(unmap_calls, 0u);
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(runner.raw_workspace().report(&report));
+        EXPECT_EQ(report.quarantined_blocks, 2u);
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 19. Full finalization event teardown: poisoning admission during a
+    // successful (rc == 0) caller-order event destroy in finalize() stops
+    // immediately after 1 event destroy.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto &slot = runner.slot_storage(0);
+        NativeRunIdentity id{1, 1, 0};
+        int s_caller = 0;
+        int s_cpu = 0;
+        int s_core = 0;
+        ASSERT_EQ(slot.caller_order->arm(id, &s_caller, &s_cpu, &s_core), 0);
+        ASSERT_EQ(slot.caller_order->retire(id), 0);
+
+        size_t destroy_calls = 0;
+        control().event_destroy_hook = [&](void *) {
+            ++destroy_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().event_destroy_hook = {};
+
+        EXPECT_NE(close_rc, 0);
+        EXPECT_EQ(destroy_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 20. release_scheduler_state_storage(): poisoning admission during a
+    // successful rtFreeHost stops before calling mem_alloc_.free() on
+    // shared_scheduler_state_; and 2-block RetainedSchedulerStorage stops
+    // after 1st successful rtFree + poison without freeing the 2nd block.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *p1 = nullptr;
+        ASSERT_EQ(rtMallocHost(&p1, 256, 0), 0);
+        runner.seed_retired_pinned(p1, 256);
+        auto sched = std::make_shared<RetainedSchedulerStorage>();
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(
+            sched->acquire(
+                512, 64,
+                [&](size_t bytes) {
+                    return runner.alloc_raw_device(bytes);
+                },
+                [](void *) {
+                    return 0;
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        runner.seed_shared_scheduler(sched);
+        sched.reset();
+
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        size_t dev_free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++dev_free_calls;
+            return 0;
+        };
+        (void)runner.call_release_scheduler_state_storage();
+        control().host_free_hook = {};
+        control().free_hook = {};
+
+        EXPECT_EQ(host_free_calls, 1u);
+        EXPECT_EQ(dev_free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        auto sched = std::make_shared<RetainedSchedulerStorage>();
+        void *dev = nullptr;
+        void *host = nullptr;
+        auto alloc_fn = [&](size_t bytes) {
+            return runner.alloc_raw_device(bytes);
+        };
+        auto fail_free = [](void *) {
+            return -44;
+        };
+        ASSERT_EQ(sched->acquire(512, 64, alloc_fn, fail_free, &dev, &host), RetainedSchedulerStorage::Status::Ok);
+        ASSERT_EQ(sched->acquire(1024, 64, alloc_fn, fail_free, &dev, &host), RetainedSchedulerStorage::Status::Ok);
+        runner.seed_retired_scheduler(sched);
+        sched.reset();
+
+        size_t dev_free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++dev_free_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        (void)runner.call_reclaim_prepared_storage();
+        control().free_hook = {};
+
+        EXPECT_EQ(dev_free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 21. clear_temporary_buffer(): poisoning admission during a successful
+    // 1st slot free stops before freeing the 2nd slot's temporary buffer.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *a0 = nullptr;
+        void *a1 = nullptr;
+        size_t s0 = 0;
+        size_t s1 = 0;
+        ASSERT_EQ(runner.call_acquire_retained_temp(0, 512, &a0, &s0), 0);
+        ASSERT_EQ(runner.call_acquire_retained_temp(1, 512, &a1, &s1), 0);
+
+        size_t dev_free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++dev_free_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        EXPECT_EQ(runner.call_clear_temporary_buffer(), PTO_RUNTIME_ERR_INVALID_STATE);
+        control().free_hook = {};
+
+        EXPECT_EQ(dev_free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 22. Two-thread post-lock poison barrier in acquire_retained_temp():
+    // Thread 1 holds prepared_storage_mutex_ (via reclaim_prepared_storage),
+    // poisons admission, and releases the lock while Thread 2 waits inside
+    // acquire_retained_temp -> Thread 2 fails with 0 new device allocations.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *p1 = nullptr;
+        ASSERT_EQ(rtMallocHost(&p1, 256, 0), 0);
+        runner.seed_retired_pinned(p1, 256);
+
+        std::promise<void> lock_held;
+        std::promise<void> t2_past_entry;
+        auto lock_held_f = lock_held.get_future();
+        auto t2_past_entry_f = t2_past_entry.get_future();
+        std::atomic<bool> t2_signaled{false};
+        std::atomic<std::thread::id> t2_id{};
+
+        control().host_free_hook = [&](void *) {
+            lock_held.set_value();
+            t2_past_entry_f.wait();
+            runner.poison_with(kResetFaultRc);
+            return kResetFaultRc;
+        };
+
+        const size_t allocs_before = control().allocations;
+        std::thread t1([&]() {
+            (void)runner.call_reclaim_prepared_storage();
+        });
+        lock_held_f.wait();
+
+        runner.can_accept_run_hook = [&]() {
+            if (std::this_thread::get_id() == t2_id.load(std::memory_order_acquire) &&
+                !t2_signaled.exchange(true, std::memory_order_acq_rel)) {
+                t2_past_entry.set_value();
+            }
+        };
+
+        int t2_rc = 0;
+        void *t2_addr = nullptr;
+        size_t t2_size = 0;
+        std::promise<void> t2_ready;
+        auto t2_ready_f = t2_ready.get_future();
+        std::thread t2([&]() {
+            t2_id.store(std::this_thread::get_id(), std::memory_order_release);
+            t2_ready.set_value();
+            t2_rc = runner.call_acquire_retained_temp(0, 512, &t2_addr, &t2_size);
+        });
+        t2_ready_f.wait();
+        t1.join();
+        t2.join();
+        runner.can_accept_run_hook = {};
+        control().host_free_hook = {};
+
+        EXPECT_NE(t2_rc, 0);
+        EXPECT_EQ(t2_addr, nullptr);
+        EXPECT_EQ(control().allocations, allocs_before);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        (void)rtFreeHost(p1);
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 23. Non-reset rtMalloc failure with non-null storage in
+    // acquire_scheduler_state_storage() and reserve_slot_runtime_args() frees
+    // the returned block immediately without leaking committed bytes.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        const size_t before_bytes = control().bytes;
+        void *dev = nullptr;
+        void *host = nullptr;
+        control().fail_allocation = control().allocations + 1u;
+        control().allocation_failure_rc = -44;
+        control().allocation_failure_with_storage = true;
+        EXPECT_NE(runner.call_acquire_scheduler_state_storage(0, 512, 64, &dev, &host), 0);
+        control().fail_allocation = 0;
+        control().allocation_failure_with_storage = false;
+        EXPECT_EQ(dev, nullptr);
+        EXPECT_EQ(control().bytes, before_bytes);
+
+        Runtime host_rt{};
+        SlotPersistentArgs slot_args{};
+        control().failed_allocation_bytes = sizeof(RuntimeSharedState);
+        control().allocation_failure_rc = -44;
+        control().allocation_failure_with_storage = true;
+        EXPECT_EQ(reserve_slot_runtime_args(host_rt, runner.raw_allocator(), slot_args, 0), PTO_RUNTIME_ERR_INTERNAL);
+        control().failed_allocation_bytes = 0;
+        control().allocation_failure_with_storage = false;
+        EXPECT_EQ(slot_args.shared_state, nullptr);
+        EXPECT_EQ(control().bytes, before_bytes);
+
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24. prepare_execution_gate(): when aclrtMallocHost returns 507899
+    // (both with null and non-null storage), skip gate->retire(false) so no
+    // aclrtFreeHost/aclrtDestroyStream runs on the poisoned context, including
+    // during runner/gate destruction if fatal reset fails to confirm.
+    for (const bool with_storage : {false, true}) {
+        for (const bool confirm_reset : {true, false}) {
+            SCOPED_TRACE(
+                testing::Message() << "gate_reset_with_storage=" << with_storage << ",confirm_reset=" << confirm_reset
+            );
+            Runtime gate_rt{};
+            CallConfig gate_cfg{};
+            DeviceRunnerBase::PreparedExecution prepared(NativeRunIdentity{1, 1, 0}, gate_rt, gate_cfg, 0);
+            control().host_alloc_rc = kResetFaultRc;
+            control().host_alloc_failure_with_storage = with_storage;
+            size_t host_free_calls = 0;
+            size_t device_free_calls = 0;
+            control().host_free_hook = [&](void *) {
+                ++host_free_calls;
+                return 0;
+            };
+            control().free_hook = [&](void *) {
+                ++device_free_calls;
+                return 0;
+            };
+            const size_t stream_destroys_before = control().stream_destroy_calls;
+            if (confirm_reset) {
+                auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+                auto &runner = *runner_owner;
+                const int rc = runner.call_prepare_execution_gate(prepared);
+                control().host_alloc_rc = 0;
+                control().host_alloc_failure_with_storage = false;
+                EXPECT_EQ(rc, kResetFaultRc);
+                EXPECT_NE(prepared.execution_gate, nullptr);
+                EXPECT_EQ(host_free_calls, 0u);
+                EXPECT_EQ(device_free_calls, 0u);
+                EXPECT_EQ(control().stream_destroy_calls, stream_destroys_before);
+                EXPECT_FALSE(runner.can_accept_run());
+                EXPECT_EQ(runner.call_retire_execution_gate(prepared, false), PTO_RUNTIME_ERR_INVALID_STATE);
+                EXPECT_EQ(host_free_calls, 0u);
+                EXPECT_EQ(device_free_calls, 0u);
+                EXPECT_EQ(control().stream_destroy_calls, stream_destroys_before);
+                control().host_free_hook = {};
+                control().free_hook = {};
+                EXPECT_EQ(runner.finalize(), 0);
+                prepared.execution_gate.reset();
+                runner_owner.reset();
+            } else {
+                auto runner_owner = std::make_unique<UnconfirmedResetGateRunner>();
+                auto &runner = *runner_owner;
+                const int rc = runner.call_prepare_execution_gate(prepared);
+                control().host_alloc_rc = 0;
+                control().host_alloc_failure_with_storage = false;
+                EXPECT_EQ(rc, kResetFaultRc);
+                EXPECT_NE(prepared.execution_gate, nullptr);
+                EXPECT_FALSE(runner.can_accept_run());
+                EXPECT_EQ(runner.call_retire_execution_gate(prepared, false), PTO_RUNTIME_ERR_INVALID_STATE);
+                EXPECT_EQ(runner.finalize(), -500);
+                prepared.execution_gate.reset();
+                runner_owner.reset();
+                control().host_free_hook = {};
+                control().free_hook = {};
+                EXPECT_EQ(host_free_calls, 0u);
+                EXPECT_EQ(device_free_calls, 0u);
+                EXPECT_EQ(control().stream_destroy_calls, stream_destroys_before);
+            }
+            reset_pinned_transport_state();
+            EXPECT_EQ(control().bytes, 0u);
+        }
+    }
+
+    // 24b. retire_execution_gate() on an already-poisoned runner refuses
+    // without calling gate->retire() (no free/sync/destroy) while leaving the
+    // gate reachable for fatal abandon, and unconfirmed-reset destruction
+    // suppresses ~NativeExecutionGate() SDK cleanup.
+    for (const bool confirm_reset : {true, false}) {
+        SCOPED_TRACE(testing::Message() << "retire_poisoned_gate_confirm_reset=" << confirm_reset);
+        control().pinned_available = 16u << 20;
+        Runtime gate_rt{};
+        CallConfig gate_cfg{};
+        DeviceRunnerBase::PreparedExecution prepared(NativeRunIdentity{2, 2, 0}, gate_rt, gate_cfg, 0);
+        size_t host_free_calls = 0;
+        size_t device_free_calls = 0;
+        const size_t stream_destroys_before = control().stream_destroy_calls;
+        if (confirm_reset) {
+            auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+            auto &runner = *runner_owner;
+            ASSERT_EQ(runner.call_prepare_execution_gate(prepared), 0);
+            ASSERT_NE(prepared.execution_gate, nullptr);
+            runner.poison_with(kResetFaultRc);
+            control().host_free_hook = [&](void *) {
+                ++host_free_calls;
+                return 0;
+            };
+            control().free_hook = [&](void *) {
+                ++device_free_calls;
+                return 0;
+            };
+            EXPECT_EQ(runner.call_retire_execution_gate(prepared, false), PTO_RUNTIME_ERR_INVALID_STATE);
+            EXPECT_NE(prepared.execution_gate, nullptr);
+            EXPECT_EQ(host_free_calls, 0u);
+            EXPECT_EQ(device_free_calls, 0u);
+            EXPECT_EQ(control().stream_destroy_calls, stream_destroys_before);
+            control().host_free_hook = {};
+            control().free_hook = {};
+            EXPECT_EQ(runner.finalize(), 0);
+            prepared.execution_gate.reset();
+            runner_owner.reset();
+        } else {
+            auto runner_owner = std::make_unique<UnconfirmedResetGateRunner>();
+            auto &runner = *runner_owner;
+            ASSERT_EQ(runner.call_prepare_execution_gate(prepared), 0);
+            ASSERT_NE(prepared.execution_gate, nullptr);
+            runner.poison_with(kResetFaultRc);
+            control().host_free_hook = [&](void *) {
+                ++host_free_calls;
+                return 0;
+            };
+            control().free_hook = [&](void *) {
+                ++device_free_calls;
+                return 0;
+            };
+            EXPECT_EQ(runner.call_retire_execution_gate(prepared, false), PTO_RUNTIME_ERR_INVALID_STATE);
+            EXPECT_NE(prepared.execution_gate, nullptr);
+            EXPECT_EQ(runner.finalize(), -500);
+            prepared.execution_gate.reset();
+            runner_owner.reset();
+            control().host_free_hook = {};
+            control().free_hook = {};
+            EXPECT_EQ(host_free_calls, 0u);
+            EXPECT_EQ(device_free_calls, 0u);
+            EXPECT_EQ(control().stream_destroy_calls, stream_destroys_before);
+        }
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24c. initialize_program_device(): when AICore stream creation fails with
+    // an ordinary error and rollback rtStreamDestroy(stream_aicpu_) returns
+    // 507899, surface 507899 and poison; when already poisoned during AICore
+    // stream creation, skip rtStreamDestroy(stream_aicpu_).
+    for (const bool already_poisoned : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "stream_rollback_already_poisoned=" << already_poisoned);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        const size_t destroys_before = control().stream_destroy_calls;
+        control().stream_create_hook = [&](size_t call_index) -> int {
+            if (call_index == 2u) {
+                if (already_poisoned) runner.poison_with(kResetFaultRc);
+                return -44;
+            }
+            return 0;
+        };
+        control().stream_destroy_rc = already_poisoned ? 0 : kResetFaultRc;
+        control().stream_create_calls = 0;
+        const int rc = runner.call_initialize_program_device();
+        control().stream_create_hook = {};
+        control().stream_destroy_rc = 0;
+
+        if (already_poisoned) {
+            EXPECT_EQ(rc, -44);
+            EXPECT_EQ(control().stream_destroy_calls, destroys_before);
+        } else {
+            EXPECT_EQ(rc, kResetFaultRc);
+            EXPECT_EQ(control().stream_destroy_calls, destroys_before + 1u);
+        }
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24c-2. Ordinary rtStreamDestroy failure during bootstrap rollback retains
+    // the stream out of `stream_aicpu_` (preventing silent reuse on retry and
+    // allowing later init or finalize retry to destroy it), and ordinary
+    // close failure retains both persistent streams until retry succeeds.
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        control().stream_create_calls = 0;
+        control().stream_create_hook = [](size_t call_index) -> int {
+            return call_index == 2u ? -44 : 0;
+        };
+        control().stream_destroy_rc = -45;
+        const size_t destroys_before = control().stream_destroy_calls;
+        EXPECT_EQ(runner.call_initialize_program_device(), -44);
+        EXPECT_EQ(control().stream_destroy_calls, destroys_before + 1u);
+        EXPECT_TRUE(runner.can_accept_run());
+
+        // Retrying init while destroy still fails reports -45 and does not
+        // silently reuse the failed AICPU stream or create a second pair.
+        const size_t creates_after_first = control().stream_create_calls;
+        EXPECT_EQ(runner.call_initialize_program_device(), -45);
+        EXPECT_EQ(control().stream_create_calls, creates_after_first);
+
+        // Once destroy recovers, finalize destroys the retained rollback handle.
+        control().stream_create_hook = {};
+        control().stream_destroy_rc = 0;
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().stream_destroy_calls, destroys_before + 3u);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        rtStream_t s_cpu = nullptr;
+        rtStream_t s_core = nullptr;
+        ASSERT_EQ(rtStreamCreate(&s_cpu, 0), 0);
+        ASSERT_EQ(rtStreamCreate(&s_core, 0), 0);
+        runner.seed_persistent_streams(s_cpu, s_core);
+
+        const size_t destroys_before = control().stream_destroy_calls;
+        control().stream_destroy_rc = -45;
+        EXPECT_EQ(runner.call_finalize_common(), -45);
+        EXPECT_EQ(control().stream_destroy_calls, destroys_before + 2u);
+        EXPECT_TRUE(runner.can_accept_run());
+
+        // Retry after ordinary failure destroys both retained persistent streams.
+        control().stream_destroy_rc = 0;
+        EXPECT_EQ(runner.finalize(), 0);
+        EXPECT_EQ(control().stream_destroy_calls, destroys_before + 4u);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24d. reserve_slot_runtime_args() / reserve_upload_source(): should_stop
+    // halts before rtMemcpy and suppresses rtFreeHost on failed or superseded
+    // pinned allocations while retaining pending_upload_release.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        Runtime host_rt{};
+        RuntimeSharedState shared_src{};
+        host_rt.dev.shared_state_addr = reinterpret_cast<uint64_t>(&shared_src);
+        SlotPersistentArgs slot_args{};
+        bool stop_flag = false;
+        auto should_stop = +[](void *p) -> bool {
+            return *static_cast<const bool *>(p);
+        };
+
+        // 1) Pre-allocated shared_state with !workers_initialized stops before rtMemcpy.
+        slot_args.shared_state = static_cast<RuntimeSharedState *>(runner.alloc_raw_device(sizeof(RuntimeSharedState)));
+        ASSERT_NE(slot_args.shared_state, nullptr);
+        slot_args.workers_initialized = false;
+        stop_flag = true;
+        size_t copy_calls = 0;
+        control().copy_hook = [&](rtMemcpyKind_t) {
+            ++copy_calls;
+            return 0;
+        };
+        EXPECT_EQ(
+            reserve_slot_runtime_args(
+                host_rt, runner.raw_allocator(), slot_args, 64, allocate_rt_pinned_host, should_stop, &stop_flag
+            ),
+            PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        control().copy_hook = {};
+        EXPECT_EQ(copy_calls, 0u);
+
+        // 2) Pre-existing should_stop skips rtFreeHost on the live upload
+        // source, and concurrent poison during a failed non-null pinned
+        // allocation retains pending_upload_release without calling rtFreeHost.
+        slot_args.workers_initialized = true;
+        stop_flag = false;
+        ASSERT_EQ(
+            reserve_slot_runtime_args(
+                host_rt, runner.raw_allocator(), slot_args, 64, allocate_rt_pinned_host, should_stop, &stop_flag
+            ),
+            0
+        );
+        void *const first_upload = slot_args.runtime_upload_source;
+        ASSERT_NE(first_upload, nullptr);
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return 0;
+        };
+        stop_flag = true;
+        EXPECT_EQ(
+            reserve_slot_runtime_args(
+                host_rt, runner.raw_allocator(), slot_args, 128, allocate_rt_pinned_host, should_stop, &stop_flag
+            ),
+            PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_EQ(slot_args.runtime_upload_source, first_upload);
+
+        // Failed non-null pinned allocation that coincides with should_stop
+        // retains pending_upload_release and skips rtFreeHost.
+        SlotPersistentArgs cold_slot{};
+        cold_slot.shared_state = slot_args.shared_state;
+        cold_slot.workers_initialized = true;
+        stop_flag = false;
+        control().host_alloc_hook = [&](void *, size_t) {
+            stop_flag = true;
+            return -44;
+        };
+        EXPECT_EQ(
+            reserve_slot_runtime_args(
+                host_rt, runner.raw_allocator(), cold_slot, 128, allocate_rt_pinned_host, should_stop, &stop_flag
+            ),
+            -44
+        );
+        control().host_alloc_hook = {};
+        control().host_free_hook = {};
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_NE(cold_slot.pending_upload_release, nullptr);
+        EXPECT_EQ(cold_slot.runtime_upload_source, nullptr);
+
+        // 3) Pinned-image replacement in allocate_program_input(),
+        // acquire_transfer_storage_locked(), and acquire_scheduler_state_storage()
+        // skips rtFreeHost on concurrent poison.
+        std::shared_ptr<void> in0;
+        ASSERT_EQ(runner.call_allocate_program_input(256, 64, in0), 0);
+        in0.reset();
+        host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return 0;
+        };
+        control().host_alloc_hook = [&](void *, size_t) {
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        EXPECT_EQ(runner.call_allocate_program_input(512, 64, in0), PTO_RUNTIME_ERR_INVALID_STATE);
+        control().host_alloc_hook = {};
+        control().host_free_hook = {};
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_EQ(in0, nullptr);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24d-2. acquire_transfer_storage_locked() and acquire_scheduler_state_storage()
+    // skip rtFreeHost on concurrent poison during pinned replacement growth.
+    for (const bool scheduler_path : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "pinned_replace_scheduler=" << scheduler_path);
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *dev = nullptr;
+        void *host = nullptr;
+        if (scheduler_path) {
+            ASSERT_EQ(runner.call_acquire_scheduler_state_storage(0, 256, 64, &dev, &host), 0);
+        } else {
+            ASSERT_EQ(runner.call_acquire_transfer_storage(0, 256, 64, &host), 0);
+        }
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return 0;
+        };
+        control().host_alloc_hook = [&](void *, size_t) {
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        if (scheduler_path) {
+            EXPECT_EQ(
+                runner.call_acquire_scheduler_state_storage(0, 512, 64, &dev, &host), PTO_RUNTIME_ERR_INVALID_STATE
+            );
+        } else {
+            EXPECT_EQ(runner.call_acquire_transfer_storage(0, 512, 64, &host), PTO_RUNTIME_ERR_INVALID_STATE);
+            EXPECT_EQ(host, nullptr);
+        }
+        control().host_alloc_hook = {};
+        control().host_free_hook = {};
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+#ifdef CONTEXT_ARCH_A5
+    // 24e. A5 scheduler_notifications_.release() stops immediately on 507899
+    // and surfaces 507899 past an earlier ordinary error (-44) so finalize()
+    // poisons admission and enters fatal reset recovery.
+    for (const bool ordinary_first : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "a5_cnt_notify_ordinary_first=" << ordinary_first);
+        struct RecoveringA5NotifyRunner final : public ::DeviceRunner {
+            RecoveringA5NotifyRunner() {
+                device_id_ = 0;
+                timeout_configuration_rc_ = 0;
+            }
+            using ::DeviceRunner::attach_current_thread;
+            int finalize_impl() override {
+                if (can_accept_run()) {
+                    const int rc = finalize_common();
+                    return rc != 0 ? recover_failed_close(rc) : 0;
+                }
+                if (terminal_reset_confirmed()) return 0;
+                begin_fatal_close();
+                device_health_.retire_generation();
+                const int rc = abandon_common_after_device_failure();
+                if (rc == 0) device_id_ = -1;
+                return rc;
+            }
+        };
+        control().cnt_notify_capacity = 16;
+        auto runner_owner = std::make_unique<RecoveringA5NotifyRunner>();
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+        ASSERT_EQ(runner.attach_current_thread(0), 0);
+        SchedulerDoneNotifications notifs;
+        ASSERT_EQ(runner.acquire_scheduler_notifications(0, SchedulerNotificationPurpose::TASK_STATE, 3, &notifs), 0);
+        ASSERT_EQ(notifs.addresses().size(), 3u);
+        ASSERT_EQ(control().cnt_notify_slots.size(), 3u);
+        notifs = {};
+
+        control().cnt_notify_release_calls = 0;
+        control().cnt_notify_destroyed = 0;
+        size_t hook_calls = 0;
+        control().cnt_notify_release_hook = [&](uint32_t) -> int {
+            ++hook_calls;
+            if (ordinary_first && hook_calls == 1u) return -44;
+            return kResetFaultRc;
+        };
+        const int close_rc = runner.finalize();
+        control().cnt_notify_release_hook = {};
+
+        EXPECT_EQ(close_rc, kResetFaultRc);
+        EXPECT_EQ(control().cnt_notify_release_calls, ordinary_first ? 2u : 1u);
+        EXPECT_EQ(control().cnt_notify_destroyed, 0u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24f. A5 acquire_scheduler_notifications() poisons admission immediately
+    // on 507899 from quota-reclaim release or aclrtGetCurrentContext lookup,
+    // and NotificationPool::release_with_outcome() stops on 507899 from
+    // aclrtGetCurrentContext without calling aclrtSetCurrentContext or release.
+    {
+        struct RecoveringA5NotifyRunner final : public ::DeviceRunner {
+            RecoveringA5NotifyRunner() {
+                device_id_ = 0;
+                timeout_configuration_rc_ = 0;
+            }
+            using ::DeviceRunner::attach_current_thread;
+            int finalize_impl() override {
+                if (can_accept_run()) {
+                    const int rc = finalize_common();
+                    return rc != 0 ? recover_failed_close(rc) : 0;
+                }
+                if (terminal_reset_confirmed()) return 0;
+                begin_fatal_close();
+                device_health_.retire_generation();
+                const int rc = abandon_common_after_device_failure();
+                if (rc == 0) device_id_ = -1;
+                return rc;
+            }
+        };
+
+        // 1) Quota exhaustion -> reclaim_idle returns 507899 -> poisons runner
+        // and surfaces 507899 without follow-up release/destroy.
+        {
+            control().cnt_notify_capacity = 2;
+            auto runner_owner = std::make_unique<RecoveringA5NotifyRunner>();
+            auto &runner = *runner_owner;
+            ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+            ASSERT_EQ(runner.attach_current_thread(0), 0);
+            SchedulerDoneNotifications optional_lease;
+            ASSERT_EQ(
+                runner.acquire_scheduler_notifications(
+                    0, SchedulerNotificationPurpose::CLAIM_SUPPLY, 2, &optional_lease
+                ),
+                0
+            );
+            optional_lease = {};
+
+            control().cnt_notify_release_calls = 0;
+            control().cnt_notify_destroyed = 0;
+            control().cnt_notify_release_hook = [&](uint32_t) -> int {
+                return kResetFaultRc;
+            };
+            SchedulerDoneNotifications calendar_lease;
+            EXPECT_EQ(
+                runner.acquire_scheduler_notifications(
+                    1, SchedulerNotificationPurpose::CALENDAR_COUNTER, 2, &calendar_lease
+                ),
+                kResetFaultRc
+            );
+            control().cnt_notify_release_hook = {};
+            EXPECT_FALSE(runner.can_accept_run());
+            EXPECT_EQ(control().cnt_notify_release_calls, 1u);
+            EXPECT_EQ(control().cnt_notify_destroyed, 0u);
+            EXPECT_EQ(runner.finalize(), 0);
+            runner_owner.reset();
+            reset_pinned_transport_state();
+            EXPECT_EQ(control().bytes, 0u);
+        }
+
+        // 2) aclrtGetCurrentContext returning 507899 inside NotificationPool
+        // release stops before aclrtSetCurrentContext and rtReleaseDevResAddress.
+        {
+            control().cnt_notify_capacity = 8;
+            auto runner_owner = std::make_unique<RecoveringA5NotifyRunner>();
+            auto &runner = *runner_owner;
+            ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+            ASSERT_EQ(runner.attach_current_thread(0), 0);
+            SchedulerDoneNotifications lease;
+            ASSERT_EQ(
+                runner.acquire_scheduler_notifications(0, SchedulerNotificationPurpose::TASK_STATE, 2, &lease), 0
+            );
+            lease = {};
+
+            control().cnt_notify_release_calls = 0;
+            control().cnt_notify_destroyed = 0;
+            control().set_current_context_calls = 0;
+            size_t ctx_calls = 0;
+            control().get_current_context_hook = [&]() -> int {
+                ++ctx_calls;
+                return kResetFaultRc;
+            };
+            const int close_rc = runner.finalize();
+            control().get_current_context_hook = {};
+
+            EXPECT_EQ(close_rc, kResetFaultRc);
+            EXPECT_EQ(ctx_calls, 1u);
+            EXPECT_EQ(control().set_current_context_calls, 0u);
+            EXPECT_EQ(control().cnt_notify_release_calls, 0u);
+            EXPECT_EQ(control().cnt_notify_destroyed, 0u);
+            EXPECT_FALSE(runner.can_accept_run());
+            EXPECT_TRUE(runner.terminal_reset_confirmed());
+            runner_owner.reset();
+            reset_pinned_transport_state();
+            EXPECT_EQ(control().bytes, 0u);
+        }
+
+        // 3) aclrtGetCurrentContext returning 507899 during acquire poisons
+        // admission immediately with zero aclrtSetCurrentContext calls.
+        {
+            control().cnt_notify_capacity = 8;
+            auto runner_owner = std::make_unique<RecoveringA5NotifyRunner>();
+            auto &runner = *runner_owner;
+            ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+            ASSERT_EQ(runner.attach_current_thread(0), 0);
+            control().set_current_context_calls = 0;
+            size_t ctx_calls = 0;
+            control().get_current_context_hook = [&]() -> int {
+                ++ctx_calls;
+                return kResetFaultRc;
+            };
+            SchedulerDoneNotifications blocked;
+            EXPECT_EQ(
+                runner.acquire_scheduler_notifications(0, SchedulerNotificationPurpose::TASK_STATE, 1, &blocked),
+                kResetFaultRc
+            );
+            control().get_current_context_hook = {};
+            EXPECT_EQ(ctx_calls, 1u);
+            EXPECT_FALSE(runner.can_accept_run());
+            EXPECT_EQ(control().set_current_context_calls, 0u);
+            EXPECT_EQ(runner.finalize(), 0);
+            runner_owner.reset();
+            reset_pinned_transport_state();
+            EXPECT_EQ(control().bytes, 0u);
+        }
+    }
+#endif
+
+    // 24g. reserve_calendar_sample() poisons admission immediately on 507899
+    // from pinned host or device allocation so subsequent prepares cannot run.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *sample_dev = nullptr;
+        std::shared_ptr<void> sample_owner;
+        control().host_alloc_rc = kResetFaultRc;
+        EXPECT_EQ(runner.reserve_calendar_sample(0, 256, &sample_dev, sample_owner), kResetFaultRc);
+        control().host_alloc_rc = 0;
+        EXPECT_EQ(sample_owner, nullptr);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        void *sample_dev = nullptr;
+        std::shared_ptr<void> sample_owner;
+        control().fail_allocation = control().allocations + 1u;
+        control().allocation_failure_rc = kResetFaultRc;
+        EXPECT_EQ(runner.reserve_calendar_sample(0, 256, &sample_dev, sample_owner), kResetFaultRc);
+        control().fail_allocation = 0;
+        control().allocation_failure_rc = -12;
+        EXPECT_EQ(sample_owner, nullptr);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24h. prepare_device_snapshot() stops immediately when should_stop is set,
+    // issuing zero pinned/device allocations, frees, or uploads.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        constexpr size_t kSnapshotHeader = 128;
+        std::array<uint8_t, 3 * kSnapshotHeader> image{};
+        image.fill(0x37);
+        alignas(kSnapshotHeader) decltype(image) working{};
+        uint64_t prerequisite = 0x42;
+        uint64_t target = 0;
+        const HostMetadataRegion regions[] = {
+            {&target, &prerequisite, sizeof(prerequisite)}, {working.data(), image.data(), image.size(), true}
+        };
+        auto &slot_args = runner.slot_storage(0).args;
+        ASSERT_EQ(slot_args.staged_launch_metadata.prepare(regions, 2, true), 0);
+        Runtime host_rt{};
+        KernelArgsHelper helper;
+        ASSERT_EQ(helper.prepare_runtime_args(host_rt, runner.raw_allocator(), slot_args), 0);
+
+        bool stop_flag = true;
+        auto stopped = +[](void *p) -> bool {
+            return *static_cast<const bool *>(p);
+        };
+        const size_t host_allocs_before = control().host_allocations;
+        const size_t dev_allocs_before = control().allocations;
+        size_t upload_calls = 0;
+        EXPECT_EQ(
+            helper.prepare_device_snapshot(
+                [&](void *, const void *, size_t, bool &) {
+                    ++upload_calls;
+                    return 0;
+                },
+                stopped, &stop_flag
+            ),
+            PTO_RUNTIME_ERR_INVALID_STATE
+        );
+        EXPECT_EQ(control().host_allocations, host_allocs_before);
+        EXPECT_EQ(control().allocations, dev_allocs_before);
+        EXPECT_EQ(upload_calls, 0u);
+
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24i. simpler_finalize_run() on a poisoned runner with an active execution
+    // gate skips gate->retire(), preserves fatal execution_rc (507899), tears
+    // down native run claims/observations/context cleanly, and never wedges
+    // finalize().
+    for (const bool fatal_exec : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "finalize_run_poisoned_gate_fatal_exec=" << fatal_exec);
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        Attempt attempt(runner, 0, 10099);
+        ASSERT_EQ(attempt.prepare(), 0);
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        ASSERT_NE(state, nullptr);
+        ASSERT_NE(state->prepared_execution, nullptr);
+        ASSERT_EQ(runner.call_prepare_execution_gate(*state->prepared_execution), 0);
+        ASSERT_NE(state->prepared_execution->execution_gate, nullptr);
+        if (fatal_exec) {
+            state->active_execution = std::make_unique<DeviceRunnerBase::ActiveExecution>(
+                std::move(state->prepared_execution), LaunchProgress::Complete
+            );
+            state->result_observed = true;
+        }
+        state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
+        state->completion_rc = fatal_exec ? kResetFaultRc : 0;
+        state->physical_complete = true;
+        runner.poison_with(kResetFaultRc);
+
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            return 0;
+        };
+        const size_t stream_destroys_before = control().stream_destroy_calls;
+        const int finalize_run_rc = simpler_finalize_run(&runner, attempt.storage);
+        control().host_free_hook = {};
+
+        EXPECT_EQ(finalize_run_rc, fatal_exec ? kResetFaultRc : PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(host_free_calls, 0u);
+        EXPECT_EQ(control().stream_destroy_calls, stream_destroys_before);
+        EXPECT_FALSE(runner.native_runs_outstanding());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24j. simpler_finalize_run() surfaces fatal cleanup reset (507899) from
+    // release_device_run_result() ahead of an ordinary non-reset execution_rc
+    // (-1000) while completing host-side teardown cleanly.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        Attempt attempt(runner, 0, 10100);
+        ASSERT_EQ(attempt.prepare(), 0);
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        ASSERT_NE(state, nullptr);
+        ASSERT_NE(state->prepared_execution, nullptr);
+        ASSERT_EQ(
+            runner.call_ensure_device_run_result_region(
+                state->prepared_execution->identity, state->prepared_execution->kernel_args
+            ),
+            0
+        );
+        ASSERT_NE(state->prepared_execution->kernel_args.run_result, nullptr);
+        void *const result_ptr = state->prepared_execution->kernel_args.run_result->lease.device_ptr();
+        ASSERT_NE(result_ptr, nullptr);
+        state->prepared_execution->kernel_args.run_result->retain_evidence = true;
+        state->prepared_execution->kernel_args.run_result->read = RunRecordRead::Ok;
+        state->active_execution = std::make_unique<DeviceRunnerBase::ActiveExecution>(
+            std::move(state->prepared_execution), LaunchProgress::Complete
+        );
+        state->result_observed = true;
+        state->physical_complete = true;
+        state->completion_rc = PTO_RUNTIME_ERR_INTERNAL;
+        state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
+
+        size_t target_free_hits = 0;
+        control().free_hook = [&](void *ptr) {
+            if (ptr == result_ptr) {
+                ++target_free_hits;
+                return kResetFaultRc;
+            }
+            return 0;
+        };
+        const int finalize_run_rc = simpler_finalize_run(&runner, attempt.storage);
+        control().free_hook = {};
+
+        EXPECT_EQ(target_free_hits, 1u);
+        EXPECT_EQ(finalize_run_rc, kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24k. Confirmed reset via recover_failed_close(507899) returns 507899
+    // while restoring healthy admission and keeping terminal_reset_confirmed()
+    // latched. Re-attaching the same runner on a healthy device clears stale
+    // device_unusable_observed_ so unmanaged arena releases and destruction
+    // without a second finalize() free live HBM instead of silently leaking.
+    {
+        struct ReusableResetRunner final : public UnconfirmedResetGateRunner {
+            int finalize_impl() override {
+                if (can_accept_run()) {
+                    const int rc = finalize_common();
+                    return rc != 0 ? recover_failed_close(rc) : 0;
+                }
+                if (terminal_reset_confirmed()) return 0;
+                begin_fatal_close();
+                device_health_.retire_generation();
+                const int rc = abandon_common_after_device_failure();
+                if (rc == 0) {
+                    device_id_ = -1;
+                    poisoned.store(false, std::memory_order_release);
+                }
+                return rc;
+            }
+            int reinit_healthy() { return attach_current_thread(0); }
+            void *alloc_raw_device(size_t bytes) { return mem_alloc_.alloc(bytes); }
+            int call_release_arena_backing(void *p) { return release_arena_backing(p); }
+        };
+
+        auto runner_owner = std::make_unique<ReusableResetRunner>();
+        auto &runner = *runner_owner;
+        void *initial_dev = runner.alloc_raw_device(4096);
+        ASSERT_NE(initial_dev, nullptr);
+        control().free_rc = kResetFaultRc;
+        const int close_rc = runner.finalize();
+        control().free_rc = 0;
+        EXPECT_EQ(close_rc, kResetFaultRc);
+        EXPECT_TRUE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+
+        // Re-initialize the same runner on a healthy device.
+        reset_pinned_transport_state();
+        ASSERT_EQ(runner.reinit_healthy(), 0);
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        void *reused_dev = runner.alloc_raw_device(4096);
+        ASSERT_NE(reused_dev, nullptr);
+        size_t free_calls = 0;
+        control().free_hook = [&](void *ptr) {
+            if (ptr == reused_dev) ++free_calls;
+            return 0;
+        };
+        // Unmanaged arena backing release must free HBM instead of silently leaking.
+        EXPECT_EQ(runner.call_release_arena_backing(reused_dev), 0);
+        EXPECT_EQ(free_calls, 1u);
+
+        // Allocate live raw and pooled-heap HBM on the re-attached healthy
+        // runner and destroy it without calling a second finalize(): destruction
+        // must free all live HBM rather than re-poisoning from terminal reset.
+        void *dtor_dev = runner.alloc_raw_device(4096);
+        ASSERT_NE(dtor_dev, nullptr);
+        ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 4096, 0, 0), 0);
+        ASSERT_GT(control().bytes, 0u);
+        size_t dtor_free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++dtor_free_calls;
+            return 0;
+        };
+        runner_owner.reset();
+        control().free_hook = {};
+        EXPECT_GE(dtor_free_calls, 2u);
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24l. When export_host_clock_alignment_log fails
+    // (unwritable output_prefix) alongside 507899 from release_device_run_result,
+    // simpler_finalize_run() preserves 507899 rather than masking it behind -1000.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        Attempt attempt(runner, 0, 10101);
+        ASSERT_EQ(attempt.prepare(), 0);
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        ASSERT_NE(state, nullptr);
+        ASSERT_NE(state->prepared_execution, nullptr);
+        ASSERT_EQ(
+            runner.call_ensure_device_run_result_region(
+                state->prepared_execution->identity, state->prepared_execution->kernel_args
+            ),
+            0
+        );
+        void *const result_ptr = state->prepared_execution->kernel_args.run_result->lease.device_ptr();
+        ASSERT_NE(result_ptr, nullptr);
+        state->prepared_execution->kernel_args.run_result->retain_evidence = true;
+        state->prepared_execution->kernel_args.run_result->read = RunRecordRead::Ok;
+        std::snprintf(
+            state->config.output_prefix, sizeof(state->config.output_prefix), "%s",
+            "/proc/nonexistent_dir_clock_log/clock_align"
+        );
+        state->execution_retired = true;
+        state->clock_alignment_log_required = true;
+        state->active_execution = std::make_unique<DeviceRunnerBase::ActiveExecution>(
+            std::move(state->prepared_execution), LaunchProgress::Complete
+        );
+        state->result_observed = true;
+        state->physical_complete = true;
+        state->completion_rc = 0;
+        state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
+
+        control().free_hook = [&](void *ptr) {
+            return ptr == result_ptr ? kResetFaultRc : 0;
+        };
+        const int finalize_run_rc = simpler_finalize_run(&runner, attempt.storage);
+        control().free_hook = {};
+
+        EXPECT_EQ(finalize_run_rc, kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_FALSE(runner.native_runs_outstanding());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24m. When KernelExecutionState::close() encounters an ordinary failure
+    // (-44) followed by a device reset (507899), close stops immediately,
+    // latches -44 in unexpected_teardown_error(), poisons admission with 507899,
+    // and lets managed A5 return the first error (-44) while A2/A3 surfaces 507899.
+    {
+        struct FakeKernelCloseOps {
+            size_t destroy_event_calls{0};
+            size_t destroy_stream_calls{0};
+            int next_handle{1};
+            int current_ctx_token{1};
+            static int get_device(void *, int *out) noexcept {
+                *out = 0;
+                return 0;
+            }
+            static int get_context(void *ctx, void **out) noexcept {
+                *out = &static_cast<FakeKernelCloseOps *>(ctx)->current_ctx_token;
+                return 0;
+            }
+            static int create_handle(void *ctx, void **out) noexcept {
+                auto *self = static_cast<FakeKernelCloseOps *>(ctx);
+                *out = reinterpret_cast<void *>(static_cast<uintptr_t>(self->next_handle++));
+                return 0;
+            }
+            static int destroy_event(void *ctx, void *) noexcept {
+                auto *self = static_cast<FakeKernelCloseOps *>(ctx);
+                ++self->destroy_event_calls;
+                return self->destroy_event_calls == 1u ? -44 : kResetFaultRc;
+            }
+            static int destroy_stream(void *ctx, void *) noexcept {
+                auto *self = static_cast<FakeKernelCloseOps *>(ctx);
+                ++self->destroy_stream_calls;
+                return 0;
+            }
+            KernelContextOps table() {
+                KernelContextOps ops{};
+                ops.context = this;
+                ops.get_current_device = &get_device;
+                ops.get_current_context = &get_context;
+                ops.create_hidden_stream = &create_handle;
+                ops.destroy_hidden_stream = &destroy_stream;
+                ops.create_event = &create_handle;
+                ops.destroy_event = &destroy_event;
+                return ops;
+            }
+        };
+        struct ManagedKernelCloseRunner final : public RecoveringResetRunner {
+            ManagedKernelCloseRunner() :
+                RecoveringResetRunner(/*managed_workspace=*/true) {}
+            int init_kernel_state(const KernelContextOps &ops) { return kernel_exec_state_.initialize(0, ops); }
+            int call_finalize_common() { return finalize_common(); }
+            int kernel_unexpected_teardown_error() const { return kernel_exec_state_.unexpected_teardown_error(); }
+            int fatal_rc() const { return close_fatal_rc_; }
+        };
+
+        FakeKernelCloseOps fake_ops;
+        auto runner_owner = std::make_unique<ManagedKernelCloseRunner>();
+        auto &runner = *runner_owner;
+        ASSERT_EQ(runner.init_kernel_state(fake_ops.table()), 0);
+        const int close_rc = runner.call_finalize_common();
+#ifdef CONTEXT_ARCH_A5
+        EXPECT_EQ(close_rc, -44);
+#else
+        EXPECT_EQ(close_rc, kResetFaultRc);
+#endif
+        EXPECT_EQ(fake_ops.destroy_event_calls, 2u);
+        EXPECT_EQ(fake_ops.destroy_stream_calls, 0u);
+        EXPECT_EQ(runner.kernel_unexpected_teardown_error(), -44);
+        EXPECT_EQ(runner.fatal_rc(), kResetFaultRc);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 24n. ~DeviceRunnerBase() and mid-destructor release_arena_backing() reset
+    // cut-off must call load_aicpu_op_.ForgetWithoutUnload() so ~LoadAicpuOp()
+    // never invokes RTS/ACL cleanup on a faulted device context.
+    for (const bool mid_destructor_reset : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "loader_forget_mid_dtor=" << mid_destructor_reset);
+        control().loader_forget_calls = 0;
+        control().loader_destructor_finalize_calls = 0;
+        control().loader_has_live_state = true;
+        auto runner_owner = std::make_unique<UnconfirmedResetGateRunner>();
+        auto &runner = *runner_owner;
+        if (mid_destructor_reset) {
+            ASSERT_EQ(runner.setup_static_arena(0, {0, 0, 0}, /*pooled_heap=*/true, 4096, 0, 0), 0);
+            control().free_hook = [](void *) {
+                return kResetFaultRc;
+            };
+        } else {
+            runner.poison_with(kResetFaultRc);
+        }
+        runner_owner.reset();
+        control().free_hook = {};
+        EXPECT_GE(control().loader_forget_calls, 1u);
+        EXPECT_EQ(control().loader_destructor_finalize_calls, 0u);
+        EXPECT_FALSE(control().loader_has_live_state);
+        native_admission_transport::release_provider_state();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 25. allocate_required_pinned_host() / reclaim_idle_transfers_locked()
+    // stops before 2nd free & retry alloc when 1st rtFreeHost poisons admission
+    // and returns 0; acquire_arena_backing() skips rtFree when non-reset alloc
+    // failure with storage coincides with poison.
+    {
+        control().pinned_available = 16u << 20;
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(/*managed_workspace=*/false);
+        auto &runner = *runner_owner;
+        std::shared_ptr<void> in0, in1;
+        ASSERT_EQ(runner.call_allocate_program_input(256, 64, in0), 0);
+        ASSERT_EQ(runner.call_allocate_program_input(512, 64, in1), 0);
+        in0.reset();
+        in1.reset();
+
+        size_t host_free_calls = 0;
+        control().host_free_hook = [&](void *) {
+            ++host_free_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        static size_t alloc_attempts = 0;
+        alloc_attempts = 0;
+        void *out_ptr = nullptr;
+        const int rc = runner.call_allocate_required_pinned_host(&out_ptr, 256, [](void **p, size_t) -> int {
+            ++alloc_attempts;
+            *p = nullptr;
+            return ACL_ERROR_RT_MEMORY_ALLOCATION;
+        });
+        control().host_free_hook = {};
+
+        EXPECT_EQ(rc, PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(host_free_calls, 1u);
+        EXPECT_EQ(alloc_attempts, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_EQ(runner.finalize(), 0);
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+
+    // 11. Terminal allocator sweep (both unmanaged and managed) stops before
+    // freeing the 2nd block when the 1st free returns 0 after poisoning admission.
+    for (bool managed : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "sweep_poison_managed=" << managed);
+        auto runner_owner = std::make_unique<RecoveringResetRunner>(managed);
+        auto &runner = *runner_owner;
+        ASSERT_NE(runner.alloc_raw_device(512), nullptr);
+        ASSERT_NE(runner.alloc_raw_device(512), nullptr);
+
+        size_t free_calls = 0;
+        control().free_hook = [&](void *) {
+            ++free_calls;
+            runner.poison_with(kResetFaultRc);
+            return 0;
+        };
+        const int close_rc = runner.finalize();
+        control().free_hook = {};
+
+        EXPECT_NE(close_rc, 0);
+        EXPECT_EQ(free_calls, 1u);
+        EXPECT_FALSE(runner.can_accept_run());
+        EXPECT_TRUE(runner.terminal_reset_confirmed());
+        runner_owner.reset();
+        reset_pinned_transport_state();
+        EXPECT_EQ(control().bytes, 0u);
+    }
+}
 
 }  // namespace native_admission_test

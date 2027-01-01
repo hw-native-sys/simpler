@@ -17,6 +17,7 @@
 #include <optional>
 #include <utility>
 
+#include "acl_error_names.h"
 #include "run_completion_fence.h"
 
 /**
@@ -169,18 +170,21 @@ public:
         return 0;
     }
 
-    int release() {
+    int release(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (active_) return PTO_RUNTIME_ERR_INVALID_STATE;
-        return release_locked();
+        return release_locked(outcome_out, should_stop, stop_ctx);
     }
 
-    int release_idle_events(bool &released) {
+    int release_idle_events(bool &released, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr) {
         std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return 0;
         if (active_ || event_cache_ == EventCacheState::Unbound) return 0;
-        const int rc = release_locked();
-        if (rc == 0) released = true;
+        const int rc = release_locked(nullptr, should_stop, stop_ctx);
+        if (rc == 0 && event_cache_ == EventCacheState::Unbound) released = true;
         return rc;
     }
 
@@ -196,16 +200,29 @@ public:
     }
 
 private:
-    int release_locked() {
-        int first = 0;
+    int release_locked(
+        simpler::DeviceReleaseOutcome *outcome_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr
+    ) {
+        simpler::DeviceReleaseOutcome outcome;
+        bool stopped = false;
         for (void *&event : events_) {
             if (event == nullptr) continue;
-            int rc = ops_.destroy(event);
-            if (rc == 0) event = nullptr;
-            else if (first == 0) first = rc;
+            if (should_stop != nullptr && should_stop(stop_ctx)) {
+                stopped = true;
+                break;
+            }
+            const int rc = ops_.destroy(event);
+            if (rc == 0) {
+                event = nullptr;
+            } else if (!outcome.record(rc)) {
+                break;
+            }
         }
-        event_cache_ = first == 0 ? EventCacheState::Unbound : EventCacheState::ReleasePending;
-        return first;
+        if (outcome_out != nullptr) (void)outcome_out->merge(outcome);
+        const int rc = outcome.error_or_reset();
+        event_cache_ = (rc == 0 && !stopped) ? EventCacheState::Unbound : EventCacheState::ReleasePending;
+        return (stopped && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
     }
 
     // No timeout means query-only: never wait, arm a budget or synchronize.

@@ -799,12 +799,11 @@ int create_scheduler_state(
     );
 }
 
-int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
+int commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
     void *host_sm = plan.host_sm;
     const uint64_t task_capacity = plan.task_capacity;
     const uint64_t heap_bytes = plan.heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
-    const int32_t total_tasks = plan.total_tasks;
     // Only Graph invocations need a writable shell in a packet launch.
     const uint64_t working_bytes =
         plan.launch_image ?
@@ -880,7 +879,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         *input.slot = sm_layout::rebased_heap_addr(input.view_address, heap_rebase);
     }
     plan.indirect_inputs.clear();
-    return total_tasks;
+    return 0;
 }
 
 int32_t run_host_orchestration(
@@ -1211,18 +1210,18 @@ int resume_host_plan(Runtime *runtime, const HostApi *api, const std::shared_ptr
         }
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int32_t result = commit_host_plan(runtime, api, *plan);
-    if (result == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+    const int rc = commit_host_plan(runtime, api, *plan);
+    if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         plan->park(*runtime, *api);
-        return result;
+        return rc;
     }
-    if (result < 0) return result;
-    runtime->dev.host_total_tasks = result;
+    if (rc != 0) return rc;
     void *device_arena = api->acquire_pooled_runtime_arena();
     if (device_arena == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    runtime->dev.host_total_tasks = plan->total_tasks;
     plan->committed = true;
     if (api->get_prepare_plan() != plan) {
         dep_gen_host_graph_restore_for_export(&plan->diagnostic_graph, plan->diagnostic_outcome);

@@ -356,4 +356,245 @@ TEST_F(RetainedSchedulerStorageTest, AnInvalidRequestChangesNothing) {
     EXPECT_EQ(storage.device_capacity(), 1024u);
 }
 
+TEST_F(RetainedSchedulerStorageTest, ReleaseAndPreservingReleaseStopOnFatalAndRetainUnvisitedAllocations) {
+    constexpr int kResetFaultRc = 507899;
+    auto is_fatal = [](int rc) noexcept {
+        return rc == kResetFaultRc;
+    };
+
+    // Subcase A: `release(free, is_fatal)` hitting 507899 on `device_allocation_`
+    // while `failed_release_` is non-null stops immediately without freeing
+    // `failed_release_` and retains both pointers until `abandon()`.
+    {
+        RetainedSchedulerStorage s;
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(
+            s.acquire(
+                1024, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = true;
+        ASSERT_EQ(
+            s.acquire(
+                2048, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = false;
+        void *const failed_old = s.held_after_failed_release();
+        ASSERT_NE(failed_old, nullptr);
+
+        size_t calls = 0;
+        std::vector<void *> seen;
+        const int rc = s.release(
+            [&](void *p) {
+                ++calls;
+                seen.push_back(p);
+                return kResetFaultRc;
+            },
+            is_fatal
+        );
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(calls, 1u);
+        ASSERT_EQ(seen.size(), 1u);
+        EXPECT_NE(seen[0], failed_old);
+        EXPECT_NE(s.device_addr(), nullptr);
+        EXPECT_EQ(s.held_after_failed_release(), failed_old);
+        s.abandon();
+        EXPECT_EQ(s.device_addr(), nullptr);
+        EXPECT_EQ(s.held_after_failed_release(), nullptr);
+        // Clean up FakeDevice host allocations for leak sanitizer hygiene.
+        while (!device.live.empty()) {
+            ASSERT_EQ(device.free(device.live.back()), 0);
+        }
+    }
+
+    // Subcase B: `release_preserving_failure(free, is_fatal)` hitting -44 on
+    // `device_allocation_` and 507899 on `failed_release_` returns 507899 and
+    // retains both pointers without calling `forget()`.
+    {
+        RetainedSchedulerStorage s;
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(
+            s.acquire(
+                1024, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = true;
+        ASSERT_EQ(
+            s.acquire(
+                2048, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = false;
+        void *const failed_old = s.held_after_failed_release();
+        ASSERT_NE(failed_old, nullptr);
+
+        size_t calls = 0;
+        const int rc = s.release_preserving_failure(
+            [&](void *p) {
+                ++calls;
+                return p == failed_old ? kResetFaultRc : -44;
+            },
+            is_fatal
+        );
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(calls, 2u);
+        EXPECT_NE(s.device_addr(), nullptr);
+        EXPECT_EQ(s.held_after_failed_release(), failed_old);
+        s.abandon();
+        while (!device.live.empty()) {
+            ASSERT_EQ(device.free(device.live.back()), 0);
+        }
+    }
+
+    // Subcase C: `device_allocation_` frees cleanly (0) and `failed_release_`
+    // hits 507899 -> clears `device_addr_` / `device_capacity_` so the freed
+    // block is never double-freed, while retaining `failed_release_` until `abandon()`.
+    {
+        RetainedSchedulerStorage s;
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(
+            s.acquire(
+                1024, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = true;
+        ASSERT_EQ(
+            s.acquire(
+                2048, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = false;
+        void *const failed_old = s.held_after_failed_release();
+        ASSERT_NE(failed_old, nullptr);
+
+        const int rc = s.release_preserving_failure(
+            [&](void *p) {
+                if (p == failed_old) return kResetFaultRc;
+                return device.free(p);
+            },
+            is_fatal
+        );
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(s.device_addr(), nullptr);
+        EXPECT_EQ(s.device_capacity(), 0u);
+        EXPECT_EQ(s.held_after_failed_release(), failed_old);
+        s.abandon();
+        while (!device.live.empty()) {
+            ASSERT_EQ(device.free(device.live.back()), 0);
+        }
+    }
+}
+
+TEST_F(RetainedSchedulerStorageTest, ReleaseReportsFirstOrdinaryErrorAlongsideFatalReset) {
+    constexpr int kResetFaultRc = 507899;
+    auto is_fatal = [](int rc) {
+        return rc == kResetFaultRc;
+    };
+
+    for (bool preserving : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "preserving=" << preserving);
+        RetainedSchedulerStorage s;
+        void *dev = nullptr;
+        void *host = nullptr;
+        ASSERT_EQ(
+            s.acquire(
+                1024, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = true;
+        ASSERT_EQ(
+            s.acquire(
+                2048, kAlign,
+                [this](size_t n) {
+                    return device.alloc(n);
+                },
+                [this](void *p) {
+                    return device.free(p);
+                },
+                &dev, &host
+            ),
+            RetainedSchedulerStorage::Status::Ok
+        );
+        device.free_fails = false;
+        void *const failed_old = s.held_after_failed_release();
+        ASSERT_NE(failed_old, nullptr);
+
+        size_t free_calls = 0;
+        int first_err = 0;
+        auto free_fn = [&](void *p) {
+            ++free_calls;
+            return p == failed_old ? kResetFaultRc : -44;
+        };
+        const int rc = preserving ? s.release_preserving_failure(free_fn, is_fatal, &first_err) :
+                                    s.release(free_fn, is_fatal, &first_err);
+        EXPECT_EQ(free_calls, 2u);
+        EXPECT_EQ(rc, kResetFaultRc);
+        EXPECT_EQ(first_err, -44);
+        s.abandon();
+        while (!device.live.empty()) {
+            ASSERT_EQ(device.free(device.live.back()), 0);
+        }
+    }
+}
+
 }  // namespace

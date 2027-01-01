@@ -49,7 +49,16 @@ public:
         return 0;
     }
 
+    std::vector<int> destroy_rcs;
+    size_t destroy_calls{0};
+
     int destroy(void *stream) {
+        ++destroy_calls;
+        if (!destroy_rcs.empty()) {
+            const int rc = destroy_rcs.front();
+            destroy_rcs.erase(destroy_rcs.begin());
+            if (rc != 0) return rc;
+        }
         if (fail_destroy_once_ && stream == fail_destroy_once_) {
             fail_destroy_once_ = nullptr;
             return -13;
@@ -931,6 +940,201 @@ TEST(RunStreamPairPool, FailedOperationsKeepOwnershipForRetry) {
     EXPECT_FALSE(pool.retired());
     EXPECT_EQ(pool.destroy(), 0);
     EXPECT_TRUE(pool.retired());
+}
+
+TEST(RunStreamPairPool, DestroyStopsOnDeviceResetAndPrioritizesResetOverOrdinaryError) {
+    constexpr int kResetFaultRc = 507899;
+
+    // [507899, ...] stops immediately on the first stream destroy.
+    {
+        FakeStreams fake;
+        auto pool = make_pool(fake);
+        RunStreamPair *p1 = nullptr;
+        RunStreamPair *p2 = nullptr;
+        std::shared_ptr<void> l1, l2;
+        ASSERT_EQ(pool.acquire_exclusive(p1, l1), 0);
+        ASSERT_EQ(pool.acquire_exclusive(p2, l2), 0);
+        l1.reset();
+        l2.reset();
+        fake.destroy_rcs = {kResetFaultRc, 0, 0, 0};
+        fake.destroy_calls = 0;
+        EXPECT_EQ(pool.destroy(), kResetFaultRc);
+        EXPECT_EQ(fake.destroy_calls, 1u);
+        pool.abandon();
+    }
+
+    // [-44, 507899, ...] stops at 507899 without destroying pair 2 and returns 507899.
+    {
+        FakeStreams fake;
+        auto pool = make_pool(fake);
+        RunStreamPair *p1 = nullptr;
+        RunStreamPair *p2 = nullptr;
+        std::shared_ptr<void> l1, l2;
+        ASSERT_EQ(pool.acquire_exclusive(p1, l1), 0);
+        ASSERT_EQ(pool.acquire_exclusive(p2, l2), 0);
+        l1.reset();
+        l2.reset();
+        fake.destroy_rcs = {-44, kResetFaultRc, 0, 0};
+        fake.destroy_calls = 0;
+        EXPECT_EQ(pool.destroy(), kResetFaultRc);
+        EXPECT_EQ(fake.destroy_calls, 2u);
+        pool.abandon();
+    }
+}
+
+TEST(RunStreamPairPool, ExclusiveInitializeResetSkipsRollbackDestroy) {
+    constexpr int kResetFaultRc = 507899;
+    FakeStreams fake;
+    auto pool = make_pool(fake, [](void *, void *) {
+        return kResetFaultRc;
+    });
+    RunStreamPair *pair = nullptr;
+    std::shared_ptr<void> lease;
+    fake.destroy_calls = 0;
+    EXPECT_EQ(pool.acquire_exclusive(pair, lease), kResetFaultRc);
+    EXPECT_EQ(pair, nullptr);
+    EXPECT_FALSE(lease);
+    EXPECT_EQ(fake.destroy_calls, 0u);
+    pool.abandon();
+}
+
+TEST(RunStreamPairPool, ExclusiveInitializeStoppedSkipsRollbackDestroyAndDestroyPreservesFirstError) {
+    constexpr int kResetFaultRc = 507899;
+
+    // Non-reset INVALID_STATE combined with should_stop=true skips rollback destroy.
+    {
+        FakeStreams fake;
+        bool poisoned = false;
+        RunStreamPairPool pool(
+            fake.ids,
+            [&fake](void **out) {
+                return fake.create(out);
+            },
+            [&fake](void *s) {
+                return fake.destroy(s);
+            },
+            [&](void *, void *) {
+                poisoned = true;
+                return static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE);
+            },
+            [](void *ctx) -> bool {
+                return *static_cast<bool *>(ctx);
+            },
+            &poisoned
+        );
+        RunStreamPair *pair = nullptr;
+        std::shared_ptr<void> lease;
+        fake.destroy_calls = 0;
+        EXPECT_EQ(pool.acquire_exclusive(pair, lease), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(pair, nullptr);
+        EXPECT_FALSE(lease);
+        EXPECT_EQ(fake.destroy_calls, 0u);
+        pool.abandon();
+    }
+
+    // destroy(&outcome) preserves both first ordinary error (-44) and reset (507899),
+    // and mid-loop should_stop halts after 1st successful destroy.
+    {
+        FakeStreams fake;
+        bool poisoned = false;
+        RunStreamPairPool pool(
+            fake.ids,
+            [&fake](void **out) {
+                return fake.create(out);
+            },
+            [&fake](void *s) {
+                return fake.destroy(s);
+            },
+            {},
+            [](void *ctx) -> bool {
+                return *static_cast<bool *>(ctx);
+            },
+            &poisoned
+        );
+        RunStreamPair *p1 = nullptr;
+        RunStreamPair *p2 = nullptr;
+        std::shared_ptr<void> l1, l2;
+        ASSERT_EQ(pool.acquire_exclusive(p1, l1), 0);
+        ASSERT_EQ(pool.acquire_exclusive(p2, l2), 0);
+        l1.reset();
+        l2.reset();
+        fake.destroy_rcs = {-44, kResetFaultRc, 0, 0};
+        fake.destroy_calls = 0;
+        simpler::DeviceReleaseOutcome outcome;
+        EXPECT_EQ(pool.destroy(&outcome), kResetFaultRc);
+        EXPECT_EQ(outcome.first_error, -44);
+        EXPECT_EQ(outcome.reset_error, kResetFaultRc);
+        EXPECT_EQ(fake.destroy_calls, 2u);
+        pool.abandon();
+    }
+    {
+        FakeStreams fake;
+        bool poisoned = false;
+        RunStreamPairPool pool(
+            fake.ids,
+            [&fake](void **out) {
+                return fake.create(out);
+            },
+            [&](void *s) {
+                poisoned = true;
+                return fake.destroy(s);
+            },
+            {},
+            [](void *ctx) -> bool {
+                return *static_cast<bool *>(ctx);
+            },
+            &poisoned
+        );
+        RunStreamPair *p1 = nullptr;
+        std::shared_ptr<void> l1;
+        ASSERT_EQ(pool.acquire_exclusive(p1, l1), 0);
+        l1.reset();
+        fake.destroy_calls = 0;
+        EXPECT_EQ(pool.destroy(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(fake.destroy_calls, 1u);
+        pool.abandon();
+    }
+
+    // When stopped() triggers on an already-retired exclusive pair, reclaim()
+    // and destroy() must still scan remaining exclusive pairs without SDK calls
+    // and return INVALID_STATE if any later pair still holds live streams.
+    for (const bool call_destroy : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "call_destroy=" << call_destroy);
+        FakeStreams fake;
+        bool poisoned = false;
+        RunStreamPairPool pool(
+            fake.ids,
+            [&fake](void **out) {
+                return fake.create(out);
+            },
+            [&fake](void *s) {
+                return fake.destroy(s);
+            },
+            {},
+            [](void *ctx) -> bool {
+                return *static_cast<bool *>(ctx);
+            },
+            &poisoned
+        );
+        RunStreamPair *p1 = nullptr;
+        RunStreamPair *p2 = nullptr;
+        std::shared_ptr<void> l1, l2;
+        ASSERT_EQ(pool.acquire_exclusive(p1, l1), 0);
+        ASSERT_EQ(pool.acquire_exclusive(p2, l2), 0);
+        l1.reset();
+        // Retire p1 completely while p2 remains live.
+        ASSERT_EQ(p1->destroy(), 0);
+        ASSERT_TRUE(p1->retired());
+        ASSERT_FALSE(p2->retired());
+
+        l2.reset();
+        pool.mark_stale();
+        poisoned = true;
+        fake.destroy_calls = 0;
+        EXPECT_EQ(call_destroy ? pool.destroy() : pool.reclaim(), PTO_RUNTIME_ERR_INVALID_STATE);
+        EXPECT_EQ(fake.destroy_calls, 0u);
+        pool.abandon();
+    }
 }
 
 }  // namespace

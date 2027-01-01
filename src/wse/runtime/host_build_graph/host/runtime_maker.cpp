@@ -940,7 +940,7 @@ struct HostPreparePlan : RetainedHostPreparePlan<RuntimeArenaLayout> {
     WseLaunchRecords launches;
 };
 
-int32_t commit_host_plan(
+int commit_host_plan(
     Runtime *runtime, const HostApi *api, HostPreparePlan &plan, const std::vector<WseKernelMode> &registered_modes
 ) {
     const auto &layout = plan.layout;
@@ -1064,7 +1064,7 @@ int32_t commit_host_plan(
         arena_dev + layout.off_copied_begin, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems,
         bind_usage.scalar_elems
     );
-    return total_tasks;
+    return 0;
 }
 
 int32_t run_host_orchestration(
@@ -1334,18 +1334,18 @@ int resume_host_plan(
         }
         if (staging != plan->staging_backing || capacity < plan->staging_bytes) return PTO_RUNTIME_ERR_INTERNAL;
     }
-    const int32_t result = commit_host_plan(runtime, api, *plan, registered_modes);
-    if (result == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+    const int rc = commit_host_plan(runtime, api, *plan, registered_modes);
+    if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
         // A backend without retained-plan support must fail rather than invoke
         // an already completed callback again on the caller's retry.
         if (api->get_prepare_plan() != plan) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         plan->park(*runtime, *api);
-        return result;
+        return rc;
     }
-    if (result < 0) return result;
-    runtime->dev.host_total_tasks = result;
+    if (rc != 0) return rc;
     void *device_arena = api->acquire_pooled_runtime_arena();
     if (device_arena == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    runtime->dev.host_total_tasks = plan->total_tasks;
     runtime->set_prebuilt_arena(device_arena, plan->layout.off_runtime);
     plan->committed = true;
     if (api->get_prepare_plan() != plan) {

@@ -142,37 +142,93 @@ public:
     }
 
     /**
-     * Release both device blocks this slot holds and forget the pair.
+     * Release both device blocks this slot holds and forget the pair on ordinary
+     * completion.
      *
-     * Every block is attempted, so one failure cannot strand the other, and the
-     * first failing code is returned. The entry is cleared either way: a failed
-     * free leaves the address with the caller's allocator, and clearing here is
-     * what makes a second release a no-op rather than a second free.
+     * Ordinary errors continue to the remaining block, clear the entry (leaving
+     * any failed address with the caller's allocator), and return the first
+     * failing code. When `is_fatal(rc)` is true, release stops immediately,
+     * retains failed and unvisited allocations for fatal abandon, optionally
+     * reports any earlier ordinary error via `first_error_out`, and returns the
+     * fatal status.
      */
-    template <class DeviceFree>
-    int release(DeviceFree device_free) {
+    template <class DeviceFree, class IsFatal>
+    int release(
+        DeviceFree device_free, IsFatal is_fatal, int *first_error_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr, int stop_rc = -1
+    ) {
         int first_error = 0;
-        for (void *allocation : {device_allocation_, failed_release_}) {
-            if (allocation == nullptr) continue;
-            const int rc = device_free(allocation);
-            if (rc != 0 && first_error == 0) first_error = rc;
+        if (first_error_out != nullptr) *first_error_out = 0;
+        for (void **allocation : {&device_allocation_, &failed_release_}) {
+            if (*allocation == nullptr) continue;
+            if (should_stop != nullptr && should_stop(stop_ctx)) {
+                if (device_allocation_ == nullptr) {
+                    device_addr_ = nullptr;
+                    device_capacity_ = 0;
+                }
+                if (first_error_out != nullptr) *first_error_out = first_error;
+                return first_error != 0 ? first_error : stop_rc;
+            }
+            const int rc = device_free(*allocation);
+            if (rc == 0) {
+                *allocation = nullptr;
+            } else {
+                if (first_error == 0) first_error = rc;
+                if (is_fatal(rc)) {
+                    if (device_allocation_ == nullptr) {
+                        device_addr_ = nullptr;
+                        device_capacity_ = 0;
+                    }
+                    if (first_error_out != nullptr) *first_error_out = first_error;
+                    // Retain failed and unvisited allocations for fatal teardown/abandon.
+                    return rc;
+                }
+            }
         }
         forget();
+        if (first_error_out != nullptr) *first_error_out = first_error;
         return first_error;
+    }
+
+    template <class DeviceFree>
+    int release(DeviceFree device_free) {
+        return release(device_free, [](int) noexcept {
+            return false;
+        });
     }
 
     // Fallible owner cleanup: keep every failed address and its host source
     // for a later retry. Successful frees are never attempted twice.
-    template <class DeviceFree>
-    int release_preserving_failure(DeviceFree device_free) {
+    template <class DeviceFree, class IsFatal>
+    int release_preserving_failure(
+        DeviceFree device_free, IsFatal is_fatal, int *first_error_out = nullptr, bool (*should_stop)(void *) = nullptr,
+        void *stop_ctx = nullptr, int stop_rc = -1
+    ) {
         int first_error = 0;
+        if (first_error_out != nullptr) *first_error_out = 0;
         for (void **allocation : {&device_allocation_, &failed_release_}) {
             if (*allocation == nullptr) continue;
+            if (should_stop != nullptr && should_stop(stop_ctx)) {
+                if (device_allocation_ == nullptr) {
+                    device_addr_ = nullptr;
+                    device_capacity_ = 0;
+                }
+                if (first_error_out != nullptr) *first_error_out = first_error;
+                return first_error != 0 ? first_error : stop_rc;
+            }
             const int rc = device_free(*allocation);
             if (rc == 0) {
                 *allocation = nullptr;
-            } else if (first_error == 0) {
-                first_error = rc;
+            } else {
+                if (first_error == 0) first_error = rc;
+                if (is_fatal(rc)) {
+                    if (device_allocation_ == nullptr) {
+                        device_addr_ = nullptr;
+                        device_capacity_ = 0;
+                    }
+                    if (first_error_out != nullptr) *first_error_out = first_error;
+                    return rc;
+                }
             }
         }
         if (device_allocation_ == nullptr) {
@@ -180,7 +236,15 @@ public:
             device_capacity_ = 0;
         }
         if (first_error == 0) forget();
+        if (first_error_out != nullptr) *first_error_out = first_error;
         return first_error;
+    }
+
+    template <class DeviceFree>
+    int release_preserving_failure(DeviceFree device_free) {
+        return release_preserving_failure(device_free, [](int) noexcept {
+            return false;
+        });
     }
 
     /** Forget the pair without any device call, after a force reset. */

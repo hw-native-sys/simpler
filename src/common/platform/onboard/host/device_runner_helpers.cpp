@@ -90,48 +90,66 @@ int publish_for_launch(KernelArgsHelper &kernel_args, rtStream_t aicpu_stream, L
     return rc;
 }
 
-static int release_upload_source(void *&source) {
+static int release_upload_source(void *&source, bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr) {
     if (!source) return 0;
+    if (should_stop != nullptr && should_stop(stop_ctx)) return PTO_RUNTIME_ERR_INVALID_STATE;
     const int rc = rtFreeHost(source);
     if (rc == 0) source = nullptr;
     return rc;
 }
 
 static int reserve_upload_source(
-    SlotPersistentArgs &slot, size_t upload_bytes, const PinnedHostAllocator &allocate_host, bool optional
+    SlotPersistentArgs &slot, size_t upload_bytes, const PinnedHostAllocator &allocate_host, bool optional,
+    bool (*should_stop)(void *) = nullptr, void *stop_ctx = nullptr
 ) {
-    if (int rc = release_upload_source(slot.pending_upload_release); rc != 0) return rc;
+    if (int rc = release_upload_source(slot.pending_upload_release, should_stop, stop_ctx); rc != 0) return rc;
     if (slot.runtime_upload_bytes >= upload_bytes) return 0;
     // Keep the prerequisites available if optional snapshot growth fails.
     if (!optional) {
-        if (int rc = release_upload_source(slot.runtime_upload_source); rc != 0) return rc;
+        if (int rc = release_upload_source(slot.runtime_upload_source, should_stop, stop_ctx); rc != 0) return rc;
         slot.runtime_upload_bytes = 0;
     }
+    if (should_stop != nullptr && should_stop(stop_ctx)) return PTO_RUNTIME_ERR_INVALID_STATE;
     void *source = nullptr;
     const int rc = allocate_host(&source, upload_bytes);
     if (rc != 0 || !source) {
         slot.pending_upload_release = source;
-        if (int free_rc = release_upload_source(slot.pending_upload_release); free_rc != 0) return free_rc;
+        if (acl_error_requires_device_reset(rc)) return rc;
+        if (should_stop != nullptr && should_stop(stop_ctx)) return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
+        if (int free_rc = release_upload_source(slot.pending_upload_release, should_stop, stop_ctx); free_rc != 0)
+            return free_rc;
         if (optional) return 0;
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INTERNAL;
     }
     slot.pending_upload_release = std::exchange(slot.runtime_upload_source, source);
     slot.runtime_upload_bytes = upload_bytes;
-    return release_upload_source(slot.pending_upload_release);
+    return release_upload_source(slot.pending_upload_release, should_stop, stop_ctx);
 }
 
 int reserve_slot_runtime_args(
     const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot, uint64_t metadata_bytes,
-    const PinnedHostAllocator &allocate_host
+    const PinnedHostAllocator &allocate_host, bool (*should_stop)(void *), void *stop_ctx
 ) {
     if (slot.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
     if (slot.shared_state == nullptr) {
-        slot.shared_state = static_cast<RuntimeSharedState *>(allocator.alloc(sizeof(RuntimeSharedState)));
-        if (slot.shared_state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        if (should_stop != nullptr && should_stop(stop_ctx)) return PTO_RUNTIME_ERR_INVALID_STATE;
+        int alloc_rc = 0;
+        auto *allocated = static_cast<RuntimeSharedState *>(allocator.alloc(sizeof(RuntimeSharedState), &alloc_rc));
+        if (acl_error_requires_device_reset(alloc_rc)) return alloc_rc;
+        if (alloc_rc != 0) {
+            if (allocated != nullptr && (should_stop == nullptr || !should_stop(stop_ctx))) {
+                const int free_rc = allocator.free(allocated);
+                if (acl_error_requires_device_reset(free_rc)) return free_rc;
+            }
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (allocated == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        slot.shared_state = allocated;
         slot.shared_state_generation = next_shared_state_generation();
         slot.workers_initialized = false;
     }
     if (!slot.workers_initialized) {
+        if (should_stop != nullptr && should_stop(stop_ctx)) return PTO_RUNTIME_ERR_INVALID_STATE;
         // AICPU owns the teardown gates beyond the host-initialized prefix.
         constexpr size_t bytes = offsetof(RuntimeSharedState, teardown_gates);
         const auto *source = reinterpret_cast<const RuntimeSharedState *>(host_runtime.dev.shared_state_addr);
@@ -139,12 +157,12 @@ int reserve_slot_runtime_args(
         if (copy_rc != 0) return copy_rc;
         slot.workers_initialized = true;
     }
-    return reserve_upload_source(slot, metadata_bytes, allocate_host, /*optional=*/false);
+    return reserve_upload_source(slot, metadata_bytes, allocate_host, /*optional=*/false, should_stop, stop_ctx);
 }
 
 int KernelArgsHelper::prepare_runtime_args(
     const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot,
-    const PinnedHostAllocator &allocate_host
+    const PinnedHostAllocator &allocate_host, bool (*should_stop)(void *), void *stop_ctx
 ) {
     if (runtime_args_state_ == RuntimeArgsState::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
     // Ahead of the allocation and of the snapshot, so a descriptor carrying
@@ -160,7 +178,8 @@ int KernelArgsHelper::prepare_runtime_args(
     allocator_ = &allocator;
 
     const int reserve_rc = reserve_slot_runtime_args(
-        host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size(), allocate_host
+        host_runtime, allocator, slot, slot.staged_launch_metadata.non_pinned_size(), allocate_host, should_stop,
+        stop_ctx
     );
     if (reserve_rc != 0) return reserve_rc;
     runtime_image_.prepare(host_runtime, plan);
@@ -273,25 +292,46 @@ static int release_device_snapshot(SlotPersistentArgs &slot, MemoryAllocator &al
     return 0;
 }
 
-int KernelArgsHelper::prepare_device_snapshot(const SnapshotUpload &upload) {
+int KernelArgsHelper::prepare_device_snapshot(
+    const SnapshotUpload &upload, bool (*should_stop)(void *), void *stop_ctx
+) {
     if (!runtime_args_prepared() || snapshot_source_ || slot_->private_initialization_pending)
         return PTO_RUNTIME_ERR_INVALID_STATE;
     const size_t bytes = launch_metadata_.snapshot_bytes();
     if (bytes == 0) return 0;
+    auto stopped = [&]() {
+        return should_stop != nullptr && should_stop(stop_ctx);
+    };
+    if (stopped()) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     auto &slot = *slot_;
-    const int reserve_rc = reserve_upload_source(slot, bytes, allocate_rt_pinned_host, /*optional=*/true);
+    const int reserve_rc =
+        reserve_upload_source(slot, bytes, allocate_rt_pinned_host, /*optional=*/true, should_stop, stop_ctx);
     if (reserve_rc != 0 || slot.runtime_upload_bytes < bytes) return reserve_rc;
     if (slot.snapshot_capacity < bytes) {
+        if (stopped()) return PTO_RUNTIME_ERR_INVALID_STATE;
         const int release_rc = release_device_snapshot(slot, *allocator_);
         if (release_rc != 0) return release_rc;
+        if (stopped()) return PTO_RUNTIME_ERR_INVALID_STATE;
         int alloc_rc = 0;
         slot.device_snapshot = allocator_->alloc(bytes, &alloc_rc);
         // An error output can still own storage but cannot back a device copy.
-        if (alloc_rc != 0) return release_device_snapshot(slot, *allocator_);
+        // On a device-reset fault or concurrent poison, stop immediately without
+        // follow-up rtFree so the caller poisons admission and retains ownership
+        // for fatal teardown.
+        if (alloc_rc != 0) {
+            if (acl_error_requires_device_reset(alloc_rc)) return alloc_rc;
+            if (stopped()) return PTO_RUNTIME_ERR_INVALID_STATE;
+            if (slot.device_snapshot != nullptr) {
+                const int free_rc = release_device_snapshot(slot, *allocator_);
+                if (free_rc != 0) return free_rc;
+            }
+            return 0;
+        }
         if (!slot.device_snapshot) return 0;
         slot.snapshot_capacity = bytes;
     }
+    if (stopped()) return PTO_RUNTIME_ERR_INVALID_STATE;
     auto *host = static_cast<std::byte *>(slot.runtime_upload_source);
     size_t written = 0;
     const int pack_rc =
@@ -436,26 +476,65 @@ int KernelArgsHelper::publish_runtime_args(rtStream_t stream, LaunchProgressSink
     return 0;
 }
 
-int release_slot_persistent_args(SlotPersistentArgs &slot, MemoryAllocator &allocator) {
-    if (slot.private_initialization_pending) return PTO_RUNTIME_ERR_INVALID_STATE;
-    int first_error = release_device_snapshot(slot, allocator);
+int release_slot_persistent_args(
+    SlotPersistentArgs &slot, MemoryAllocator &allocator, simpler::DeviceReleaseOutcome *outcome_out,
+    bool (*should_stop)(void *), void *stop_ctx
+) {
+    if (slot.private_initialization_pending) {
+        if (outcome_out != nullptr) (void)outcome_out->record(PTO_RUNTIME_ERR_INVALID_STATE);
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    simpler::DeviceReleaseOutcome local;
+    bool cut_off = false;
+    auto has_unreleased = [&]() {
+        return slot.device_snapshot != nullptr || slot.shared_state != nullptr ||
+               slot.pending_upload_release != nullptr || slot.runtime_upload_source != nullptr;
+    };
+    auto finish = [&]() {
+        if (outcome_out != nullptr) (void)outcome_out->merge(local);
+        const int rc = local.error_or_reset();
+        return (cut_off && rc == 0) ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
+    };
+    auto stopped = [&]() {
+        return should_stop != nullptr && should_stop(stop_ctx);
+    };
+    if (stopped()) {
+        cut_off = has_unreleased();
+        return finish();
+    }
+    if (!local.record(release_device_snapshot(slot, allocator))) return finish();
     if (slot.shared_state != nullptr) {
+        if (stopped()) {
+            cut_off = true;
+            return finish();
+        }
         const int rc = allocator.free(slot.shared_state);
-        if (rc != 0) {
-            if (first_error == 0) first_error = rc;
-        } else {
+        if (rc == 0) {
             slot.shared_state = nullptr;
             slot.shared_state_generation = 0;
             slot.workers_initialized = false;
+        } else if (!local.record(rc)) {
+            return finish();
         }
     }
-    const int pending_rc = release_upload_source(slot.pending_upload_release);
-    if (first_error == 0) first_error = pending_rc;
-    const int source_rc = release_upload_source(slot.runtime_upload_source);
-    if (source_rc == 0) slot.runtime_upload_bytes = 0;
-    if (first_error == 0) first_error = source_rc;
-    if (first_error == 0) slot = SlotPersistentArgs{};
-    return first_error;
+    if (slot.pending_upload_release != nullptr) {
+        if (stopped()) {
+            cut_off = true;
+            return finish();
+        }
+        if (!local.record(release_upload_source(slot.pending_upload_release))) return finish();
+    }
+    if (slot.runtime_upload_source != nullptr) {
+        if (stopped()) {
+            cut_off = true;
+            return finish();
+        }
+        const int source_rc = release_upload_source(slot.runtime_upload_source);
+        if (source_rc == 0) slot.runtime_upload_bytes = 0;
+        (void)local.record(source_rc);
+    }
+    if (local.first_error == 0 && !local.has_reset() && !stopped()) slot = SlotPersistentArgs{};
+    return finish();
 }
 
 // No release calls: the generation has ended or completion is unproven, so a

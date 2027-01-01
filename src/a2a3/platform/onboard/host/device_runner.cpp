@@ -1164,6 +1164,7 @@ void DeviceRunner::emit_device_dep_gen_graph(
 // `DeviceRunnerBase`.
 
 void DeviceRunner::mark_device_unusable(int runtime_rc) {
+    DeviceRunnerBase::mark_device_unusable(runtime_rc);
     device_unusable_.store(true, std::memory_order_release);
     if (execution_mode_latch_.is_kernel()) kernel_exec_state_.poison(runtime_rc);
 }
@@ -1563,6 +1564,10 @@ int DeviceRunner::finalize_impl() {
     // released here, while RTS is live and before the device reset below — the
     // same window finalize_common() uses for the bootstrap pair.
     int stream_rc = destroy_run_streams();
+    if (acl_error_requires_device_reset(stream_rc)) {
+        note_device_unusable(stream_rc);
+        return recover_failed_close(stream_rc);
+    }
 
     // Shared cleanup body — streams, kernel_args, callable/orch maps,
     // chip-callable buffer pool, the three arenas, device_wall,

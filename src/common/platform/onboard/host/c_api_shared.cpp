@@ -1612,7 +1612,7 @@ static void note_workspace_fact(OnboardNativeRunContext *state, WorkspaceManager
 
 static void quarantine_undrained_run(DeviceRunnerBase &runner, int rc) noexcept {
     try {
-        runner.mark_device_unusable(rc);
+        runner.note_device_unusable(rc);
     } catch (...) {}
 }
 
@@ -1817,10 +1817,12 @@ static int cleanup_failed_prepare(OnboardNativeRunContext *state, int execution_
             reclaim_rc = PTO_RUNTIME_ERR_INTERNAL;
         }
     }
-    if (incompatible && no_device_submission && validation_rc == 0 && resources_rc == 0)
-        mark_prepare_retry(trace_attrs);
+    const bool runner_healthy_after_reclaim = runner == nullptr || runner->can_accept_run();
+    const bool cleanup_clean = no_device_submission && runner_healthy_after_reclaim && validation_rc == 0 &&
+                               resources_rc == 0 && !acl_error_requires_device_reset(reclaim_rc);
+    if (incompatible && cleanup_clean) mark_prepare_retry(trace_attrs);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
-    if (no_device_submission && validation_rc == 0 && resources_rc == 0) publish_released_preparation(state, runner);
+    if (cleanup_clean) publish_released_preparation(state, runner);
     return simpler::runtime_status::select_prepare_error(
         local_program, execution_rc, validation_rc, resources_rc, reclaim_rc, trace_attrs
     );
@@ -3411,7 +3413,8 @@ static int finalize_native_run(
     }
     if (resources_rc == 0 && prepared != nullptr)
         resources_rc = state->runner->retire_execution_gate(*prepared, state->physical_complete);
-    if (resources_rc != 0) return validation_rc != 0 ? validation_rc : resources_rc;
+    if (resources_rc != 0 && state->runner->can_accept_run() && !acl_error_requires_device_reset(resources_rc))
+        return validation_rc != 0 ? validation_rc : resources_rc;
 
     const bool export_clock_log =
         launched && execution_rc == 0 && validation_rc == 0 &&
@@ -3428,7 +3431,7 @@ static int finalize_native_run(
     // It is folded into the return precedence last, so it is reported exactly
     // when nothing that outranks it went wrong.
     int reclaim_rc = 0;
-    if (attach_rc == 0 && !caller_owned) {
+    if (attach_rc == 0 && !caller_owned && state->runner->can_accept_run()) {
         reclaim_rc = state->runner->reclaim_workspace_obsolete();
     }
 
@@ -3451,7 +3454,7 @@ static int finalize_native_run(
     }
     // A completed event alone says nothing about errors reported by the stream observer.
     const bool observed_success = launched && !transfer && state->result_observed && state->physical_complete &&
-                                  execution_rc == 0 && validation_rc == 0 && reclaim_rc == 0 &&
+                                  execution_rc == 0 && validation_rc == 0 && resources_rc == 0 && reclaim_rc == 0 &&
                                   state->core_swimlane_capture_rc == 0;
     const int result_release_rc = state->runner->release_device_run_result(
         execution_result(*state), !launched || state->physical_complete, observed_success
@@ -3465,19 +3468,35 @@ static int finalize_native_run(
         if (caller_reference) state->runner->release_caller_submission(state);
     }
     const int core_swimlane_capture_rc = state->core_swimlane_capture_rc;
+    const bool runner_healthy = state->runner->can_accept_run();
     state->runner->release_native_run_observation(state);
     if (never_submitted) state->host_api.urma.retire_queues();
     destroy_native_run_context(state, ctx);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
-    if (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) {
-        return PTO_RUNTIME_ERR_INTERNAL;
+    const int clock_log_rc =
+        (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) ?
+            PTO_RUNTIME_ERR_INTERNAL :
+            0;
+    error.note_cleanup(
+        {resources_rc, reclaim_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc, clock_log_rc}
+    );
+    int cleanup_reset_rc = 0;
+    for (const int rc :
+         {resources_rc, reclaim_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc}) {
+        if (acl_error_requires_device_reset(rc)) {
+            cleanup_reset_rc = rc;
+            break;
+        }
     }
-    error.note_cleanup({reclaim_rc, result_release_rc, core_swimlane_capture_rc, caller_diagnostics_rc});
-    if (validation_rc != 0) return validation_rc;
-    if (resources_rc != 0) return resources_rc;
+    if (validation_rc != 0 && (acl_error_requires_device_reset(validation_rc) || cleanup_reset_rc == 0))
+        return validation_rc;
     if ((launched || caller_owned || caller_launch_failed) && execution_rc != 0 &&
-        execution_rc != SIMPLER_NATIVE_RUN_CANCELLED)
+        execution_rc != SIMPLER_NATIVE_RUN_CANCELLED &&
+        (acl_error_requires_device_reset(execution_rc) || cleanup_reset_rc == 0))
         return execution_rc;
+    if (cleanup_reset_rc != 0) return cleanup_reset_rc;
+    if (clock_log_rc != 0) return clock_log_rc;
+    if (resources_rc != 0) return resources_rc;
     // Last: a standalone workspace-reclamation or result-release failure is
     // still a failure, and with nothing above it to report this is where the
     // caller learns of it.
@@ -3485,7 +3504,7 @@ static int finalize_native_run(
     if (result_release_rc != 0) return result_release_rc;
     if (core_swimlane_capture_rc != 0) return core_swimlane_capture_rc;
     if (execution_rc == SIMPLER_NATIVE_RUN_CANCELLED) return execution_rc;
-    if (no_submission && !launched) publish_released_preparation(state, ctx);
+    if (no_submission && !launched && runner_healthy) publish_released_preparation(state, ctx);
     return caller_diagnostics_rc;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;
@@ -3925,6 +3944,7 @@ int simpler_kernel_mode_init(
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
     if (rc != 0) {
+        if (acl_error_requires_device_reset(rc)) runner->note_device_unusable(rc);
         runner->kernel_execution_state().poison(rc);
         return rc;
     }
