@@ -103,16 +103,30 @@ int rtMalloc(void **out, uint64_t bytes, uint32_t, uint16_t) {
                         bytes > c.ceiling - c.bytes;
     if (failed && !c.allocation_failure_with_storage) return c.allocation_failure_rc;
     // Match the device allocator's alignment for real callable images.
+    bool reused = false;
     if (c.reuse_once.first && c.reuse_once.second == bytes && !allocations.count(c.reuse_once.first)) {
         *out = std::exchange(c.reuse_once.first, nullptr);
+        reused = true;
     } else if (posix_memalign(out, 64, bytes == 0 ? 1 : bytes) != 0) {
         *out = nullptr;
     }
     if (*out != nullptr) std::memset(*out, 0, bytes);
     if (!*out) return -12;
+    try {
+        c.allocated_device_blocks.emplace_back(*out, bytes);
+        try {
+            allocations[*out] = bytes;
+        } catch (...) {
+            c.allocated_device_blocks.pop_back();
+            throw;
+        }
+    } catch (...) {
+        if (reused) c.reuse_once.first = *out;
+        else std::free(*out);
+        *out = nullptr;
+        return -12;
+    }
     ++c.successful_allocations;
-    c.allocated_device_blocks.emplace_back(*out, bytes);
-    allocations[*out] = bytes;
     c.bytes += bytes;
     return failed ? c.allocation_failure_rc : 0;
 }

@@ -960,6 +960,11 @@ const WorkspacePrepareState &workspace_prepare_state() {
     static const WorkspacePrepareState empty;
     return active_workspace_plan() != nullptr ? *active_workspace_plan() : empty;
 }
+int select_workspace_platform_rc(int acquire_rc, int release_rc) noexcept {
+    if (acl_error_requires_device_reset(acquire_rc)) return acquire_rc;
+    if (acl_error_requires_device_reset(release_rc)) return release_rc;
+    return acquire_rc != 0 ? acquire_rc : release_rc;
+}
 }  // namespace
 
 DeviceRunnerBase::PrepareWorkspaceScope::PrepareWorkspaceScope(
@@ -1025,10 +1030,10 @@ static uint32_t bank_for_region(const RegionBanks &banks, std::size_t region_ind
     }
 }
 
-void DeviceRunnerBase::reclaim_after_refusal(uint32_t requesting_slot) {
+int DeviceRunnerBase::reclaim_after_refusal(uint32_t requesting_slot) {
     workspace_.detach_idle_execution_inputs();
     detach_idle_staging(requesting_slot);
-    (void)reclaim_workspace_obsolete();
+    return reclaim_workspace_obsolete();
 }
 
 void DeviceRunnerBase::detach_idle_staging(uint32_t requesting_slot) {
@@ -1057,10 +1062,29 @@ int DeviceRunnerBase::claim_growth_permission(uint32_t pipeline_slot, AutoAdmiss
         .claim_permission(pipeline_slot, workspace_prepare_state().run, phase);
 }
 
-int DeviceRunnerBase::report_growth_refusal(
-    uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
+int DeviceRunnerBase::resolve_workspace_refusal(
+    uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome,
+    WorkspaceManager::AcquireRefusal refusal_reason, int platform_rc, int fallback_rc, int release_rc
 ) {
-    return RunResourceGrowth(workspace_, auto_admission_).report_refusal(pipeline_slot, phase, shortfall, outcome);
+    const int merged_rc = select_workspace_platform_rc(platform_rc, release_rc);
+    if (requires_device_reset(merged_rc)) {
+        note_device_unusable(merged_rc);
+    }
+    GrowthAttempt effective_outcome = outcome;
+    if (!can_accept_run()) {
+        effective_outcome = GrowthAttempt::Failed;
+    } else if (release_rc != 0) {
+        effective_outcome = GrowthAttempt::Degraded;
+    }
+    return RunResourceGrowth(workspace_, auto_admission_)
+        .resolve_refusal(pipeline_slot, phase, shortfall, effective_outcome, refusal_reason, merged_rc, fallback_rc);
+}
+
+void DeviceRunnerBase::clear_workspace_plan_refusal() noexcept {
+    if (auto *plan = active_workspace_plan()) {
+        plan->last_refusal = WorkspaceManager::AcquireRefusal::None;
+        plan->last_platform_rc = 0;
+    }
 }
 
 void DeviceRunnerBase::set_prepare_plan(uint32_t slot, std::shared_ptr<void> plan) {
@@ -1084,6 +1108,7 @@ void DeviceRunnerBase::release_attempt_refs(
 ) {
     if (auto_admission_.enabled()) rollback_workspace_claims();
     workspace_.release_unsubmitted_attempt_refs(run, get_prepare_plan(pipeline_slot) != nullptr);
+    release_heap_lease(pipeline_slot);
     auto_admission_.note_attempt_refs_released(pipeline_slot, wait_owner);
 }
 
@@ -1119,18 +1144,18 @@ int DeviceRunnerBase::abort_run_plan(uint32_t pipeline_slot, const void *wait_ow
     if (plan.plan_stamped) invalidate_graph_staging(pipeline_slot);
     lock.unlock();
 
-    if (heap.valid()) heap_pool_->release(heap);
     workspace_.release_unsubmitted_attempt_refs(plan.run, false);
+    if (heap.valid()) heap_pool_->release(heap);
     return 0;
 }
 
 void DeviceRunnerBase::rollback_run_plan(uint32_t pipeline_slot) {
     // The failed prepare still holds its native reservation. It can own heap
     // storage before a plan exists, and is the only owner of its thread's claims.
-    release_heap_lease(pipeline_slot);
     const auto plan = auto_admission_.end_plan(pipeline_slot);
     if (auto_admission_.enabled() && plan.run && plan.run == workspace_prepare_state().run) rollback_workspace_claims();
     workspace_.release_unsubmitted_attempt_refs(plan.run, false);
+    release_heap_lease(pipeline_slot);
     prepare_plans_[pipeline_slot].reset();
     if (plan.plan_stamped) invalidate_graph_staging(pipeline_slot);
 }
@@ -1180,20 +1205,87 @@ int DeviceRunnerBase::reference_bank_arenas(RegionBanks banks, const ArenaRegion
 }
 
 void *DeviceRunnerBase::acquire_arena_backing(std::size_t size) {
-    if (!workspace_.enabled()) return mem_alloc_.alloc(size);
+    clear_workspace_plan_refusal();
+    if (!can_accept_run()) {
+        if (auto *plan = active_workspace_plan()) {
+            plan->last_refusal = WorkspaceManager::AcquireRefusal::NotServing;
+        }
+        return nullptr;
+    }
+    if (!workspace_.enabled()) {
+        int status = 0;
+        void *base = mem_alloc_.alloc(size, &status);
+        if (status == 0 && base != nullptr) return base;
+        if (base != nullptr) {
+            if (requires_device_reset(status) || !can_accept_run()) {
+                // Leave unpublished storage tracked in `mem_alloc_` for fatal
+                // teardown/abandon instead of issuing `rtFree` on a poisoned device.
+                if (requires_device_reset(status)) note_device_unusable(status);
+                if (auto *plan = active_workspace_plan()) {
+                    plan->last_refusal = requires_device_reset(status) ? WorkspaceManager::AcquireRefusal::Degraded :
+                                                                         WorkspaceManager::AcquireRefusal::NotServing;
+                    plan->last_platform_rc = status;
+                }
+                return nullptr;
+            }
+            const int free_rc = mem_alloc_.free(base);
+            if (free_rc != 0) {
+                LOG_ERROR(
+                    "setup_static_arena: failed to release storage %p from failed allocation (%d -> free %d)", base,
+                    status, free_rc
+                );
+                const int effective_rc = select_workspace_platform_rc(status, free_rc);
+                if (requires_device_reset(effective_rc)) note_device_unusable(effective_rc);
+                if (auto *plan = active_workspace_plan()) {
+                    plan->last_refusal = WorkspaceManager::AcquireRefusal::Degraded;
+                    plan->last_platform_rc = effective_rc;
+                }
+                return nullptr;
+            }
+        }
+        if (requires_device_reset(status)) note_device_unusable(status);
+        if (auto *plan = active_workspace_plan()) {
+            plan->last_refusal = WorkspaceManager::AcquireRefusal::BackendFailed;
+            plan->last_platform_rc = status;
+        }
+        return nullptr;
+    }
+    // Reserve the rollback-claim slot before acquiring device storage so
+    // `record_workspace_claim` cannot throw `std::bad_alloc` after the ledger
+    // has already published or referenced `base`.
+    if (auto_admission_.enabled() && active_workspace_plan() != nullptr) {
+        AutoAdmissionState::reserve_claims(1);
+    }
     // Which region is asking is not in the callback's arguments, so the setup
     // that drives the arenas names it around each commit. Without that every
     // region of every bank would share one pool, and a growing GM heap could be
     // handed the block a still-attached shared-memory region is published at.
+    const WorkspaceManager::RegionKey region = workspace_prepare_state().region;
+    const WorkspaceManager::Run run = workspace_prepare_state().run;
     WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
-    void *base = workspace_.acquire(workspace_prepare_state().region, workspace_prepare_state().run, size, &why);
+    int platform_rc = 0;
+    int release_rc = 0;
+    void *base = workspace_.acquire(region, run, size, &why, /*exact=*/false, &platform_rc, &release_rc);
     if (base == nullptr) {
-        LOG_ERROR(
-            "setup_static_arena: workspace refused %zu bytes for region %u/%u: %s", size,
-            static_cast<unsigned>(workspace_prepare_state().region.domain), workspace_prepare_state().region.index,
-            workspace_refusal_text(why)
-        );
-        if (active_workspace_plan()) active_workspace_plan()->last_refusal = why;
+        const int effective_rc = select_workspace_platform_rc(platform_rc, release_rc);
+        if (requires_device_reset(effective_rc)) note_device_unusable(effective_rc);
+        if (effective_rc != 0) {
+            const char *name = acl_error_name(effective_rc);
+            LOG_ERROR(
+                "setup_static_arena: workspace refused %zu bytes for region %u/%u: %s (platform_rc=%d%s%s)", size,
+                static_cast<unsigned>(region.domain), region.index, workspace_refusal_text(why), effective_rc,
+                name ? " " : "", name ? name : ""
+            );
+        } else {
+            LOG_ERROR(
+                "setup_static_arena: workspace refused %zu bytes for region %u/%u: %s", size,
+                static_cast<unsigned>(region.domain), region.index, workspace_refusal_text(why)
+            );
+        }
+        if (auto *plan = active_workspace_plan()) {
+            plan->last_refusal = why;
+            plan->last_platform_rc = effective_rc;
+        }
         return base;
     }
     // Recorded before the transaction can abandon it. A staged block the
@@ -1201,8 +1293,17 @@ void *DeviceRunnerBase::acquire_arena_backing(std::size_t size) {
     // arena's abort frees through this same callback, which does nothing for a
     // block the ledger owns — so without the record the only thing that could
     // recover it is the whole run retiring, which a plan that resumes never
-    // does.
-    record_workspace_claim(base, base == workspace_prepare_state().region_backing);
+    // does. Keep a defensive rollback guard in case claim recording still fails.
+    const bool was_region_backing = base == workspace_prepare_state().region_backing;
+    auto rollback_unrecorded_acquire = RAIIScopeGuard([&]() {
+        (void)workspace_.release_ref(base, run, /*unpublish=*/!was_region_backing);
+        if (!was_region_backing && can_accept_run() && workspace_.has_reclaimable_region(region)) {
+            const int reclaim_rc = workspace_.reclaim_obsolete_region(region);
+            if (requires_device_reset(reclaim_rc)) note_device_unusable(reclaim_rc);
+        }
+    });
+    record_workspace_claim(base, was_region_backing);
+    rollback_unrecorded_acquire.dismiss();
     return base;
 }
 
@@ -1276,13 +1377,18 @@ int DeviceRunnerBase::install_staged_workspace() {
     if (workspace_.enabled()) return 0;
     WorkspaceManager::Backend backend{};
     backend.ctx = this;
-    backend.acquire = [](void *ctx, std::size_t bytes) -> void * {
+    backend.acquire_with_status = [](void *ctx, std::size_t bytes) -> WorkspaceManager::AcquireResult {
         // Both ownership records exist before the device call: the ledger
         // reserved its node, and this reservation holds the allocator's lock
-        // and its tracking node until the commit that follows.
+        // and its tracking node until the commit that follows. Passing `&status`
+        // preserves both the raw platform status (e.g. explicit OOM) and any
+        // non-null storage returned alongside an error so the ledger can free
+        // or account for it immediately.
         auto *self = static_cast<DeviceRunnerBase *>(ctx);
+        int status = 0;
         MemoryAllocator::Reservation res = self->mem_alloc_.begin_reservation();
-        return res.commit_alloc(bytes);
+        void *base = res.commit_alloc(bytes, &status);
+        return {base, status};
     };
     backend.release = [](void *ctx, void *base, int *platform_rc) -> WorkspaceManager::ReleaseOutcome {
         auto *self = static_cast<DeviceRunnerBase *>(ctx);
@@ -1349,13 +1455,13 @@ upcoming_staging_bytes(const ChipStorageTaskArgs *args, DeviceRunnerBase::Retain
 int DeviceRunnerBase::reclaim_workspace_obsolete(
     uint32_t staging_slot, const ChipStorageTaskArgs *args, RetainedStagingBytes retained_staging_bytes
 ) {
-    if (!can_accept_run()) return 0;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     // Retired arena addresses must be detached before the ledger can release
     // their backing. This also returns their capacity before an input-staging
     // allocation can refuse a prepare that has not reached arena setup yet.
     const int retired_rc = reclaim_prepared_storage();
     if (retired_rc != 0) return retired_rc;
-    if (!can_accept_run()) return 0;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     // The caller owns proving this thread is attached; this only performs the
     // device releases the ledger has already decided are safe.
     if (!workspace_.enabled() || !workspace_.has_reclaimable()) return 0;
@@ -1388,6 +1494,7 @@ int DeviceRunnerBase::detach_retained_temporary(uint32_t slot) {
 void *DeviceRunnerBase::reuse_staging(
     uint32_t slot, WorkspaceManager::RegionKey target, size_t &capacity, void *exclude, void **deferred
 ) {
+    if (!can_accept_run()) return nullptr;
     // The growth coordinator must settle the wait captured by a parked attempt
     // before a later phase can claim its token.
     if (auto_admission_.parked(slot) != AutoAdmissionState::Park::None) return nullptr;
@@ -1420,6 +1527,7 @@ int DeviceRunnerBase::acquire_retained_temp(
 ) {
     if (addr_out == nullptr || size_out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (pipeline_slot >= temporary_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     if (bytes != 0) {
         const int detach_rc = detach_retained_temporary(pipeline_slot);
         if (detach_rc != 0) return detach_rc;
@@ -1480,7 +1588,10 @@ int DeviceRunnerBase::acquire_retained_temp(
         *addr_out = temporary_storage_[pipeline_slot]->base;
         *size_out = bytes;
         lock.unlock();
-        return reclaim_prepared_storage();
+        const int reclaim_rc = reclaim_prepared_storage();
+        if (reclaim_rc != 0) return reclaim_rc;
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+        return 0;
     }
 
     const int rc =
@@ -1494,6 +1605,7 @@ int DeviceRunnerBase::acquire_split_staging(
 ) {
     if (input == nullptr || retained == nullptr || input_bytes == 0 || slot >= temporary_storage_.size())
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     if (!workspace_.enabled() || !workspace_prepare_state().run) return PTO_RUNTIME_ERR_INVALID_STATE;
 
     *retained = nullptr;
@@ -1534,6 +1646,7 @@ int DeviceRunnerBase::acquire_managed_staging(uint32_t slot, StagingRequest requ
 int DeviceRunnerBase::grow_staging(
     uint32_t pipeline_slot, WorkspaceManager::RegionKey region, std::size_t bytes, void **addr_out
 ) {
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     // Host tensor staging is the first device storage a prepare takes, so the
     // growth permission is claimed here rather than at the regions below: a
     // plan that grows its inputs and then its regions is one grower, and
@@ -1541,45 +1654,78 @@ int DeviceRunnerBase::grow_staging(
     const int permission = claim_growth_permission(pipeline_slot, AutoAdmissionState::Phase::Staging);
     if (permission != 0) return permission;
     WorkspaceManager::AcquireRefusal why = WorkspaceManager::AcquireRefusal::None;
+    int platform_rc = 0;
+    int staging_release_rc = 0;
     void *grown = nullptr;
     const auto allocate = [&] {
-        grown = workspace_.acquire(region, workspace_prepare_state().run, bytes, &why, /*exact=*/true);
-        return grown ? GrowthAttempt::Served : classify_growth_refusal(why);
+        why = WorkspaceManager::AcquireRefusal::None;
+        platform_rc = 0;
+        int release_rc = 0;
+        grown = workspace_.acquire(
+            region, workspace_prepare_state().run, bytes, &why, /*exact=*/true, &platform_rc, &release_rc
+        );
+        staging_release_rc = select_workspace_platform_rc(staging_release_rc, release_rc);
+        const int effective_rc = select_workspace_platform_rc(platform_rc, release_rc);
+        platform_rc = effective_rc;
+        if (requires_device_reset(effective_rc)) note_device_unusable(effective_rc);
+        return grown ? GrowthAttempt::Served : classify_growth_refusal(why, effective_rc);
     };
     bool may_yield_retained = true;
-    const GrowthAttempt outcome = grow_with_one_retry(pipeline_slot, /*rollback_before_retry=*/false, [&] {
-        const auto result = allocate();
-        if (!may_yield_retained || result != GrowthAttempt::Refused) return result;
-        may_yield_retained = false;
-        // Fixed grants only reclaim staging for a staging request. An earlier run
-        // may already have returned its slot before its result is observed.
-        if (!auto_admission_.enabled()) detach_idle_staging(pipeline_slot);
-        {
-            std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
-            auto &old = *temporary_storage_[pipeline_slot];
-            if (old.run_leases.load(std::memory_order_relaxed) != 0) return result;
-            const auto rc = workspace_.release_idle_staging(pipeline_slot, old.base, old.capacity);
-            if (!rc.has_value()) return result;
-            clear_run_resource_proof(pipeline_slot);
-            if (*rc != 0) return GrowthAttempt::Degraded;
-        }
-        // Automatic admission tries the local bytes before trimming another slot.
-        return auto_admission_.enabled() ? allocate() : GrowthAttempt::SpaceReturned;
-    });
+    int retry_reclaim_rc = 0;
+    const GrowthAttempt outcome = grow_with_one_retry(
+        pipeline_slot, /*rollback_before_retry=*/false,
+        [&] {
+            const auto result = allocate();
+            if (!may_yield_retained || result != GrowthAttempt::Refused) return result;
+            may_yield_retained = false;
+            // Fixed grants only reclaim staging for a staging request. An earlier run
+            // may already have returned its slot before its result is observed.
+            if (!auto_admission_.enabled()) detach_idle_staging(pipeline_slot);
+            {
+                std::lock_guard<std::mutex> lock(prepared_storage_mutex_);
+                auto &old = *temporary_storage_[pipeline_slot];
+                if (old.run_leases.load(std::memory_order_relaxed) != 0) return result;
+                const auto rc = workspace_.release_idle_staging(pipeline_slot, old.base, old.capacity);
+                if (!rc.has_value()) return result;
+                clear_run_resource_proof(pipeline_slot);
+                if (*rc != 0) {
+                    staging_release_rc = select_workspace_platform_rc(staging_release_rc, *rc);
+                    if (!requires_device_reset(platform_rc)) platform_rc = *rc;
+                    if (requires_device_reset(platform_rc)) note_device_unusable(platform_rc);
+                    return GrowthAttempt::Degraded;
+                }
+            }
+            // Automatic admission tries the local bytes before trimming another slot.
+            return auto_admission_.enabled() ? allocate() : GrowthAttempt::SpaceReturned;
+        },
+        &retry_reclaim_rc
+    );
+    const int combined_release_rc = select_workspace_platform_rc(staging_release_rc, retry_reclaim_rc);
+    if (retry_reclaim_rc != 0 && !requires_device_reset(platform_rc)) {
+        platform_rc = retry_reclaim_rc;
+    }
     if (grown == nullptr) {
         if (outcome == GrowthAttempt::Degraded) why = WorkspaceManager::AcquireRefusal::Degraded;
-        LOG_ERROR(
-            "workspace refused %zu staging bytes for slot %u: %s", bytes, pipeline_slot, workspace_refusal_text(why)
+        if (platform_rc != 0) {
+            const char *name = acl_error_name(platform_rc);
+            LOG_ERROR(
+                "workspace refused %zu staging bytes for slot %u: %s (platform_rc=%d%s%s)", bytes, pipeline_slot,
+                workspace_refusal_text(why), platform_rc, name ? " " : "", name ? name : ""
+            );
+        } else {
+            LOG_ERROR(
+                "workspace refused %zu staging bytes for slot %u: %s", bytes, pipeline_slot, workspace_refusal_text(why)
+            );
+        }
+        const int refusal = resolve_workspace_refusal(
+            pipeline_slot, AutoAdmissionState::Phase::Staging, bytes, outcome, why, platform_rc,
+            PTO_RUNTIME_ERR_INTERNAL, combined_release_rc
         );
-        const bool manual_quota = !auto_admission_.enabled() && outcome == GrowthAttempt::Refused &&
-                                  why == WorkspaceManager::AcquireRefusal::OverQuota;
-        const int refusal = report_growth_refusal(pipeline_slot, AutoAdmissionState::Phase::Staging, bytes, outcome);
         if (refusal == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE &&
             auto_admission_.proven_cost(pipeline_slot).held_retained_staging &&
             !temporary_storage_[pipeline_slot]->base)
             clear_run_resource_proof(pipeline_slot);
-        if (refusal != 0) return refusal;
-        return manual_quota ? SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE : PTO_RUNTIME_ERR_INTERNAL;
+        return refusal;
     }
     *addr_out = grown;
     return 0;
@@ -2561,8 +2707,6 @@ void DeviceRunnerBase::release_heap_lease(uint32_t pipeline_slot) {
 
 void DeviceRunnerBase::on_heap_released(void *raw) {
     if (workspace_.enabled() && raw != nullptr) workspace_.note_unpublished(raw);
-    std::lock_guard<std::mutex> lock(heap_backing_mutex_);
-    heap_backing_ = {};
 }
 
 void *DeviceRunnerBase::acquire_pooled_gm_sm(uint32_t arena_bank) {
@@ -2605,14 +2749,23 @@ int DeviceRunnerBase::initialize_runtime_arena(uint32_t bank, const void *args, 
 
 int DeviceRunnerBase::setup_static_arena(
     uint32_t pipeline_slot, RegionBanks banks, bool pooled_heap, size_t gm_heap_size, size_t gm_sm_size,
-    size_t runtime_arena_size, bool shared_runtime_arena
+    size_t runtime_arena_size, bool shared_runtime_arena, size_t gm_heap_alloc_size
 ) {
+    if (pipeline_slot >= arena_banks_.size()) {
+        LOG_ERROR("pipeline slot %u is outside [0, %zu)", pipeline_slot, arena_banks_.size());
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
     for (uint32_t bank : {banks.heap, banks.sm, banks.image}) {
         if (bank >= arena_banks_.size()) {
             LOG_ERROR("arena bank %u is outside [0, %zu)", bank, arena_banks_.size());
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
+    constexpr size_t kAlignPad = DeviceArena::kDefaultBaseAlign - 1;
+    if (pooled_heap && (gm_heap_size == 0 || gm_heap_size > SIZE_MAX - kAlignPad)) {
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    }
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     // Context-owned allocations can arrive without a prepare transaction. The
     // region setters only target an active scope, so establish a context-epoch
     // scope here; otherwise every arena publishes under the default region and
@@ -2620,77 +2773,487 @@ int DeviceRunnerBase::setup_static_arena(
     std::optional<PrepareWorkspaceScope> context_workspace;
     if (active_workspace_plan() == nullptr) {
         try {
-            context_workspace.emplace();
+            context_workspace.emplace(pipeline_slot);
         } catch (...) {
             LOG_ERROR("setup_static_arena: context workspace plan initialization failed");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
-    ScratchPool::Lease pool_lease;
-    bool lease_held = false;
-    auto release_pool_lease = RAIIScopeGuard([&]() {
-        if (lease_held && heap_pool_) heap_pool_->release(pool_lease);
-    });
-    if (pooled_heap) {
-        const size_t configured = heap_pool_->capacity();
-        if (configured != 0 && configured != gm_heap_size) {
-            LOG_ERROR(
-                "HBG heap capacity is fixed: requested=%zu configured=%zu bytes; create a new context to change it",
-                gm_heap_size, configured
-            );
-            return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        }
-        const uint32_t heap_bank = banks.heap;
-        set_workspace_plan_region(WorkspaceManager::arena_region(heap_bank, WorkspaceManager::ArenaRegion::GmHeap));
-        set_workspace_plan_region_backing(arena_region_backing(heap_bank, 0));
-        if (!heap_pool_->covers(gm_heap_size) && auto_admission_.enabled()) {
-            const int permission = claim_growth_permission(pipeline_slot, AutoAdmissionState::Phase::Committing);
-            if (permission != 0) return permission;
-        }
-        const auto growth = grow_with_one_retry(pipeline_slot, /*rollback_before_retry=*/true, [&] {
-            if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
-            ScratchPool::Lease lease;
-            if (heap_pool_->acquire(gm_heap_size, &lease) == 0) {
-                pool_lease = lease;
-                return GrowthAttempt::Served;
-            }
-            return classify_growth_refusal(workspace_prepare_state().last_refusal);
-        });
-        if (growth != GrowthAttempt::Served) {
-            const bool manual_quota =
-                !auto_admission_.enabled() && growth == GrowthAttempt::Refused &&
-                workspace_prepare_state().last_refusal == WorkspaceManager::AcquireRefusal::OverQuota;
-            const int refusal =
-                report_growth_refusal(pipeline_slot, AutoAdmissionState::Phase::Committing, gm_heap_size, growth);
-            rollback_workspace_claims();
-            if (refusal != 0) return refusal;
-            if (manual_quota) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+    const uint32_t admission_slot = workspace_prepare_state().pipeline_slot;
+    if (!pooled_heap) {
+        release_heap_lease(pipeline_slot);
+    } else {
+        // Pre-size the slot lease table before staging any heap or peer region so
+        // post-publication commit cannot fail with `std::bad_alloc` after peer
+        // regions have already published.
+        try {
+            std::lock_guard<std::mutex> lock(heap_lease_mutex_);
+            const size_t required_slots = static_cast<size_t>(pipeline_slot) + 1;
+            if (required_slots > heap_leases_.size()) heap_leases_.resize(required_slots);
+        } catch (...) {
+            LOG_ERROR("setup_static_arena: failed to reserve heap lease slot %u", pipeline_slot);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        lease_held = true;
-        if (workspace_.enabled()) {
-            const WorkspaceManager::RegionKey region =
-                WorkspaceManager::arena_region(heap_bank, WorkspaceManager::ArenaRegion::GmHeap);
-            if (!workspace_.reference(pool_lease.raw, workspace_prepare_state().run)) {
-                LOG_ERROR(
-                    "setup_static_arena: pooled heap %p could not register this run as a consumer", pool_lease.raw
+    }
+    // Reclaim drained prepared regions and retired heap generations before
+    // staging any new pooled heap or bank regions so freed quota and physical
+    // device memory are visible to the first allocation attempt without
+    // disturbing unrelated detached peer regions.
+    const int reclaim_rc = reclaim_prepared_storage();
+    if (reclaim_rc != 0) {
+        if (requires_device_reset(reclaim_rc)) note_device_unusable(reclaim_rc);
+        return reclaim_rc;
+    }
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+    if (pooled_heap && workspace_.enabled() &&
+        workspace_.has_reclaimable_arena_region(WorkspaceManager::ArenaRegion::GmHeap)) {
+        const int heap_reclaim_rc = workspace_.reclaim_obsolete_arena_region(WorkspaceManager::ArenaRegion::GmHeap);
+        if (heap_reclaim_rc != 0) {
+            if (requires_device_reset(heap_reclaim_rc)) note_device_unusable(heap_reclaim_rc);
+            return heap_reclaim_rc;
+        }
+    }
+
+    auto saturating_add = [](size_t a, size_t b) noexcept {
+        return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+    };
+    const size_t required_gm_heap_size = gm_heap_size;
+    size_t peer_need = 0;
+    const WorkspaceManager::RegionKey heap_region =
+        WorkspaceManager::arena_region(banks.heap, WorkspaceManager::ArenaRegion::GmHeap);
+    // Scoped transaction owning a pooled-heap lease, candidate-generation
+    // rollback/commit, explicit release status, and scoped obsolete-block
+    // reclamation across every early return, retry, or exception unwind in
+    // `setup_static_arena`.
+    struct PooledHeapTransaction {
+        DeviceRunnerBase &runner;
+        uint32_t slot;
+        RegionBanks banks;
+        WorkspaceManager::RegionKey heap_region;
+        bool pooled;
+        ScratchPool::Lease lease{};
+        bool lease_held{false};
+        bool growth_pending{false};
+        bool provisional_lease{false};
+        bool ref_registered{false};
+        bool heap_reclaim_needed{false};
+        uint32_t aborted_peer_region_mask{0};
+        simpler::DeviceReleaseOutcome tx_release_outcome{};
+        bool settled{false};
+
+        PooledHeapTransaction(
+            DeviceRunnerBase &r, uint32_t s, RegionBanks b, WorkspaceManager::RegionKey hr, bool p
+        ) noexcept :
+            runner(r),
+            slot(s),
+            banks(b),
+            heap_region(hr),
+            pooled(p) {}
+        ~PooledHeapTransaction() {
+            if (!settled) (void)rollback_and_settle();
+        }
+        PooledHeapTransaction(const PooledHeapTransaction &) = delete;
+        PooledHeapTransaction &operator=(const PooledHeapTransaction &) = delete;
+
+        void note_acquired(const ScratchPool::Lease &acquired, bool grew, bool registered) noexcept {
+            lease = acquired;
+            lease_held = true;
+            growth_pending = grew;
+            provisional_lease = acquired.provisional;
+            ref_registered = registered;
+        }
+        void note_ref_registered() noexcept { ref_registered = true; }
+        void note_heap_reclaim_needed() noexcept { heap_reclaim_needed = true; }
+        void note_aborted_peer_region(size_t region_idx) noexcept { aborted_peer_region_mask |= (1u << region_idx); }
+        void note_release_outcome(const simpler::DeviceReleaseOutcome &outcome) noexcept {
+            (void)tx_release_outcome.merge(outcome);
+        }
+        void note_release_rc(int rc) noexcept { (void)tx_release_outcome.record(rc); }
+        void dismiss() noexcept { settled = true; }
+
+        int reclaim_scoped_regions(bool reclaim_heap, uint32_t peer_region_mask) {
+            if (!runner.workspace_.enabled() || !runner.can_accept_run()) return 0;
+            int error = 0;
+            auto capture_rc = [&](int rc) {
+                error = select_workspace_platform_rc(error, rc);
+                if (requires_device_reset(rc)) runner.note_device_unusable(rc);
+            };
+            if (reclaim_heap && runner.workspace_.has_reclaimable_arena_region(WorkspaceManager::ArenaRegion::GmHeap)) {
+                const int rc = runner.workspace_.reclaim_obsolete_arena_region(WorkspaceManager::ArenaRegion::GmHeap);
+                capture_rc(rc);
+                if (requires_device_reset(rc)) return error;
+            }
+            for (uint32_t region_idx = 1; region_idx < 3; ++region_idx) {
+                if ((peer_region_mask & (1u << region_idx)) == 0) continue;
+                const WorkspaceManager::RegionKey peer_region = WorkspaceManager::arena_region(
+                    bank_for_region(banks, region_idx), static_cast<WorkspaceManager::ArenaRegion>(region_idx)
                 );
-                rollback_workspace_claims();
-                return PTO_RUNTIME_ERR_INTERNAL;
+                if (runner.workspace_.has_reclaimable_region(peer_region)) {
+                    const int rc = runner.workspace_.reclaim_obsolete_region(peer_region);
+                    capture_rc(rc);
+                    if (requires_device_reset(rc)) return error;
+                }
             }
-            workspace_.note_published(region, pool_lease.raw);
-            commit_workspace_claims();
-            auto backing = workspace_.retain_backing(pool_lease.raw);
-            if (!backing) {
-                rollback_workspace_claims();
-                return PTO_RUNTIME_ERR_INTERNAL;
+            return error;
+        }
+
+        int rollback_or_release(bool *rolled_back_out = nullptr) {
+            if (rolled_back_out != nullptr) *rolled_back_out = false;
+            const int last_rc = select_workspace_platform_rc(
+                workspace_prepare_state().last_platform_rc, tx_release_outcome.error_or_reset()
+            );
+            const bool poison_abandon = !runner.can_accept_run() || requires_device_reset(last_rc);
+            if (requires_device_reset(last_rc)) runner.note_device_unusable(last_rc);
+            const bool reclaim_heap = heap_reclaim_needed || growth_pending || provisional_lease;
+            heap_reclaim_needed = false;
+            const uint32_t peer_mask = aborted_peer_region_mask;
+            aborted_peer_region_mask = 0;
+            simpler::DeviceReleaseOutcome release_outcome;
+            if (lease_held && runner.heap_pool_) {
+                lease_held = false;
+                if (runner.workspace_.enabled() && ref_registered && workspace_prepare_state().run) {
+                    (void)runner.workspace_.release_ref(lease.raw, workspace_prepare_state().run, /*unpublish=*/false);
+                    ref_registered = false;
+                }
+                if (growth_pending || provisional_lease) {
+                    growth_pending = false;
+                    provisional_lease = false;
+                    const bool rolled_back = runner.heap_pool_->rollback_unused_growth(
+                        lease,
+                        [&](void *restored_raw) {
+                            if (runner.workspace_.enabled())
+                                runner.workspace_.note_published(heap_region, restored_raw);
+                        },
+                        /*abandon_device_storage=*/poison_abandon, &release_outcome
+                    );
+                    if (rolled_back_out != nullptr) *rolled_back_out = rolled_back;
+                } else {
+                    runner.heap_pool_->release(lease);
+                }
             }
-            std::lock_guard<std::mutex> lock(heap_backing_mutex_);
-            heap_backing_ = std::move(backing);
+            note_release_outcome(release_outcome);
+            const int unmanaged_release_rc = release_outcome.error_or_reset();
+            if (requires_device_reset(unmanaged_release_rc)) runner.note_device_unusable(unmanaged_release_rc);
+            if (poison_abandon || !runner.can_accept_run()) return unmanaged_release_rc;
+            const int scoped_rc = reclaim_scoped_regions(reclaim_heap, peer_mask);
+            note_release_rc(scoped_rc);
+            return select_workspace_platform_rc(unmanaged_release_rc, scoped_rc);
+        }
+
+        int rollback_and_settle() {
+            if (pooled && runner.auto_admission_.enabled()) runner.rollback_workspace_claims();
+            const int rc = rollback_or_release();
+            settled = true;
+            return rc;
+        }
+
+        // Single unified commit point for pooled heap growth: mark the
+        // generation committed, unpin and reclaim any superseded predecessor
+        // only after both heap and peer regions have succeeded and been
+        // registered.
+        int commit(ArenaBank &image_bank) {
+            if (!runner.can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+            const bool commit_heap_growth = growth_pending || provisional_lease;
+            const ScratchPool::Lease previous = runner.take_heap_lease(slot);
+            if (previous.valid()) runner.heap_pool_->release(previous);
+            simpler::DeviceReleaseOutcome release_outcome;
+            auto stopped = [](void *ctx) -> bool {
+                return !static_cast<DeviceRunnerBase *>(ctx)->can_accept_run();
+            };
+            if (commit_heap_growth) {
+                growth_pending = false;
+                provisional_lease = false;
+                (void)runner.heap_pool_->commit_growth(lease, &release_outcome, stopped, &runner);
+            } else if (previous.valid() && runner.can_accept_run()) {
+                (void)runner.heap_pool_->reclaim_retired(&release_outcome, stopped, &runner);
+            }
+            note_release_outcome(release_outcome);
+            const int unmanaged_release_rc = release_outcome.error_or_reset();
+            const uint32_t peer_mask = aborted_peer_region_mask;
+            aborted_peer_region_mask = 0;
+            heap_reclaim_needed = false;
+            if (requires_device_reset(unmanaged_release_rc)) {
+                runner.note_device_unusable(unmanaged_release_rc);
+                return unmanaged_release_rc;
+            }
+            const int scoped_rc = reclaim_scoped_regions(/*reclaim_heap=*/true, peer_mask);
+            note_release_rc(scoped_rc);
+            const int heap_reclaim_rc = select_workspace_platform_rc(unmanaged_release_rc, scoped_rc);
+            if (heap_reclaim_rc != 0) {
+                if (requires_device_reset(heap_reclaim_rc)) runner.note_device_unusable(heap_reclaim_rc);
+                return heap_reclaim_rc;
+            }
+            if (!runner.can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
+            {
+                std::lock_guard<std::mutex> lock(runner.heap_lease_mutex_);
+                runner.heap_leases_[slot] = lease;
+                lease_held = false;
+            }
+            image_bank.runtime_pool->instance_heap_generation = lease.generation_id;
+            settled = true;
+            return 0;
+        }
+    };
+    PooledHeapTransaction heap_tx(*this, pipeline_slot, banks, heap_region, pooled_heap);
+    // Stage pooled heap growth strictly copy-on-write (matching gm_sm and
+    // runtime_pool): never retire or free the committed predecessor before the
+    // new heap and every peer region succeed, so quota or physical allocation
+    // failure always preserves the previous heap's address and capacity.
+    auto acquire_pooled_heap = [&](size_t target_size) -> GrowthAttempt {
+        ScratchPool::Lease acquired_lease;
+        bool heap_grew = false;
+        int acquire_unmanaged_release_rc = 0;
+        auto record_heap_reclaim_failure = [&](int reclaim_rc) -> GrowthAttempt {
+            heap_tx.note_release_rc(reclaim_rc);
+            if (requires_device_reset(reclaim_rc)) note_device_unusable(reclaim_rc);
+            if (auto *plan = active_workspace_plan()) {
+                plan->last_refusal = WorkspaceManager::AcquireRefusal::Degraded;
+                plan->last_platform_rc = select_workspace_platform_rc(plan->last_platform_rc, reclaim_rc);
+            }
+            return GrowthAttempt::Degraded;
+        };
+        auto reclaim_obsolete_gm_heap = [&]() -> int {
+            if (!workspace_.enabled() || !can_accept_run() ||
+                !workspace_.has_reclaimable_arena_region(WorkspaceManager::ArenaRegion::GmHeap)) {
+                return 0;
+            }
+            return workspace_.reclaim_obsolete_arena_region(WorkspaceManager::ArenaRegion::GmHeap);
+        };
+        int retry_reclaim_rc = 0;
+        const auto heap_growth = grow_with_one_retry(
+            admission_slot, /*rollback_before_retry=*/true,
+            [&] {
+                set_workspace_plan_region(heap_region);
+                set_workspace_plan_region_backing(heap_pool_->current_raw());
+                clear_workspace_plan_refusal();
+                ScratchPool::Lease lease;
+                bool attempt_grew = false;
+                void *failed_candidate_raw = nullptr;
+                auto on_new_gen = [&](void *raw, std::shared_ptr<const void> *backing_out) -> int {
+                    clear_workspace_plan_refusal();
+                    if (!workspace_.enabled()) return 0;
+                    // Record the candidate for post-`acquire` cleanup instead of
+                    // dropping its ref or unpublishing here: `ScratchPool::acquire`'s
+                    // abort path must finish `next->arena.release()` while the
+                    // ledger still pins `raw` non-reclaimable.
+                    failed_candidate_raw = raw;
+                    if (!workspace_.reference(raw, workspace_prepare_state().run)) {
+                        LOG_ERROR("setup_static_arena: pooled heap %p could not register this run as a consumer", raw);
+                        return PTO_RUNTIME_ERR_INTERNAL;
+                    }
+                    auto backing = workspace_.retain_backing(raw);
+                    if (!backing) return PTO_RUNTIME_ERR_INTERNAL;
+                    workspace_.note_published(heap_region, raw);
+                    commit_workspace_claims();
+                    *backing_out = std::move(backing);
+                    failed_candidate_raw = nullptr;
+                    return 0;
+                };
+                auto allow_exact_fallback = [&]() -> bool {
+                    if (!can_accept_run() || workspace_.degraded()) return false;
+                    if (acquire_unmanaged_release_rc != 0 || heap_tx.tx_release_outcome.error_or_reset() != 0)
+                        return false;
+                    const auto &state = workspace_prepare_state();
+                    return classify_growth_refusal(state.last_refusal, state.last_platform_rc) ==
+                           GrowthAttempt::Refused;
+                };
+                auto try_acquire_once = [&]() -> int {
+                    clear_workspace_plan_refusal();
+                    failed_candidate_raw = nullptr;
+                    auto release_failed_candidate = RAIIScopeGuard([&]() {
+                        if (failed_candidate_raw == nullptr || !workspace_.enabled()) return;
+                        void *const aborted_raw = std::exchange(failed_candidate_raw, nullptr);
+                        heap_tx.note_heap_reclaim_needed();
+                        if (!workspace_prepare_state().run) {
+                            // `ScratchPool::acquire`'s abort guard already invoked
+                            // `retire_`, unpublishing `aborted_raw`, and there is no
+                            // run ref to drop; clear any TLS claim without touching
+                            // `aborted_raw` again so concurrent reclaim + address
+                            // reuse cannot unpublish a new live block.
+                            if (auto_admission_.enabled()) commit_workspace_claims();
+                            return;
+                        }
+                        if (auto_admission_.enabled()) rollback_workspace_claims();
+                        else
+                            (void)workspace_.release_ref(
+                                aborted_raw, workspace_prepare_state().run, /*unpublish=*/true
+                            );
+                    });
+                    simpler::DeviceReleaseOutcome attempt_release;
+                    const int rc = heap_pool_->acquire(
+                        required_gm_heap_size, &lease, target_size, on_new_gen, &attempt_grew,
+                        /*defer_reclaim=*/true, allow_exact_fallback, &attempt_release
+                    );
+                    heap_tx.note_release_outcome(attempt_release);
+                    acquire_unmanaged_release_rc =
+                        select_workspace_platform_rc(acquire_unmanaged_release_rc, attempt_release.error_or_reset());
+                    if (rc == 0) release_failed_candidate.dismiss();
+                    return rc;
+                };
+                auto stopped = +[](void *ctx) -> bool {
+                    return !static_cast<const DeviceRunnerBase *>(ctx)->can_accept_run();
+                };
+                simpler::DeviceReleaseOutcome retired_release;
+                if (can_accept_run()) (void)heap_pool_->reclaim_retired(&retired_release, stopped, this);
+                heap_tx.note_release_outcome(retired_release);
+                const int retired_release_rc = retired_release.error_or_reset();
+                if (retired_release_rc != 0) return record_heap_reclaim_failure(retired_release_rc);
+                if (!can_accept_run()) return GrowthAttempt::Failed;
+                if (const int reclaim_rc = reclaim_obsolete_gm_heap(); reclaim_rc != 0) {
+                    return record_heap_reclaim_failure(reclaim_rc);
+                }
+                if (try_acquire_once() == 0) {
+                    acquired_lease = lease;
+                    heap_grew = attempt_grew;
+                    return GrowthAttempt::Served;
+                }
+                if (acquire_unmanaged_release_rc != 0) {
+                    return record_heap_reclaim_failure(acquire_unmanaged_release_rc);
+                }
+                // If `ScratchPool::acquire` drained a retired generation immediately
+                // before backend allocation hit a physical ceiling (or an external
+                // BackingLease dropped concurrently), physically free obsolete
+                // GmHeap blocks outside `heap_pool_->mutex_` and retry once.
+                if (workspace_.enabled() && !workspace_.degraded() && can_accept_run() &&
+                    workspace_prepare_state().last_refusal == WorkspaceManager::AcquireRefusal::BackendFailed &&
+                    classify_growth_refusal(
+                        workspace_prepare_state().last_refusal, workspace_prepare_state().last_platform_rc
+                    ) == GrowthAttempt::Refused &&
+                    workspace_.has_reclaimable_arena_region(WorkspaceManager::ArenaRegion::GmHeap)) {
+                    if (const int reclaim_rc = reclaim_obsolete_gm_heap(); reclaim_rc != 0) {
+                        return record_heap_reclaim_failure(reclaim_rc);
+                    }
+                    if (try_acquire_once() == 0) {
+                        acquired_lease = lease;
+                        heap_grew = attempt_grew;
+                        return GrowthAttempt::Served;
+                    }
+                    if (acquire_unmanaged_release_rc != 0) {
+                        return record_heap_reclaim_failure(acquire_unmanaged_release_rc);
+                    }
+                }
+                if (workspace_.enabled() &&
+                    workspace_.has_reclaimable_arena_region(WorkspaceManager::ArenaRegion::GmHeap)) {
+                    heap_tx.note_heap_reclaim_needed();
+                }
+                if (workspace_.degraded()) return GrowthAttempt::Degraded;
+                return classify_growth_refusal(
+                    workspace_prepare_state().last_refusal, workspace_prepare_state().last_platform_rc
+                );
+            },
+            &retry_reclaim_rc
+        );
+        if (retry_reclaim_rc != 0) {
+            heap_tx.note_release_rc(retry_reclaim_rc);
+            if (auto *plan = active_workspace_plan()) {
+                plan->last_refusal = WorkspaceManager::AcquireRefusal::Degraded;
+                plan->last_platform_rc = select_workspace_platform_rc(plan->last_platform_rc, retry_reclaim_rc);
+            }
+        }
+        if (heap_growth != GrowthAttempt::Served) return heap_growth;
+        heap_tx.note_acquired(acquired_lease, heap_grew, workspace_.enabled() && heap_grew);
+        if (workspace_.enabled() && !heap_grew) {
+            // Another thread may have grown the pool between
+            // `try_acquire_existing` and `acquire`, bypassing `on_new_gen`.
+            if (!workspace_.reference(acquired_lease.raw, workspace_prepare_state().run)) {
+                LOG_ERROR(
+                    "setup_static_arena: pooled heap %p could not register this run as a consumer", acquired_lease.raw
+                );
+                return GrowthAttempt::Failed;
+            }
+            heap_tx.note_ref_registered();
+        }
+        if (acquire_unmanaged_release_rc != 0) return record_heap_reclaim_failure(acquire_unmanaged_release_rc);
+        // If `ScratchPool::acquire` drained a retired generation right before
+        // succeeding, free obsolete GmHeap blocks now (outside `heap_pool_->mutex_`)
+        // so peer staging sees the freed physical memory.
+        if (const int reclaim_rc = reclaim_obsolete_gm_heap(); reclaim_rc != 0) {
+            return record_heap_reclaim_failure(reclaim_rc);
+        }
+        return GrowthAttempt::Served;
+    };
+    auto finish_heap_growth_refusal = [&](GrowthAttempt heap_growth) -> int {
+        const int cleanup_reclaim_rc = heap_tx.rollback_and_settle();
+        const int tx_release_rc =
+            select_workspace_platform_rc(heap_tx.tx_release_outcome.error_or_reset(), cleanup_reclaim_rc);
+        const GrowthAttempt refusal_outcome =
+            (tx_release_rc != 0 || workspace_.degraded()) ? GrowthAttempt::Degraded : heap_growth;
+        return resolve_workspace_refusal(
+            admission_slot, AutoAdmissionState::Phase::Committing, required_gm_heap_size, refusal_outcome,
+            workspace_prepare_state().last_refusal, workspace_prepare_state().last_platform_rc,
+            PTO_RUNTIME_ERR_INTERNAL, tx_release_rc
+        );
+    };
+    auto is_ordered_worker_instance = [&](size_t bank_heap_size, bool heap_changed) {
+        if (heap_changed) return false;
+        const auto &instance = arena_bank(banks.image).runtime_pool;
+        return workspace_prepare_state().owner == WorkspaceRun::RetirementOwner::Worker &&
+               instance->instance_owner == WorkspaceRun::RetirementOwner::Worker &&
+               runtime_arena_size == instance->cached_size &&
+               bank_heap_size == arena_bank(banks.heap).gm_heap->cached_size &&
+               gm_sm_size == arena_bank(banks.sm).gm_sm->cached_size;
+    };
+    if (pooled_heap) {
+        // Atomic fast-path reuse: increment `live_leases` under the pool mutex
+        // without entering the growth admission path when capacity already
+        // covers. Join provisionally if `current_` is still an uncommitted
+        // growth so predecessor protection holds until a consumer commits or
+        // the final provisional consumer rolls back.
+        ScratchPool::Lease existing_lease;
+        if (heap_pool_->try_acquire_existing(required_gm_heap_size, &existing_lease, /*provisional=*/true)) {
+            heap_tx.note_acquired(existing_lease, /*grew=*/false, /*registered=*/false);
+            if (workspace_.enabled()) {
+                // `on_new_gen` already published this generation under
+                // `heap_pool_->mutex_`; re-publishing outside that mutex would
+                // race with a concurrent growth and clobber the newer
+                // generation's current flag.
+                if (!workspace_.reference(existing_lease.raw, workspace_prepare_state().run)) {
+                    LOG_ERROR(
+                        "setup_static_arena: pooled heap %p could not register this run as a consumer",
+                        existing_lease.raw
+                    );
+                    const int rb_rc = heap_tx.rollback_and_settle();
+                    return requires_device_reset(rb_rc) ? rb_rc : PTO_RUNTIME_ERR_INTERNAL;
+                }
+                heap_tx.note_ref_registered();
+            }
+        } else {
+            // Estimate peer region replacement bytes in this call so optional
+            // quantized heap headroom does not starve gm_sm/runtime_pool.
+            {
+                std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+                const auto &sm_region = arena_bank(banks.sm).gm_sm;
+                const auto &image_region = arena_bank(banks.image).runtime_pool;
+                if (gm_sm_size != 0 && (!sm_region->arena.is_committed() || gm_sm_size > sm_region->cached_size ||
+                                        sm_region.use_count() > 1)) {
+                    peer_need = saturating_add(peer_need, saturating_add(gm_sm_size, kAlignPad));
+                }
+                if (runtime_arena_size != 0 &&
+                    (!image_region->arena.is_committed() || runtime_arena_size > image_region->cached_size ||
+                     (!shared_runtime_arena && image_region.use_count() > 1))) {
+                    peer_need = saturating_add(peer_need, saturating_add(runtime_arena_size, kAlignPad));
+                }
+            }
+            size_t heap_target_size =
+                gm_heap_alloc_size > required_gm_heap_size ? gm_heap_alloc_size : required_gm_heap_size;
+            if (workspace_.limit_enforced() && heap_target_size > required_gm_heap_size) {
+                const size_t quantized_total = saturating_add(saturating_add(heap_target_size, kAlignPad), peer_need);
+                // Keep optional quantization headroom only when it fits
+                // alongside existing live/idle allocations without starving
+                // peer regions.
+                if (quantized_total == SIZE_MAX || !workspace_.budget_allows_with_reclaim(quantized_total)) {
+                    heap_target_size = required_gm_heap_size;
+                }
+            }
+            set_workspace_plan_region(heap_region);
+            if (auto_admission_.enabled()) {
+                const int permission = claim_growth_permission(admission_slot, AutoAdmissionState::Phase::Committing);
+                if (permission != 0) return permission;
+            }
+            const auto growth = acquire_pooled_heap(heap_target_size);
+            if (growth != GrowthAttempt::Served) return finish_heap_growth_refusal(growth);
         }
         gm_heap_size = 0;
-    } else {
-        release_heap_lease(pipeline_slot);
     }
     // Three independent device_malloc'd buffers: GM heap, shared memory,
     // runtime arena. Split out from a single large allocation because
@@ -2704,8 +3267,6 @@ int DeviceRunnerBase::setup_static_arena(
     // makes an allocation failure leave every region's address and capacity as
     // this call found them — at the price of holding old and new backing
     // together until publication.
-    const int reclaim_rc = reclaim_prepared_storage();
-    if (reclaim_rc != 0) return reclaim_rc;
     // Replacement is per region. Other regions in the same bank keep their
     // current addresses, even when a prepared run retains one of them.
     std::vector<std::pair<std::shared_ptr<ArenaRegion> *, std::shared_ptr<ArenaRegion>>> previous_regions;
@@ -2723,17 +3284,16 @@ int DeviceRunnerBase::setup_static_arena(
             if (retired != retired_prepared_regions_.end()) retired_prepared_regions_.erase(retired);
         }
     });
+    bool pooled_heap_changed = false;
+    int retain_failure_rc = 0;
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
+        pooled_heap_changed = pooled_heap && heap_tx.lease.generation_id !=
+                                                 arena_bank(banks.image).runtime_pool->instance_heap_generation;
         // A worker orders complete uses of the fixed instance. Its predecessor
         // may still hold the regions, but binding a successor writes none of them.
         // Independent model recordings must retain their own three regions.
-        const auto &instance = arena_bank(banks.image).runtime_pool;
-        const bool ordered_instance = workspace_prepare_state().owner == WorkspaceRun::RetirementOwner::Worker &&
-                                      instance->instance_owner == WorkspaceRun::RetirementOwner::Worker &&
-                                      runtime_arena_size == instance->cached_size &&
-                                      gm_heap_size == arena_bank(banks.heap).gm_heap->cached_size &&
-                                      gm_sm_size == arena_bank(banks.sm).gm_sm->cached_size;
+        const bool ordered_instance = is_ordered_worker_instance(gm_heap_size, pooled_heap_changed);
         for (size_t i = 0; i < 3; ++i) {
             auto &region = arena_bank(bank_for_region(banks, i)).region(i);
             if (ordered_instance || region.use_count() <= 1) continue;
@@ -2748,11 +3308,18 @@ int DeviceRunnerBase::setup_static_arena(
             auto next = std::make_shared<ArenaRegion>(&arena_alloc_trampoline, &arena_free_trampoline, this);
             PreparedRunResources::RetiredRegion retired;
             const int retain_rc = retired.retain(region, workspace_);
-            if (retain_rc != 0) return retain_rc;
+            if (retain_rc != 0) {
+                retain_failure_rc = retain_rc;
+                break;
+            }
             retired_prepared_regions_.push_back(std::move(retired));
             previous_regions.emplace_back(&region, region);
             region = std::move(next);
         }
+    }
+    if (retain_failure_rc != 0) {
+        const int rb_rc = heap_tx.rollback_and_settle();
+        return requires_device_reset(rb_rc) ? rb_rc : retain_failure_rc;
     }
     ArenaBank &heap_bank = arena_bank(banks.heap);
     ArenaBank &sm_bank = arena_bank(banks.sm);
@@ -2761,9 +3328,16 @@ int DeviceRunnerBase::setup_static_arena(
     // The ledger keys a block by the one region that owns it, and the arena
     // allocation callback sees only a byte count, so each region names itself
     // just before its own backing is staged.
-    ArenaRegionAnnounce announce{this, banks};
+    struct PeerRegionContext : ArenaRegionAnnounce {
+        void *aborted_staged[kMaxArenaTransactionRegions]{};
+        size_t aborted_count{0};
+        bool aborted_staged_region[kMaxArenaTransactionRegions]{};
+        int last_announced_region{-1};
+    };
+    PeerRegionContext announce{{this, banks}};
     auto name_region = [](void *ctx, std::size_t region_index) {
-        auto *a = static_cast<ArenaRegionAnnounce *>(ctx);
+        auto *a = static_cast<PeerRegionContext *>(ctx);
+        a->last_announced_region = static_cast<int>(region_index);
         const uint32_t bank = bank_for_region(a->banks, region_index);
         a->runner->set_workspace_plan_region(
             WorkspaceManager::arena_region(bank, static_cast<WorkspaceManager::ArenaRegion>(region_index))
@@ -2774,8 +3348,13 @@ int DeviceRunnerBase::setup_static_arena(
     // successor taking over. Reported to the ledger, which owns the block the
     // arena is only using.
     auto region_gave_up = [](void *ctx, std::size_t region_index, ArenaRegionDisposition what, void *base) {
-        auto *a = static_cast<ArenaRegionAnnounce *>(ctx);
+        auto *a = static_cast<PeerRegionContext *>(ctx);
         a->runner->note_arena_region_disposition(bank_for_region(a->banks, region_index), what, base);
+        if (what == ArenaRegionDisposition::StageAborted && base != nullptr &&
+            a->aborted_count < kMaxArenaTransactionRegions) {
+            a->aborted_staged[a->aborted_count++] = base;
+            if (region_index < kMaxArenaTransactionRegions) a->aborted_staged_region[region_index] = true;
+        }
     };
     ArenaRegionRequest requests[] = {
         {&heap_bank.gm_heap->arena, &heap_bank.gm_heap->cached_size, gm_heap_size, "gm_heap", name_region, &announce,
@@ -2795,21 +3374,153 @@ int DeviceRunnerBase::setup_static_arena(
         if (arena_region_action(requests[i]) == ArenaRegionAction::Replace) needs_growth = true;
     }
     if (needs_growth && auto_admission_.enabled()) {
-        const int permission =
-            claim_growth_permission(workspace_prepare_state().pipeline_slot, AutoAdmissionState::Phase::Committing);
-        if (permission != 0) return permission;
+        const int permission = claim_growth_permission(admission_slot, AutoAdmissionState::Phase::Committing);
+        if (permission != 0) {
+            const int rb_rc = heap_tx.rollback_and_settle();
+            if (requires_device_reset(rb_rc)) return rb_rc;
+            if (rb_rc != 0) return rb_rc;
+            if (workspace_.enabled() && workspace_.degraded()) return PTO_RUNTIME_ERR_INTERNAL;
+            return permission;
+        }
     }
     BankArenaSetupOutcome outcome{};
-    const auto growth =
-        grow_with_one_retry(workspace_prepare_state().pipeline_slot, /*rollback_before_retry=*/true, [&] {
-            if (active_workspace_plan()) active_workspace_plan()->last_refusal = WorkspaceManager::AcquireRefusal::None;
-            outcome = run_bank_arena_setup(requests, kRegionCount);
-            if (outcome.rc == 0) return GrowthAttempt::Served;
-            return classify_growth_refusal(workspace_prepare_state().last_refusal);
-        });
+    auto release_aborted_peer_refs = [&]() {
+        if (pooled_heap && workspace_.enabled()) {
+            for (size_t i = 1; i < kRegionCount; ++i) {
+                if (announce.aborted_staged_region[i]) heap_tx.note_aborted_peer_region(i);
+            }
+            if (!workspace_prepare_state().run) {
+                // `region_gave_up(StageAborted)` already unpublished every
+                // aborted peer block and there is no run ref to drop; clear
+                // TLS claims so rollback cannot call `release_ref(ptr, nullptr, true)`
+                // after concurrent reclaim + address reuse.
+                if (auto_admission_.enabled()) commit_workspace_claims();
+            } else if (!auto_admission_.enabled()) {
+                for (size_t j = 0; j < announce.aborted_count; ++j) {
+                    (void)workspace_.release_ref(
+                        announce.aborted_staged[j], workspace_prepare_state().run, /*unpublish=*/true
+                    );
+                }
+                // A region that staged by reusing its own committed backing skips
+                // StageAborted so the backing stays published; drop this failed
+                // attempt's run reference without unpublishing so retries can reuse it.
+                const int failed_region = outcome.transaction.failed_region >= 0 ? outcome.transaction.failed_region :
+                                                                                   announce.last_announced_region;
+                for (size_t i = 0; i < kRegionCount && static_cast<int>(i) < failed_region; ++i) {
+                    if (arena_region_action(requests[i]) != ArenaRegionAction::Replace ||
+                        announce.aborted_staged_region[i]) {
+                        continue;
+                    }
+                    void *const same_backing = requests[i].arena->raw_backing();
+                    if (same_backing != nullptr) {
+                        (void)workspace_.release_ref(same_backing, workspace_prepare_state().run, /*unpublish=*/false);
+                    }
+                }
+            }
+        }
+        announce.aborted_count = 0;
+        announce.last_announced_region = -1;
+        for (bool &flag : announce.aborted_staged_region)
+            flag = false;
+    };
+    int peer_superseded_release_rc = 0;
+    auto run_peer_setup = [&]() -> GrowthAttempt {
+        peer_superseded_release_rc = 0;
+        int retry_reclaim_rc = 0;
+        const GrowthAttempt result = grow_with_one_retry(
+            admission_slot, /*rollback_before_retry=*/true,
+            [&] {
+                announce.aborted_count = 0;
+                announce.last_announced_region = -1;
+                for (bool &flag : announce.aborted_staged_region)
+                    flag = false;
+                outcome = {};
+                clear_workspace_plan_refusal();
+                simpler::DeviceReleaseOutcome peer_release_outcome;
+                // Capture explicit release faults even across throwing peer
+                // allocs (independent of NRVO), and release aborted staged
+                // peer blocks on every failed or throwing pooled-heap attempt
+                // in FixedGrant mode so they are neither double-counted nor
+                // leaked across retries, rollback, or unwind.
+                auto cleanup_aborted_peers = RAIIScopeGuard([&]() {
+                    heap_tx.note_release_outcome(peer_release_outcome);
+                    if (peer_release_outcome.has_reset()) note_device_unusable(peer_release_outcome.reset_error);
+                    release_aborted_peer_refs();
+                });
+                outcome =
+                    run_bank_arena_setup(requests, kRegionCount, DeviceArena::kDefaultBaseAlign, &peer_release_outcome);
+                heap_tx.note_release_outcome(peer_release_outcome);
+                const int peer_unmanaged_release_rc = peer_release_outcome.error_or_reset();
+                if (outcome.rc == 0) {
+                    cleanup_aborted_peers.dismiss();
+                    peer_superseded_release_rc = peer_unmanaged_release_rc;
+                    return GrowthAttempt::Served;
+                }
+                if (peer_unmanaged_release_rc != 0) {
+                    if (requires_device_reset(peer_unmanaged_release_rc)) {
+                        note_device_unusable(peer_unmanaged_release_rc);
+                    }
+                    if (auto *plan = active_workspace_plan()) {
+                        plan->last_refusal = WorkspaceManager::AcquireRefusal::Degraded;
+                        plan->last_platform_rc =
+                            select_workspace_platform_rc(plan->last_platform_rc, peer_unmanaged_release_rc);
+                    }
+                    return GrowthAttempt::Degraded;
+                }
+                if (workspace_.degraded()) return GrowthAttempt::Degraded;
+                return classify_growth_refusal(
+                    workspace_prepare_state().last_refusal, workspace_prepare_state().last_platform_rc
+                );
+            },
+            &retry_reclaim_rc
+        );
+        if (retry_reclaim_rc != 0) {
+            heap_tx.note_release_rc(retry_reclaim_rc);
+            if (auto *plan = active_workspace_plan()) {
+                plan->last_refusal = WorkspaceManager::AcquireRefusal::Degraded;
+                plan->last_platform_rc = select_workspace_platform_rc(plan->last_platform_rc, retry_reclaim_rc);
+            }
+        }
+        return result;
+    };
+    GrowthAttempt growth = run_peer_setup();
+    int heap_unwind_reclaim_rc = 0;
+    if (outcome.rc != 0 && pooled_heap && heap_tx.growth_pending && heap_tx.lease.capacity > required_gm_heap_size &&
+        growth == GrowthAttempt::Refused && can_accept_run() && !workspace_.degraded()) {
+        // Optional heap headroom may have succeeded while starving a peer
+        // region (for example when workspace limits are unenforced and the
+        // backend allocator runs out of memory). Roll back the unused growth
+        // if no other consumer joined it, restore the predecessor, and retry
+        // the combined request at exact `required_gm_heap_size`.
+        const auto saved_last_refusal = workspace_prepare_state().last_refusal;
+        const int saved_last_platform_rc = workspace_prepare_state().last_platform_rc;
+        if (auto_admission_.enabled()) rollback_workspace_claims();
+        bool rolled_back = false;
+        heap_unwind_reclaim_rc = heap_tx.rollback_or_release(&rolled_back);
+        if (heap_unwind_reclaim_rc != 0) {
+            growth = GrowthAttempt::Degraded;
+        } else if (rolled_back) {
+            const GrowthAttempt exact_heap_growth = acquire_pooled_heap(required_gm_heap_size);
+            if (exact_heap_growth != GrowthAttempt::Served) return finish_heap_growth_refusal(exact_heap_growth);
+            growth = run_peer_setup();
+        } else if (auto *plan = active_workspace_plan()) {
+            plan->last_refusal = saved_last_refusal;
+            plan->last_platform_rc = saved_last_platform_rc;
+        }
+    }
     regions_committed = outcome.rc == 0;
     // A new arena, SM or heap binding requires a fresh device construction.
-    if (outcome.transaction.changed_regions != 0) image_bank.runtime_pool->instance_owner.reset();
+    if (outcome.rc == 0 && (outcome.transaction.changed_regions != 0 || pooled_heap_changed)) {
+        image_bank.runtime_pool->instance_owner.reset();
+    }
+    if (outcome.rc == 0 && peer_superseded_release_rc != 0) {
+        // Peer regions are already published; commit their workspace claims
+        // before rolling back any uncommitted provisional heap growth.
+        if (workspace_.enabled()) commit_workspace_claims();
+        if (requires_device_reset(peer_superseded_release_rc)) note_device_unusable(peer_superseded_release_rc);
+        const int rb_rc = heap_tx.rollback_and_settle();
+        return select_workspace_platform_rc(peer_superseded_release_rc, rb_rc);
+    }
     if (outcome.rc == 0 && workspace_.enabled()) {
         // Publication transferred ownership to the regions. A later reference
         // failure must not roll those current blocks back into obsolete storage.
@@ -2819,19 +3530,25 @@ int DeviceRunnerBase::setup_static_arena(
         // nothing. A plan that read and wrote a region without registering as
         // its consumer would let a later growth treat those bytes as free.
         const int ref_rc = reference_bank_arenas(banks, requests, kRegionCount);
-        if (ref_rc != 0) return ref_rc;
-    }
-    if (outcome.rc == 0) {
-        ScratchPool::Lease previous;
-        {
-            std::lock_guard<std::mutex> lock(heap_lease_mutex_);
-            if (pipeline_slot >= heap_leases_.size()) heap_leases_.resize(pipeline_slot + 1);
-            previous = std::exchange(heap_leases_[pipeline_slot], pool_lease);
-            lease_held = false;
+        if (ref_rc != 0) {
+            const int rb_rc = heap_tx.rollback_and_settle();
+            return requires_device_reset(rb_rc) ? rb_rc : ref_rc;
         }
-        if (previous.valid()) heap_pool_->release(previous);
+    }
+    if (outcome.rc == 0 && pooled_heap) {
+        const int commit_rc = heap_tx.commit(image_bank);
+        if (commit_rc != 0) return commit_rc;
+    } else if (outcome.rc == 0) {
+        image_bank.runtime_pool->instance_heap_generation = 0;
+        heap_tx.dismiss();
     }
     if (outcome.rc != 0) {
+        int rollback_reclaim_rc = heap_unwind_reclaim_rc;
+        if (heap_unwind_reclaim_rc != 0) {
+            heap_tx.dismiss();
+        } else {
+            rollback_reclaim_rc = heap_tx.rollback_and_settle();
+        }
         const int failed = outcome.transaction.failed_region;
         const char *name = (failed >= 0 && static_cast<size_t>(failed) < kRegionCount) ? requests[failed].name : "?";
         const size_t requested =
@@ -2841,13 +3558,15 @@ int DeviceRunnerBase::setup_static_arena(
             "keep their committed addresses and capacities",
             name, requested, banks.heap, banks.sm, banks.image
         );
-        const bool manual_quota = !auto_admission_.enabled() && growth == GrowthAttempt::Refused &&
-                                  workspace_prepare_state().last_refusal == WorkspaceManager::AcquireRefusal::OverQuota;
-        const int refusal = report_growth_refusal(
-            workspace_prepare_state().pipeline_slot, AutoAdmissionState::Phase::Committing, requested, growth
+        const int tx_release_rc =
+            select_workspace_platform_rc(heap_tx.tx_release_outcome.error_or_reset(), rollback_reclaim_rc);
+        const GrowthAttempt refusal_outcome =
+            (tx_release_rc != 0 || workspace_.degraded()) ? GrowthAttempt::Degraded : growth;
+        return resolve_workspace_refusal(
+            admission_slot, AutoAdmissionState::Phase::Committing, requested, refusal_outcome,
+            workspace_prepare_state().last_refusal, workspace_prepare_state().last_platform_rc, outcome.rc,
+            tx_release_rc
         );
-        if (refusal != 0) return refusal;
-        if (manual_quota) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     }
     return outcome.rc;
 }
@@ -4788,7 +5507,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
             heap_pool_->abandon();
         } else {
             simpler::DeviceReleaseOutcome heap_outcome;
-            heap_pool_->reset(&heap_outcome);
+            heap_pool_->reset(&heap_outcome, stopped, this);
             (void)close_outcome.merge(heap_outcome);
             if (capture_or_reset(0)) return close_return();
         }
@@ -4796,10 +5515,6 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     {
         std::lock_guard<std::mutex> lock(heap_lease_mutex_);
         heap_leases_.clear();
-    }
-    {
-        std::lock_guard<std::mutex> lock(heap_backing_mutex_);
-        heap_backing_ = {};
     }
 
     if (abandon_device_resources) {
@@ -5060,6 +5775,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         bank->gm_sm->cached_size = 0;
         bank->runtime_pool->cached_size = 0;
         bank->runtime_pool->instance_owner.reset();
+        bank->runtime_pool->instance_heap_generation = 0;
     }
     if (abandon_device_resources) {
         LOG_WARN("Fatal teardown: host-side ownership cleared without further device calls");
@@ -5872,6 +6588,15 @@ int DeviceRunnerBase::retain_prepared_run_resources(
         selected.push_back(region);
     }
     auto heap_lease = take_heap_lease(slot);
+    auto release_heap_on_fail = RAIIScopeGuard([&]() {
+        leases.clear();
+        if (heap_lease.valid() && heap_pool_) heap_pool_->release(heap_lease);
+    });
+    if (heap_lease.valid() && workspace_.owns(heap_lease.raw)) {
+        auto lease = workspace_.retain_backing(heap_lease.raw);
+        if (!lease) return PTO_RUNTIME_ERR_INVALID_STATE;
+        leases.push_back(std::move(lease));
+    }
     // The set's committed footprint, taken while every source is still named
     // here: the heap lease moves into the published resources below.
     RunResourceCost cost;
@@ -5893,9 +6618,6 @@ int DeviceRunnerBase::retain_prepared_run_resources(
         std::lock_guard<std::mutex> result_lock(run_result_mu_);
         if (prepared.kernel_args.run_result) cost.reported_bytes += prepared.kernel_args.run_result->lease.bytes();
     }
-    auto release_heap_on_fail = RAIIScopeGuard([&]() {
-        if (heap_lease.valid() && heap_pool_) heap_pool_->release(heap_lease);
-    });
     const bool image_in_launch = prepared.kernel_args.has_execution_image();
     auto resources = std::make_shared<PreparedRunResources>(
         image_in_launch ? nullptr : run_image_stagings_[slot], std::move(scheduler), std::move(selected),
@@ -6110,10 +6832,10 @@ int DeviceRunnerBase::reclaim_caller_backing(PreparedExecution &prepared) {
         prepared.closing_callable = resources->callable_;
         prepared.prepared_use.reset();
     }
-    if (!can_accept_run()) return 0;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     const int rc = reclaim_prepared_storage();
     if (rc != 0) return rc;
-    if (!can_accept_run()) return 0;
+    if (!can_accept_run()) return PTO_RUNTIME_ERR_INTERNAL;
     const int ws_rc = workspace_.release_prepared_backing(prepared.closing_backing);
     if (requires_device_reset(ws_rc)) note_device_unusable(ws_rc);
     return ws_rc;
@@ -6314,19 +7036,18 @@ int DeviceRunnerBase::reclaim_prepared_storage(simpler::DeviceReleaseOutcome *ou
             continue;
         }
         const int rc = it->reclaim(workspace_);
-        if (rc != 0) {
-            ++it;
-            if (!outcome.record(rc)) {
-                note_device_unusable(rc);
-                return finish();
-            }
-        } else {
-            it = retired_prepared_regions_.erase(it);
+        it = retired_prepared_regions_.erase(it);
+        if (rc != 0 && !outcome.record(rc)) {
+            note_device_unusable(rc);
+            return finish();
         }
     }
     if (!can_accept_run()) return finish();
     if (heap_pool_) {
-        heap_pool_->reclaim_retired(&outcome);
+        auto stopped = +[](void *ctx) -> bool {
+            return !static_cast<const DeviceRunnerBase *>(ctx)->can_accept_run();
+        };
+        heap_pool_->reclaim_retired(&outcome, stopped, this);
         if (outcome.has_reset()) {
             note_device_unusable(outcome.reset_error);
             return finish();

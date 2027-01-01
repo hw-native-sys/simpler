@@ -330,7 +330,8 @@ public:
     // --- Shared methods --------------------------------------------------
 
     int setup_static_arena(
-        RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, bool fixed_heap = false
+        RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, bool pooled_heap = false,
+        size_t gm_heap_alloc_size = 0
     );
     int setup_static_arena(uint32_t arena_bank, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) {
         return setup_static_arena(

@@ -210,6 +210,71 @@ TEST(HostApiTest, RoutesEachPooledRegionToItsSelectedBank) {
     EXPECT_EQ(runner.pooled_banks, (std::vector<uint32_t>{3, 4, 5}));
 }
 
+TEST(HostApiTest, SetupStaticArenaForwardsHeapTargetAndFallsBackWhenNull) {
+    struct TargetCapture {
+        uint32_t slot{0};
+        RegionBanks banks{};
+        size_t gm_heap{0};
+        size_t gm_heap_alloc{0};
+        size_t gm_sm{0};
+        size_t runtime_arena{0};
+        int extended_calls{0};
+        int legacy_calls{0};
+    };
+
+    TargetCapture cap;
+    HostApiOps ops{};
+    ops.setup_static_arena = [](void *ctx, uint32_t slot, RegionBanks banks, size_t gm_heap, size_t gm_sm,
+                                size_t runtime_arena) -> int {
+        auto *c = static_cast<TargetCapture *>(ctx);
+        ++c->legacy_calls;
+        c->slot = slot;
+        c->banks = banks;
+        c->gm_heap = gm_heap;
+        c->gm_sm = gm_sm;
+        c->runtime_arena = runtime_arena;
+        return 11;
+    };
+    ops.setup_static_arena_with_heap_target = [](void *ctx, uint32_t slot, RegionBanks banks, size_t gm_heap,
+                                                 size_t gm_heap_alloc, size_t gm_sm, size_t runtime_arena) -> int {
+        auto *c = static_cast<TargetCapture *>(ctx);
+        ++c->extended_calls;
+        c->slot = slot;
+        c->banks = banks;
+        c->gm_heap = gm_heap;
+        c->gm_heap_alloc = gm_heap_alloc;
+        c->gm_sm = gm_sm;
+        c->runtime_arena = runtime_arena;
+        return 22;
+    };
+
+    const HostApi extended_api(&cap, 7, RegionBanks{1, 2, 3}, &ops);
+    EXPECT_EQ(extended_api.setup_static_arena(100, 200, 300, 400), 22);
+    EXPECT_EQ(cap.extended_calls, 1);
+    EXPECT_EQ(cap.legacy_calls, 0);
+    EXPECT_EQ(cap.slot, 7u);
+    EXPECT_EQ(cap.banks.heap, 1u);
+    EXPECT_EQ(cap.banks.sm, 2u);
+    EXPECT_EQ(cap.banks.image, 3u);
+    EXPECT_EQ(cap.gm_heap, 100u);
+    EXPECT_EQ(cap.gm_heap_alloc, 400u);
+    EXPECT_EQ(cap.gm_sm, 200u);
+    EXPECT_EQ(cap.runtime_arena, 300u);
+
+    ops.setup_static_arena_with_heap_target = nullptr;
+    const HostApi fallback_api(&cap, 9, RegionBanks{4, 5, 6}, &ops);
+    EXPECT_EQ(fallback_api.setup_static_arena(111, 222, 333, 444), 11);
+    EXPECT_EQ(cap.extended_calls, 1);
+    EXPECT_EQ(cap.legacy_calls, 1);
+    EXPECT_EQ(cap.slot, 9u);
+    EXPECT_EQ(cap.banks.heap, 4u);
+    EXPECT_EQ(cap.banks.sm, 5u);
+    EXPECT_EQ(cap.banks.image, 6u);
+    EXPECT_EQ(cap.gm_heap, 111u);
+    EXPECT_EQ(cap.gm_sm, 222u);
+    EXPECT_EQ(cap.runtime_arena, 333u);
+}
+
 TEST(HostApiTest, RunResultIsAbsentWhenTheBackendProvidesNoRegion) {
     const HostApiOps ops{};
     const HostApi api(nullptr, 0, 0, &ops);

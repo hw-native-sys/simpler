@@ -63,6 +63,9 @@ inline std::optional<uint64_t> outer_calendar_hash = 0;
 inline bool refuse_after_callback = false;
 inline std::function<void()> callback_hook;
 extern thread_local bool refuse_next_host_allocation;
+extern thread_local size_t refuse_host_allocation_after;
+extern thread_local size_t refused_host_allocation_bytes;
+extern thread_local size_t refused_host_allocation_count;
 
 enum class AdmissionMode { Automatic, FixedGrant };
 
@@ -348,6 +351,7 @@ protected:
         refuse_after_callback = false;
         callback_hook = {};
         refuse_next_host_allocation = false;
+        refuse_host_allocation_after = std::numeric_limits<size_t>::max();
     }
     void TearDown() override {
         EXPECT_EQ(control().bytes, 0u);

@@ -87,7 +87,9 @@ Same-context ordered preparations share one fixed-capacity allocation even while
 models remain retained. Capacity and base remain fixed from the first successful
 prepare allocation until context teardown. Oversized graphs fail before device
 submission. Neither normal retirement nor workspace pressure trims the heap.
-Failed finalization preserves the preparation and its heap lease for retry.
+Retryable cleanup failures preserve the closing carrier and backing identities
+for retry (even after the preparation's heap lease has ended), while fatal
+device-reset reclaim or admission poison retires the preparation terminally.
 Heap sharing does not apply to
 caller-owned persistent tensors, immutable images or retained diagnostic evidence.
 

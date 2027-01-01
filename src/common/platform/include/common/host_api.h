@@ -202,8 +202,18 @@ struct HostApiOps {
     // Commit the three pooled regions (GM heap, runtime shared memory, and
     // runtime arena) into the bank each one selects, as independent
     // device allocations. `runtime_arena_size == 0` skips the third region.
-    // Idempotent on identical sizes; returns 0 on success, -1 on allocation
-    // failure.
+    // Idempotent when existing committed capacities cover the request.
+    // Returns 0 on success, PTO_RUNTIME_ERR_INVALID_ARGUMENT (-1004) on invalid
+    // or overflowing pooled-heap size, SIMPLER_RUNTIME_ERR_RESOURCE_WAIT (-1006)
+    // when automatic admission must wait on in-flight consumers,
+    // SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE (-1007) on workspace quota
+    // exhaustion or explicit device OOM (`207001`; legacy negative backend
+    // allocation errors remain retryable capacity pressure),
+    // PTO_RUNTIME_ERR_INTERNAL (-1000) on device-reset faults, positive
+    // non-OOM CANN/ACL errors (e.g., `107000`, which fail immediately without
+    // parking or exact-size retry), or degraded-ledger failures, or a non-zero
+    // runtime/platform status propagated from pre-staging or commit
+    // reclamation failures.
     int (*setup_static_arena)(
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size,
         size_t runtime_arena_size
@@ -211,8 +221,10 @@ struct HostApiOps {
     // Return the per-Worker pooled pointer for the GM heap / runtime shared
     // memory / runtime arena. setup_static_arena must have already
     // committed the relevant region; the returned pointer is owned by the
-    // DeviceRunner and freed in `DeviceRunner::finalize()` — do NOT pass it
-    // to device_free.
+    // DeviceRunner (do NOT pass it to device_free). Do not cache a pooled
+    // pointer across generations: each pointer stays valid for the active
+    // preparation/run lease that acquired it, and superseded generations are
+    // reclaimed once their last lease retires (or at `DeviceRunner::finalize()`).
     //
     // The runtime-arena region exists only when setup_static_arena was invoked
     // with runtime_arena_size > 0; otherwise acquire_pooled_runtime_arena
@@ -316,6 +328,12 @@ struct HostApiOps {
     void (*release_host_transfer_staging)(void *runner_ctx, uint32_t pipeline_slot) = nullptr;
     int (*reserve_calendar_sample)(void *, uint32_t, size_t, void **, std::shared_ptr<void> *) = nullptr;
     void (*submit_calendar_sample)(void *, std::shared_ptr<void>, std::function<void(const void *)>) = nullptr;
+    // Optional extended arena setup passing both exact required GM heap bytes
+    // (`gm_heap_size`) and quantized growth target (`gm_heap_alloc_size`).
+    int (*setup_static_arena_with_heap_target)(
+        void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, size_t gm_heap_size, size_t gm_heap_alloc_size,
+        size_t gm_sm_size, size_t runtime_arena_size
+    ) = nullptr;
 };
 
 /**
@@ -562,7 +580,14 @@ public:
             runner_ctx_, pipeline_slot_, bytes, alignment, addr_out, image_reference_count
         );
     }
-    int setup_static_arena(size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) const {
+    int setup_static_arena(
+        size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, size_t gm_heap_alloc_size = 0
+    ) const {
+        if (ops_->setup_static_arena_with_heap_target != nullptr) {
+            return ops_->setup_static_arena_with_heap_target(
+                runner_ctx_, pipeline_slot_, banks_, gm_heap_size, gm_heap_alloc_size, gm_sm_size, runtime_arena_size
+            );
+        }
         return ops_->setup_static_arena(
             runner_ctx_, pipeline_slot_, banks_, gm_heap_size, gm_sm_size, runtime_arena_size
         );

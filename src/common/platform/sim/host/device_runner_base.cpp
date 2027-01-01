@@ -39,6 +39,7 @@
 #include "chip_callable_layout.h"
 #include "common/host_api.h"
 #include "cpu_sim_context.h"
+#include "host/arena_replacement_transaction.h"
 #include "host/device_phase_request.h"
 #include "host/host_phase_records_artifact.h"
 #include "host/raii_scope_guard.h"
@@ -226,18 +227,16 @@ uint64_t SimDeviceRunnerBase::retained_temp_addr(uint32_t slot_id) const {
 }
 
 int SimDeviceRunnerBase::setup_static_arena(
-    RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, bool fixed_heap
+    RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size, bool pooled_heap,
+    size_t gm_heap_alloc_size
 ) {
     if (banks.heap >= arena_banks_.size() || banks.sm >= arena_banks_.size() || banks.image >= arena_banks_.size())
         return PTO_RUNTIME_ERR_INTERNAL;
-    ArenaBank &heap_bank = this->arena_bank(banks.heap);
-    if (fixed_heap && heap_bank.cached_gm_heap_size != 0 && heap_bank.cached_gm_heap_size != gm_heap_size) {
-        LOG_ERROR(
-            "HBG heap capacity is fixed: requested=%zu configured=%zu bytes", gm_heap_size,
-            heap_bank.cached_gm_heap_size
-        );
+    constexpr size_t kAlignPad = DeviceArena::kDefaultBaseAlign - 1;
+    if (pooled_heap && (gm_heap_size == 0 || gm_heap_size > SIZE_MAX - kAlignPad)) {
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
+    ArenaBank &heap_bank = this->arena_bank(banks.heap);
     ArenaBank &sm_bank = this->arena_bank(banks.sm);
     ArenaBank &image_bank = this->arena_bank(banks.image);
     // Three independent device_malloc'd buffers: GM heap, shared memory, and
@@ -246,50 +245,94 @@ int SimDeviceRunnerBase::setup_static_arena(
     // block. Each arena commits exactly one region, so its base() is the
     // pooled pointer the caller wants.
     //
-    // Idempotent for the production case (sizes do not change across a
-    // worker's lifetime). If a caller asks for a larger layout on any
-    // region, redo just that region.
-    bool arena_changed = false;
-    auto commit_region = [&arena_changed](DeviceArena &arena, size_t &cached_size, size_t requested_size) -> int {
-        if (requested_size == 0) {
-            if (arena.is_committed() && cached_size != 0) {
-                arena.release();
-                cached_size = 0;
-                arena_changed = true;
-            }
-            return 0;
-        }
-        if (arena.is_committed() && requested_size <= cached_size) {
-            return 0;
-        }
-        arena.release();
-        cached_size = 0;
-        arena_changed = true;
-        arena.reserve(requested_size, DeviceArena::kDefaultBaseAlign);
-        if (arena.commit(DeviceArena::kDefaultBaseAlign) == nullptr) {
-            arena.release();
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        cached_size = requested_size;
+    // A request covered by an existing region reuses it with zero allocation.
+    // Every region replacement stages before publishing so any allocation
+    // failure or exception leaves untouched committed regions (gm_heap, gm_sm,
+    // runtime_pool) and `instance_created` intact.
+    if (!pooled_heap) {
+        ArenaRegionRequest requests[] = {
+            {&heap_bank.gm_heap, &heap_bank.cached_gm_heap_size, gm_heap_size, "gm_heap"},
+            {&sm_bank.gm_sm, &sm_bank.cached_gm_sm_size, gm_sm_size, "gm_sm"},
+            {&image_bank.runtime_pool, &image_bank.cached_runtime_arena_size, runtime_arena_size, "runtime_pool"},
+        };
+        const ArenaTransactionResult tx = run_arena_replacement_transaction(requests, 3);
+        if (!tx.published) return PTO_RUNTIME_ERR_INTERNAL;
+        if (tx.changed_regions != 0) image_bank.instance_created = false;
         return 0;
-    };
-    // The fixed context heap survives a failed image allocation. Its address
-    // must remain valid for already prepared runs; other regions follow their
-    // existing rollback path.
-    bool ok = commit_region(heap_bank.gm_heap, heap_bank.cached_gm_heap_size, gm_heap_size) == 0;
-    ok = ok && commit_region(sm_bank.gm_sm, sm_bank.cached_gm_sm_size, gm_sm_size) == 0;
-    ok = ok && commit_region(image_bank.runtime_pool, image_bank.cached_runtime_arena_size, runtime_arena_size) == 0;
-    if (!ok) {
-        if (!fixed_heap) heap_bank.gm_heap.release();
-        sm_bank.gm_sm.release();
-        image_bank.runtime_pool.release();
-        if (!fixed_heap) heap_bank.cached_gm_heap_size = 0;
-        sm_bank.cached_gm_sm_size = 0;
-        image_bank.cached_runtime_arena_size = 0;
-        image_bank.instance_created = false;
-        return PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (arena_changed) image_bank.instance_created = false;
+
+    bool heap_staged = false;
+    size_t staged_heap_size = 0;
+    auto heap_guard = RAIIScopeGuard([&]() {
+        if (heap_staged) heap_bank.gm_heap.abort_replacement();
+    });
+    bool heap_ready = true;
+    if (!heap_bank.gm_heap.is_committed() || gm_heap_size > heap_bank.cached_gm_heap_size) {
+        const size_t safe_alloc_size =
+            gm_heap_alloc_size <= std::numeric_limits<size_t>::max() - kAlignPad ? gm_heap_alloc_size : gm_heap_size;
+        const size_t target_size = safe_alloc_size > gm_heap_size ? safe_alloc_size : gm_heap_size;
+        staged_heap_size = target_size;
+        void *staged = nullptr;
+        if (target_size > gm_heap_size) {
+            try {
+                staged = heap_bank.gm_heap.stage_replacement(target_size, DeviceArena::kDefaultBaseAlign);
+            } catch (...) {
+                staged = nullptr;
+            }
+            if (staged == nullptr) {
+                staged_heap_size = gm_heap_size;
+                staged = heap_bank.gm_heap.stage_replacement(gm_heap_size, DeviceArena::kDefaultBaseAlign);
+            }
+        } else {
+            staged = heap_bank.gm_heap.stage_replacement(gm_heap_size, DeviceArena::kDefaultBaseAlign);
+        }
+        if (staged == nullptr) {
+            heap_ready = false;
+        } else {
+            heap_staged = true;
+        }
+    }
+    if (!heap_ready) return PTO_RUNTIME_ERR_INTERNAL;
+
+    ArenaRegionRequest peer_requests[] = {
+        {&sm_bank.gm_sm, &sm_bank.cached_gm_sm_size, gm_sm_size, "gm_sm"},
+        {&image_bank.runtime_pool, &image_bank.cached_runtime_arena_size, runtime_arena_size, "runtime_pool"},
+    };
+    ArenaTransactionResult peer_tx{};
+    if (heap_staged && staged_heap_size > gm_heap_size) {
+        try {
+            peer_tx = run_arena_replacement_transaction(peer_requests, 2);
+        } catch (...) {
+            peer_tx = {};
+        }
+        if (!peer_tx.published) {
+            // Optional quantization headroom may leave too little backend memory
+            // for peer regions; abort the oversized staging and retry at the
+            // exact size while keeping every previously committed region intact.
+            heap_bank.gm_heap.abort_replacement();
+            heap_staged = false;
+            staged_heap_size = gm_heap_size;
+            void *exact_staged = heap_bank.gm_heap.stage_replacement(gm_heap_size, DeviceArena::kDefaultBaseAlign);
+            if (exact_staged != nullptr) {
+                heap_staged = true;
+                peer_tx = run_arena_replacement_transaction(peer_requests, 2);
+            }
+        }
+    } else {
+        peer_tx = run_arena_replacement_transaction(peer_requests, 2);
+    }
+    if (!peer_tx.published) return PTO_RUNTIME_ERR_INTERNAL;
+    heap_guard.dismiss();
+    if (heap_staged) {
+        void *superseded = heap_bank.gm_heap.publish_replacement();
+        heap_bank.cached_gm_heap_size = staged_heap_size;
+        heap_bank.gm_heap.free_superseded(superseded);
+        for (auto &bank : arena_banks_) {
+            if (bank) bank->instance_created = false;
+        }
+    } else if (peer_tx.changed_regions != 0) {
+        image_bank.instance_created = false;
+    }
     return 0;
 }
 

@@ -318,7 +318,7 @@ public:
 
     /**
      * Committed bank-local GM heap base, or 0 while that bank has no committed
-     * allocation. This excludes the context's fixed pooled heap;
+     * allocation. This excludes the context's pooled GM heap;
      * pooled_heap_base() reports that shared allocation.
      */
     uint64_t arena_bank_gm_heap_base(uint32_t bank_id) const;
@@ -864,6 +864,7 @@ public:
         WorkspaceManager::RegionKey region{};
         void *region_backing{nullptr};
         WorkspaceManager::AcquireRefusal last_refusal{WorkspaceManager::AcquireRefusal::None};
+        int last_platform_rc{0};
     };
 
     // Owns temporary prepare state and its claim ledger through catch cleanup.
@@ -995,7 +996,7 @@ public:
      */
     int setup_static_arena(
         uint32_t pipeline_slot, RegionBanks banks, bool pooled_heap, size_t gm_heap_size, size_t gm_sm_size,
-        size_t runtime_arena_size, bool shared_runtime_arena = false
+        size_t runtime_arena_size, bool shared_runtime_arena = false, size_t gm_heap_alloc_size = 0
     );
     int setup_static_arena(RegionBanks banks, size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) {
         return setup_static_arena(0, banks, false, gm_heap_size, gm_sm_size, runtime_arena_size);
@@ -1022,7 +1023,7 @@ public:
     void *acquire_pooled_gm_heap(uint32_t arena_bank) { return acquire_pooled_gm_heap(0, arena_bank); }
     void *acquire_pooled_gm_sm(uint32_t arena_bank);
     void *acquire_pooled_runtime_arena(uint32_t arena_bank);
-    /** The fixed pooled heap base, or nullptr when unpooled. */
+    /** The current pooled heap base, or nullptr when uncommitted. */
     void *pooled_heap_base() const { return heap_pool_ ? heap_pool_->current_base() : nullptr; }
     /** Release a pooled heap lease that no prepared resource took ownership of. */
     void release_heap_lease(uint32_t pipeline_slot);
@@ -2342,15 +2343,25 @@ protected:
         RegionBanks banks;
     };
 
-    void reclaim_after_refusal(uint32_t requesting_slot);
+    int reclaim_after_refusal(uint32_t requesting_slot);
     void detach_idle_staging(uint32_t requesting_slot);
 
     template <typename Attempt>
-    GrowthAttempt grow_with_one_retry(uint32_t requesting_slot, bool rollback_before_retry, Attempt attempt) {
-        return RunResourceGrowth(workspace_, auto_admission_)
-            .attempt_with_one_retry(rollback_before_retry, attempt, [this, requesting_slot] {
-                reclaim_after_refusal(requesting_slot);
-            });
+    GrowthAttempt grow_with_one_retry(
+        uint32_t requesting_slot, bool rollback_before_retry, Attempt attempt, int *reclaim_rc_out = nullptr
+    ) {
+        int reclaim_rc = 0;
+        const GrowthAttempt outcome = RunResourceGrowth(workspace_, auto_admission_)
+                                          .attempt_with_one_retry(
+                                              rollback_before_retry, attempt,
+                                              [this, requesting_slot]() -> int {
+                                                  return reclaim_after_refusal(requesting_slot);
+                                              },
+                                              &reclaim_rc
+                                          );
+        if (acl_error_requires_device_reset(reclaim_rc)) note_device_unusable(reclaim_rc);
+        if (reclaim_rc_out != nullptr) *reclaim_rc_out = reclaim_rc;
+        return outcome;
     }
 
     /**
@@ -2388,10 +2399,13 @@ protected:
     void commit_workspace_claims();
     /** Take the context's growth permission, or report that a plan must wait. */
     int claim_growth_permission(uint32_t pipeline_slot, AutoAdmissionState::Phase phase);
-    /** Turn a refused growth into a bounded wait on named consumers, or a failure. */
-    int report_growth_refusal(
-        uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome
+    /** Resolve a workspace growth refusal into its final return code. */
+    int resolve_workspace_refusal(
+        uint32_t pipeline_slot, AutoAdmissionState::Phase phase, std::size_t shortfall, GrowthAttempt outcome,
+        WorkspaceManager::AcquireRefusal refusal_reason, int platform_rc, int fallback_rc = PTO_RUNTIME_ERR_INTERNAL,
+        int release_rc = 0
     );
+    static void clear_workspace_plan_refusal() noexcept;
     ScratchPool::Lease take_heap_lease(uint32_t pipeline_slot);
     /** Withdraw a slot's saved graph plan without freeing its storage. */
     void invalidate_graph_staging(uint32_t pipeline_slot);
@@ -3322,11 +3336,9 @@ protected:
     // bank is constructed in place with its allocator rather than default-built
     // with the rest of its set.
     RunResourceSlots<std::shared_ptr<ArenaBank>> arena_banks_;
-    // Fixed shared scratch for a contract whose GM heap is pooled. It is
+    // Generation-safe shared scratch for a contract whose GM heap is pooled. It is
     // declared after the allocator and ledger it allocates through, so it is
     // destroyed before either of them.
-    std::mutex heap_backing_mutex_;
-    WorkspaceManager::BackingLease heap_backing_;
     std::shared_ptr<ScratchPool> heap_pool_;
     std::mutex heap_lease_mutex_;
     std::vector<ScratchPool::Lease> heap_leases_;
