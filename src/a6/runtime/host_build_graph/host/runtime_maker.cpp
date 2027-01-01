@@ -788,6 +788,7 @@ int commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan
     void *host_sm = plan.host_sm;
     const uint64_t task_capacity = plan.task_capacity;
     const uint64_t heap_bytes = plan.heap_bytes;
+    const uint64_t heap_alloc_bytes = plan.heap_alloc_bytes != 0 ? plan.heap_alloc_bytes : heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
     // Graph shells remain indexed by their original task id.
@@ -799,7 +800,8 @@ int commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan
     // The populated host mirror retains its reservation pitch across commit retries.
     if (!host_sm_handle.attach_populated(host_sm, plan.sm_size, task_capacity, task_capacity, plan.sm_size))
         return PTO_RUNTIME_ERR_INTERNAL;
-    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, working_bytes); rc != 0) {
+    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, working_bytes, heap_alloc_bytes);
+        rc != 0) {
         return rc;
     }
     {
@@ -1119,8 +1121,8 @@ int32_t run_host_orchestration(
     const uint64_t image_bytes = plan.device_segments.end;
     runtime->dev.sm_image_bytes = image_bytes;
 
-    // Orchestration determines the required span. Bind checks it against the
-    // configured fixed capacity before committing any device heap or image.
+    // Orchestration determines the required span. Bind enforces the configured
+    // upper-bound cap before committing any device heap or image.
     // The runtime arena contains only the compact shared-memory image.
     // Graph shells name their packed outputs and invocation backing separately.
     // A graph whose every output is caller-owned allocates nothing, but its tasks
@@ -1583,7 +1585,7 @@ extern "C" int bind_callable_to_runtime_impl(
         );
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    plan->heap_bytes = heap_capacity;
+    plan->heap_alloc_bytes = simpler::hbg::quantize_graph_heap_growth(plan->heap_bytes, heap_capacity);
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime, *api);

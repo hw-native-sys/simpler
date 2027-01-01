@@ -25,7 +25,7 @@ these obligations end.
 | A5 Calendar | Ordered prerequisite copies populate the Calendar tables in scheduler state. AICPU assembles the executable lanes there. The run retains this storage through lane retirement and PMU collection. |
 | Copy sources | Submission storage and the published run view retain pinned sources (including Program-mode pinned scheduler host generations, with retired generations held on the runner until reclaim or finalize) and any private device snapshot for the lifetime of recorded copies and in-flight DMA. A retained model forces a new generation before another bind can write these buffers. |
 | Shared state and scheduler resources | Simpler retains the shared AICPU/AICore backing, each workspace lease, and scheduler notification and counter owners until the last use. Both device roles receive the same shared addresses. |
-| HBG GM heap | Preparation retains a fixed heap lease through its last use, including external model uses. |
+| HBG GM heap | Preparation retains a generation-pinned heap lease through its last use, including external model uses; superseded generations are reclaimed only after every lease on them retires. |
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
 | Program tensor staging | Device storage and pinned output buffers remain live until the execution proves transfer completion and finishes any Host copy. The caller's output range remains borrowed through finalization. |
 
@@ -83,10 +83,15 @@ metadata live in a separate allocation that stays private through diagnostic
 readback and any recorded uses.
 
 HBG heap leases protect allocation lifetime, not historical scratch contents.
-Same-context ordered preparations share one fixed-capacity allocation even while
-models remain retained. Capacity and base remain fixed from the first successful
-prepare allocation until context teardown. Oversized graphs fail before device
-submission. Neither normal retirement nor workspace pressure trims the heap.
+Same-context ordered preparations share a generation-safe pool that grows
+monotonically on demand within the immutable `runtime_env.ring_heap[0]` cap even
+while models remain retained. Superseded generations stay pinned until every
+live and retained lease on them retires; growth stages the replacement
+copy-on-write beside the current generation until both the heap and peer
+regions commit, so failed growth rolls back and preserves the committed heap
+intact, while drained superseded generations are reclaimed on commit or
+device-attached preparation/reclaim paths.
+Oversized graphs exceeding the cap fail before device submission.
 Retryable cleanup failures preserve the closing carrier and backing identities
 for retry (even after the preparation's heap lease has ended), while fatal
 device-reset reclaim or admission poison retires the preparation terminally.

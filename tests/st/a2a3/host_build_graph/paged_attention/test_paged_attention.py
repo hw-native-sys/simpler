@@ -22,7 +22,7 @@ from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, sce
 from simpler_setup.goldens.paged_attention import compute_golden as _pa_compute_golden  # noqa: PLC0415
 from simpler_setup.goldens.paged_attention import generate_inputs as _pa_generate_inputs  # noqa: PLC0415
 
-# The largest graph (Case2) needs 488,767,488 bytes. All cases on a worker share its fixed heap.
+# The largest graph (Case2) needs 488,767,488 bytes. All cases share this worker's heap cap.
 _HEAP_BYTES = 512 << 20
 
 

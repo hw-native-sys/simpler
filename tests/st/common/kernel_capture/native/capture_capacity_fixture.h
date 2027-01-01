@@ -80,7 +80,7 @@ public:
                 capacity.ring_dep_pool[ring] = 256;
             }
         } else {
-            // The finite-budget fixture reserves one fixed heap below its total budget.
+            // The finite-budget fixture sets the HBG heap cap below its total budget.
             capacity.ring_heap[0] = 64ULL << 20;
         }
         device = std::atoi(argv[1]);

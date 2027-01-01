@@ -131,9 +131,15 @@ extern "C" void hbg_shared_heap_orchestration(const ChipTaskArgs &args) {
     GraphTaskArgs boundary;
     boundary.add_inout(args.tensor(0).ref());
     boundary.add_scalar(static_cast<uint64_t>(increment - 7));
-    // Captured models each require 64 KiB of scratch. The eager request needs
-    // 256 KiB, which exceeds the fixed shared capacity of 128 KiB.
-    const uint32_t scratch_elements = increment == 17 ? 65536 : 16384;
+    // Intermediate INT32 payload sizes (graph execution metadata adds modest
+    // aligned overhead to total heap demand): Model A (increment == 3) uses a
+    // 16 KiB payload (fits under the 64 KiB exact tier); Model B (increment == 5)
+    // uses a 96 KiB payload (grows Gen2 up to the 128 KiB cap) while Model A
+    // remains captured; eager probe (increment == 17) uses 256 KiB (> 128 KiB
+    // cap) and is rejected; follow-up eager (increment == 19) uses 64 KiB and
+    // reuses Gen2.
+    const uint32_t scratch_elements =
+        increment == 17 ? 65536 : (increment == 5 ? 24576 : (increment == 3 ? 4096 : 16384));
     rt_set_outer_calendar_hash(scratch_elements);
     submit_capture_graph(&shared_heap_chain, boundary, SharedHeapConfig{scratch_elements});
 }

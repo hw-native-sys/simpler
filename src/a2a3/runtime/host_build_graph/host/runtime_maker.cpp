@@ -707,6 +707,7 @@ int commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan
     void *host_sm = plan.host_sm;
     const uint64_t task_capacity = plan.task_capacity;
     const uint64_t heap_bytes = plan.heap_bytes;
+    const uint64_t heap_alloc_bytes = plan.heap_alloc_bytes != 0 ? plan.heap_alloc_bytes : heap_bytes;
     const uint64_t image_bytes = plan.image_bytes;
     const auto &bind_usage = plan.bind_usage;
     const auto segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
@@ -717,7 +718,8 @@ int commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan
     const uint64_t device_arena_bytes = layout.off_copied_end + working_sm_bytes;
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
-    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, device_arena_bytes); rc != 0) {
+    if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, device_arena_bytes, heap_alloc_bytes);
+        rc != 0) {
         return rc;
     }
     {
@@ -1108,8 +1110,8 @@ int32_t run_host_orchestration(
     if (image_bytes > INT32_MAX) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     runtime->dev.sm_image_bytes = image_bytes;
 
-    // Orchestration determines the required span. Bind checks it against the
-    // configured fixed capacity before committing any device heap or image.
+    // Orchestration determines the required span. Bind enforces the configured
+    // upper-bound cap before committing any device heap or image.
     // The compact shared-memory image is the only per-run tail in the device
     // arena. GraphExecution is initialized later in each outer Graph heap.
     plan.host_sm = host_sm;
@@ -1600,7 +1602,7 @@ extern "C" int bind_callable_to_runtime_impl(
         );
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
-    plan->heap_bytes = heap_capacity;
+    plan->heap_alloc_bytes = simpler::hbg::quantize_graph_heap_growth(plan->heap_bytes, heap_capacity);
 
     plan->diagnostic_outcome = dep_gen_host_graph_take(&plan->diagnostic_graph);
     plan->park(*runtime, *api);

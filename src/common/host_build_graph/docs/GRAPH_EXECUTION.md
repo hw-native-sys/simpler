@@ -538,7 +538,7 @@ Top-level planning on A5 and A2/A3 normally allows 16 million checks and
 64 MiB of estimated host memory. If the aligned raw layout would exceed the
 configured device heap on A2/A3, the top-level planner can spend up to
 512 million checks and 512 MiB of estimated host memory to find a smaller
-layout. The device capacity stays fixed. Bind checks the aligned span again
+layout. The configured heap cap stays fixed. Bind checks the aligned span again
 after planning, including when the planner falls back to the raw layout.
 
 ### First-miss host threading

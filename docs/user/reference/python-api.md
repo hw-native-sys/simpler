@@ -870,11 +870,14 @@ group = orch.submit_next_level_group(chip, args, config, workers=workers)
 
 ### Invocation workspace capacity
 
-On A2/A3 and A5, HBG separates its fixed-capacity GM heap from its growable
-execution arena. [RuntimeEnv](#runtimeenv) sets the heap capacity at worker
-initialization. Preparation allocates the heap on demand under memory
-admission and rejects any graph whose heap requirement exceeds the capacity.
-The first successful allocation fixes the heap address for that context.
+On A2/A3, A5, and A6, HBG separates its demand-grown pooled GM heap from its
+growable execution arena. [RuntimeEnv](#runtimeenv) sets the immutable
+upper-bound heap cap at worker initialization. Preparation grows the pooled
+heap monotonically on demand within that cap under memory admission, reuses
+the high-water backing for smaller or equal graphs, and rejects any graph
+whose heap requirement exceeds the cap before heap and execution-arena
+allocation (earlier run-state or host-tensor staging allocations may still
+occur).
 
 The execution arena can grow when a later graph needs more storage. An empty
 first HBG call does not require a nonempty warmup before submitting a larger
@@ -962,7 +965,7 @@ L2 Workers launched by Direct MPI.
 | Runtime | Task window | Heap | Dependency pool |
 | ------- | ----------- | ---- | --------------- |
 | TMR | `ring_task_window` per ring | `ring_heap` bytes per ring | `ring_dep_pool` per ring |
-| HBG on A2/A3 and A5 | `ring_task_window[0]` | `ring_heap[0]` bytes, default 256 MiB | Ignored |
+| HBG on A2/A3, A5, and A6 | `ring_task_window[0]` | `ring_heap[0]` upper-bound cap in bytes (default 256 MiB; grows on demand) | Ignored |
 | HBG on WSE | `ring_task_window[0]` | Measured from the graph | Ignored |
 
 ## `CallConfig`

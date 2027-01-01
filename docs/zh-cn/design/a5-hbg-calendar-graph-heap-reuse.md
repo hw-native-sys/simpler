@@ -24,6 +24,6 @@ Graph phase 的 shell 在全部 sink 逻辑完成后发布完成。下一 Graph 
 
 令 `O` 为顶层分配，`M_i` 为第 i 个 Graph 的执行存储，`W_i` 为其 `required_heap`。忽略对齐时，原需求为 `O + sum(M_i) + sum(W_i)`，复用后为 `O + sum(M_i) + max(W_i)`。例如，顶层和执行存储合计 30 MiB，三个 Graph 分别需要 48、64、56 MiB 时，需求从 198 MiB 降至 94 MiB。
 
-回归场景连续提交三个 Graph，由中间实例提出最大需求。仿真中旧布局需要 787 KiB，新布局需要 403 KiB；新布局在 402 KiB 时拒绝绑定，在 403 KiB 时正确执行。固定 GM heap 容量沿用 `runtime_env.ring_heap[0]`，需要减少设备保留量时可为新 context 配置更小的容量。 [Graph 执行回归](../../../tests/st/a5/host_build_graph/graph_execution/test_graph_execution.py) · [Host 容量检查](../../../src/a5/runtime/host_build_graph/host/runtime_maker.cpp)
+回归场景连续提交三个 Graph，由中间实例提出最大需求。仿真中旧布局需要 787 KiB，新布局需要 403 KiB；新布局在 402 KiB 时拒绝绑定，在 403 KiB 时正确执行。GM heap 上限沿用 `runtime_env.ring_heap[0]`（默认 256 MiB），实际设备分配按图需求在上限内单调按需增长并复用，超限时在堆与执行区分配前拒绝绑定。 [Graph 执行回归](../../../tests/st/a5/host_build_graph/graph_execution/test_graph_execution.py) · [Host 容量检查](../../../src/a5/runtime/host_build_graph/host/runtime_maker.cpp)
 
 DSpark 8K EP2/TP2 B12 的原始捕获中，每 rank 的 HBG heap 需求为 1,291.42 MiB，Graph 实例数为零。将 40 个 target layer 分别改为 Graph 后，按捕获重建的独立地址布局约为 1,293.09 MiB，复用地址布局约为 368.15 MiB。该估算涵盖 HBG GM heap，精确需求取决于改造后的 boundary、私有输出和 Graph。

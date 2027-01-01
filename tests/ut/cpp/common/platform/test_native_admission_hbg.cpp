@@ -2014,6 +2014,72 @@ TEST_F(NativeAdmissionTest, RetainedCaptureHeapSurvivesEagerPrepareTrimAndFailed
     EXPECT_EQ(runner.heap_allocations(), 1u);
 }
 
+TEST_F(NativeAdmissionTest, RetainedCaptureGrowthReclaimsSupersededHeapOnFinalize) {
+    HbgImageCaptureRunner runner;
+    runner.use_other_entry();
+    ASSERT_EQ(runner.initialize_kernel(), 0);
+    Attempt small_capture(runner, 0, 7091, 16);
+    small_capture.caller_owned = true;
+    small_capture.args.tensor(0).address_space = AddressSpace::DEVICE;
+    small_capture.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(small_capture.prepare(), 0);
+    void *small_heap = prepared_heap_base(small_capture);
+    ASSERT_NE(small_heap, nullptr);
+    const size_t small_cap = runner.heap_capacity();
+    ASSERT_GT(small_cap, 0u);
+    std::memset(small_heap, 0x5a, small_cap);
+    int caller;
+
+    auto cleanup = RAIIScopeGuard([&] {
+        control().recording_active = false;
+        (void)simpler_finalize_run(&runner, small_capture.storage);
+    });
+    control().recording_active = true;
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, small_capture.storage, &caller), 0);
+    control().recording_active = false;
+    ASSERT_EQ(runner.heap_leases(), 1u);
+    ASSERT_EQ(runner.heap_allocations(), 1u);
+
+    // A larger graph grows the shared heap while the retained capture keeps
+    // its superseded generation pinned and untouched.
+    Attempt larger_capture(runner, 0, 7092, 2048);
+    larger_capture.caller_owned = true;
+    larger_capture.args.tensor(0).address_space = AddressSpace::DEVICE;
+    larger_capture.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(larger_capture.prepare(), 0);
+    auto cleanup_larger = RAIIScopeGuard([&] {
+        control().recording_active = false;
+        (void)simpler_finalize_run(&runner, larger_capture.storage);
+    });
+    void *large_heap = prepared_heap_base(larger_capture);
+    ASSERT_NE(large_heap, nullptr);
+    EXPECT_NE(large_heap, small_heap);
+    EXPECT_GT(runner.heap_capacity(), small_cap);
+    EXPECT_EQ(runner.heap_allocations(), 2u);
+    EXPECT_EQ(runner.retired_heaps(), 1u);
+    EXPECT_EQ(runner.heap_leases(), 2u);
+    const std::vector<unsigned char> expected_small(small_cap, 0x5a);
+    EXPECT_EQ(std::memcmp(small_heap, expected_small.data(), expected_small.size()), 0);
+
+    control().recording_active = true;
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, larger_capture.storage, &caller), 0);
+    control().recording_active = false;
+
+    const auto charged_with_both = runner.charged();
+    // Finalizing the superseded capture immediately releases its generation
+    // and returns its workspace bytes.
+    ASSERT_EQ(simpler_finalize_run(&runner, small_capture.storage), 0);
+    cleanup.dismiss();
+    EXPECT_EQ(runner.retired_heaps(), 0u);
+    EXPECT_EQ(runner.heap_leases(), 1u);
+    EXPECT_LT(runner.charged(), charged_with_both);
+
+    ASSERT_EQ(simpler_finalize_run(&runner, larger_capture.storage), 0);
+    cleanup_larger.dismiss();
+    EXPECT_EQ(runner.heap_leases(), 0u);
+    EXPECT_EQ(runner.heap_allocations(), 2u);
+}
+
 TEST_F(NativeAdmissionTest, RetainedRunSharesWritableDeviceStorageWithSameSlotSuccessor) {
     HbgImageCaptureRunner runner;
     ASSERT_EQ(runner.initialize_kernel(), 0);
