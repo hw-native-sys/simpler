@@ -235,6 +235,38 @@ PE's `READY` event. This separates time waiting for the last participant
 from time taken to resume after release. At level 3, the executor detail
 track shows predecessor checks and waits; PE detail tracks show Group waits.
 
+For `DATA_DRIVEN` inputs, L2 adds a **Tensor arrivals** track on the
+receiving Core. A **Tensor ready** marker timestamps the runtime publishing
+a satisfied byte threshold, which can precede producer completion. Each
+**Tensor dependency** arrow ends at the reader's `READY` or `INPUTS_READY`
+event. The interval includes any remaining predecessors and time behind
+earlier calendar rows.
+
+Follow **Tensor contribution** arrows into a marker to identify the
+individual writes. **DMA last write** uses the engine's timestamp just
+before crediting the last chunk. Ticket completion can be later.
+**TSTORE write** marks the issuing PE after the synchronous store succeeds
+and before the byte counter is updated. The issuing Core, PE, Task, Block,
+`output_slot`, byte offset and byte count identify each contribution.
+The arrival sequence, destination Core, counter ID and target identify
+its receiver. Level 1 projections omit these markers and arrows.
+
+In the raw recording, managed DMA submissions carry `output_slot` and
+`output_offset` alongside `task_id` and `block_idx`. The DMA `slot` field
+identifies the physical engine slot. Pair a submission with its completion
+by issuing Core and request ID within one dispatch. Synchronous writes
+use `tstore_records` and have no ticket. Both paths join an output by
+producer Task, Block and argument slot. Private counters and AUTO copies
+have no managed Tensor attribution.
+
+The recording's `tensor_arrivals` entries identify a threshold by receiver
+Core, counter ID and cumulative byte target within one dispatch. Inspect
+`outputs` for the contributing Tasks, Blocks, argument slots and bytes.
+Two 1,024-byte outputs sharing a 2,048-byte threshold produce one marker
+and one arrow per reader. Logical readers include rows that inherit a
+previous check on the same Core. Outputs without readers have no arrows.
+A later round on the same counter has a new target and its own marker.
+
 Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
 The simulator records the monotonic time when it starts the PEs as
 `pe_start_ns` in that file, `calendar.json` and `chip_swimlane_records.json`.

@@ -15,6 +15,7 @@ import pytest
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, RunPreparationRefused
 
+from simpler_setup.tools.wse.swimlane import generate_wse_trace
 from tests.st.wse.host_build_graph.scene_helpers import build_callable, byte_args, capture_config, dma_worker
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
@@ -122,6 +123,23 @@ def _check_rounds(path, mode):
         assert {w["counter_id"] for w in waits} == set(range(count))
         assert {w["target"] for w in waits} == {1024 * r // count}
     assert sum(row["ready_checks"] for row in rows) == 3 * count
+    capture = json.loads((path / "chip_swimlane_records.json").read_text())
+    arrivals = capture["tensor_arrivals"]
+    events = generate_wse_trace(capture)["traceEvents"]
+    writes = [e["args"] for e in events if e["name"] == "DMA last write"]
+    assert len(arrivals) == 3 * count
+    assert len(writes) == 6
+    for arrival in arrivals:
+        key = (arrival["counter_id"], arrival["target"])
+        assert arrival["core_id"] == 0
+        assert {
+            (w["task"], w["block_idx"], w["output_slot"]) for w in writes if w["arrival_seq"] == arrival["seq"]
+        } == {(p["task"], p["block"], p["slot"]) for p in arrival["outputs"]}
+        assert {(r["task"], r["block"]) for r in arrival["readers"]} == {
+            (row["task"], row["block"])
+            for row in rows
+            if any((w["counter_id"], w["target"]) == key for w in row["tensor_waits"])
+        }
 
 
 @pytest.mark.parametrize("capacity", [2180, 2564, 3204, 4100])

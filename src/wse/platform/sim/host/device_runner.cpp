@@ -429,6 +429,8 @@ int DeviceRunner::prepare_execution(
     for (const auto &engine : dma_engines_)
         ports.push_back(engine->port());
     auto binding = layout.binding();
+    if (config.enable_chip_swimlane >= 2 && descriptor->notify_count)
+        binding.output_trace = run->dma_trace.output_port(sram_.core_count());
     binding.defer_leaves = !config.output_prefix[0] && !config.enable_chip_swimlane;
     if (config.output_prefix[0]) {
         run->ready_checks.resize(descriptor->calendar_row_count);

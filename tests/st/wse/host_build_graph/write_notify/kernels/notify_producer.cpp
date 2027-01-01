@@ -21,6 +21,26 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto gate = static_cast<int>(args[3]);
     const auto mode = args[4];
     const auto src = input.buffer.addr + input.start_offset;
+    if (mode == 25) {
+        pto::VecTileM16<uint8_t, 8, 128> tile;
+        pto::global_tensor<uint8_t, pto::RowMajor<8, 128>> source(reinterpret_cast<uint8_t *>(src));
+        pto::TLOAD(tile, source);
+        wse::tstore_with_notify(args, x, tile);
+        wse::tstore_with_notify(args, y, tile);
+        return;
+    }
+    if (mode == 24) {
+        // Both DMA slots remain occupied until the X readers open the engine gate.
+        const auto low = wse::dma_with_notify_async(args, y, src, 512);
+        const auto high = wse::dma_with_notify_async(args, y, src + 512, 512, 512);
+        pto::VecTileM16<uint8_t, 8, 128> tile;
+        pto::global_tensor<uint8_t, pto::RowMajor<8, 128>> source(reinterpret_cast<uint8_t *>(src));
+        pto::TLOAD(tile, source);
+        wse::tstore_with_notify(args, x, tile);
+        wse::dma_wait_source(args, low);
+        wse::dma_wait_source(args, high);
+        return;
+    }
     if (mode == 18 || mode == 19) {
         // The only participant is PE 3. Its logical rank 0 cannot own the ticket.
         const auto &port = wse::dma_port(args);

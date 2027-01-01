@@ -54,7 +54,7 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         rt_submit_wse_task(1, remote, placement);
         return;
     }
-    if (mode >= 9 && mode != 15 && mode != 16) {
+    if (mode >= 9 && mode != 15 && mode != 16 && mode != 24) {
         // Both views have exactly the same reader, including in the
         // failure cases where one writer under- or over-contributes.
         CoreTaskArgs together;

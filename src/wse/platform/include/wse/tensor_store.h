@@ -33,7 +33,9 @@ inline void tstore_with_notify(const int64_t *args, const Tensor &output, Tile &
             reinterpret_cast<Element *>(dst), rows, cols, cols
         );
         detail::tstore_and_publish(target, tile, bytes, [&](uint32_t written) {
-            if (counter) local->store_complete(local->notify_context, view.owner, counter, written);
+            if (!counter) return;
+            detail::trace_output(args, output, dst_offset, written, 0);
+            local->store_complete(local->notify_context, view.owner, counter, written);
         });
     });
 }
