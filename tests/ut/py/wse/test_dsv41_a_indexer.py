@@ -11,6 +11,7 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass
+from threading import RLock
 from types import SimpleNamespace
 from typing import TypedDict
 from unittest.mock import Mock
@@ -217,7 +218,13 @@ def test_hc_strided_prefixes_exclude_each_gap():
 @pytest.mark.parametrize("changed", ("source", "directory"))
 @pytest.mark.parametrize("error", ("retry", "failure"))
 def test_indexer_guards_lifetime_and_replay(changed, error):
-    worker = Mock(_dsv41_pending=None, _dsv41_lost_registration=[])
+    worker = Mock(
+        _dsv41_pending=None,
+        _dsv41_lost_registration=[],
+        _fixed_memory_lock=RLock(),
+        _bound_input_ranges=set(),
+        _fixed_write_leases={},
+    )
     batch = Mock(worker=worker)
     batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:
@@ -271,7 +278,13 @@ def test_indexer_guards_lifetime_and_replay(changed, error):
 
 @pytest.mark.parametrize("failure", ("wait", "submit"))
 def test_unconfirmed_indexer_reclamation_keeps_input(failure):
-    worker = Mock(_dsv41_pending=None, _dsv41_lost_registration=[])
+    worker = Mock(
+        _dsv41_pending=None,
+        _dsv41_lost_registration=[],
+        _fixed_memory_lock=RLock(),
+        _bound_input_ranges=set(),
+        _fixed_write_leases={},
+    )
     batch = Mock(worker=worker)
     batch.wait.side_effect = lambda run, timeout=None: run.wait(timeout=timeout)
     with ExitStack() as cleanup:

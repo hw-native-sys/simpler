@@ -9,13 +9,10 @@
 
 """Compile, prepare and invoke the shared Scan computation."""
 
-from collections import Counter
-from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
-from weakref import WeakSet
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
@@ -26,6 +23,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
 from ..hc_qa.program import allocate_frames, bf16_bytes, device_id, physical_core_id, placement_override
+from ..indexer_k import program as key
 from ..sparse_attn import program as attention
 
 CORES = 120
@@ -300,62 +298,6 @@ class Projection:
     operands: dict
 
 
-class _Replicas:
-    """Only the owning cache and a borrowing SRAM batch retain image data."""
-
-    def __init__(self, worker):
-        self.lock = worker._fixed_memory_lock
-        self.live = WeakSet()
-        self.readers = Counter()
-        self.pending = set()
-        self.outputs = set()
-
-    @classmethod
-    def for_worker(cls, worker):
-        if not hasattr(worker, "_scan_replicas"):
-            worker.__dict__.setdefault("_scan_replicas", cls(worker))
-        return worker._scan_replicas
-
-    def check_writer(self, spans):
-        with self.lock:
-            if any(image.overlaps(spans) for image in self.readers):
-                raise ValueError("cache generation has active readers")
-            if any(image.overlaps(spans) for image in self.pending):
-                raise ValueError("overlapping cache publication")
-            if any(a < end and start < b for a, b in self.outputs for start, end in spans):
-                raise ValueError("cache overlaps prepared Scan output")
-
-    def invalidate_overlaps(self, spans):
-        with self.lock:
-            self.check_writer(spans)
-            self.retire({image for image in self.live if image.overlaps(spans)})
-
-    def retire(self, images):
-        self.live.difference_update(images)
-        for image in images:
-            image.worker._release_fixed_inputs(image)
-
-    def reserve_output(self, batch, window, offset, size):
-        worker = batch.worker
-        with self.lock:
-            for identity, start, length in worker._fixed_input_ranges:
-                if identity == window.identity and offset < start + length and start < offset + size:
-                    raise ValueError("Scan output overlaps reserved SRAM input")
-            span = window.base + offset, window.base + offset + size
-            if any(span[0] < end and start < span[1] for start, end in vars(worker).get("_cache_writes", ())):
-                raise ValueError("Scan output overlaps pending publication")
-            batch.callback(self.release_output, span)
-            self.outputs.add(span)
-
-    def release_output(self, span):
-        with self.lock:
-            self.outputs.discard(span)
-
-    def release(self, images):
-        with self.lock:
-            self.readers -= Counter(images)
-
-
 @dataclass(frozen=True, eq=False)
 class ReplicaImage:
     worker: object
@@ -368,14 +310,7 @@ class ReplicaImage:
 
     @property
     def live(self):
-        return self in self.worker._scan_replicas.live
-
-    def overlaps(self, spans):
-        return any(
-            ep.address.base < end and start < ep.address.base + ep.nbytes
-            for ep in self.endpoints
-            for start, end in spans
-        )
+        return not self.generation.closed
 
     def verify(self, worker, devices, binding, *, words=None, batch=None):
         if self.worker is not worker:
@@ -408,16 +343,6 @@ class PoolUpload:
         self.owner.published = True
 
 
-@contextmanager
-def _stage(worker, data):
-    host = worker.create_buffer(len(data))
-    try:
-        host.host_view()[:] = data
-        yield host
-    finally:
-        worker.release_buffer(host)
-
-
 def _page_table(words):
     table = np.asarray(words)
     if (
@@ -431,25 +356,14 @@ def _page_table(words):
     return table.astype("<u4", copy=True)
 
 
-def _check_allocations(worker, spans, windows):
-    with worker._fixed_memory_lock:
-        for identity, offset, size in worker._bound_input_ranges:
-            if identity in windows:
-                base = windows[identity] + offset
-                if any(base < end and start < base + size for start, end in spans):
-                    raise ValueError("cache overlaps borrowed SRAM input")
-        for allocation, _, _, size in worker._fixed_allocations.values():
-            if any(allocation.base < end and start < allocation.base + size for start, end in spans):
-                raise ValueError("cache overlaps allocated SRAM")
-
-
-def _replicas(worker, arrays, owners, offsets, devices, placement):
+def _replicas(worker, arrays, owners, offsets, devices, placement, *, pool=None):
+    key.require_available(worker)
+    if not owners or len(set(owners)) != len(owners):
+        raise ValueError("cache replicas require distinct owners")
     device = device_id(worker, devices)
     memory = worker.device_memory()
     result = {}
-    spans = []
-    windows = {}
-    generation = object()
+    copies = []
     for name, data in arrays.items():
         data = np.ascontiguousarray(data)
         endpoints = {}
@@ -459,51 +373,26 @@ def _replicas(worker, arrays, owners, offsets, devices, placement):
             window = memory.get_base_addr(coreid=core)
             if child or offset < 0 or offset % 4 or offset + data.nbytes > window.nbytes:
                 raise ValueError("invalid cache replica")
-            windows[window.identity] = window.base
-            start = window.base + offset
-            if any(start < b and a < start + data.nbytes for a, b in spans):
-                raise ValueError("overlap between cache replicas")
-            spans.append((start, start + data.nbytes))
             endpoints[owner] = Endpoint(window + offset, data.nbytes, 0, core, device)
+        payload = data.tobytes()
+        copies.extend((ep.address, payload, None) for ep in endpoints.values())
         result[name] = dict(
             shape=data.shape,
             owner_placement={o: (0, v.core) for o, v in endpoints.items()},
             endpoints=endpoints,
-            image=ReplicaImage(worker, data.tobytes(), tuple(endpoints.values()), generation, data.shape, name, owners),
+            data=payload,
         )
-    registry = _Replicas.for_worker(worker)
-    images = tuple(binding["image"] for binding in result.values())
-    try:
-        with registry.lock:
-            registry.check_writer(spans)
-            if any(image.overlaps(getattr(worker, "_cache_writes", ())) for image in images):
-                raise ValueError("overlapping cache publication")
-            replaced = {image for image in registry.live if image.overlaps(spans)}
-            _check_allocations(worker, spans, windows)
-            for image in images:
-                for ep in image.endpoints:
-                    worker._bind_fixed_input(ep.child, ep.tensor(), (ep.nbytes,), DataType.UINT8, (1,), owner=image)
-            registry.pending.update(images)
-        for image in images:
-            with _stage(worker, image.data) as host:
-                if image is images[0]:
-                    # Readers can acquire the old image during staging. Any copy can modify its destination.
-                    with registry.lock:
-                        if not replaced.isdisjoint(registry.readers):
-                            raise ValueError("cache generation has active readers")
-                        _check_allocations(worker, spans, windows)
-                        registry.retire(replaced)
-                for ep in image.endpoints:
-                    worker.copy_to(ep.address, host)
-        with registry.lock:
-            registry.live.update(images)
-    except BaseException:
-        with registry.lock:
-            registry.retire(images)
-        raise
-    finally:
-        with registry.lock:
-            registry.pending.difference_update(images)
+    generation = key.initialize_cache(worker, copies, batch=None, permit=None, pool=pool)
+    for name, binding in result.items():
+        binding["image"] = ReplicaImage(
+            worker,
+            binding.pop("data"),
+            tuple(binding["endpoints"].values()),
+            generation,
+            binding["shape"],
+            name,
+            owners,
+        )
     return result
 
 
@@ -544,15 +433,22 @@ def bind_main_cache(worker, pool, table, *, owners, offset, page_offset, device_
     ):
         raise ValueError("invalid main cache")
     address = window + offset
-    with attention.pool_write(worker, address, data.nbytes):
-        pages = _replicas(worker, {"pages": table}, tuple(owners), {"pages": page_offset}, device_ids, owner_placement)
-        with _stage(worker, data.tobytes()) as host:
-            worker.copy_to(address, host)
+    target = key.region("main pool", address, data.nbytes)
+    pages = _replicas(
+        worker,
+        {"pages": table},
+        tuple(owners),
+        {"pages": page_offset},
+        device_ids,
+        owner_placement,
+        pool=(target, address, data.tobytes()),
+    )
     return dict(
         pages,
         table=table,
         pool=dict(
             worker=worker,
+            generation=pages["pages"]["image"].generation,
             device_ids=tuple(device_ids),
             shape=data.shape,
             global_offset=offset,
@@ -562,41 +458,60 @@ def bind_main_cache(worker, pool, table, *, owners, offset, page_offset, device_
     )
 
 
-def _cache_images(worker, cache, devices, *, batch=None):
-    if cache is None:
-        return ()
-    names = ("split_k", "split_s", "split_pages")
-    images = tuple(cache[name].get("image") for name in names)
-    if not all(isinstance(image, ReplicaImage) for image in images):
-        raise ValueError("missing index cache generation")
-    registry = _Replicas.for_worker(worker)
-    with registry.lock:
-        for name, image in zip(names, images, strict=True):
-            if image.overlaps(vars(worker).get("_cache_writes", ())):
-                raise ValueError("cache generation has a pending writer")
-            words = cache["split_table"] if name == "split_pages" else None
-            image.verify(worker, devices, cache[name], words=words)
-            if image.name != name or image.generation is not images[0].generation:
-                raise ValueError("mixed index cache generations")
-        if batch is not None:
-            batch.callback(registry.release, images)
-            registry.readers.update(images)
-    return images
+def _cache_images(worker, inputs, devices, *, batch=None):
+    images = []
+    with worker._fixed_memory_lock:
+        cache = inputs.get("index_cache")
+        if cache is not None:
+            for name in ("split_k", "split_s", "split_pages", "combined_k", "combined_pages"):
+                image = cache[name].get("image")
+                if not isinstance(image, ReplicaImage):
+                    raise ValueError("missing index cache generation")
+                words = cache[name.replace("_pages", "_table")] if name.endswith("_pages") else None
+                image.verify(worker, devices, cache[name], words=words)
+                if image.name != name or images and image.generation is not images[0].generation:
+                    raise ValueError("mixed index cache generations")
+                images.append(image)
+        main = inputs.get("main_cache")
+        if main is not None:
+            pages, pool = main["pages"], main["pool"]
+            image = pages["image"]
+            image.verify(worker, devices, pages, words=main["table"])
+            address = worker.device_memory().get_base_addr(memory="global") + pool["global_offset"]
+            if (
+                image.name != "pages"
+                or pool["generation"] is not image.generation
+                or pool["worker"] is not worker
+                or tuple(pool["device_ids"]) != devices
+                or key.region("main pool", address, int(np.prod(pool["shape"]))) != image.generation.regions[0]
+                or pool["home_tensors"] != (address.tensor(pool["shape"], DataType.UINT8),)
+                or len(pool["addresses"]) != 1
+                or pool["addresses"][0].base != address.base
+                or pool["addresses"][0].identity != address.identity
+            ):
+                raise ValueError("mixed main cache generations")
+            images.append(image)
+        for generation in {image.generation for image in images}:
+            generation.require(worker, 0)
+            if batch is not None:
+                generation.retain(worker, batch)
+    return tuple(images)
 
 
 def prepare(worker, inputs, *, mode, device_ids=None, workspace_offset=0, global_offset=0, front=None):
     """Prepare all direct fields before allowing any independent invocation."""
-    _require_worker(worker)
+    key.require_available(worker)
     device_id(worker, device_ids)
     with SramBinding(worker) as batch:
         result = bind_direct(batch, inputs, mode=mode, workspace_offset=workspace_offset, global_offset=global_offset)
         result.task_args.add_scalar(0)
+        result.signature = key.argument_signature(result.task_args)
         return result
 
 
 def prepare_reindex(worker, inputs, *, device_ids=None, workspace_offset=0, global_offset=0):
     """One batch and one entry own both the candidate rescan and K134."""
-    _require_worker(worker)
+    key.require_available(worker)
     device_id(worker, device_ids)
     prior = getattr(worker, "_attention_pool", None)
     if prior and prior.batch._state != "closed":
@@ -628,6 +543,7 @@ def prepare_reindex(worker, inputs, *, device_ids=None, workspace_offset=0, glob
         scan.task_args.add_scalar(1)
         for i in range(other.scalar_count()):
             scan.task_args.add_scalar(other.scalar(i))
+        scan.signature = key.argument_signature(scan.task_args)
     try:
         attention.publish_pool(fa)
     except BaseException:
@@ -638,7 +554,7 @@ def prepare_reindex(worker, inputs, *, device_ids=None, workspace_offset=0, glob
 
 def bind_direct(batch, inputs, *, mode, projection=None, workspace_offset=0, global_offset=0):
     worker = batch.worker
-    _require_worker(worker)
+    key.require_available(worker)
     if not isinstance(mode, RetrievalMode) or workspace_offset < 0 or workspace_offset % 4:
         raise ValueError("invalid Scan mode or workspace offset")
     start, ratio = inputs["start"], inputs["ratio"]
@@ -648,7 +564,7 @@ def bind_direct(batch, inputs, *, mode, projection=None, workspace_offset=0, glo
     mapping = placement_override(inputs.get("core_ids"))
     cache = inputs.get("index_cache")
     # The projected K writeback composition validates and retains its own cache.
-    images = _cache_images(worker, cache, devices, batch=batch) if projection is None else ()
+    images = _cache_images(worker, inputs, devices, batch=batch) if projection is None else ()
     table = np.asarray(cache["split_table"] if cache else inputs["history"][0], "<u4")
     slots = {t: tuple((0, physical_core_id(o, mapping)) for o in group) for t, group in enumerate(LI_GROUPS)}
     if projection is not None:
@@ -724,11 +640,15 @@ def bind_direct(batch, inputs, *, mode, projection=None, workspace_offset=0, glo
 
 
 def launch(worker, handle, binding, config):
-    _require_worker(worker)
+    key.require_available(worker)
     if worker is not binding.batch.worker:
         raise ValueError("SRAM binding belongs to another Worker")
     if binding.projection is None:
-        images = _cache_images(worker, binding.inputs.get("index_cache"), binding.device_ids)
+        if key.argument_signature(binding.task_args) != binding.signature:
+            raise ValueError("prepared Scan arguments changed")
+        if binding.fa is not None:
+            binding.fa.validate()
+        images = _cache_images(worker, binding.inputs, binding.device_ids)
         if images != binding.cache_images:
             raise ValueError("prepared cache generation changed")
     return binding.batch.launch(handle, binding.task_args, config)
@@ -737,7 +657,6 @@ def launch(worker, handle, binding, config):
 def launch_reindex(worker, handle, scan, fa, config):
     if scan.fa is not fa or scan.batch is not fa["batch"]:
         raise ValueError("reindex requires one prepared batch")
-    fa.validate()
     return launch(worker, handle, scan, config)
 
 
@@ -1128,6 +1047,10 @@ def _bind_stripes(scan, table, rows, headers, workspace_offset):
     if len(set(replicas)) != 8:
         raise ValueError("Scan requires eight independent split replicas")
 
+    # Only private Scan fields go here. External caches and fixed outputs
+    # already have an owner, including projected writeback in a larger graph.
+    owned = []
+
     def allocate(core, size, role, data=None, live=None, offset=None, address=None):
         if address is None and offset is None:
             (address,), _ = allocate_frames(batch, (core,), size)
@@ -1135,9 +1058,11 @@ def _bind_stripes(scan, table, rows, headers, workspace_offset):
             base = batch.worker.device_memory().get_base_addr(coreid=core)
             if offset < 0 or offset + size > base.nbytes or offset % 4:
                 raise ValueError("invalid Scan header placement")
-            _Replicas.for_worker(batch.worker).reserve_output(batch, base, offset, size)
+            key.reserve_fixed_output(batch, base, offset, size)
             address = base + offset
         ep = Endpoint(address, size, 0, core, device)
+        if offset is None:
+            owned.append(key.region("Scan field", address, size))
         tag = role
         if role == TensorArgType.OUTPUT_EXISTING:
             batch.output(ep.slice(0, live).tensor(), child=0, core=core, address=address)
@@ -1228,19 +1153,20 @@ def _bind_stripes(scan, table, rows, headers, workspace_offset):
                 all_blocks,
             )
         for i in range(10):
-            key = t, i // 5, i % 5
-            _, core = next(c for c, k in fa.items() if k == key)
+            site = t, i // 5, i % 5
+            _, core = next(c for c, k in fa.items() if k == site)
             words.append(core | (256 if (0, core) not in symbols else 0))
             ep = allocate(
                 core, 2052, TensorArgType.OUTPUT_EXISTING, live=4 * (1 + min(512, visible)), address=locations.get(core)
             )
             if (0, core) not in symbols:
                 allocate(core, 64, TensorArgType.INOUT)
-            heads[key] = ep
+            heads[site] = ep
             if scan.c1 and not i:
                 selected[LI_GROUPS[t][0]] = ep
     for word in words:
         args.add_scalar(word)
+    key.CacheGeneration(batch.worker, owned).reserve(batch)
     scan.outputs.update(selection_fa=heads, selected_positions=selected)
     if full:
         scan.outputs["cand_pool"] = all_blocks
@@ -1308,10 +1234,3 @@ def scratch_writes(frame):
     yield slots, 4
     yield hist, 512 * 4
     yield hist + 512 * 4, 4
-
-
-def _require_worker(worker):
-    if getattr(worker, "_dsv41_pending", None) is not None:
-        raise RuntimeError("unconfirmed DSv4.1 device reclamation requires Worker teardown")
-    if getattr(worker, "_dsv41_lost_registration", None):
-        raise RuntimeError("unconfirmed DSv4.1 registration requires Worker teardown")

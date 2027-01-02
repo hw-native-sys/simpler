@@ -126,7 +126,12 @@ def prepare(worker, inputs, *, built, device_ids=None, global_offset=160 << 20):
         plans = plan_fields(values, placement, query, kv, pack)
         count = 2315 if opts["index_start"] == 8 else 2699
         args, layout = c1.bind_layer(batch, stages, plans, pool, writer=False, count=count)
-        c1.upload_pool(batch, home, incoming["pool"])
+        owner = c1.reserve_pool(batch, home, incoming["pool"].nbytes)
+    try:
+        c1.upload_pool(batch, home, incoming["pool"], owner=owner)
+    except BaseException:
+        batch.close()
+        raise
     binding = c1.Binding(worker, batch, args, stages, layout, built)
     binding.resident_inputs = incoming
     binding.next_global_offset = global_offset + incoming["pool"].nbytes

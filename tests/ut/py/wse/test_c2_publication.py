@@ -10,7 +10,7 @@
 """Exercise C2 publication and K admission with direct WSE Run completion."""
 
 from contextlib import ExitStack, nullcontext
-from threading import Condition
+from threading import Condition, RLock
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock
@@ -35,6 +35,10 @@ LABELS = (1, 0, 34, 3, 4, 5, 6, 7)
 class Boundary:
     def __init__(self):
         self.level = 2
+        self._fixed_memory_lock = RLock()
+        self._bound_input_ranges = set()
+        self._fixed_write_leases = {}
+        self._release_fixed_inputs = Mock()
         self._hierarchical_start_cv = Condition()
         self._ordered_cleanup_error = None
         self._accepted_run_handles = set()
@@ -245,6 +249,7 @@ def _reader(worker, generation):
     )
 
     plan.root = plan.arguments
+    plan.root_signature = k.argument_signature(plan.root)
     return plan, k.Registration(plan, worker.entry)
 
 
@@ -403,3 +408,27 @@ def test_c2_preserves_original_error_on_unconfirmed_reclamation(on_submit):
     assert all(image.pending for image, _ in producer._active)
     with pytest.raises(RuntimeError, match="teardown"), _binding(worker):
         pytest.fail("unconfirmed Worker admitted another binding")
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_batch_wait_retires_unobserved_outputs(replace):
+    worker = Boundary()
+    producer = _producer(worker)
+    run = producer.launch(worker.entry)
+    producer.batch.wait(run)
+    assert producer._output_run is not None
+    outputs = producer._output_run[1]
+    if replace:
+        with _binding(worker) as replacement:
+            pass
+        replacement.close()
+    else:
+        producer.batch.close()
+    for image in outputs.values():
+        assert image.closed
+        for field in image.regions:
+            k.check_retained_write(worker, field.starts[0], field.size)
+    with pytest.raises(ValueError, match="generation|completion"):
+        producer.resident_outputs(run)
+    _, current = _issued(_producer(worker))
+    validate_latent_k64(worker, current, 120, DEVICES)

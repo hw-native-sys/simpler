@@ -210,7 +210,6 @@ def test_graph_wait_retirement(tmp_path, fail):
         patch.object(program, "SramBinding", return_value=batch),
         patch.object(program, "_prepare"),
         patch.object(program, "build"),
-        patch.object(program.c2_full, "preflight"),
     ):
         context = deploy(worker, (), device_ids=(0,), build_dir=tmp_path, capture_hidden=True)
         if fail:
@@ -230,10 +229,14 @@ def test_graph_rejects_overlapping_pools_before_upload(tmp_path):
     worker = Mock(level=2, _config={})
     model = program.Backbone(worker, None, tmp_path, False)
     model.caches = {
-        n: SimpleNamespace(address=SimpleNamespace(base=base), nbytes=81920)
-        for n, base in ((2, 0), (8, 81920), (14, 163840), (20, 163840 + 128))
+        n: SimpleNamespace(address=SimpleNamespace(base=base, nbytes=81920), nbytes=81920)
+        for n, base in ((2, 0), (8, 81920), (14, 163840), (20, 245760))
     }
+    model.pool_generation = program.key.CacheGeneration(worker, program._pool_regions(model))
+    model.caches[20].address.base = 163840 + 128
     with pytest.raises(ValueError, match="overlap"):
+        program.key.CacheGeneration(worker, program._pool_regions(model))
+    with pytest.raises(ValueError, match="changed compressed pool"):
         program._publish_pools(model)
     worker.copy_to.assert_not_called()
 

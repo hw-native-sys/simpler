@@ -21,6 +21,7 @@ from simpler.wse import SramBinding
 from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...operators.ffn import program as ffn
+from ...operators.indexer_k import program as key
 from ...operators.mla_prolog import program as mla
 from ...operators.sparse_attn import program as attention
 from ..l0_swa.program import checked_children
@@ -205,8 +206,8 @@ def submit_reuse(binding, tasks, handle):
     if tasks is not binding.tasks or handle is not binding.handle or full.arguments(tasks[0]) != binding.snapshot:
         raise ValueError("C2 Reuse requires the sealed inputs and registration")
     if binding.upload is not None:
-        home, payload = binding.upload
-        full.upload(binding.worker, home, payload)
+        home, payload, generation = binding.upload
+        full.upload(binding.worker, home, payload, owner=generation)
         binding.upload = None
     run = binding.batch.launch(handle, tasks[0], binding.config)
     binding.wait(run)
@@ -368,7 +369,9 @@ def _independent_pool(binding, incoming):
     if offset < 0 or offset + pool.nbytes > window.nbytes:
         raise ValueError("invalid C2 Reuse pool interval")
     home = window + offset
-    binding.upload = (home, pool.tobytes())
+    target = key.region("C2 Reuse pool", home, pool.nbytes)
+    generation = key.CacheGeneration(binding.worker, (target,)).reserve(binding.batch)
+    binding.upload = (home, pool.tobytes(), generation)
     binding.next_global_offset = offset + pool.nbytes
     return home.tensor(pool.shape, DataType.UINT8)
 

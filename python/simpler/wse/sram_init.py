@@ -44,6 +44,17 @@ def _owner(worker: Worker) -> SramBinding | None:
     return binding
 
 
+def _require_confirmed_owner(worker: Worker, *, writes=()) -> None:
+    """An independent upload cannot replace a prepared or replayable SRAM operand."""
+    with _lock:
+        batch = _owner(worker)
+        if batch is None or not writes:
+            return
+        for view, role in batch._roles.items():
+            if role is not None and any(start < view.base + view.span and view.base < end for start, end in writes):
+                raise ValueError("upload overlaps a retained SRAM operand")
+
+
 class SramBinding:
     """Plan under exclusive ownership. Successful context exit finishes H2D."""
 
@@ -113,7 +124,8 @@ class SramBinding:
         if address is None:
             raise ValueError("a neutral SRAM view requires the original writable address")
         view = resolve(self.worker, tensor, child, core, address)
-        self._roles[view] = None
+        with _lock:
+            self._roles[view] = None
         return view
 
     def input(
@@ -179,13 +191,19 @@ class SramBinding:
         if data is not None:
             if not view.contiguous:
                 raise ValueError("SRAM initialization requires a contiguous target")
-            if type(data) is int and data == 0:
-                self._init_writes[view] = None
-            elif isinstance(data, bytes) and len(data) == view.nbytes:
-                self._init_writes[view] = data
-            else:
+            if not ((type(data) is int and data == 0) or (isinstance(data, bytes) and len(data) == view.nbytes)):
                 raise ValueError("expected integer 0 or packed bytes matching the SRAM view length")
-        self._roles[view] = role
+        # Independent uploads inspect roles under the same lock order.
+        # A batch may initialize its own already reserved destinations.
+        with self.worker._fixed_memory_lock, _lock:
+            for owner, ranges in self.worker._fixed_write_leases.items():
+                if owner is self or getattr(owner, "batch", None) is self:
+                    continue
+                if any(start < view.base + view.span and view.base < end for start, end in ranges):
+                    raise ValueError("SRAM operand overlaps a pending write")
+            if data is not None:
+                self._init_writes[view] = data if isinstance(data, bytes) else None
+            self._roles[view] = role
         return view
 
     def indirect_input(self, view: SramOperand) -> None:
@@ -199,11 +217,25 @@ class SramBinding:
 
     def _initialize(self) -> None:
         self._validate()
-        if self._roles:
-            validate_writes(self.worker, self._roles, self._init_writes)
-        if not self._init_writes:
+        if not self._roles:
             return
+        # A live allocation alone does not exclude a late bind through its root.
+        with self.worker._fixed_memory_lock:
+            validate_writes(self.worker, self._roles, self._init_writes)
+            if not self._init_writes:
+                return
+            # The binding itself may already own outputs until close.
+            copy_inputs = self._copy_inputs
+            self.worker._fixed_write_leases[copy_inputs] = tuple(
+                (view.base, view.base + view.nbytes) for view in self._init_writes
+            )
+        try:
+            copy_inputs()
+        finally:
+            with self.worker._fixed_memory_lock:
+                self.worker._fixed_write_leases.pop(copy_inputs, None)
 
+    def _copy_inputs(self) -> None:
         # Each synchronous copy finishes reading the staging buffer before its next use.
         host = self.worker.create_buffer(max(view.nbytes for view in self._init_writes))
         try:
@@ -287,7 +319,11 @@ class SramBinding:
             ):
                 self._quarantine()
             elif self._state != "quarantined":
-                self._release()
+                # Callers need the submit outcome even if a release callback also fails.
+                try:
+                    self._release()
+                except BaseException as cleanup:
+                    raise error from cleanup
             raise
 
     def wait(self, run: RunHandle, timeout: float | None = None) -> None:

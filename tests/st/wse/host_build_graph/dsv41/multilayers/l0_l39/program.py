@@ -39,6 +39,7 @@ from ...operators.dspark_target_hidden import program as hidden
 from ...operators.engram import program as engram
 from ...operators.ffn import program as ffn
 from ...operators.hc_ffn import program as hc_ffn
+from ...operators.indexer_k import program as key
 from ...operators.indexer_qw import program as index
 from ...operators.mla_prolog import program as mla
 from ...operators.retrieval import program as scan
@@ -385,6 +386,7 @@ def _prepare(batch, model, samples, boundary):
                 raise MemoryError("compressed pool exceeds GM")
             model.caches[n] = Endpoint(address, pool.nbytes, 0, 0, model.device)
             model.pool_data[n] = pool
+            model.pool_updates.extend(key.compressor_rows(address, len(pool), table, sample.options))
             tables[n] = table
             if n == 20:
                 basis = index.index_cache_basis(sample.options)
@@ -413,7 +415,7 @@ def _prepare(batch, model, samples, boundary):
                 name += ".long"
             for core, value in rows.items():
                 fields[name][core][n] = value
-    c2_full.preflight(model.worker, ((ep.address, ep.nbytes) for ep in model.caches.values()))
+    model.pool_generation = key.CacheGeneration(model.worker, _pool_regions(model)).reserve(batch)
     model.columns = _columns(model, fields, plans)
     del fields, plans
     _allocate(batch, model)
@@ -474,15 +476,18 @@ def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundar
     config = CallConfig()
     if dispatch_dir is not None:
         config.output_prefix = str(dispatch_dir)
-    c2_full.preflight(worker, ())
+    key.require_available(worker)
     with SramBinding(worker) as batch:
         _prepare(batch, model, samples, boundary)
         program = build(model)
         model.handle = worker.register(program)
         batch.callback(model.retire)
     failed = True
+    owner = model.pool_generation
     try:
         _publish_pools(model)
+        if owner is not None:
+            owner.begin(worker, 0, model.pool_updates)
         run = batch.launch(model.handle, model.args, config)
         try:
             batch.wait(run, timeout=1200)
@@ -492,6 +497,8 @@ def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundar
             batch.wait(run, timeout=1200)
         if not run.finalized:
             raise RuntimeError("backbone wait did not finalize its Run")
+        if owner is not None:
+            owner.complete(worker, revision=0)
         model.run = run
         yield model
         failed = False
@@ -505,6 +512,10 @@ def deploy(worker, samples, *, device_ids, build_dir, dispatch_dir=None, boundar
                 worker._dsv41_pending = (batch, model.handle)
             if not failed:
                 raise
+        else:
+            # A safe close also confirms a refused launch or terminal failure.
+            if owner is not None and owner.pending:
+                owner.complete(worker, revision=0, error=True)
         if not failed and model.retirement_error is not None:
             raise model.retirement_error
 
@@ -532,6 +543,8 @@ class Backbone:
         self.engram = set()
         self.caches = {}
         self.pool_data = {}
+        self.pool_generation = None
+        self.pool_updates = []
         self.scans = set()
         self.rows = {}
         self.budgets = []
@@ -599,18 +612,24 @@ def _read(worker, ep):
         worker.release_buffer(host)
 
 
+def _pool_regions(model):
+    return tuple(key.region(f"L{n} compressed cache", ep.address, ep.nbytes) for n, ep in model.caches.items())
+
+
 def _publish_pools(model):
-    spans = sorted((ep.address.base, ep.address.base + ep.nbytes) for ep in model.caches.values())
-    if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
-        raise ValueError("compressed cache generations overlap")
-    worker = model.worker
-    for n, ep in model.caches.items():
-        host = worker.create_buffer(ep.nbytes)
-        try:
-            host.host_view()[: ep.nbytes] = model.pool_data.pop(n).tobytes()
-            worker.copy_to(ep.address, host, nbytes=ep.nbytes)
-        finally:
-            worker.release_buffer(host)
+    owner = model.pool_generation
+    if owner is None and not model.caches:
+        return
+    targets = _pool_regions(model)
+    if owner is None or targets != owner.regions or model.caches.keys() != model.pool_data.keys():
+        raise ValueError("changed compressed pool destinations")
+    transfers = [(n, ep.address, model.pool_data[n]) for n, ep in model.caches.items()]
+    if any(data.nbytes != target.size for (_, _, data), target in zip(transfers, targets, strict=True)):
+        raise ValueError("invalid compressed pool extent")
+    with key.cache_uploads(model.worker, targets, owner=owner) as copy:
+        for n, address, data in transfers:
+            copy(address, data.tobytes())
+            del model.pool_data[n]
 
 
 def _geometry(col):

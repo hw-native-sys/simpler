@@ -278,7 +278,7 @@ def _prepared_chain(worker, batch):
     rows(20, "Cache.split_pages", range(8), 32)
     binding = chain.full.Binding(worker, batch, model.args, {}, model.budgets, (b"", []))
     binding.model = model
-    chain.bind_history(binding, upload=Mock())
+    chain.bind_history(binding, upload=Mock(), pool=Mock(), updates=(object(),))
     return binding
 
 
@@ -372,6 +372,8 @@ def test_shared_fence(monkeypatch, failure, confirmed, submitted):
         before_l2_launch(set(), {})
         upload.assert_called_once_with()
         assert publication.phase == "writing"
+        publication.pool.begin.assert_called_once_with(worker, 0, publication.updates)
+        publication.pool.complete.assert_not_called()
         if failure == "submit":
             raise RunPreparationRefused("submit")
         if failure == "lost acknowledgement":
@@ -402,6 +404,10 @@ def test_shared_fence(monkeypatch, failure, confirmed, submitted):
         assert binding.completion is None
         assert all(layer.completion is None for layer in binding.layers.values())
         finish.assert_called_once_with(run if submitted else None, caught.value, confirmed=confirmed)
+        if confirmed:
+            publication.pool.complete.assert_called_once_with(worker, revision=0, error=caught.value)
+        else:
+            publication.pool.complete.assert_not_called()
         with pytest.raises(ValueError, match="closed C1 history"):
             chain.verify_history(binding)
         if not confirmed:
@@ -421,6 +427,7 @@ def test_shared_fence(monkeypatch, failure, confirmed, submitted):
     else:
         chain.full.execute(binding, config)
         finish.assert_called_once_with(run)
+        publication.pool.complete.assert_called_once_with(worker, revision=0, error=None)
         assert publication.phase == "complete"
         assert binding.completion is run
         chain.verify_history(binding)

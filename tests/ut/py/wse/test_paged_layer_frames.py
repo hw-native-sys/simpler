@@ -9,7 +9,9 @@
 
 """Retained operator writes and the only valid C1 terminal aliases."""
 
+from threading import RLock
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -28,7 +30,9 @@ from tests.st.wse.host_build_graph.dsv41.operators.indexer_k.program import Cach
 
 
 def test_internal_frame_ownership():
-    worker = SimpleNamespace()
+    worker = SimpleNamespace(
+        _fixed_memory_lock=RLock(), _bound_input_ranges=set(), _fixed_write_leases={}, _release_fixed_inputs=Mock()
+    )
     region = Region("owned", (4096,), 512)
     hold = CacheGeneration(worker, [region])
     writes = (Region("result", (4192,), 416),)
