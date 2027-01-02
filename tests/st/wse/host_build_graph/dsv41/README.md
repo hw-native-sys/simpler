@@ -228,6 +228,53 @@ receiver uses the actual Core, byte range and allocation generation.
 Check overlapping homes before the first upload and protect them through
 the last reader. A partially written cache needs reconstruction before reuse.
 
+### Cache lifetime on the Host
+
+A page table selects physical rows. If another upload changes a row after
+selection but before K134 reads it, all graph dependencies can hold and
+the answer can still be wrong. Safe reuse requires two facts. Every user
+of the old bytes has finished, and the next reader can identify a complete
+publication. A graph orders its own tasks. The Host owns storage shared
+across preparations, replays and independent operators on the same Worker.
+
+| Failure | Rule and enforcement |
+| ------- | -------------------- |
+| Early GM reuse | [L24 and L25](layers/l20_c1_full/program.py) reserve the actual pool during preparation. The binding holds it through the last use, including possible replay. Safe close or replacement retires it. |
+| Aliases through a fixed window | [Worker](../../../../../python/simpler/worker.py) and the [K Host](operators/indexer_k/program.py) check overlapping byte ranges under the fixed-memory lock. A prior root input blocks publication. A prior write reservation blocks a new root binding and local allocation skips those bytes. |
+| A later destination conflicts | C1, C2 and [Backbone](multilayers/l0_l39/program.py) reserve planned destinations before initialization. Backbone checks layer order, addresses, sizes and payloads again before the first GM copy. The graph has one completion, so all pools remain held together. |
+| Old or mixed handles | K and [Retrieval](operators/retrieval/program.py) publish a pool and its pages together. The five index fields form a separate generation. Readers retain their generation. [Attention](operators/sparse_attn/program.py) holds its pool and SRAM page tables together and checks the complete task arguments at submission. |
+| Partial writes | Reject conflicts before copying. A failed first staging leaves the old image intact. Invalidate intersecting images before each copy because even an error may follow a write. Rebuild affected images before reuse. |
+| Uncertain completion | A timeout permits another wait on the same Run. Only confirmed reclamation permits retirement. Direct uploads also check the SRAM binding owner. Lost ownership, unconfirmed cleanup or failed unregistration blocks further publication until Worker teardown. |
+
+For a 128-row pool with 320 bytes per row, byte 40,959 belongs to the pool.
+Byte 40,960 is adjacent. `cache_uploads` reserves the group before staging
+and releases it on exit. Copies and waits run outside the lock. Direct
+SRAM replicas keep a temporary input lease in the parent window, even
+for suballocations. Deferred initialization must wait for that lease to
+retire. [SramBinding](../../../../../python/simpler/wse/sram_init.py)
+reserves all initialization ranges before staging and releases them on
+success or failure. A late root alias cannot slip in between validation
+and the final copy. A batch reserves its GM targets before the first SRAM
+copy. After a successful GM upload, it releases those write ranges while
+keeping the generation for its readers. SRAM targets and fixed Scan outputs
+use the same write reservations until batch retirement. Each index image
+records its role so exchanging split and combined maps fails validation
+even when the two maps belong to the same generation.
+
+A successful direct publication replaces an idle image. Active readers
+prevent replacement. An in-place update checks its owner and row mapping,
+then advances its revision after the matching Run completes. The
+[three-layer chain](multilayers/l20_l24_l25/program.py) and Backbone
+use the same page mapping as the single layer. After the Host upload,
+each C1 compressor writes eight rows and each C2 compressor writes four.
+A competing input bound before submission blocks that update. Until
+completion, the writer excludes new bindings on those rows only.
+The batch still holds the pool for readback. Raw Worker copies carry no
+model generation. See the [lifetime tests](../../../../ut/py/wse/test_dsv41_cache_writes.py)
+and [Scan replay tests](cases/extra_tests/retrieval/test_retrieval_extra.py).
+
+### Composed consumers
+
 The [C2 pair](multilayers/l2_l3/program.py) prepares both layers together.
 Wait for L2 and verify its eight roots, 80 local headers, pool and page
 generation before launching L3. Keep all borrowed results until L3

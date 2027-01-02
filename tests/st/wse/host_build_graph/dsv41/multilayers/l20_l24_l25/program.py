@@ -28,6 +28,7 @@ from ...layers.l20_c1_full import program as full
 from ...layers.l24_c1_reindex import program as reindex
 from ...layers.l25_c1_reuse import program as reuse
 from ...operators.ffn import program as ffn
+from ...operators.indexer_k import program as cache_ops
 from ...operators.indexer_qw import program as index
 from ...operators.wo_projection import program as projection
 from .. import VARIANTS, ProgramKernels, require_variants, stage_column, write_variants
@@ -455,8 +456,10 @@ def _resident(binding: full.Binding) -> dict[str, ResidentActivation]:
 class Publication:
     """One submission owns the pool, split cache, candidate generation and both FA selections."""
 
-    def __init__(self, binding, upload):
+    def __init__(self, binding, upload, pool, updates):
         self.binding = binding
+        self.pool = pool
+        self.updates = updates
         self.upload = upload
         self.phase = "planned"
         self.run = None
@@ -473,6 +476,7 @@ class Publication:
         if self.phase != "ready":
             raise ValueError("C1 history is not ready")
         verify_history(self.binding)
+        self.pool.begin(self.binding.worker, 0, self.updates)
         self.phase = "writing"
 
     def submitted(self, run):
@@ -487,11 +491,12 @@ class Publication:
             return
         if self.phase not in ("writing", "submitted") or self.run is not run:
             raise ValueError("C1 completion differs from its writer")
-        self.phase = "aborted"
-        if error is not None:
-            return
-        if run is None or not run.finalized:
+        if error is None and (run is None or not run.finalized):
             raise ValueError("C1 publication requires a completed Run")
+        self.pool.complete(self.binding.worker, revision=0, error=error)
+        if error is not None:
+            self.phase = "aborted"
+            return
         self.phase = "complete"
         for layer in self.binding.layers.values():
             layer.completion = run
@@ -502,7 +507,7 @@ class Publication:
             self.phase = "closed"
 
 
-def bind_history(binding, upload):
+def bind_history(binding, upload, pool, updates):
     """Attach resident consumers to the same allocations used by the C++ entry."""
     model = binding.model
     rows = model.rows
@@ -538,7 +543,7 @@ def bind_history(binding, upload):
             headers = previous.headers
         layer.stages["scan"] = dict(headers=headers, roots={"C1.fa": headers})
         previous = layer
-    binding.publication = owner = Publication(binding, upload)
+    binding.publication = owner = Publication(binding, upload, pool, updates)
     binding.batch.callback(owner.close)
     binding.stages["cache"] = dict(
         publish=owner.publish,
@@ -655,7 +660,9 @@ def deploy(
         binary = compile_chain(Path(build_dir), model, kernels)
         binding = full.Binding(worker, batch, model.args, {}, model.budgets, binary)
         binding.model = model
-        bind_history(binding, lambda: full.upload_pool(batch, home, pool))
+        owner = full.reserve_pool(batch, home, pool.nbytes)
+        updates = cache_ops.compressor_rows(home, len(pool), source["attention"]["table"], options)
+        bind_history(binding, lambda: full.upload_pool(batch, home, pool, owner=owner), owner, updates)
     full.execute(binding, config)
     try:
         verify_history(binding)

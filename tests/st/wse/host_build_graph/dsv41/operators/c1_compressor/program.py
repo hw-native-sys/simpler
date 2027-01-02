@@ -47,6 +47,7 @@ from ..indexer_k.program import (
     region,
     require_available,
     require_disjoint,
+    reserve_fixed_output,
     resident_compression_bytes,
 )
 
@@ -474,7 +475,7 @@ def prepare_in_graph(
         devices,
         sites,
         [f.size for f in layouts],
-        batch if arena_offset is None else None,
+        batch,
         arena_offset,
         bindings,
     )
@@ -603,7 +604,7 @@ def _frames(worker, memories, devices, sites, sizes, batch, offset, activations)
             raise ValueError("compressor physical Device differs from the selected Device")
         memory.get_base_addr(coreid=0)
     cores = tuple(site[1] for site in sites)
-    if batch is not None:
+    if offset is None:
         allocated, _ = allocate_frames(batch, cores, sizes)
     else:
         if type(offset) is not int or offset < 0 or offset % 64:
@@ -619,7 +620,9 @@ def _frames(worker, memories, devices, sites, sizes, batch, offset, activations)
         live=[(f"batch_{b}.hidden_{r}", e) for b, act in enumerate(activations) for r, (e, _) in enumerate(act)],
         writes=[(f"arena_{r}", e) for r, e in enumerate(frames)],
     )
-    require_disjoint(region("compressor arena", e.address, e.nbytes) for e in frames)
+    if offset is not None:
+        for frame in frames:
+            reserve_fixed_output(batch, memories[0].get_base_addr(coreid=frame.core), offset, frame.nbytes)
     return tuple(frames)
 
 

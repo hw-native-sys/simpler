@@ -13885,6 +13885,8 @@ class Worker:
         self._fixed_memory_lock = threading.RLock()
         self._bound_input_ranges: set[tuple[CanonicalIdentity, int, int]] = set()
         self._fixed_input_leases = weakref.WeakKeyDictionary()
+        # Fixed writers reserve absolute byte ranges across staging and device copies.
+        self._fixed_write_leases = weakref.WeakKeyDictionary()
         self._fixed_allocations: dict[CanonicalIdentity, tuple[Buffer, CanonicalIdentity, int, int]] = {}
         # First-fit only needs reservations from the same physical window.
         # Its aliases share one identity, even across L3 device mappings.
@@ -14784,6 +14786,7 @@ class Worker:
             self._run_local_allocations.clear()
             self._bound_input_ranges.clear()
             self._fixed_input_leases.clear()
+            self._fixed_write_leases.clear()
             self._gm_source_references.clear()
             self._child_alloc.clear()
             self._source_attachments.clear()
@@ -14932,13 +14935,18 @@ class Worker:
             with self._child_prov_lock:
                 self._child_prov_check_dispatch_locked(args, worker_id, api="bind_input")
             identity = tensor.buffer.identity
-            if identity in self._fixed_allocations:
-                return tensor
+            offset = int(tensor.byte_offset)
+            allocation = self._fixed_allocations.get(identity)
+            if allocation is not None:
+                if owner is None:
+                    return tensor
+                # A temporary lease must protect the same bytes through root aliases.
+                _, identity, begin, _ = allocation
+                offset += begin
             if not any(window.identity == identity for window in self._fixed_windows.values()):
                 raise ValueError("input is not an application SRAM/GM allocation in this session")
             width = int(get_element_size(dtype))
             extent = width * (1 + sum((size - 1) * stride for size, stride in zip(shape, strides)))
-            offset = int(tensor.byte_offset)
             with self._child_prov_lock:
                 window = self._child_alloc.get(identity)
                 if window is None:
@@ -14946,6 +14954,13 @@ class Worker:
                 if offset > window.nbytes or extent > window.nbytes - offset:
                     raise ValueError("input Tensor exceeds its live application allocation")
             self._check_local_window_access(identity, offset, extent)
+            start = window.base + offset
+            if any(
+                start < end and begin < start + extent
+                for spans in self._fixed_write_leases.values()
+                for begin, end in spans
+            ):
+                raise ValueError("fixed input overlaps a pending write")
             ranges = self._bound_input_ranges if owner is None else self._fixed_input_leases.setdefault(owner, set())
             ranges.add((identity, offset, extent))
         return tensor
@@ -15008,10 +15023,18 @@ class Worker:
                     ):
                         raise RuntimeError(f"Core {plan.core}: local allocation overlaps an in-flight L2 run")
 
-    def _fixed_intervals(self, window: FixedMemoryAddress, *, owner: _RunLocalMemory | None = None):
-        """Return occupied [begin, end) pairs while holding _fixed_memory_lock."""
+    def _fixed_intervals(
+        self,
+        window: FixedMemoryAddress,
+        *,
+        owner: _RunLocalMemory | None = None,
+        exclude: CanonicalIdentity | None = None,
+    ):
+        """Return occupied ranges except the caller's allocation. Keep all independent leases."""
         intervals = []
         for identity in tuple(self._fixed_by_window.get(window.identity, ())):
+            if exclude is not None and identity == exclude:
+                continue
             allocation = self._fixed_allocations.get(identity)
             if allocation is None:
                 # An interrupted release can leave a revoked identity in the index.
@@ -15021,6 +15044,12 @@ class Worker:
             intervals.append((offset, offset + size))
         intervals.extend(
             (offset, offset + size) for origin, offset, size in self._fixed_input_ranges if origin == window.identity
+        )
+        intervals.extend(
+            (begin - window.base, end - window.base)
+            for spans in self._fixed_write_leases.values()
+            for begin, end in spans
+            if begin < window.base + window.nbytes and window.base < end
         )
         if owner is not None:
             intervals.extend(owner.external_ranges.get(window.identity, ()))

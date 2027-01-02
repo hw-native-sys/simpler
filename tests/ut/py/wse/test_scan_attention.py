@@ -180,7 +180,11 @@ def test_window_repeated_slots_and_holes():
 
 
 class Owner:
-    pass
+    def __init__(self):
+        self._fixed_memory_lock = RLock()
+        self._bound_input_ranges = set()
+        self._fixed_write_leases = {}
+        self._release_fixed_inputs = Mock()
 
 
 @dataclass(frozen=True)
@@ -201,7 +205,7 @@ def test_cache_generation_and_page_bytes():
     ep = Replica(0, 7, 2, 8, SimpleNamespace(identity="g1", base=1024))
     table = np.array([1, 0], "<u4")
     generation = CacheGeneration(worker, [Region("pages", (1024,), 8)])
-    image = ReplicaImage(worker, devices, ((0, ep),), (2,), "u32", table.tobytes(), None, generation)
+    image = ReplicaImage(worker, devices, ((0, ep),), (2,), "u32", table.tobytes(), None, generation, "pages")
     binding = dict(
         shape=(2,),
         dtype="u32",
@@ -361,7 +365,7 @@ def _updates(monkeypatch, batch):
     copy = Mock()
     monkeypatch.setattr(key, "upload", copy)
     owner.publish()
-    copy.assert_called_once_with(worker, address, bytes(320), producer=None)
+    copy.assert_called_once_with(worker, address, bytes(320), producer=None, owner=owner.images[0])
     return owner
 
 
@@ -473,7 +477,7 @@ def test_outer_upload_group_checks_the_final_byte_before_issuing_any_copy(monkey
     copy = Mock()
     monkeypatch.setattr(key, "upload", copy)
     with pytest.raises(ValueError, match="overlaps"):
-        key._initialize(
+        key.initialize_cache(
             worker,
             [(local, bytes(1024), None), (remote, b"x", None)],
             batch=None,
@@ -504,17 +508,19 @@ def test_partial_copy_discards_only_the_possibly_touched_prefix(monkeypatch, fai
     worker._fixed_memory_lock = RLock()
     worker._fixed_allocations = {}
     worker._bound_input_ranges = set()
+    worker._fixed_write_leases = {}
     worker._bind_fixed_input = Mock()
     worker._release_fixed_inputs = Mock()
 
-    def copy(owner, address, data):
+    def copy(worker, address, data, *, owner):
+        assert owner is None
         seen.append(address.base)
         if len(seen) == failure + 1:
             raise OSError("copy failed")
 
     monkeypatch.setattr(key, "_copy", copy)
     with pytest.raises(OSError, match="copy failed"):
-        key._initialize(worker, copies, batch=None, permit=None)
+        key.initialize_cache(worker, copies, batch=None, permit=None)
     assert seen == [address.base for address in addresses[: failure + 1]]
 
 

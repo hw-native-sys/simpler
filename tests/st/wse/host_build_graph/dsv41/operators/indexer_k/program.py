@@ -14,6 +14,7 @@ import struct
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from weakref import WeakSet
 
 import numpy as np
 from simpler.task_interface import ArgDirection as D
@@ -21,6 +22,7 @@ from simpler.task_interface import (
     ChipCallable,
     CoreCallable,
     DataType,
+    RunPreparationRefused,
     TaskArgs,
     TaskHandle,
     TensorArgType,
@@ -29,6 +31,7 @@ from simpler.task_interface import (
 from simpler.task_interface import DataType as T
 from simpler.worker import RunHandle, RunReclamationUnconfirmed
 from simpler.wse import SramBinding, SramOperand
+from simpler.wse.sram_init import _require_confirmed_owner
 
 from simpler_setup.kernel_compiler import KernelCompiler
 
@@ -53,6 +56,7 @@ def require_available(worker):
         raise RuntimeError("unconfirmed cache reclamation requires Worker teardown")
     if getattr(worker, "_dsv41_lost_registration", ()):
         raise RuntimeError("unconfirmed cache registration requires Worker teardown")
+    _require_confirmed_owner(worker)
 
 
 def retire_registration(worker, handle):
@@ -159,10 +163,15 @@ class Registration:
         self.handle = handle
         self.run = None
         self.retired = False
-        self.signature = argument_signature(binding.root)
+        binding._registrations.callback(self._retire_unused)
+
+    def _retire_unused(self):
+        if self.run is None and not self.retired:
+            self.retired = True
+            retire_registration(self.binding.worker, self.handle)
 
     def launch(self, binding, config, before_submit):
-        if self.retired or binding is not self.binding or self.signature != argument_signature(binding.root):
+        if self.retired or binding is not self.binding or binding.root_signature != argument_signature(binding.root):
             raise ValueError("changed K registration")
         self.run = binding.batch.launch(self.handle, binding.root, config, before_submit=before_submit)
         return self.run
@@ -173,7 +182,7 @@ class Registration:
         self.binding.batch.wait(run, timeout=timeout)
 
     def retire(self, run):
-        if self.retired or run is not self.run or not run.finalized:
+        if self.retired or run is None or run is not self.run or not run.finalized:
             raise ValueError("K requires its matching completion before retirement")
         self.retired = True
         retire_registration(self.binding.worker, self.handle)
@@ -283,6 +292,13 @@ def cache_fields(inputs):
     }
 
 
+def compressor_rows(address, slots, table, options):
+    """Map the current eight tokens to the physical GM rows produced by C1 or C2."""
+    ratio = options["index_ratio"]
+    rows = cache_slots(np.asarray(table), slots, options["index_start"] // ratio, 8 // ratio)
+    return tuple(region("compressor row", address + int(slot) * 320, 320) for slot in rows)
+
+
 def bind_cache_fields(batch, inputs):
     """Bind one Full cache in entry order and reserve the exact writable intervals."""
     options, attention = inputs["options"], inputs["attention"]
@@ -332,7 +348,7 @@ def bind_cache_fields(batch, inputs):
             tensors.append(tensor)
         roots[name] = tuple(tensors)
         result[name.split(".")[1]] = tuple(endpoints)
-        if name.startswith("Cache.") and name != "Cache.main_pages":
+        if name.startswith("Cache."):
             replicas.extend(region(name, e.address, e.nbytes) for e in endpoints)
     if ratio == 2:
         result["records"] = result["records"][0]
@@ -347,11 +363,10 @@ def bind_cache_fields(batch, inputs):
     gm = global_region("Full main pool", (memory,), (device,), offset, pool.nbytes)
     address = memory.get_base_addr(memory="global") + offset
     result["pool"] = address.tensor(pool.shape, T.UINT8)
-    updates = tuple(
-        region("compressor row", address + int(slot) * 320, 320) for slot in cache_slots(mp, len(pool), start, count)
-    )
+    updates = compressor_rows(address, len(pool), mp, options)
     owner = CacheUpdates(batch, gm, address, pool.tobytes(), updates, tuple(replicas), writes)
     result.update(
+        pool_generation=owner.images[0],
         publish=owner.publish,
         begin_updates=owner.begin_updates,
         submitted=owner.submitted,
@@ -1036,9 +1051,44 @@ def _read_image(batch, immutable, borrowed, latent, records, producer):
         view = indexer_exchange.operand(batch, ep)
         batch.input(view)
         batch.indirect_input(view)
-    image = CacheGeneration(batch.worker, immutable)
+    image = CacheGeneration(batch.worker, immutable, batch=batch)
     batch.callback(image.close)
     return image
+
+
+def reserve_fixed_output(batch, window, offset, size, *, allocation=None):
+    worker = batch.worker
+    with worker._fixed_memory_lock:
+        intervals = worker._fixed_intervals(window, exclude=allocation)
+        if any(offset < end and start < offset + size for start, end in intervals):
+            raise ValueError("fixed output overlaps reserved SRAM")
+        base = window.base + offset
+        check_retained_write(worker, base, size)
+        leases = worker._fixed_write_leases
+        if batch not in leases:
+            batch.callback(_release_output, batch)
+            leases[batch] = set()
+        leases[batch].add((base, base + size))
+
+
+def _release_output(batch):
+    with batch.worker._fixed_memory_lock:
+        batch.worker._fixed_write_leases.pop(batch, None)
+
+
+def _reserve_workspace(batch, ranges, memory, cores, workspace_offset):
+    # Fixed fields bypass alloc_local. Both layouts need protection against
+    # aliasing uploads through the actual addresses until replay is retired.
+    worker = batch.worker
+    with worker._fixed_memory_lock:
+        workspace = CacheGeneration(worker, ranges)
+        if workspace_offset is not None:
+            for core in cores:
+                window = memory.get_base_addr(coreid=core)
+                for start, end in worker._fixed_intervals(window):
+                    if workspace.overlaps(window.base + start, window.base + end):
+                        raise ValueError("workspace overlaps reserved SRAM")
+        workspace.reserve(batch)
 
 
 def prepare_pipeline(
@@ -1098,7 +1148,7 @@ def prepare_pipeline(
     ranges = tuple(
         region(name, e.address, e.nbytes) for (rank, name), e in fields.items() if name != "x" or rank not in direct
     )
-    require_disjoint(ranges)
+    _reserve_workspace(batch, ranges, memories[0], cores, workspace_offset)
     writes, prefix, immutable = _initialize_fields(batch, inputs, fields, members, owner, rows, pages, direct)
     delivery = _delivery(batch, devices, fields, members, rows, inputs, records, direct, producer) if pipeline else None
     generation = writeback = None
@@ -1141,13 +1191,36 @@ def prepare_pipeline(
     )
 
 
+def _prepare_producer(batch, producer, devices):
+    if not producer:
+        return None
+    # Reserve each landing area before exchange scratch is allocated.
+    memory = batch.worker.device_memory()
+    for edge in producer:
+        target = edge.target
+        window = memory.get_base_addr(coreid=target.core)
+        # Exchange validates the original target address. Its own allocation
+        # is legal, but any independent lease on those bytes still wins.
+        reserve_fixed_output(
+            batch, window, target.address.base - window.base, target.nbytes, allocation=target.address.identity
+        )
+    return indexer_exchange.prepare(
+        batch,
+        ((e.source, e.target) for e in producer),
+        device_ids=devices,
+        kernel=120,
+        group=1,
+        dtype=DataType.BFLOAT16,
+    )
+
+
 def prepare(
     worker,
     inputs,
     *,
     memories=None,
     device_ids=None,
-    workspace_offset=0x20000,
+    workspace_offset: int | None = 0x20000,
     live_endpoints=(),
     placement=None,
     producer=(),
@@ -1182,14 +1255,7 @@ def prepare(
         if latent_generation is not None:
             latent_generation.retain(worker, handoff)
         batch = handoff.enter_context(SramBinding(worker))
-        fixture = indexer_exchange.prepare(
-            batch,
-            ((e.source, e.target) for e in producer),
-            device_ids=devices,
-            kernel=120,
-            group=1,
-            dtype=DataType.BFLOAT16,
-        )
+        fixture = _prepare_producer(batch, producer, devices)
         binding = prepare_pipeline(
             batch,
             inputs,
@@ -1220,7 +1286,11 @@ def prepare(
                 scalars.append(args.scalar(slot))
         for word in scalars:
             root.add_scalar(word)
+        # A program may be registered after planning and never submitted.
+        batch.callback(binding._registrations.close)
+        batch.callback(binding._release_writeback)
         binding.root = root
+        binding.root_signature = argument_signature(root)
         binding.kernels = kernels
         binding.children = {
             stage.kernel for stage in (fixture, binding.delivery, binding.writeback) if stage is not None
@@ -1236,6 +1306,15 @@ class Binding(Pipeline):
 
     _run = None
     _revision = None
+
+    def __post_init__(self):
+        super().__post_init__()
+        self._registrations = ExitStack()
+
+    def validate(self, *, frame_owner=None):
+        super().validate(frame_owner=frame_owner)
+        if self.root_signature != argument_signature(self.root):
+            raise ValueError("changed K registration arguments")
 
     def launch(self, entry, config=None):
         require_available(self.worker)
@@ -1255,7 +1334,11 @@ class Binding(Pipeline):
         except BaseException as error:
             record_failure(self.batch, error)
             if self._revision is not None:
-                self.generation.close()
+                if isinstance(error, RunPreparationRefused):
+                    self.generation.complete(self.worker, revision=self._revision, error=error)
+                    self._revision = None
+                else:
+                    self.generation.close()
             raise
         return self._run
 
@@ -1266,16 +1349,29 @@ class Binding(Pipeline):
             self._entry.wait(run, timeout=timeout)
         except BaseException as error:
             record_failure(self.batch, error)
-            if run.finalized and self._revision is not None:
-                self.generation.complete(self.worker, revision=self._revision, error=error)
-                self._revision = None
+            if run.finalized and self.batch._reclaimed:
+                self._complete_writeback(error)
             raise
-        # A successful wait covers every replica, including the delayed writer.
-        if self._revision is not None:
-            self.generation.complete(self.worker, revision=self._revision)
-            self.revision = self.generation.revision
-            self._revision = None
+        self._complete_writeback()
         self._run = None
+
+    def _release_writeback(self):
+        # A direct batch wait permits close or replacement without finish().
+        # The batch has confirmed reclamation and the Run outcome is cached.
+        if self._run is not None and self._revision is not None:
+            try:
+                self._run.wait()
+            except BaseException as error:
+                self._complete_writeback(error)
+            else:
+                self._complete_writeback()
+
+    def _complete_writeback(self, error=None):
+        with self.worker._fixed_memory_lock:
+            if self._revision is not None:
+                self.generation.complete(self.worker, revision=self._revision, error=error)
+                self.revision = self.generation.revision
+                self._revision = None
 
 
 # ── Private Implementation ────────────
@@ -1486,20 +1582,63 @@ class CacheGeneration:
         if batch is not None and self.batch is not None and self.batch is not batch:
             raise ValueError("cache belongs to a different batch")
 
+    def overlaps(self, start, end):
+        return any(start < a + r.size and a < end for r in self.regions for a in r.starts)
+
+    def reserve(self, batch):
+        """Reserve the entire publication before any deferred SRAM or GM copy."""
+        worker = self.worker
+        with worker._fixed_memory_lock:
+            if batch.worker is not worker or self in _generations(worker):
+                raise ValueError("cache reservation requires its original batch")
+            require_available(worker)
+            self.require(worker, 0, batch=batch)
+            spans = _spans(self.regions)
+            for start, end in spans:
+                check_retained_write(worker, start, end - start)
+            batch.callback(self.close)
+            worker._fixed_write_leases[self] = spans
+            self.batch = batch
+            _generations(worker).add(self)
+        return self
+
     def retain(self, worker, stack):
-        self.require(worker, self.revision)
-        self.readers += 1
-        stack.callback(self._release)
+        with worker._fixed_memory_lock:
+            self.require(worker, self.revision)
+            require_available(worker)
+            # An idle image may still be readable after a staging failure. Do not
+            # lend it to a new reader while the replacement owns any of its bytes.
+            # A composite entry can read its own prepared fields. A live
+            # upload or device update still excludes readers in that batch.
+            if any(self.overlaps(*span) for span in _pending_writes(worker, self, reader=True)):
+                raise ValueError("cache generation has a pending writer")
+            if any(
+                other is not self
+                and other.batch is not None
+                and other.batch is not self.batch
+                and any(self.overlaps(*span) for span in _spans(other.regions))
+                for other in _generations(worker)
+            ):
+                raise ValueError("cache generation overlaps a prepared writer")
+            stack.callback(self._release)
+            self.readers += 1
+            _generations(worker).add(self)
 
     def _release(self):
-        self.readers -= 1
-        if not self.readers and self.retiring:
-            self.closed = True
+        with self.worker._fixed_memory_lock:
+            self.readers -= 1
+            if not self.readers and self.retiring:
+                self.close()
 
     def close(self):
-        self.retiring = True
-        if not self.readers:
-            self.closed = True
+        with self.worker._fixed_memory_lock:
+            # A completed producer can retire while a consumer still borrows its bytes.
+            self.retiring = True
+            if not self.closed and not self.readers and not self.pending:
+                self.closed = True
+                _generations(self.worker).discard(self)
+                self.worker._fixed_write_leases.pop(self, None)
+                self.worker._release_fixed_inputs(self)
 
     def check(self, worker, revision, writes):
         self.require(worker, revision)
@@ -1518,7 +1657,7 @@ class CacheGeneration:
             ):
                 raise ValueError("inconsistent cache home mapping")
             for address in target.starts:
-                check_retained_write(worker, address, target.size, producer=self.producer)
+                check_retained_write(worker, address, target.size, producer=self.producer, owner=self)
                 if not any(
                     start <= address and address + target.size <= start + r.size
                     for r in self.regions
@@ -1527,102 +1666,192 @@ class CacheGeneration:
                     raise ValueError("write outside cache generation")
 
     def begin(self, worker, revision, writes, *, initial_output=False):
-        self.check(worker, revision, writes)
-        registry = vars(worker).get("_scan_replicas")
-        if registry is not None:
-            registry.invalidate_overlaps(_spans(writes))
-        if not initial_output:
-            self.authorized = tuple(writes)
-        self.pending = True
+        with worker._fixed_memory_lock:
+            writes = tuple(writes)
+            self.check(worker, revision, writes)
+            require_available(worker)
+            spans = _spans(writes)
+            for start, end in spans:
+                _invalidate(worker, start, end, self)
+            # A device update borrows the rows until its fence. Root replicas
+            # keep the longer reservation made by the owning batch.
+            if initial_output:
+                # A borrowed C2 output can outlive its producer's enclosing frame.
+                # Keep just the live prefixes until the last reader releases them.
+                self._reserved = spans
+                worker._fixed_write_leases[self] = spans
+            else:
+                self._reserved = worker._fixed_write_leases.get(self, ())
+                worker._fixed_write_leases[self] = self._reserved + spans
+                self.authorized = writes
+            self.pending = True
+            _generations(worker).add(self)
 
     def complete(self, worker, *, revision, error=None):
-        if not self.pending or worker is not self.worker or revision != self.revision:
-            raise ValueError("unexpected cache completion")
-        self.pending = False
-        if error is None:
-            self.revision += 1
-        else:
-            self.closed = True
+        with self.worker._fixed_memory_lock:
+            if not self.pending or worker is not self.worker or revision != self.revision:
+                raise ValueError("unexpected cache completion")
+            self.pending = False
+            if self._reserved:
+                worker._fixed_write_leases[self] = self._reserved
+            else:
+                worker._fixed_write_leases.pop(self, None)
+            if error is None:
+                self.revision += 1
+            if error is not None or self.retiring:
+                self.close()
+
+
+def _generations(worker):
+    # The cache handle (or a batch callback) owns the lifetime, never the Worker.
+    if "_cache_generations" not in vars(worker):
+        worker._cache_generations = WeakSet()
+    return worker._cache_generations
 
 
 def _spans(regions):
     return tuple((start, start + r.size) for r in regions for start in r.starts)
 
 
-def check_retained_write(worker, start, size, *, producer=None):
-    """Check the actual byte range at preparation and again on replay."""
-    end = start + size
-    held = vars(worker).get("_c2_resident")
-    if producer is not None:
-        if held is not producer or not any(low <= start and end <= high for low, high in held.spans):
-            raise ValueError("invalid C2 producer upload")
-    elif held is not None and any(start < high and low < end for low, high in held.spans):
-        raise ValueError("write overlaps retained C2 storage")
-    reader = vars(worker).get("_attention_pool")
-    if reader and reader.batch._state != "closed" and start < reader.end and reader.base < end:
-        raise ValueError("attention pool overlaps retained reader")
-    if any(start < b and a < end for a, b in vars(worker).get("_cache_writes", ())):
-        raise ValueError("cache overlaps pending publication")
-    registry = vars(worker).get("_scan_replicas")
-    if registry is not None:
-        registry.check_writer(((start, end),))
-
-
-def _reserve_replicas(worker, copies, leases):
-    """Keep fixed SRAM destinations out of the allocator through the last copy."""
-    leases.callback(worker._release_fixed_inputs, leases)
-    for address, payload, _ in copies:
-        if address.identity in worker._fixed_allocations:
+def _pending_writes(worker, owner, *, reader=False):
+    for writer, spans in worker._fixed_write_leases.items():
+        # A batch owns its fixed output storage. Its own published C2
+        # fields can use that storage, while other batches remain excluded.
+        if writer is owner or (owner is not None and writer is owner.batch):
             continue
-        start, end = address.base, address.base + len(payload)
+        if (
+            reader
+            and owner.batch is not None
+            and isinstance(writer, CacheGeneration)
+            and writer.batch is owner.batch
+            and not writer.pending
+        ):
+            continue
+        yield from spans
+
+
+def _check_inputs(worker, start, end):
+    # Cache-owned leases keep the allocator out. They are replaceable only
+    # via the generation checks below. Independent inputs always win.
+    ranges = worker._bound_input_ranges
+    for owner, leases in vars(worker).get("_fixed_input_leases", {}).items():
+        if not isinstance(owner, CacheGeneration):
+            ranges = ranges.union(leases)
+    if not ranges:
+        return
+    windows = {window.identity: window.base for window in worker._fixed_windows.values()}
+    for identity, offset, size in ranges:
+        if identity in windows:
+            base = windows[identity] + offset
+            if start < base + size and base < end:
+                raise ValueError("cache overlaps borrowed SRAM or GM input")
+
+
+def check_retained_write(worker, start, size, *, producer=None, owner=None):
+    """Check actual bytes, including borrowed root windows and cross-operator aliases."""
+    end = start + size
+    with worker._fixed_memory_lock:
+        _check_inputs(worker, start, end)
+        held = vars(worker).get("_c2_resident")
+        if producer is not None:
+            if held is not producer or not any(low <= start and end <= high for low, high in held.spans):
+                raise ValueError("invalid C2 producer upload")
+        elif held is not None and any(start < high and low < end for low, high in held.spans):
+            raise ValueError("write overlaps retained C2 storage")
+        if any(start < b and a < end for a, b in _pending_writes(worker, owner)):
+            raise ValueError("cache overlaps pending publication")
+        for generation in _generations(worker):
+            if generation is not owner and generation.overlaps(start, end):
+                if generation.readers:
+                    raise ValueError("overlap with cache generation with active readers")
+                if generation.pending or generation.batch is not None:
+                    raise ValueError("cache overlaps retained reader or pending publication")
+
+
+def _invalidate(worker, start, end, owner):
+    for image in tuple(_generations(worker)):
+        if image is not owner and image.overlaps(start, end):
+            image.close()
+
+
+def _reserve_replicas(worker, copies, owner):
+    """Pin every direct replica against deferred writes, including suballocations."""
+    for address, payload, _ in copies:
+        if address.identity not in worker._fixed_allocations:
+            start, end = address.base, address.base + len(payload)
+            for allocation, _, _, size in worker._fixed_allocations.values():
+                if start < allocation.base + size and allocation.base < end:
+                    raise ValueError("cache overlaps allocated SRAM")
         tensor = address.tensor((len(payload),), DataType.UINT8)
-        offset = tensor.byte_offset
-        for identity, low, size in worker._bound_input_ranges:
-            if identity == address.identity and low < offset + len(payload) and offset < low + size:
-                raise ValueError("cache overlaps borrowed SRAM input")
-        for allocation, _, _, size in worker._fixed_allocations.values():
-            if start < allocation.base + size and allocation.base < end:
-                raise ValueError("cache overlaps allocated SRAM")
-        worker._bind_fixed_input(0, tensor, (len(payload),), DataType.UINT8, (1,), owner=leases)
+        worker._bind_fixed_input(0, tensor, (len(payload),), DataType.UINT8, (1,), owner=owner)
 
 
 @contextmanager
-def cache_uploads(worker, regions, *, producer=None, copies=()):
-    """Check every destination before the first copy, including late page-table aliases."""
-    require_available(worker)
-    spans = _spans(regions)
-    with ExitStack() as leases:
-        with worker._fixed_memory_lock:
-            for start, end in spans:
-                check_retained_write(worker, start, end - start, producer=producer)
-            if copies:
-                _reserve_replicas(worker, copies, leases)
-            pending = worker.__dict__.setdefault("_cache_writes", set())
-            pending.update(spans)
-        try:
-            yield
-        finally:
+def cache_uploads(worker, regions, *, producer=None, owner=None):
+    """Reserve the entire group under one lock. Never hold the lock across a copy."""
+    require_disjoint(regions)
+    spans = frozenset(_spans(regions))
+    with worker._fixed_memory_lock:
+        require_available(worker)
+        if owner is not None:
+            owner.require(worker, owner.revision)
+            if (
+                owner not in _generations(worker)
+                or owner.batch is None
+                or owner.readers
+                or not spans.issubset(worker._fixed_write_leases.get(owner, ()))
+            ):
+                raise ValueError("invalid cache upload owner")
+        for start, end in spans:
+            check_retained_write(worker, start, end - start, producer=producer, owner=owner)
+
+        _require_confirmed_owner(worker, writes=spans)
+
+        def copy(address, payload):
+            if (address.base, address.base + len(payload)) not in spans:
+                raise ValueError("copy outside reserved cache targets")
+            _copy(worker, address, payload, owner=owner)
+
+        worker._fixed_write_leases[copy] = spans
+    try:
+        yield copy
+        if owner is not None:
+            # The batch still owns the contents. Only the uploaded GM ranges
+            # become bindable as inputs before the device row update.
             with worker._fixed_memory_lock:
-                pending.difference_update(spans)
+                held = worker._fixed_write_leases.pop(owner, ())
+                remaining = tuple(span for span in held if span not in spans)
+                if remaining:
+                    worker._fixed_write_leases[owner] = remaining
+    finally:
+        with worker._fixed_memory_lock:
+            worker._fixed_write_leases.pop(copy, None)
+            spans = ()
 
 
-def upload(worker, address, payload, *, permit=None, producer=None):
+def upload(worker, address, payload, *, permit=None, producer=None, owner=None):
     target = region("cache upload", address, len(payload))
     if producer is not None and (address.base, address.base + len(payload)) not in producer.spans:
         raise ValueError("invalid C2 producer upload")
     if permit is not None:
         permit.expect((target,))
-    with cache_uploads(worker, (target,), producer=producer):
-        _copy(worker, address, payload)
+    with cache_uploads(worker, (target,), producer=producer, owner=owner) as copy:
+        copy(address, payload)
 
 
-def _copy(worker, address, payload):
+def _copy(worker, address, payload, *, owner=None):
+    """Stage and copy one destination inside an active cache_uploads group."""
     host = worker.create_buffer(len(payload))
     try:
         host.host_view()[:] = payload
-        registry = vars(worker).get("_scan_replicas")
-        if registry is not None:
-            registry.invalidate_overlaps(((address.base, address.base + len(payload)),))
+        with worker._fixed_memory_lock:
+            require_available(worker)
+            start, end = address.base, address.base + len(payload)
+            if owner is not None:
+                owner.require(worker, 0)
+            _check_inputs(worker, start, end)
+            # Even a failed copy can have changed bytes. Staging alone cannot.
+            _invalidate(worker, start, end, owner)
         worker.copy_to(address, host)
     finally:
         worker.release_buffer(host)
@@ -1642,6 +1871,9 @@ class CacheUpdates:
         self.closed = False
         batch.callback(self.close)
         self._check()
+        with self.worker._fixed_memory_lock:
+            for image in self.images:
+                image.reserve(batch)
 
     def _check(self):
         for image, writes in zip(self.images, self.rows, strict=True):
@@ -1657,7 +1889,7 @@ class CacheUpdates:
         if self.phase != "planned" or self.closed:
             raise ValueError("cache initialization requires its original batch")
         self.phase = "initializing"
-        upload(self.worker, *self.payload, producer=producer)
+        upload(self.worker, *self.payload, producer=producer, owner=self.images[0])
         self.images[0].producer = producer
         self.payload = None
         self.phase = "ready"
@@ -1665,10 +1897,11 @@ class CacheUpdates:
     def begin_updates(self):
         if self.closed or self.phase not in ("ready", "complete"):
             raise ValueError("cache requires an initialized and idle batch")
-        self._check()
-        self.phase = "updating"
-        for image, writes in zip(self.images, self.rows, strict=True):
-            image.begin(self.worker, image.revision, writes)
+        with self.worker._fixed_memory_lock:
+            self._check()
+            self.phase = "updating"
+            for image, writes in zip(self.images, self.rows, strict=True):
+                image.begin(self.worker, image.revision, writes)
 
     def submitted(self, run):
         if self.phase != "updating" or not isinstance(run, RunHandle) or run is self.run or run.finalized:
@@ -1741,6 +1974,7 @@ class ReplicaImage:
     content: bytes
     batch: object
     generation: CacheGeneration | None
+    name: str
 
     def verify(self, worker, devices, binding, *, words=None, batch=None):
         if self.worker is not worker or self.devices != tuple(devices):
@@ -1779,25 +2013,34 @@ class ReplicaImage:
                 raise ValueError("cache replica lost its producer allocation")
 
 
-def _initialize(worker, copies, *, batch, permit, pool=None):
+def initialize_cache(worker, copies, *, batch, permit, pool=None):
     """Validate every owner before recording any writes, including delayed GM."""
     ranges = [region("cache", address, len(data)) for address, data, _ in copies]
     all_targets = ranges if pool is None else [pool[0], *ranges]
-    require_disjoint(all_targets)
+    generation = CacheGeneration(worker, all_targets, batch=batch)
     if permit is not None:
         permit.expect(all_targets)
-    with cache_uploads(worker, all_targets, copies=copies if batch is None else ()):
-        if batch is None and pool is not None:
-            _copy(worker, pool[1], pool[2])
-        for address, data, view in copies:
-            if batch is None:
-                _copy(worker, address, data)
-            else:
-                registry = vars(worker).get("_scan_replicas")
-                if registry is not None:
-                    registry.invalidate_overlaps(((address.base, address.base + len(data)),))
-                batch.input(view, data=data)
-    return CacheGeneration(worker, all_targets, batch=batch)
+    if batch is not None:
+        generation.reserve(batch)
+        for _, data, view in copies:
+            batch.input(view, data=data)
+        return generation
+    try:
+        with worker._fixed_memory_lock:
+            require_available(worker)
+            _reserve_replicas(worker, copies, generation)
+        with cache_uploads(worker, all_targets) as copy:
+            if pool is not None:
+                copy(pool[1], pool[2])
+            for address, data, _ in copies:
+                copy(address, data)
+            with worker._fixed_memory_lock:
+                require_available(worker)
+                _generations(worker).add(generation)
+    except BaseException:
+        generation.close()
+        raise
+    return generation
 
 
 def _cache_memories(worker, device_ids):
@@ -1818,7 +2061,7 @@ def _cache_placement(memories, device_ids, owners, placement):
     return placement
 
 
-def _resident(worker, memories, device_ids, owners, offset, axes, data, *, copies, owner_placement=None, batch=None):
+def _resident(worker, memories, device_ids, owners, offset, name, data, *, copies, owner_placement=None, batch=None):
     """Bind an ordinary native SRAM Tensor at each explicitly selected owner."""
 
     values = np.ascontiguousarray(data)
@@ -1845,7 +2088,7 @@ def _resident(worker, memories, device_ids, owners, offset, axes, data, *, copie
         device_ids=tuple(device_ids),
         owners=tuple(owners),
         owner_placement=dict(placement),
-        axes=axes,
+        axes=INDEX_LAYOUTS[name][0] if name in INDEX_LAYOUTS else ("page",),
         memory="sram",
         shape=values.shape,
         dtype=dtype,
@@ -1867,6 +2110,7 @@ def _resident(worker, memories, device_ids, owners, offset, axes, data, *, copie
         payload if dtype == "u32" else hashlib.sha256(payload).digest(),
         batch,
         None,
+        name,
     )
     return result
 
@@ -1904,7 +2148,7 @@ def bind_main_cache(
         owner_placement=owner_placement,
         batch=batch,
     )
-    current = _initialize(worker, plan.copies, batch=batch, permit=permit, pool=plan.pool)
+    current = initialize_cache(worker, plan.copies, batch=batch, permit=permit, pool=plan.pool)
     pages = plan.result["pages"]
     pages["image"] = replace(pages["image"], generation=current)
     plan.result["pool"]["generation"] = current
@@ -1966,7 +2210,7 @@ def plan_main_cache(
         device_ids,
         owners,
         page_offset,
-        ("page",),
+        "pages",
         table,
         copies=copies,
         owner_placement=placement,
@@ -2000,13 +2244,13 @@ def main_updates(worker, cache, devices, start, rows, *, batch=None):
             raise ValueError("compressor main pointer differs from the bound pool")
     pages = cache["pages"]
     pages["image"].verify(worker, devices, pages, words=cache["table"], batch=batch)
-    if pool["generation"] is not pages["image"].generation:
+    if pages["image"].name != "pages" or pool["generation"] is not pages["image"].generation:
         raise ValueError("main pool and pages require the same initialization")
     slots = cache_slots(cache["table"], shape[0], start, rows)
     bases = tuple(dict.fromkeys(h.base + offset for h in homes))
     updates = tuple(Region("compressor row", tuple(a + 320 * int(p) for a in bases), 320) for p in slots)
     for first, end in _spans(updates):
-        check_retained_write(worker, first, end - first)
+        check_retained_write(worker, first, end - first, owner=pool["generation"])
     return updates
 
 
@@ -2018,7 +2262,7 @@ class IndexInitialization:
     result: dict
 
     def initialize(self, *, permit=None):
-        current = _initialize(self.worker, self.copies, batch=self.batch, permit=permit)
+        current = initialize_cache(self.worker, self.copies, batch=self.batch, permit=permit)
         for name in (*INDEX_LAYOUTS, "split_pages", "combined_pages"):
             field = self.result[name]
             field["image"] = replace(field["image"], generation=current)
@@ -2033,7 +2277,7 @@ def index_generation(worker, cache, *, batch=None):
         image = binding["image"]
         words = cache[name.replace("_pages", "_table")] if name.endswith("_pages") else None
         image.verify(worker, binding["device_ids"], binding, words=words, batch=batch)
-        if image.generation is not generation:
+        if image.name != name or image.generation is not generation:
             raise ValueError("mixed index cache generations")
     return generation
 
@@ -2105,7 +2349,7 @@ def plan_index_cache(
         packed[:, 512:].reshape(-1, 8, 4)[combined // 8, combined % 8] = scales
     memories = _cache_memories(worker, device_ids)
     result = dict(split_table=split_table, combined_table=combined_table)
-    for name, (axes, _) in INDEX_LAYOUTS.items():
+    for name in INDEX_LAYOUTS:
         data = np.asarray(initial[name])
         if data.shape != shapes[name] or data.dtype != np.dtype("u1"):
             raise ValueError(f"invalid index cache layout {name}")
@@ -2115,7 +2359,7 @@ def plan_index_cache(
             device_ids,
             owners,
             offsets[name],
-            axes,
+            name,
             data,
             owner_placement=owner_placement,
             copies=copies,
@@ -2128,7 +2372,7 @@ def plan_index_cache(
             device_ids,
             owners,
             offsets[name],
-            ("page",),
+            name,
             table,
             owner_placement=owner_placement,
             copies=copies,

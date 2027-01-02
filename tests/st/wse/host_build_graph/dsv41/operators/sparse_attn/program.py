@@ -21,7 +21,7 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 from ...common.communication.tensor_transfer import Endpoint
 from ..hc_qa.program import allocate_frames, bf16_bytes, device_id, physical_core_id, placement_override
-from ..indexer_k.program import cache_uploads, check_retained_write, region
+from ..indexer_k import program as cache_ops
 
 CORES = 120
 RETICLES = 4
@@ -232,13 +232,25 @@ class Binding(dict):
     def validate(self):
         if self["batch"].worker is not self["worker"] or self["batch"]._state == "closed":
             raise ValueError("attention binding is no longer live")
+        if self["entry"] in ("external_attention_entry", "paged_attention_entry"):
+            source = self.get("source")
+            if (
+                source is None
+                or not source.published
+                or source.batch is not self["batch"]
+                or source is not getattr(self["worker"], "_attention_pool", None)
+            ):
+                raise ValueError("attention pool generation changed")
+            source.generation.require(self["worker"], 0, batch=self["batch"])
+            if cache_ops.argument_signature(self["tasks"]) != source.signature:
+                raise ValueError("prepared attention arguments changed")
 
 
 def prepare(
     worker, inputs, *, device_ids=None, group_id=2, placement=None, batch=None, publish=False, c2_reuse_mla=False
 ):
     """Prepare the packed window or hybrid operator with a separate immutable sink per core."""
-    _require_worker(worker)
+    cache_ops.require_available(worker)
     device = device_id(worker, device_ids)
     mapping = placement_override(placement)
     values = {k: v.data if hasattr(v, "axes") else v for k, v in inputs.items()}
@@ -321,12 +333,9 @@ def publish_pool(binding):
     source = binding["source"]
     if source.published or source.worker._attention_pool is not source:
         raise ValueError("attention pool generation changed")
-    host = source.worker.create_buffer(len(source.upload))
-    try:
-        host.host_view()[:] = source.upload
-        source.worker.copy_to(source.address, host)
-    finally:
-        source.worker.release_buffer(host)
+    if source.batch is not binding["batch"] or source.worker is not binding["worker"]:
+        raise ValueError("attention pool generation changed")
+    cache_ops.upload(source.worker, source.address, source.upload, owner=source.generation)
     source.published = True
     source.upload = None
 
@@ -364,7 +373,7 @@ def draft_visibility(positions, slots):
 
 def launch(worker, handle, binding, config, *, compiled_for=None):
     """Launch on the owning Worker. Keep the batch and borrowed pool live through completion."""
-    _require_worker(worker)
+    cache_ops.require_available(worker)
     if worker is not binding["batch"].worker:
         raise ValueError("SRAM binding belongs to another Worker")
     binding.validate()
@@ -667,30 +676,26 @@ def _validate_rescan(inputs, cores):
             raise ValueError("Scan and FA are on different cores")
 
 
-def pool_write(worker, address, size):
-    """Reserve the GM destination through page and pool uploads."""
-    return cache_uploads(worker, (region("attention pool", address, size),))
-
-
-def _hold_pool(batch, inputs, pool):
+def _hold_pool(batch, address, pool, endpoints, args, *, dynamic):
     worker = batch.worker
-    offset = inputs.get("global_offset", 0)
-    gm = worker.device_memory().get_base_addr(memory="global")
-    if offset < 0 or offset + pool.nbytes > gm.nbytes:
-        raise ValueError("invalid attention pool capacity")
-    address = gm + offset
     source = SimpleNamespace(
         batch=batch,
-        base=address.base,
-        end=address.base + pool.nbytes,
         published=False,
         upload=pool.tobytes(),
         address=address,
         worker=worker,
-        producer=None,
-        operands=[],
-        initialized=[],
+        signature=cache_ops.argument_signature(args),
     )
+    targets = [cache_ops.region("attention pool", address, pool.nbytes)]
+    # Root selections and lengths can appear in several lanes. Dynamic
+    # selections already belong to the Scan producer in this batch.
+    owned = {
+        (ep.address.base, ep.nbytes): ep
+        for fields in endpoints.values()
+        for name, ep in fields.items()
+        if not (dynamic and name == "selection")
+    }
+    targets.extend(cache_ops.region("attention field", ep.address, ep.nbytes) for ep in owned.values())
 
     def release():
         with worker._fixed_memory_lock:
@@ -699,7 +704,7 @@ def _hold_pool(batch, inputs, pool):
 
     batch.callback(release)
     with worker._fixed_memory_lock:
-        check_retained_write(worker, source.base, source.end - source.base)
+        source.generation = cache_ops.CacheGeneration(worker, targets).reserve(batch)
         worker._attention_pool = source
     return source
 
@@ -733,7 +738,7 @@ def _segment(inputs, counts, dynamic, roots, t, h, lane):
 def _prepare_paged(batch, inputs, device, mapping, group_id, c2_reuse_mla):
     """Bind each local decoder. Only active primary lanes receive page and ID inputs."""
     worker = batch.worker
-    _require_worker(worker)
+    cache_ops.require_available(worker)
     pool = np.asarray(inputs["pool"])
     table = np.asarray(inputs["table"])
     window = np.asarray(inputs["window"])
@@ -754,8 +759,11 @@ def _prepare_paged(batch, inputs, device, mapping, group_id, c2_reuse_mla):
     ):
         raise ValueError("invalid attention inputs")
     dynamic, counts = _selection_counts(inputs, batch, table, pool)
-    source = _hold_pool(batch, inputs, pool)
-    address = source.address
+    offset = inputs.get("global_offset", 0)
+    gm = worker.device_memory().get_base_addr(memory="global")
+    if offset < 0 or offset + pool.nbytes > gm.nbytes:
+        raise ValueError("invalid attention pool capacity")
+    address = gm + offset
     args = TaskArgs()
     args.add_tensor(address.tensor(pool.shape, DataType.UINT8), TensorArgType.INPUT)
     signature = [D.IN]
@@ -823,7 +831,7 @@ def _prepare_paged(batch, inputs, device, mapping, group_id, c2_reuse_mla):
         signature=signature + [D.SCALAR] * (19 + bool(roots)),
         entry="external_attention_entry" if roots else "paged_attention_entry",
         cores=cores,
-        source=source,
+        source=_hold_pool(batch, address, pool, endpoints, args, dynamic=dynamic),
         device_ids=(device,),
         endpoints=endpoints,
         outputs={"attention": tuple(outputs)},
@@ -845,10 +853,3 @@ def _window(visible, remote):
     if not remote:
         return visible, np.empty(0, "<i4")
     return compact_rows(visible)
-
-
-def _require_worker(worker):
-    if getattr(worker, "_dsv41_pending", None) is not None:
-        raise RuntimeError("unconfirmed DSv4.1 device reclamation requires Worker teardown")
-    if getattr(worker, "_dsv41_lost_registration", None):
-        raise RuntimeError("unconfirmed DSv4.1 registration requires Worker teardown")

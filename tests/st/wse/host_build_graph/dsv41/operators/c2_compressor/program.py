@@ -58,6 +58,7 @@ from ..indexer_k.program import (
     region,
     require_available,
     require_disjoint,
+    reserve_fixed_output,
     resident_compression_bytes,
 )
 
@@ -749,7 +750,7 @@ def prepare_in_graph(
         devices,
         sites,
         [p.size for p, _ in plans],
-        batch if targets else None,
+        batch,
         arena_offset,
         bindings,
     )
@@ -816,6 +817,7 @@ class Deployment(Binding):
             name: CacheGeneration(
                 self.worker,
                 (region(name, self.fields[rank, name].address, 512) for rank in range(8)),
+                batch=self.batch,
             )
             for name in ("latent", "state")
         }
@@ -938,20 +940,19 @@ class Deployment(Binding):
 
     def _release(self):
         """A replacement can follow a direct RunHandle.wait without an output observation."""
-        if not self._active:
-            if self._output_run is not None:
-                for generation in self._output_run[1].values():
-                    generation.close()
-            return
-        if self._output_run is None:
-            self._retire(RuntimeError("C2 submission did not return a handle"))
-            return
-        try:
-            self._output_run[0].wait()
-        except BaseException as error:
-            self._retire(error)
-        else:
-            self._retire(None)
+        if self._active:
+            if self._output_run is None:
+                self._retire(RuntimeError("C2 submission did not return a handle"))
+                return
+            try:
+                self._output_run[0].wait()
+            except BaseException as error:
+                self._retire(error)
+            else:
+                self._retire(None)
+        if self._output_run is not None:
+            for generation in self._output_run[1].values():
+                generation.close()
 
 
 # ── Private Implementation ────────────
@@ -1010,7 +1011,7 @@ def _frames(worker, memories, devices, sites, sizes, batch, offset, activations)
             raise ValueError("compressor physical Device differs from the selected Device")
         memory.get_base_addr(coreid=0)
     cores = tuple(site[1] for site in sites)
-    if batch is not None:
+    if offset is None:
         allocated, _ = allocate_frames(batch, cores, sizes)
     else:
         if type(offset) is not int or offset < 0 or offset % 64:
@@ -1026,7 +1027,9 @@ def _frames(worker, memories, devices, sites, sizes, batch, offset, activations)
         live=[(f"batch_{b}.hidden_{r}", e) for b, act in enumerate(activations) for r, (e, _) in enumerate(act)],
         writes=[(f"arena_{r}", e) for r, e in enumerate(frames)],
     )
-    require_disjoint(region("compressor arena", e.address, e.nbytes) for e in frames)
+    if offset is not None:
+        for frame in frames:
+            reserve_fixed_output(batch, memories[0].get_base_addr(coreid=frame.core), offset, frame.nbytes)
     return tuple(frames)
 
 

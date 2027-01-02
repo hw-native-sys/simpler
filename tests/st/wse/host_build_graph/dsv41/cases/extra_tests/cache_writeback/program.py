@@ -131,6 +131,8 @@ class Cache:
         self.images[0].regions = (self.main_plan.pool[0], *self.images[0].regions)
         key.require_disjoint((*self.images[0].regions, *self.images[1].regions))
         batch.callback(self.close)
+        for image in self.images:
+            image.reserve(batch)
 
     @property
     def worker(self):
@@ -198,7 +200,7 @@ class Cache:
         self.validate()
         if self.phase != "planning":
             raise ValueError("cache already published")
-        key.upload(self.worker, *self.pool)
+        key.upload(self.worker, *self.pool, owner=self.images[0])
         self.main_plan = self.index_plan = self.pool = None
         self.phase = "ready"
 
@@ -209,11 +211,12 @@ class Cache:
         self.active = [(self.images[1], self.targets)]
         if self.pool_updates:
             self.active.insert(0, (self.images[0], self.pool_updates))
-        for image, writes in self.active:
-            image.check(self.worker, image.revision, writes)
-        self.phase = "updating"
-        for image, writes in self.active:
-            image.begin(self.worker, image.revision, writes)
+        with self.worker._fixed_memory_lock:
+            for image, writes in self.active:
+                image.check(self.worker, image.revision, writes)
+            self.phase = "updating"
+            for image, writes in self.active:
+                image.begin(self.worker, image.revision, writes)
 
     def submitted(self, run):
         if self.phase != "updating" or run is self.run:

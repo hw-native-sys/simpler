@@ -29,7 +29,7 @@ from ...operators.c2_compressor import program as compressor
 from ...operators.engram import program as engram
 from ...operators.ffn import program as ffn
 from ...operators.gate import program as gate
-from ...operators.indexer_k.program import check_retained_write
+from ...operators.indexer_k import program as key
 from ...operators.indexer_qw import program as index
 from ...operators.mla_prolog import program as mla_program
 from ...operators.retrieval import program as retrieval
@@ -150,7 +150,7 @@ def preflight(worker, regions):
     for address, size in regions:
         if size <= 0 or size > address.nbytes:
             raise ValueError("invalid C2 write span")
-        check_retained_write(worker, address.base, size)
+        key.check_retained_write(worker, address.base, size)
 
 
 def check_pool(worker, inputs, *, replacing=False):
@@ -168,14 +168,8 @@ def check_pool(worker, inputs, *, replacing=False):
     preflight(worker, ((window + offset, size),))
 
 
-def upload(worker, address, payload):
-    preflight(worker, ((address, len(payload)),))
-    host = worker.create_buffer(len(payload))
-    try:
-        host.host_view()[:] = payload
-        worker.copy_to(address, host)
-    finally:
-        worker.release_buffer(host)
+def upload(worker, address, payload, *, owner=None):
+    key.upload(worker, address, payload, owner=owner)
 
 
 def create_binding(worker, *, built, build_dir, device_ids=None, global_offset=160 << 20, config=None):
@@ -252,7 +246,12 @@ def activate(binding, prepared, registration):
     registration.callback(binding.retire, False)
     home = binding.worker.device_memory().get_base_addr(memory="global")
     pool = prepared.main["pool"]
-    preflight(binding.worker, ((home + pool.byte_offset, prod(pool.shapes)),))
+    key.check_retained_write(
+        binding.worker,
+        home.base + pool.byte_offset,
+        prod(pool.shapes),
+        owner=binding.stages["cache"]["pool_generation"],
+    )
     prepared.producer.retain()
     binding.stages["cache"]["publish"](producer=prepared.producer)
     return FullSession(binding, prepared, handle)

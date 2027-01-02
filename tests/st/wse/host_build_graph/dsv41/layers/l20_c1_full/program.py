@@ -201,8 +201,15 @@ def pool_address(worker, offset, size):
     return address
 
 
-def upload_pool(batch, home, pool):
-    key.upload(batch.worker, home, pool.tobytes())
+def reserve_pool(batch, home, size):
+    target = key.region("C1 pool", home, size)
+    return key.CacheGeneration(batch.worker, (target,)).reserve(batch)
+
+
+def upload_pool(batch, home, pool, *, owner=None):
+    if owner is None:
+        owner = reserve_pool(batch, home, pool.nbytes)
+    key.upload(batch.worker, home, pool.tobytes(), owner=owner)
 
 
 def plan_fields(inputs, placement, query, kv, pack):
@@ -399,7 +406,9 @@ def execute(binding, config):
     cache = binding.stages.get("cache")
     try:
         if binding.pool is not None:
-            key.check_retained_write(worker, binding.pool.address.base, binding.pool.nbytes)
+            key.check_retained_write(
+                worker, binding.pool.address.base, binding.pool.nbytes, owner=cache["pool_generation"]
+            )
         binding.program = ChipCallable.build(
             platform="wsesim",
             signature=[tags[args.tag(i)] for i in range(args.tensor_count())] + [D.SCALAR] * args.scalar_count(),

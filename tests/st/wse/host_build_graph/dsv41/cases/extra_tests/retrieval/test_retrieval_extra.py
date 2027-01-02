@@ -313,6 +313,12 @@ def test_cache_and_explicit_candidate_ranges(direct_cache, case):
     request = dict(samples.make_inputs(case), candidate_offset=offset)
     scan = program.prepare(worker, request, mode=RetrievalMode.C1)
     try:
+        memory = worker.device_memory()
+        root = memory.get_base_addr(coreid=0)
+        for edge in (offset, offset + 8195):
+            tensor = (root + edge).tensor((1,), DataType.UINT8)
+            with pytest.raises(ValueError, match="overlap"):
+                memory.bind_input(tensor, shape=(1,), dtype=DataType.UINT8)
         with patch.object(worker, "copy_to", side_effect=AssertionError("candidate overlap reached upload")):
             with pytest.raises(ValueError, match="overlap"):
                 publish(16 << 20, split_k=offset + 8192)
@@ -555,3 +561,86 @@ def test_k_holds_destination_through_last_copy(direct_cache, st_device_ids):
             worker, np.zeros((128, 320), "u1"), [0], owners=(0,), offset=0, page_offset=0, device_ids=st_device_ids
         )
     assert observations and not prior["split_k"]["image"].live
+
+
+def test_scan_retains_main_until_close_and_rejects_replaced_pool(direct_cache, st_device_ids):
+    worker, inputs, _ = direct_cache
+    data = inputs["read_only_cache"]["pool"]
+    main = program.bind_main_cache(
+        worker, data, inputs["table"], owners=(0,), offset=0, page_offset=16 << 20, device_ids=st_device_ids
+    )
+    request = dict(inputs, main_cache=main)
+    scan = program.prepare(worker, request, mode=RetrievalMode.C1)
+    home = main["pool"]["addresses"][0]
+    try:
+        with patch.object(worker, "copy_to", side_effect=AssertionError("active pool overwritten")):
+            with pytest.raises(ValueError, match="reader"):
+                key.upload(worker, home + (data.nbytes - 1), b"xx")
+        request.pop("main_cache")
+        with pytest.raises(ValueError, match="generation changed"):
+            program.launch(worker, None, scan, CallConfig())
+    finally:
+        scan.batch.close()
+    key.upload(worker, home, b"x")
+    with pytest.raises(ValueError, match="generation"):
+        program.prepare(worker, dict(inputs, main_cache=main), mode=RetrievalMode.C1)
+
+
+def test_reindex_rechecks_published_pool_before_submission(direct_cache):
+    worker, inputs, _ = direct_cache
+    request = dict(inputs, **make_sample("c1"), cand_pool=[[0]] * 8)
+    scan, fa = program.prepare_reindex(worker, request)
+    try:
+        fa.validate()
+        with (
+            patch.object(scan, "task_args", fa["tasks"]),
+            patch.object(scan.batch, "launch", side_effect=AssertionError),
+        ):
+            with pytest.raises(ValueError, match="arguments"):
+                program.launch_reindex(worker, None, scan, fa, CallConfig())
+        source = fa.pop("source")
+        with pytest.raises(ValueError, match="generation"):
+            program.launch_reindex(worker, None, scan, fa, CallConfig())
+        fa["source"] = source
+        source.published = False
+        with pytest.raises(ValueError, match="generation"):
+            program.launch_reindex(worker, None, scan, fa, CallConfig())
+    finally:
+        scan.batch.close()
+    key.upload(worker, source.address, b"x")
+
+
+def test_private_scan_replicas_survive_replay(direct_cache, tmp_path):
+    worker, inputs, _ = direct_cache
+    scan = program.prepare(worker, inputs, mode=RetrievalMode.C1)
+    k = scan.outputs["split_k"]["endpoints"][0]
+    scale = scan.outputs["split_s"]["endpoints"][7]
+    root = worker.device_memory().get_base_addr(coreid=k.core)
+    page = root + (k.address.base - root.base)
+    handle = None
+    try:
+        for _ in range(2):
+            with patch.object(worker, "copy_to", side_effect=AssertionError("partial publication")):
+                for ep in (k, scale):
+                    with pytest.raises(ValueError, match="overlap"):
+                        key.upload(worker, ep.address + (ep.nbytes - 1), b"x")
+                with pytest.raises(ValueError, match="overlap"):
+                    key.bind_main_cache(
+                        worker,
+                        np.zeros((128, 320), "u1"),
+                        [0],
+                        owners=(0,),
+                        owner_placement={0: (0, k.core)},
+                        offset=0,
+                        page_offset={0: k.address},
+                        device_ids=scan.device_ids,
+                    )
+            if handle is None:
+                handle = worker.register(program.build_program(scan, tmp_path / "build"))
+            scan.batch.wait(program.launch(worker, handle, scan, CallConfig()), timeout=300)
+            check_retrieval(worker, scan, golden, inputs)
+    finally:
+        scan.batch.close()
+        if handle is not None:
+            worker.unregister(handle)
+    key.upload(worker, page, b"x")
